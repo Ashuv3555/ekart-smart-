@@ -265,6 +265,13 @@ def _api(method, path, body=None, timeout=240, retries=2):
             # stale session -> VPN laptop se refresh karwao
             refresh_session()
             continue
+        if code == 500 and attempt < retries - 1:
+            # TMS expired session pe 500 bhi deta hai - ek baar refresh karo
+            body_txt = (last.get("text") or "").lower()
+            if any(k in body_txt for k in ("session", "csrf", "token",
+                                           "expired", "unauthor", "null")):
+                refresh_session()
+                continue
         if code == 205 and "csrf" in (last.get("text") or "").lower():
             _CFG["csrf"] = ""
             meta = csrf_token(cfg)
@@ -641,17 +648,34 @@ def vpn_ready(target=None, stale_minutes=12):
         vpn = str(d.get("vpn") or "")
         age_min = None
         try:
+            import calendar
             ls = str(d.get("last_seen") or "")
             t = time.strptime(ls[:19], "%Y-%m-%d %H:%M:%S")
-            age_min = round((time.time() - time.mktime(t)) / 60.0, 1)
+            # last_seen UTC me hota hai - calendar.timegm use karo
+            # (time.mktime local time maanta hai -> age galat nikalta hai)
+            age_min = round((time.time() - calendar.timegm(t)) / 60.0, 1)
         except Exception:
             pass
-        ok = "vpn off" not in vpn.lower()
+        low = vpn.lower()
+        off = "vpn off" in low
+        # worker "VPN ON (server HTTP 500)" bolta hai matlab tunnel UP hai,
+        # error TMS server-side hai (expired session) - search block nahi hona
+        # chahiye, warna SESSION REFRESH auto-repair path hi nahi chalega.
+        degraded = ("vpn on" in low and "http 5" in low) or \
+                   ("vpn on" in low and "error" in low)
+        ok = (not off)
         if age_min is not None and age_min > stale_minutes:
             ok = False
+        reason = ""
+        if off:
+            reason = vpn or "VPN OFF"
+        elif degraded:
+            reason = vpn or "worker degraded"
+        elif age_min is not None and age_min > stale_minutes:
+            reason = "worker %s min se stale" % age_min
         return {"ok": ok, "host": d.get("host"), "vpn": vpn,
                 "last_seen": d.get("last_seen"), "age_min": age_min,
-                "reason": "" if ok else vpn or "worker stale"}
+                "degraded": degraded, "reason": reason}
     # device list me nahi mila -> assume ok (worker abhi connect ho raha ho)
     return {"ok": True, "host": PREFER_HOST, "vpn": "", "last_seen": None,
             "age_min": None, "reason": ""}

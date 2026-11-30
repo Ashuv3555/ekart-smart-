@@ -205,11 +205,11 @@ def api_smart_search():
     vr = tms.vpn_ready()
     if not vr.get("ok"):
         return jsonify({"ok": False,
-                        "error": "VPN laptop (%s) par VPN OFF hai (%s). "
+                        "error": "VPN laptop (%s) ready nahi hai (%s). "
                                  "VPN ON hone ka wait karo, phir dobara "
                                  "search karo."
                                  % (vr.get("host") or "DESKTOP-3631OUD",
-                                    vr.get("vpn") or vr.get("reason") or ""),
+                                    vr.get("reason") or vr.get("vpn") or ""),
                         "reason": "VPN_OFF"}), 503
 
     try:
@@ -819,10 +819,10 @@ def api_refresh():
     vr = tms.vpn_ready()
     if not vr.get("ok"):
         return jsonify({"ok": False,
-                        "error": "VPN laptop (%s) par VPN OFF hai (%s). "
+                        "error": "VPN laptop (%s) ready nahi hai (%s). "
                                  "VPN ON hone ka wait karo."
                                  % (vr.get("host") or "DESKTOP-3631OUD",
-                                    vr.get("vpn") or vr.get("reason") or ""),
+                                    vr.get("reason") or vr.get("vpn") or ""),
                         "reason": "VPN_OFF"}), 503
     try:
         payload = request.get_json(silent=True) or {}

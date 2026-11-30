@@ -198,6 +198,10 @@ Isliye app har search se pehle relay se VPN laptop ka live status check karta
 hai (2-3 second) aur VPN OFF hua to **turant clear message** dikhata hai —
 3 minute tak wait karne ki zaroorat nahi.
 
+Worker `VPN ON (server HTTP 500)` dikha raha ho to matlab **tunnel up** hai,
+error TMS server-side hai (expired session) — app us case me khud
+**SESSION REFRESH** karke dubara try karta hai.
+
 ---
 
 ## Item matching (size / quantity ignore)
@@ -232,7 +236,10 @@ group** me aa jaate hain aur shipment count jod di jaati hai.
 - Admin password code me nahi — env var ya `data/private/admin.json` me.
 - `data/private/` (customer names, addresses, staff mobiles, assignments,
   bridge numbers) `.gitignore` me hai.
-- Payment transaction IDs public build me `***REDACTED***` hote hain.
+- Payment transaction IDs public build me hata diye jaate hain
+  (`core/ingest.py::_sanitize_public`).
+- GitHub repo **private** hai (`Ashuv3555/ekart-smart-`) — phir bhi PII
+  kabhi commit nahi hota, defense-in-depth ke liye data sanitize rahega.
 - Is app me **customer phone number** nahi hai — TMS server-side mask karta hai
   (`**********`). Customer se contact ka tareeka **bridge number + PIN** hai.
 
