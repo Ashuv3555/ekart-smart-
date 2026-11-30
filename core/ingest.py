@@ -13,6 +13,7 @@ Files:
 """
 import json
 import os
+import re
 import sys
 import time
 from collections import Counter
@@ -54,6 +55,26 @@ TXN_FIELDS = ("pay_txn_id", "pay_txn_time", "pay_amount", "pay_refund")
 PII_FIELDS = ("customer_name", "customer_address", "address1", "address2",
               "receiver_name", "receiver_address", "cs_notes_customer")
 
+# Hub names me kabhi kabhi store-owner ka personal name hota hai:
+#   SP_201301_RAJESH_MAURYA_KIRANA_STORE_259774_KIRANA
+# Public repo me naam hata do (pincode + store code rehne do - filtering
+# waise hi kaam karegi, sirf naam ki jagah generic token).
+HUB_FIELDS = ("delivery_hub", "current_hub", "first_assigned_hub",
+              "first_recieve_hub", "source_hub_name", "destination_hub_name",
+              "current_hub_name")
+HUB_NAME_RE = re.compile(
+    r"^(SP_\d+)_([A-Z]+(?:_[A-Z]+)*)_(STORE_\d+.*)$")
+
+
+def _scrub_hub_name(name):
+    """SP_<pin>_<PERSON_NAME>_STORE_<code> -> SP_<pin>_STORE_<code>"""
+    if not name or not isinstance(name, str):
+        return name
+    m = HUB_NAME_RE.match(name)
+    if not m:
+        return name
+    return "%s_%s" % (m.group(1), m.group(3))
+
 
 def _sanitize_public(rows):
     """Public data file se txn identifiers + customer PII hata do."""
@@ -62,6 +83,9 @@ def _sanitize_public(rows):
             r.pop(f, None)
         for f in PII_FIELDS:
             r.pop(f, None)
+        for f in HUB_FIELDS:
+            if f in r:
+                r[f] = _scrub_hub_name(r[f])
     return rows
 
 
@@ -198,7 +222,7 @@ def merge_bags(records, data_dir):
     _write_compact(bp, {"generated": time.strftime("%Y-%m-%d %H:%M:%S"),
                          "count": len(rows),
                          "unique_shipments": len(index),
-                         "bags": rows, "index": index})
+                         "bags": _sanitize_public(rows), "index": index})
     return {"bags": len(rows), "new": added, "updated": updated,
             "shipments": len(index)}
 
