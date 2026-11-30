@@ -70,9 +70,29 @@ PORT                = 5000
 ### 5. Google Sheet (team + leads)
 - `credentials_python.json` (service account) ko `data/private/` ya app root me
   rakho, ya `EKART_SHEET_CREDENTIALS` env se path do.
-- App me **Leads → Import Google Sheet** dabao → `Login` tab se team import.
+- App me **Leads → Import Google Sheet** dabao → `Login` tab se team import
+  (68 members: 13 delivery boy + 55 telecaller).
 - Assignment ke baad **Leads → Sync Sheet** → `Print` tab me col K (DP) aur
   col N (Telecaller) update — `DeliveryBoyApp` / `TeleCallerApp` wahi padhte hain.
+
+> `data/private/` repo me nahi hota (gitignored) — server pe ye khud banana
+> padta hai:
+>
+> ```bash
+> mkdir -p public_html/data/private
+> chmod -R 775 public_html/data/private
+> # sheet credentials (optional)
+> cp credentials_python.json public_html/data/private/
+> ```
+>
+> Jo private files GitHub pe nahi jaate: `admin.json`, `settings.json`
+> (bridge phone), `team.json`, `assignments.json`, `bridge.json`,
+> `detail_pii.json` (customer names/addresses), `session.key`.
+>
+> Server pe chalu karne ke baad:
+> - Admin → login page par **setup form** se ID/password set karo
+> - Smart Search → **bridge phone** daal kar **Save** dabao
+> - Leads → **Import Google Sheet** → **Auto-assign all** → **Sync to Sheet**
 
 ### 6. Verify
 ```
