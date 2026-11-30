@@ -22,6 +22,8 @@ import time
 
 from core import relay as relay_client
 
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
 RELAY_URL = os.environ.get(
     "EKART_RELAY_URL", "https://ekart.byethost7.com/api/relay.php")
 TMS_BASE = os.environ.get("EKART_TMS_BASE", "http://10.24.1.71")
@@ -45,7 +47,24 @@ def last_error():
 
 
 def secret():
-    return os.environ.get("EKART_RELAY_SECRET", "")
+    """Relay secret - env var ya private file (gitignored).
+
+    Priority:
+      1. env EKART_RELAY_SECRET
+      2. data/private/relay_secret.txt   (FTP upload se set kar sakte ho,
+         env var ki zaroorat nahi)
+    """
+    e = os.environ.get("EKART_RELAY_SECRET")
+    if e:
+        return e.strip()
+    try:
+        p = os.path.join(ROOT, "data", "private", "relay_secret.txt")
+        if os.path.exists(p):
+            with open(p, encoding="utf-8") as f:
+                return f.read().strip()
+    except Exception:
+        pass
+    return ""
 
 
 def _post(payload, timeout=120):

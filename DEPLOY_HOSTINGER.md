@@ -53,6 +53,16 @@ PORT                = 5000
 > Ye **saare** sensitive hain — GitHub repo me kabhi na hon.
 > `EKART_SESSION_SECRET` ke liye: `python -c "import secrets;print(secrets.token_hex(32))"`
 
+**Env vars ke bina bhi app chal sakta hai** (FTP upload wala flow):
+- relay secret → `data/private/relay_secret.txt`
+- admin ID/pass → pehli baar ka setup screen
+- session secret → auto-generate (`data/private/session.key`)
+- bridge phone → Smart Search me Save button
+- Sheet credentials → `data/private/credentials.json`
+
+Bas `EKART_RELAY_SECRET` + `EKART_SESSION_SECRET` env me daal do — baaki
+optional hai.
+
 ### 4. Admin login
 - **Sabse aasaan:** app pehli baar kholo → login page par **"Pehli baar setup"**
   form aayega → apna Admin ID + password daal do → set ho jayega

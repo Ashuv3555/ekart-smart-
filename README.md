@@ -94,11 +94,16 @@ data/
     ├── detail_pii.json    # customer name / address
     ├── admin.json         # admin login id + password
     ├── settings.json      # telecaller bridge phone
+    ├── relay_secret.txt   # TMS relay secret (env var ki jagah)
+    ├── credentials.json   # Google Sheet service account
     ├── team.json          # delivery boys + telecallers
     ├── assignments.json   # DP/TC assignments
     ├── bridge.json        # bridge number + PIN
     └── session.key        # Flask session secret
 ```
+
+> `data/private/relay_secret.txt` de kar env var ki zaroorat nahi — FTP se
+> upload kar sakte ho. Priority: `EKART_RELAY_SECRET` env > private file.
 
 ### Data regenerate karna
 
