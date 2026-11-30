@@ -320,6 +320,19 @@ def multi_track(ids, chunk=None, timeout=300, progress=None):
             if progress:
                 progress(len(out))
             return
+        # auth/server error pe chunk split mat karo - ek hi chunk retry karo
+        # (split karne se 2^n calls ho jaate hain aur time 4x ho jaata hai)
+        code = _LAST_ERR.get("code") or 0
+        if code in (401, 403, 205, 500) and depth == 0:
+            ok2, d2 = call(ch)
+            if ok2:
+                for s in (d2.get("shipments") or []):
+                    sid = s.get("shipment_id")
+                    if sid:
+                        out[sid] = s
+                if progress:
+                    progress(len(out))
+                return
         if len(ch) == 1:
             if progress:
                 progress(len(out))
@@ -374,6 +387,19 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None):
             if progress:
                 progress(len(out))
             return
+        # auth/server error pe chunk split mat karo (2^n calls bante hain)
+        code = _LAST_ERR.get("code") or 0
+        if code in (401, 403, 205, 500) and depth == 0:
+            ok2, d2 = call(ch)
+            if ok2:
+                for grp in (d2.get("results") or []):
+                    for b in (grp.get("data") or []):
+                        bid = b.get("bag_tracking_id")
+                        if bid:
+                            out[bid] = b
+                if progress:
+                    progress(len(out))
+                return
         if len(ch) == 1:
             if progress:
                 progress(len(out))
