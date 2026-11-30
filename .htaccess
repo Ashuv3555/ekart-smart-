@@ -1,0 +1,22 @@
+# ── Python (Passenger) ke liye ──
+# Hostinger Python App + Passenger ka startup file passenger_wsgi.py hai.
+DirectoryIndex index.php index.html
+Options -Indexes
+ErrorDocument 404 /index.html
+
+<IfModule mod_passenger.c>
+  PassengerAppRoot "%{document_root}"
+  PassengerPython /usr/bin/python3.12
+  PassengerAppType wsgi
+  PassengerStartupFile passenger_wsgi.py
+</IfModule>
+
+# ── static fallback (agar Python app enable nahi hai) ──
+# data/ aur static/ ko directly serve karo
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+  RewriteCond %{REQUEST_FILENAME} -f [OR]
+  RewriteCond %{REQUEST_FILENAME} -d
+  RewriteRule ^ - [L]
+  RewriteRule ^api/.*$ index.html [L]
+</IfModule>

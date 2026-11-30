@@ -1,0 +1,44 @@
+# ── secrets / credentials ──
+.env
+*.env
+!config.example.env
+*.key
+*.pem
+credentials*.json
+cred_*.json
+config.local.json
+
+# ── PII (customer names, addresses) — public repo me nahi jayega ──
+data/private/
+data/private/**
+data/*_pii.json
+
+# ── python ──
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+
+# ── editors / OS ──
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ── logs / temp ──
+*.log
+*.err
+*.out
+nohup.out
+tmp/
+.cache/
+
+# ── excel lock files ──
+~$*.xlsx
+~$*.csv

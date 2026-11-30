@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ekart Smart — Shipment Control</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📦</text></svg>">
+</head>
+<body data-focus="{{ focus|default('') }}">
+
+<div class="app">
+
+  <!-- ══ SIDEBAR ══ -->
+  <aside class="sidebar" id="sidebar">
+    <div class="brand">
+      <div class="brand-mark">ES</div>
+      <div>
+        <div class="brand-name">Ekart Smart</div>
+        <div class="brand-sub">Shipment Control</div>
+      </div>
+    </div>
+
+    <nav class="nav">
+      <button class="nav-item active" data-view="dashboard">
+        <span class="nav-ico">◧</span> Dashboard
+      </button>
+      <button class="nav-item" data-view="shipments">
+        <span class="nav-ico">☰</span> Shipments
+        <span class="nav-badge" id="badgeShip">0</span>
+      </button>
+      <button class="nav-item" data-view="bags">
+        <span class="nav-ico">▣</span> Bags
+        <span class="nav-badge" id="badgeBag">0</span>
+      </button>
+      <button class="nav-item" data-view="items">
+        <span class="nav-ico">◈</span> Items
+        <span class="nav-badge" id="badgeItem">0</span>
+      </button>
+      <button class="nav-item" data-view="health">
+        <span class="nav-ico">◉</span> Relay Health
+      </button>
+    </nav>
+
+    <div class="side-foot">
+      <div class="side-stat"><span>Data</span><b id="footGen">—</b></div>
+      <div class="side-stat"><span>COD</span><b id="footCod">—</b></div>
+      <a class="side-link" href="/api/export.xlsx">Download Excel ↓</a>
+      <a class="side-link" href="/api/export.csv">Download CSV ↓</a>
+    </div>
+  </aside>
+
+  <!-- ══ MAIN ══ -->
+  <main class="main">
+    <header class="topbar">
+      <button class="icon-btn only-mobile" id="menuBtn">☰</button>
+      <div class="search-wrap">
+        <span class="search-ico">⌕</span>
+        <input id="globalSearch" type="search" autocomplete="off"
+               placeholder="Search tracking ID, hub, bag, item, order ID…">
+        <kbd>/</kbd>
+      </div>
+      <div class="top-actions">
+        <button class="btn ghost" id="refreshBtn" title="Bulk search via relay">
+          ⟳ Refresh
+        </button>
+        <button class="btn primary" id="exportBtn">Export</button>
+      </div>
+    </header>
+
+    <div class="content">
+
+      <!-- ─── DASHBOARD ─── -->
+      <section class="view" id="view-dashboard">
+        <div class="page-head">
+          <h1>Operations Overview</h1>
+          <p id="dashSub">Bulk search (multi-track) data — live counts</p>
+        </div>
+
+        <div class="kpi-row" id="kpiRow"></div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head"><h2>Status Breakdown</h2>
+              <span class="hint" id="donutTotal"></span></div>
+            <div class="donut-wrap">
+              <div class="donut" id="donut"></div>
+              <div class="legend" id="donutLegend"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><h2>Ageing — Days in Transit</h2></div>
+            <div class="bars" id="ageingBars"></div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head"><h2>Top Delivery Hubs</h2>
+              <span class="hint">by shipment count</span></div>
+            <div class="bars" id="hubBars"></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>Shipment Mix</h2></div>
+            <div class="mix" id="mixRows"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><h2>Exception Watchlist</h2>
+            <span class="hint">non-delivered + promise overdue</span></div>
+          <div class="table-wrap"><table class="tbl" id="watchTbl">
+            <thead><tr><th>Shipment</th><th>Status</th><th>Hub</th>
+              <th>Promise</th><th class="num">COD</th><th>Bag</th></tr></thead>
+            <tbody></tbody></table></div>
+        </div>
+      </section>
+
+      <!-- ─── SHIPMENTS ─── -->
+      <section class="view hidden" id="view-shipments">
+        <div class="page-head">
+          <h1>Shipments</h1>
+          <p id="shipSub">—</p>
+        </div>
+
+        <div class="filter-bar">
+          <select id="fGroup" class="sel"><option value="">All status groups</option></select>
+          <select id="fHub" class="sel"><option value="">All hubs</option></select>
+          <select id="fTier" class="sel"><option value="">All tiers</option></select>
+          <select id="fType" class="sel"><option value="">All types</option></select>
+          <select id="fDeliv" class="sel">
+            <option value="">Delivered & non</option>
+            <option value="NO">Non-delivered only</option>
+            <option value="YES">Delivered only</option>
+          </select>
+          <select id="fPromise" class="sel">
+            <option value="">Promise: any</option>
+            <option value="NO">Promise overdue</option>
+            <option value="YES">Promise met</option>
+          </select>
+          <select id="fDays" class="sel">
+            <option value="">Any age</option>
+            <option value="1">≤ 1 day</option>
+            <option value="3">≤ 3 days</option>
+            <option value="7">≤ 7 days</option>
+            <option value="14">≤ 14 days</option>
+          </select>
+          <button class="btn ghost sm" id="clearFilters">Clear</button>
+        </div>
+
+        <div class="card tight">
+          <div class="table-wrap tall"><table class="tbl hover" id="shipTbl">
+            <thead><tr id="shipHead"></tr></thead>
+            <tbody></tbody></table></div>
+          <div class="pager" id="pager"></div>
+        </div>
+      </section>
+
+      <!-- ─── BAGS ─── -->
+      <section class="view hidden" id="view-bags">
+        <div class="page-head">
+          <h1>Bags — Bulk Bag Search</h1>
+          <p id="bagSub">—</p>
+        </div>
+        <div class="kpi-row" id="bagKpis"></div>
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head"><h2>Bag Status</h2></div>
+            <div class="bars" id="bagStatusBars"></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>Top Destination Hubs</h2></div>
+            <div class="bars" id="bagDestBars"></div>
+          </div>
+        </div>
+        <div class="card tight">
+          <div class="table-wrap tall"><table class="tbl hover" id="bagTbl">
+            <thead><tr><th>Bag ID</th><th>Status</th><th class="num">Shipments</th>
+              <th>Source Hub</th><th>Destination Hub</th><th>Current Hub</th>
+              <th class="num">Consignment</th><th>Shipment IDs</th></tr></thead>
+            <tbody></tbody></table></div>
+        </div>
+      </section>
+
+      <!-- ─── ITEMS ─── -->
+      <section class="view hidden" id="view-items">
+        <div class="page-head">
+          <h1>Items</h1>
+          <p id="itemSub">—</p>
+        </div>
+        <div class="card tight">
+          <div class="table-wrap tall"><table class="tbl hover" id="itemTbl">
+            <thead><tr><th>Shipment</th><th>Item</th><th>Description</th>
+              <th>Order</th><th>Hub</th><th class="num">Price</th></tr></thead>
+            <tbody></tbody></table></div>
+        </div>
+      </section>
+
+      <!-- ─── HEALTH ─── -->
+      <section class="view hidden" id="view-health">
+        <div class="page-head">
+          <h1>Relay & VPN Health</h1>
+          <p>Live status of the relay tunnel and the VPN laptop worker</p>
+        </div>
+        <div class="card" id="healthBox"><div class="pad">Loading…</div></div>
+      </section>
+
+    </div>
+  </main>
+</div>
+
+<!-- ══ DETAIL MODAL ══ -->
+<div class="modal hidden" id="modal">
+  <div class="modal-bg" data-close></div>
+  <div class="modal-box">
+    <div class="modal-head">
+      <div>
+        <h2 id="mId">—</h2>
+        <div class="chip" id="mStatus">—</div>
+      </div>
+      <button class="icon-btn" data-close>✕</button>
+    </div>
+    <div class="modal-body" id="mBody"></div>
+  </div>
+</div>
+
+<!-- ══ REFRESH MODAL ══ -->
+<div class="modal hidden" id="refreshModal">
+  <div class="modal-bg" data-close></div>
+  <div class="modal-box narrow">
+    <div class="modal-head">
+      <div><h2>Bulk Search (Refresh)</h2>
+        <div class="sub">TMS multi-track · 1 call me 3000 IDs tak</div></div>
+      <button class="icon-btn" data-close>✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="tabs">
+        <button class="tab active" data-mode="shipments">Tracking IDs</button>
+        <button class="tab" data-mode="bags">Bag IDs</button>
+      </div>
+      <p class="muted" id="refreshHint">Tracking IDs paste karo (newline ya comma
+        se alag). Relay VPN laptop ke through TMS tak jaata hai.</p>
+      <textarea id="refreshIds" class="ta" rows="10"
+        placeholder="CMDC0006411898&#10;CMDC0006412451&#10;…"></textarea>
+      <div id="refreshMsg" class="msg"></div>
+      <div class="row-end">
+        <button class="btn ghost" data-close>Cancel</button>
+        <button class="btn primary" id="doRefresh">Run bulk search</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="toast hidden" id="toast"></div>
+
+<script src="{{ url_for('static', filename='js/app.js') }}"></script>
+</body>
+</html>
