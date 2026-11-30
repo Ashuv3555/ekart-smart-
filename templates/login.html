@@ -20,15 +20,29 @@
 
     <div class="login-err" id="loginErr">{{ error|default('') }}</div>
 
+    {% if setup_mode %}
+      <div class="login-hint" style="margin:0 0 14px;padding:10px 12px;
+           background:var(--card2);border:1px solid var(--line2);
+           border-radius:10px;color:var(--fg2)">
+        <b style="color:var(--fg)">Pehli baar setup</b><br>
+        Admin ID aur password khud set karo. Ye private file me save hoga
+        (<code>data/private/admin.json</code>) — repo me kabhi commit nahi hoga.
+      </div>
+    {% endif %}
+
     <form method="post" action="{{ url_for('login_page') }}" autocomplete="off">
+      <input type="hidden" name="next" value="{{ next }}">
       <div class="field">
         <label for="uid">Admin ID</label>
         <input id="uid" name="uid" type="text" inputmode="numeric"
-               placeholder="Admin ID" required autofocus>
+               placeholder="{{ 'Admin ID (mobile/username)' if setup_mode else 'Admin ID' }}"
+               required autofocus>
       </div>
       <div class="field">
-        <label for="pwd">Password</label>
-        <input id="pwd" name="pwd" type="password" placeholder="Password" required>
+        <label for="pwd">{{ 'Password set karo' if setup_mode else 'Password' }}</label>
+        <input id="pwd" name="pwd" type="password"
+               placeholder="{{ 'Minimum 4 characters' if setup_mode else 'Password' }}"
+               required>
       </div>
       <div class="field" style="display:flex;align-items:center;gap:8px">
         <input id="rem" name="remember" type="checkbox" style="width:auto">
@@ -36,7 +50,8 @@
           font-size:12.5px;color:var(--fg2)">Remember this device</label>
       </div>
       <button class="btn primary" type="submit"
-              style="width:100%;padding:11px;font-size:14px">Login →</button>
+              style="width:100%;padding:11px;font-size:14px">
+        {{ 'Setup & Login →' if setup_mode else 'Login →' }}</button>
     </form>
 
     <div class="login-hint">

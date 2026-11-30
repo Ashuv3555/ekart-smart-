@@ -54,12 +54,18 @@ PORT                = 5000
 > `EKART_SESSION_SECRET` ke liye: `python -c "import secrets;print(secrets.token_hex(32))"`
 
 ### 4. Admin login
-- `EKART_ADMIN_ID` / `EKART_ADMIN_PASS` env se set karo (recommended), ya
-- env set nahi kiya to app pehli baar **random** password bana kar
-  `data/private/admin.json` me likh dega aur **server log me print** karega
-  (hPanel → Python App → Logs).
-- Password change karna ho to app kholo → `POST /api/admin/credentials`
+- **Sabse aasaan:** app pehli baar kholo → login page par **"Pehli baar setup"**
+  form aayega → apna Admin ID + password daal do → set ho jayega
+  (`data/private/admin.json` me, gitignored).
+- Ya env vars se set karo (recommended production):
+  `EKART_ADMIN_ID` / `EKART_ADMIN_PASS`.
+- App start hote hi server log me `[AUTH] ...` line aati hai — yahan se bhi
+  pata chal jata hai ki credentials set hain ya nahi.
+- Password baad me change karna ho → app kholo → `POST /api/admin/credentials`
   `{"id": "...", "pass": "..."}`.
+
+> ⚠️ `data/private/` folder **writable** hona chahiye, warna setup save nahi
+> hoga. Check: `chmod -R 775 public_html/data/private`.
 
 ### 5. Google Sheet (team + leads)
 - `credentials_python.json` (service account) ko `data/private/` ya app root me
@@ -147,3 +153,14 @@ Ya hPanel → File Manager → File Manager → Upload.
 
 > FTP/SFTP ke liye **domain** chahiye — IP pe login nahi hota (virtual host
 > check hota hai). Domain pata karne ke liye hPanel → Domains dekho.
+
+### Ya ZIP upload (domain ke bina)
+
+`ekart-smart-deploy.zip` (repo root me) me poora app hai — `data/` public
+files ke saath, `data/private/` aur secrets ke bina.
+
+1. hPanel → **File Manager** → `public_html` → **Upload** → ZIP
+2. Extract karo (ya app ko `ekart-smart/` folder me rakho)
+3. `data/private/` folder banao aur writable karo (`chmod 775`)
+4. Python App → startup file `passenger_wsgi.py`, root `public_html/ekart-smart`
+5. App kholo → setup screen par admin ID/password set karo

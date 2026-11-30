@@ -43,6 +43,9 @@ def _guard():
     if (p in auth.PUBLIC_PATHS or p.startswith("/static/")
             or p.startswith("/api/login")):
         return None
+    # first-run setup - sirf jab admin credential set nahi hai
+    if p == "/api/setup" and not auth.configured():
+        return None
     if p.startswith("/api/"):
         return jsonify({"error": "login required", "need_login": True}), 401
     return redirect(url_for("login_page", next=p))
@@ -52,16 +55,43 @@ def _guard():
 def login_page():
     error = ""
     nxt = request.args.get("next") or request.form.get("next") or "/"
+    setup_mode = not auth.configured()
     if request.method == "POST":
         uid = (request.form.get("uid") or "").strip()
         pwd = request.form.get("pwd") or ""
-        if auth.authenticate(uid, pwd):
+        if setup_mode:
+            if auth.setup(uid, pwd):
+                auth.login(uid, remember=bool(request.form.get("remember")))
+                return redirect(nxt if nxt.startswith("/") else "/")
+            error = "ID aur password (min 4 char) daalo"
+            setup_mode = True
+        elif auth.authenticate(uid, pwd):
             auth.login(uid, remember=bool(request.form.get("remember")))
             return redirect(nxt if nxt.startswith("/") else "/")
-        error = "Galat ID ya password"
+        else:
+            error = "Galat ID ya password"
     if auth.is_admin():
         return redirect("/")
-    return render_template("login.html", error=error, next=nxt)
+    return render_template("login.html", error=error, next=nxt,
+                           setup_mode=setup_mode)
+
+
+@app.route("/api/setup", methods=["POST"])
+def api_setup():
+    """First-run setup - sirf jab koi admin credential set nahi hai."""
+    if auth.configured():
+        return jsonify({"ok": False, "error": "admin pehle se set hai"}), 409
+    p = request.get_json(silent=True) or {}
+    uid = str(p.get("id") or p.get("uid") or "").strip()
+    pwd = str(p.get("pass") or p.get("password") or "")
+    if not uid or len(pwd) < 4:
+        return jsonify({"ok": False,
+                        "error": "id aur password (min 4 char) chahiye"}), 400
+    if not auth.setup(uid, pwd):
+        return jsonify({"ok": False,
+                        "error": "private folder writable nahi hai"}), 500
+    auth.login(uid)
+    return jsonify({"ok": True, "admin_id": uid})
 
 
 @app.route("/api/login", methods=["POST"])

@@ -51,19 +51,30 @@ pip install -r requirements.txt
 python app.py            # http://127.0.0.1:5000
 ```
 
-Pehli baar app chalte hi admin login ban jayega (ID `admin`, random password
-server log me print hoga). Ya env vars set kar do:
+### Admin login — 3 tarike (priority order)
+
+1. **Env vars** (hosting ke liye recommended):
+   ```bash
+   # Windows PowerShell
+   $env:EKART_ADMIN_ID="<admin-id>"
+   $env:EKART_ADMIN_PASS="<password>"
+
+   # Linux/macOS
+   export EKART_ADMIN_ID="<admin-id>"
+   export EKART_ADMIN_PASS="<password>"
+   ```
+2. **First-run setup screen** — env vars set nahi kiye to pehli baar app
+   kholne par login page par **"Pehli baar setup"** form aata hai. Apna
+   Admin ID + password khud set karo (`data/private/admin.json` me save).
+   Ye sabse aasaan tarika hai — SSH/FTP ki zaroorat nahi.
+3. **Private file** — `data/private/admin.json` me `{"id": "...", "pass": "..."}`
+   manually likh do (gitignored hai).
+
+Baaki env vars:
 
 ```bash
-# Windows PowerShell
-$env:EKART_ADMIN_ID="<admin-id>"
-$env:EKART_ADMIN_PASS="<password>"
-$env:EKART_RELAY_SECRET="<relay-secret>"
-
-# Linux/macOS
-export EKART_ADMIN_ID="<admin-id>"
-export EKART_ADMIN_PASS="<password>"
 export EKART_RELAY_SECRET="<relay-secret>"
+export EKART_SESSION_SECRET="<long-random>"
 ```
 
 `config.example.env` me saare env vars documented hain. `.env` kabhi commit
