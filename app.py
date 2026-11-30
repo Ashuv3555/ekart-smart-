@@ -22,14 +22,64 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from flask import (Flask, Response, jsonify, render_template, request,
-                   send_file)
+from flask import (Flask, Response, jsonify, redirect, render_template, request,
+                   send_file, url_for)
 
-from core import exporter, store, tms
+from core import auth, exporter, ingest, leads, settings, store, tms
 
 app = Flask(__name__, template_folder="templates", static_folder="static")
 app.config["JSON_SORT_KEYS"] = False
 app.config["MAX_CONTENT_LENGTH"] = 8 * 1024 * 1024
+auth.init_app(app)
+
+
+# ── auth guard ──────────────────────────────────────────────────────────
+@app.before_request
+def _guard():
+    """Har page/API login ke peeche (health + static open)."""
+    if auth.is_admin():
+        return None
+    p = request.path or "/"
+    if (p in auth.PUBLIC_PATHS or p.startswith("/static/")
+            or p.startswith("/api/login")):
+        return None
+    if p.startswith("/api/"):
+        return jsonify({"error": "login required", "need_login": True}), 401
+    return redirect(url_for("login_page", next=p))
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login_page():
+    error = ""
+    nxt = request.args.get("next") or request.form.get("next") or "/"
+    if request.method == "POST":
+        uid = (request.form.get("uid") or "").strip()
+        pwd = request.form.get("pwd") or ""
+        if auth.authenticate(uid, pwd):
+            auth.login(uid, remember=bool(request.form.get("remember")))
+            return redirect(nxt if nxt.startswith("/") else "/")
+        error = "Galat ID ya password"
+    if auth.is_admin():
+        return redirect("/")
+    return render_template("login.html", error=error, next=nxt)
+
+
+@app.route("/api/login", methods=["POST"])
+def api_login():
+    p = request.get_json(silent=True) or {}
+    uid = (p.get("uid") or p.get("id") or "").strip()
+    pwd = p.get("pwd") or p.get("password") or ""
+    if not auth.authenticate(uid, pwd):
+        return jsonify({"ok": False, "error": "Galat ID ya password"}), 401
+    auth.login(uid, remember=bool(p.get("remember")))
+    return jsonify({"ok": True, "admin_id": uid})
+
+
+@app.route("/api/logout", methods=["POST", "GET"])
+def api_logout():
+    auth.logout()
+    return jsonify({"ok": True})
+
 
 
 # ── pages ──────────────────────────────────────────────────────────────
@@ -54,9 +104,23 @@ def health():
 @app.route("/api/meta")
 def api_meta():
     store.load()
+    try:
+        im = store.item_match_summary()
+    except Exception:
+        im = {"groups": 0, "multi_groups": 0, "multi_shipments": 0}
+    try:
+        assigned = len(leads.assignments() or {})
+    except Exception:
+        assigned = 0
     return jsonify({"overview": store.overview(), "meta": store.meta(),
                     "facets": store.facets(),
-                    "has_detail": store.has_detail()})
+                    "has_detail": store.has_detail(),
+                    "admin": auth.session.get("admin_id"),
+                    "sheet": leads.sheet_available(),
+                    "item_match": im,
+                    "assigned": assigned,
+                    "bridge_phone": settings.get("bridge_phone"),
+                    "relay_ok": bool(tms.secret())})
 
 
 @app.route("/api/shipments")
@@ -83,6 +147,9 @@ def api_shipment(sid):
         return jsonify({"error": "not found", "shipment_id": sid}), 404
     d = store.detail(sid)
     out = {"shipment": s}
+    br = ingest.read_bridge(store.DATA_DIR).get(sid)
+    if br:
+        out["bridge"] = br
     if d:
         out["detail"] = d
         evs = d.get("events") or []
@@ -93,6 +160,302 @@ def api_shipment(sid):
               "notes": e.get("cs_notes")} for e in evs],
             key=lambda x: str(x.get("time") or ""), reverse=True)
     return jsonify(out)
+
+
+# ── SUPER SMART SEARCH (single + bulk, tracking + bag) ──────────────────
+def _split_ids(raw):
+    if isinstance(raw, list):
+        out = raw
+    else:
+        out = str(raw or "").replace(",", "\n").replace(";", "\n") \
+            .replace(" ", "\n").split("\n")
+    seen = set()
+    res = []
+    for x in out:
+        t = str(x or "").strip()
+        if t and t not in seen:
+            seen.add(t)
+            res.append(t)
+    return res
+
+
+@app.route("/api/smart-search", methods=["POST"])
+def api_smart_search():
+    """Ek hi endpoint - 4 modes:
+       shipment_single | shipment_bulk | bag_single | bag_bulk
+    """
+    p = request.get_json(silent=True) or {}
+    mode = (p.get("mode") or "shipment_single").lower()
+    ids = _split_ids(p.get("ids"))
+    with_bridge = bool(p.get("with_bridge"))
+    bridge_phone = str(p.get("bridge_phone")
+                       or settings.get("bridge_phone") or "").strip()
+    do_save = p.get("save", True)
+    if not ids:
+        return jsonify({"ok": False, "error": "ID daalo"}), 400
+    if not tms.secret():
+        return jsonify({"ok": False,
+                        "error": "EKART_RELAY_SECRET env var set nahi hai "
+                                 "(relay/VPN connect karo)"}), 503
+    if with_bridge and not bridge_phone:
+        return jsonify({"ok": False,
+                        "error": "Bridge number ke liye telecaller mobile "
+                                 "daalo (ya Settings me save karo)"}), 400
+    # VPN laptop check (2-3 sec) - VPN OFF hua to job pending reh jata hai
+    vr = tms.vpn_ready()
+    if not vr.get("ok"):
+        return jsonify({"ok": False,
+                        "error": "VPN laptop (%s) par VPN OFF hai (%s). "
+                                 "VPN ON hone ka wait karo, phir dobara "
+                                 "search karo."
+                                 % (vr.get("host") or "DESKTOP-3631OUD",
+                                    vr.get("vpn") or vr.get("reason") or ""),
+                        "reason": "VPN_OFF"}), 503
+
+    try:
+        bag_links = 0
+        if mode == "bag_single":
+            recs = {}
+            out_rows = []
+            for bid in ids[:20]:
+                r = tms.bag_one(bid)
+                if r and not r.get("_error"):
+                    recs[bid] = r
+                    sids = r.get("shipment_ids") or []
+                    out_rows.append({
+                        "bag_tracking_id": r.get("bag_tracking_id") or bid,
+                        "bag_status": r.get("bag_status"),
+                        "shipment_count": len(sids),
+                        "consignment_id": r.get("consignment_id"),
+                        "source_hub_name": r.get("source_hub_name"),
+                        "destination_hub_name": r.get("destination_hub_name"),
+                        "current_hub_name": r.get("current_hub_name"),
+                        "bag_receive_time": r.get("bag_receive_time"),
+                        "shipment_ids": sids,
+                        "error": None,
+                    })
+                else:
+                    out_rows.append({"bag_tracking_id": bid,
+                                     "shipment_count": 0, "shipment_ids": [],
+                                     "error": (r or {}).get("_error") or
+                                     "not found"})
+            saved = {}
+            if do_save and recs:
+                saved = ingest.merge_bags(recs, store.DATA_DIR)
+                store.reload()
+            if not recs:
+                le = tms.last_error()
+                if le.get("error") == "VPN_OFF":
+                    return jsonify({"ok": False, "mode": mode,
+                                    "error": "VPN laptop se TMS connect nahi "
+                                             "ho raha (VPN OFF / tunnel "
+                                             "down). VPN ON hone ka wait "
+                                             "karo, phir dobara search karo.",
+                                    "reason": "VPN_OFF"}), 503
+                if le.get("error"):
+                    return jsonify({"ok": False, "mode": mode,
+                                    "error": "Relay error: %s" % le["error"],
+                                    "reason": le["error"]}), 502
+            return jsonify({"ok": True, "mode": mode, "requested": len(ids),
+                            "found": len(recs), "bags": out_rows,
+                            "saved": saved})
+
+        if mode == "bag_bulk":
+            ids = ids[:3000]
+            recs = tms.bag_multi_track(ids)
+            rows = []
+            for bid in ids:
+                b = recs.get(bid)
+                if not b:
+                    rows.append({"bag_tracking_id": bid, "shipment_count": 0,
+                                 "shipment_ids": [], "error": "not found"})
+                    continue
+                sids = b.get("shipment_ids") or []
+                rows.append({
+                    "bag_tracking_id": bid,
+                    "bag_status": b.get("bag_status"),
+                    "shipment_count": len(sids),
+                    "consignment_id": b.get("consignment_id"),
+                    "source_hub_name": b.get("source_hub_name"),
+                    "destination_hub_name": b.get("destination_hub_name"),
+                    "current_hub_name": b.get("current_hub_name"),
+                    "bag_receive_time": b.get("bag_receive_time"),
+                    "shipment_ids": sids, "error": None})
+            saved = {}
+            if do_save and recs:
+                saved = ingest.merge_bags(recs, store.DATA_DIR)
+                store.reload()
+            links = sum(r["shipment_count"] for r in rows)
+            bag_links = links
+            if not recs and not links:
+                le = tms.last_error()
+                if le.get("error") == "VPN_OFF":
+                    return jsonify({"ok": False, "mode": mode,
+                                    "error": "VPN laptop se TMS connect nahi "
+                                             "ho raha (VPN OFF / tunnel "
+                                             "down). VPN ON hone ka wait "
+                                             "karo, phir dobara search karo.",
+                                    "reason": "VPN_OFF"}), 503
+                if le.get("error"):
+                    return jsonify({"ok": False, "mode": mode,
+                                    "error": "Relay error: %s" % le["error"],
+                                    "reason": le["error"]}), 502
+            return jsonify({"ok": True, "mode": mode, "requested": len(ids),
+                            "found": len(recs), "bags": rows,
+                            "shipment_links": links, "saved": saved})
+
+        # ── shipment modes ──
+        br = {}
+        if mode == "shipment_single":
+            ids = ids[:20]
+            recs = {}
+            details = []
+            from concurrent.futures import ThreadPoolExecutor
+            # tracking detail + bridge number - parallel (time bachega)
+            with ThreadPoolExecutor(max_workers=4) as ex:
+                f_tr = {ex.submit(tms.track_one, sid): sid for sid in ids}
+                f_br = (ex.submit(tms.bridge_many, ids, bridge_phone)
+                        if with_bridge else None)
+                for f, sid in f_tr.items():
+                    try:
+                        r = f.result()
+                    except Exception as e:
+                        r = {"_error": "%s: %s" % (type(e).__name__, e)}
+                    if r and not r.get("_error"):
+                        recs[sid] = r
+                        details.append(_ship_card(sid, r))
+                    else:
+                        details.append({"shipment_id": sid,
+                                        "error": (r or {}).get("_error") or
+                                        "not found"})
+                if f_br is not None:
+                    try:
+                        br = f_br.result() or {}
+                    except Exception:
+                        br = {}
+            for d in details:
+                b = br.get(d.get("shipment_id"))
+                if b:
+                    d["bridge"] = b.get("bridge")
+                    d["pin"] = b.get("pin")
+        else:   # shipment_bulk
+            ids = ids[:3000]
+            recs = tms.multi_track(ids)
+            details = [_ship_card(sid, recs[sid]) for sid in ids
+                       if sid in recs]
+            missing = [sid for sid in ids if sid not in recs]
+            for sid in missing:
+                details.append({"shipment_id": sid, "error": "not found"})
+            # bridge number (+ PIN) - sirf non-delivered
+            if with_bridge and recs:
+                need = []
+                for sid, r in recs.items():
+                    st = str((r or {}).get("status") or "").lower()
+                    if st.startswith("undelivered") or st == "":
+                        need.append(sid)
+                need = need[:200]
+                br = tms.bridge_many(need, phone=bridge_phone)
+                for d in details:
+                    b = br.get(d.get("shipment_id"))
+                    if b:
+                        d["bridge"] = b.get("bridge")
+                        d["pin"] = b.get("pin")
+
+        saved = {}
+        if do_save and recs:
+            saved = ingest.merge_shipments(recs, store.DATA_DIR)
+            store.reload()
+        if br:
+            ingest.merge_bridge(br, store.DATA_DIR)
+
+        # VPN OFF / relay down - user ko turant clear message
+        if not recs and not bag_links:
+            le = tms.last_error()
+            if le.get("error") == "VPN_OFF":
+                return jsonify({"ok": False, "mode": mode,
+                                "error": "VPN laptop se TMS connect nahi ho "
+                                         "raha (VPN OFF / tunnel down). "
+                                         "VPN ON hone ka wait karo, phir "
+                                         "dobara search karo.",
+                                "reason": "VPN_OFF"}), 503
+            if le.get("error") == "TIMEOUT":
+                return jsonify({"ok": False, "mode": mode,
+                                "error": "Relay se jawaab nahi aaya (timeout). "
+                                         "Worker ya VPN busy hai - thodi der "
+                                         "me dubara try karo.",
+                                "reason": "TIMEOUT"}), 504
+            if le.get("error"):
+                return jsonify({"ok": False, "mode": mode,
+                                "error": "Relay error: %s" % le["error"],
+                                "reason": le["error"]}), 502
+
+        return jsonify({"ok": True, "mode": mode, "requested": len(ids),
+                        "found": len(recs), "shipments": details,
+                        "bridge_count": sum(1 for v in br.values()
+                                            if v.get("bridge")),
+                        "saved": saved})
+    except Exception as e:
+        return jsonify({"ok": False, "error": "%s: %s" % (type(e).__name__, e)}), 500
+
+
+def _ship_card(sid, r):
+    """Compact shipment summary (UI cards ke liye)."""
+    ci = (r or {}).get("customer_info") or {}
+    items = (r or {}).get("shipment_items") or []
+    ecs = (r or {}).get("event_current_status")
+    if isinstance(ecs, list):
+        ecs = (ecs[0] if ecs else {}) or {}
+    if not isinstance(ecs, dict):
+        ecs = {}
+    bi = (r or {}).get("bag_info") or {}
+    return {
+        "shipment_id": sid,
+        "status": (r or {}).get("status"),
+        "status_group": (r or {}).get("status_group"),
+        "is_delivered": (r or {}).get("is_delivered"),
+        "tier_type": (r or {}).get("tier_type"),
+        "shipment_type": (r or {}).get("type"),
+        "total_price": (r or {}).get("total_price"),
+        "delivery_pincode": (r or {}).get("delivery_pincode"),
+        "delivery_hub": (r or {}).get("delivery_hub"),
+        "current_hub": (r or {}).get("current_hub"),
+        "number_of_attempts": (r or {}).get("number_of_attempts"),
+        "customer_promise_date": (r or {}).get("customer_promise_date"),
+        "latest_update_time": (r or {}).get("latest_update_time"),
+        "bag_id": bi.get("tracking_id") or (r or {}).get("bag_id"),
+        "bag_status": bi.get("bag_status") or (r or {}).get("bag_status"),
+        "items_count": len(items),
+        "item_names": " | ".join(str(x.get("item_description") or
+                                     x.get("item_type") or "")
+                                 for x in items),
+        "customer_name": ci.get("name"),
+        "customer_city": ci.get("city"),
+        "customer_pincode": ci.get("pincode"),
+        "customer_address": " ".join(x for x in [ci.get("address1"),
+                                                ci.get("address2"),
+                                                ci.get("city")] if x),
+        "event_status": ecs.get("status"),
+        "event_time": ecs.get("event_date_time"),
+        "events": len((r or {}).get("events") or []),
+    }
+
+
+@app.route("/api/bridge/<sid>", methods=["POST", "GET"])
+def api_bridge(sid):
+    """On-demand bridge number + PIN (single shipment)."""
+    if not tms.secret():
+        return jsonify({"ok": False,
+                        "error": "EKART_RELAY_SECRET set nahi hai"}), 503
+    p = request.get_json(silent=True) or {}
+    phone = str(p.get("phone") or settings.get("bridge_phone") or "").strip()
+    if not phone:
+        return jsonify({"ok": False,
+                        "error": "Telecaller mobile daalo"}), 400
+    b = tms.bridge_one(sid, phone=phone)
+    if b.get("bridge"):
+        ingest.merge_bridge({sid: b}, store.DATA_DIR)
+    return jsonify({"ok": bool(b.get("bridge")), "shipment_id": sid, **b})
+
 
 
 @app.route("/api/items")
@@ -148,6 +511,236 @@ def api_shipment_bags(sid):
 def api_facets():
     store.load()
     return jsonify(store.facets())
+
+
+# ── ITEM MATCH (size / quantity ignore) ─────────────────────────────────
+@app.route("/api/item-match")
+def api_item_match():
+    store.load()
+    q = request.args.get("q")
+    mn = request.args.get("min_count", 1)
+    try:
+        mn = int(mn)
+    except Exception:
+        mn = 1
+    groups = store.item_groups(q=q, min_count=mn)
+    return jsonify({"total": len(groups), "groups": groups,
+                    "summary": store.item_match_summary()})
+
+
+# ── LEADS (delivery boy + telecaller assignment) ────────────────────────
+@app.route("/api/team")
+def api_team():
+    st = leads.team_stats()
+    a = leads.assignments()
+    st["assigned_shipments"] = len(a)
+    st["sheet_available"] = leads.sheet_available()
+    st["source"] = ("google-sheet" if leads.sheet_available()
+                    else "local file (data/private/team.json)")
+    return jsonify(st)
+
+
+@app.route("/api/team", methods=["POST"])
+def api_team_add():
+    p = request.get_json(silent=True) or {}
+    r = leads.add_member(p.get("name"), p.get("mobile"),
+                         p.get("role") or "dp",
+                         active=p.get("active", True))
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+@app.route("/api/team/import", methods=["POST"])
+def api_team_import():
+    p = request.get_json(silent=True) or {}
+    return jsonify(leads.import_team(p.get("text") or ""))
+
+
+@app.route("/api/team/sheet", methods=["POST"])
+def api_team_sheet():
+    try:
+        return jsonify(leads.import_team_from_sheet())
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 502
+
+
+@app.route("/api/assignments")
+def api_assignments():
+    store.load()
+    a = leads.assignments()
+    mem = {m["mobile"]: m for m in leads.team()}
+    rows = []
+    for sid, rec in a.items():
+        s = store.get(sid) or {}
+        dp = rec.get("dp") or ""
+        tc = rec.get("tc") or ""
+        rows.append({
+            "shipment_id": sid,
+            "item": s.get("item_names"),
+            "hub": s.get("delivery_hub"),
+            "pincode": s.get("delivery_pincode"),
+            "cod": s.get("total_price"),
+            "status": s.get("status"),
+            "status_group": s.get("status_group"),
+            "bag_id": s.get("bag_id"),
+            "dp": dp, "dp_name": (mem.get(dp) or {}).get("name", dp),
+            "tc": tc, "tc_name": (mem.get(tc) or {}).get("name", tc),
+            "at": rec.get("at"), "by": rec.get("by"),
+            "note": rec.get("note"),
+        })
+    rows.sort(key=lambda r: str(r.get("shipment_id")))
+    total_ship = len(store.all_shipments())
+    with_dp = sum(1 for r in rows if r["dp"])
+    with_tc = sum(1 for r in rows if r["tc"])
+    return jsonify({"total": len(rows), "rows": rows,
+                    "stats": {"shipments": total_ship,
+                              "assigned": len(rows),
+                              "unassigned": max(0, total_ship - len(rows)),
+                              "with_dp": with_dp, "with_tc": with_tc}})
+
+
+@app.route("/api/leads")
+def api_leads():
+    """Har shipment + uska current assignment (leads board)."""
+    store.load()
+    a = leads.assignments()
+    mem = {m["mobile"]: m for m in leads.team()}
+    rows = []
+    for s in store.all_shipments():
+        sid = s.get("shipment_id")
+        rec = a.get(sid) or {}
+        dp = rec.get("dp") or ""
+        tc = rec.get("tc") or ""
+        rows.append({
+            "shipment_id": sid,
+            "item": s.get("item_names"),
+            "hub": s.get("delivery_hub"),
+            "pincode": s.get("delivery_pincode"),
+            "cod": s.get("total_price"),
+            "status": s.get("status"),
+            "status_group": s.get("status_group"),
+            "bag_id": s.get("bag_id"),
+            "dp": dp, "dp_name": (mem.get(dp) or {}).get("name", dp),
+            "tc": tc, "tc_name": (mem.get(tc) or {}).get("name", tc),
+            "at": rec.get("at"), "by": rec.get("by"),
+            "assigned": bool(dp or tc),
+        })
+    return jsonify({"total": len(rows), "rows": rows})
+
+
+@app.route("/api/assign", methods=["POST"])
+def api_assign():
+    p = request.get_json(silent=True) or {}
+    ids = p.get("ids") or []
+    if isinstance(ids, str):
+        ids = [x.strip() for x in ids.replace(",", "\n").split("\n") if x.strip()]
+    ids = [str(i).strip() for i in ids if str(i).strip()]
+    if not ids:
+        return jsonify({"ok": False, "error": "tracking IDs chahiye"}), 400
+    dp = p.get("dp")
+    tc = p.get("tc")
+    if dp is None and tc is None:
+        return jsonify({"ok": False,
+                        "error": "delivery boy ya telecaller select karo"}), 400
+    n = leads.assign(ids, dp=dp, tc=tc,
+                     by=(auth.session.get("admin_id") or "admin"),
+                     note=p.get("note") or "")
+    return jsonify({"ok": True, "assigned": n})
+
+
+@app.route("/api/unassign", methods=["POST"])
+def api_unassign():
+    p = request.get_json(silent=True) or {}
+    ids = p.get("ids") or []
+    if isinstance(ids, str):
+        ids = [x.strip() for x in ids.replace(",", "\n").split("\n") if x.strip()]
+    n = leads.unassign([str(i).strip() for i in ids if str(i).strip()])
+    return jsonify({"ok": True, "removed": n})
+
+
+@app.route("/api/auto-assign", methods=["POST"])
+def api_auto_assign():
+    store.load()
+    p = request.get_json(silent=True) or {}
+    ids = p.get("ids")
+    rows = store.all_shipments()
+    if ids:
+        if isinstance(ids, str):
+            ids = [x.strip() for x in ids.replace(",", "\n").split("\n")
+                   if x.strip()]
+        want = set(str(i).strip() for i in ids)
+        rows = [s for s in rows if s.get("shipment_id") in want]
+    if not rows:
+        return jsonify({"ok": False, "error": "shipment nahi mile"}), 400
+    try:
+        r = leads.auto_assign(rows, by=(auth.session.get("admin_id") or "admin"),
+                               use_pincode=p.get("use_pincode", True))
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+    return jsonify(r)
+
+
+@app.route("/api/sheet-sync", methods=["POST"])
+def api_sheet_sync():
+    p = request.get_json(silent=True) or {}
+    ids = p.get("ids")
+    try:
+        r = leads.sync_to_sheet(ids=ids,
+                                create_rows=p.get("create_rows", True),
+                                detail_lookup=store.load()["detail"])
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 502
+    return jsonify(r)
+
+
+# ── private settings (bridge phone etc.) ─────────────────────────────────
+@app.route("/api/settings", methods=["GET", "POST"])
+def api_settings():
+    if request.method == "GET":
+        return jsonify({"ok": True, "settings": settings.all_settings()})
+    p = request.get_json(silent=True) or {}
+    if "bridge_phone" in p:
+        settings.set_value("bridge_phone",
+                           str(p.get("bridge_phone") or "").strip())
+    return jsonify({"ok": True, "settings": settings.all_settings()})
+
+
+@app.route("/api/admin/credentials", methods=["POST"])
+def api_admin_credentials():
+    """Admin id/pass change (private file me save)."""
+    p = request.get_json(silent=True) or {}
+    uid = str(p.get("id") or "").strip()
+    pwd = str(p.get("pass") or "")
+    if not uid or not pwd:
+        return jsonify({"ok": False, "error": "id aur pass dono chahiye"}), 400
+    if len(pwd) < 4:
+        return jsonify({"ok": False, "error": "password kam se kam 4 char"}), 400
+    if not auth.set_credentials(uid, pwd):
+        return jsonify({"ok": False,
+                        "error": "private folder writable nahi hai"}), 500
+    return jsonify({"ok": True, "admin_id": uid})
+
+
+@app.route("/api/assignments.csv")
+def api_assignments_csv():
+    import csv as _csv
+    store.load()
+    rows = leads.assignment_rows(store.all_shipments())
+    buf = io.StringIO()
+    w = _csv.writer(buf)
+    w.writerow(["tracking_id", "item", "hub", "pincode", "cod", "status",
+                "delivery_boy_mobile", "delivery_boy_name",
+                "telecaller_mobile", "telecaller_name", "assigned_at",
+                "assigned_by"])
+    for r in rows:
+        w.writerow([r.get("shipment_id"), r.get("item"), r.get("hub"),
+                    r.get("pincode"), r.get("cod"), r.get("status"),
+                    r.get("dp"), r.get("dp_name"), r.get("tc"),
+                    r.get("tc_name"), r.get("at"), r.get("by")])
+    data = buf.getvalue().encode("utf-8-sig")
+    return send_file(io.BytesIO(data), mimetype="text/csv",
+                     as_attachment=True,
+                     download_name="ekart-smart-leads.csv")
+
 
 
 @app.route("/api/export.csv")
@@ -223,6 +816,14 @@ def api_refresh():
     if not tms.secret():
         return jsonify({"ok": False,
                         "error": "EKART_RELAY_SECRET env var set nahi hai"}), 503
+    vr = tms.vpn_ready()
+    if not vr.get("ok"):
+        return jsonify({"ok": False,
+                        "error": "VPN laptop (%s) par VPN OFF hai (%s). "
+                                 "VPN ON hone ka wait karo."
+                                 % (vr.get("host") or "DESKTOP-3631OUD",
+                                    vr.get("vpn") or vr.get("reason") or ""),
+                        "reason": "VPN_OFF"}), 503
     try:
         payload = request.get_json(silent=True) or {}
     except Exception:

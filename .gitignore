@@ -42,3 +42,6 @@ tmp/
 # ── excel lock files ──
 ~$*.xlsx
 ~$*.csv
+
+# ── local test helpers ──
+_test_relay.py

@@ -32,8 +32,9 @@ const COLORS = ['#3b82f6', '#f59e0b', '#22c55e', '#a855f7', '#06b6d4',
 const $ = s => document.querySelector(s);
 const $$ = s => Array.from(document.querySelectorAll(s));
 const esc = v => String(v == null ? '' : v)
-  .replace(/&/g, '&').replace(/</g, '<').replace(/>/g, '>')
-  .replace(/"/g, '"');
+  .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+  .replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+  .replace(/'/g, '&#39');
 
 function toast(msg, kind) {
   const t = $('#toast');
@@ -90,6 +91,15 @@ async function boot() {
     $('#badgeShip').textContent = d.overview.total;
     $('#badgeBag').textContent = d.overview.bulk_bags || d.overview.unique_bags;
     $('#badgeItem').textContent = d.overview.items;
+    if (d.item_match) {
+      const bm = $('#badgeMatch');
+      if (bm) bm.textContent = d.item_match.multi_groups || 0;
+    }
+    const bl = $('#badgeLead');
+    if (bl) bl.textContent = d.assigned || 0;
+    const bp = $('#searchBridgePhone');
+    if (bp && !bp.value && d.bridge_phone) bp.value = d.bridge_phone;
+    $('#footAdmin').textContent = d.admin || 'admin';
     $('#footGen').textContent = (d.overview.meta_generated || '—')
       .replace(/^\d{4}-\d{2}-\d{2} /, '');
     $('#footCod').textContent = '₹' + Number(d.overview.cod_total)
@@ -98,6 +108,7 @@ async function boot() {
       `${d.overview.total} shipments · ${d.overview.found} in TMS · ` +
       `source: ${d.overview.source || 'bulk search'}`;
     await Promise.all([loadWatch(), loadShipments()]);
+    checkVpn();
   } catch (e) {
     toast('Load fail: ' + e.message, 'bad');
   }
@@ -499,6 +510,360 @@ async function loadItems() {
   }
 }
 
+/* ── ITEM MATCH (size/qty ignore) ── */
+let IM_CACHE = null;
+
+async function loadItemMatch() {
+  const list = $('#imList');
+  const q = (($('#imSearch') || {}).value || '').trim();
+  if (!list.innerHTML) list.innerHTML = '<div class="muted pad">Loading…</div>';
+  try {
+    const r = await api('/api/item-match' + (q ? '?q=' + encodeURIComponent(q) : ''));
+    IM_CACHE = r.groups;
+    const s = r.summary || {};
+    $('#imSub').textContent =
+      `${s.groups} item groups · ${s.multi_groups} groups me same item ` +
+      `(${s.multi_shipments} shipments) · size/quantity ignore`;
+    const kp = [
+      ['Item Groups', s.groups || 0, 'unique products', 'info'],
+      ['Same-Item Groups', s.multi_groups || 0, '2+ shipments', 'warn'],
+      ['Shipments Matched', s.multi_shipments || 0, 'in same-item groups', 'purple'],
+      ['Single Items', s.single_groups || 0, 'only one shipment', ''],
+    ];
+    $('#imKpis').innerHTML = kp.map(c => `
+      <div class="kpi ${c[3]}">
+        <div class="kpi-label">${esc(c[0])}</div>
+        <div class="kpi-val">${esc(c[1])}</div>
+        <div class="kpi-sub">${esc(c[2])}</div>
+      </div>`).join('');
+    if (!r.groups.length) {
+      list.innerHTML = '<div class="muted pad">Koi item match nahi mila</div>';
+      return;
+    }
+    list.innerHTML = r.groups.map((g, i) => `
+      <div class="im-group ${i < 3 ? 'open' : ''}" data-key="${esc(g.key)}">
+        <div class="im-head">
+          <span class="im-caret">▶</span>
+          <div class="im-title">${esc(g.title)}
+            ${g.variants.length > 1
+              ? `<span class="variants">${g.variants.length} name variants:
+                 ${g.variants.slice(0, 4).map(v => esc(v.name)).join(' · ')}</span>`
+              : ''}</div>
+          <span class="im-count ${g.count > 1 ? 'multi' : ''}">
+            ${g.count} shipment${g.count > 1 ? 's' : ''}</span>
+          <span class="im-count">₹${Number(g.cod || 0).toLocaleString('en-IN')}</span>
+        </div>
+        <div class="im-body">
+          <div style="margin-bottom:6px;font-size:11.5px;color:var(--fg3)">
+            Hubs: ${g.hubs.map(h => esc(h[0]) + ' (' + h[1] + ')').join(' · ') || '—'}
+            · Status: ${g.groups.map(x => esc(x[0]) + ' (' + x[1] + ')').join(' · ') || '—'}
+          </div>
+          ${g.shipments.map(sid =>
+            `<span class="im-ship" data-sid="${esc(sid)}">${esc(sid)}</span>`).join('')}
+          ${g.variants.length > 1 ? `<div style="margin-top:8px;font-size:11.5px;
+            color:var(--fg3)">Variants:
+            ${g.variants.map(v => esc(v.name) + ' ×' + v.count).join(' · ')}</div>` : ''}
+        </div>
+      </div>`).join('');
+    $$('#imList .im-head').forEach(h => h.onclick = () =>
+      h.parentElement.classList.toggle('open'));
+    $$('#imList .im-ship').forEach(el => el.onclick = () =>
+      openShipment(el.dataset.sid));
+  } catch (e) {
+    list.innerHTML = `<div class="muted pad">${esc(e.message)}</div>`;
+  }
+}
+
+/* ── LEADS (delivery boy + telecaller) ── */
+let LEAD_ROWS = [];
+let LEAD_SEL = new Set();
+let TEAM = { dps: [], tcs: [], members: [] };
+
+async function loadLeads() {
+  const tb = $('#leadTbl tbody');
+  tb.innerHTML = '<tr><td colspan="9" class="dim pad">Loading…</td></tr>';
+  try {
+    const [lr, tr] = await Promise.all([api('/api/leads'), api('/api/team')]);
+    LEAD_ROWS = lr.rows || [];
+    TEAM = tr;
+    const withDp = LEAD_ROWS.filter(r => r.dp).length;
+    const withTc = LEAD_ROWS.filter(r => r.tc).length;
+    $('#leadSub').textContent =
+      `${LEAD_ROWS.length} shipments · ${withDp} delivery boy assigned · ` +
+      `${withTc} telecaller assigned · team ${tr.total || 0} members`;
+    const kp = [
+      ['Shipments', LEAD_ROWS.length, 'lead board', 'info'],
+      ['DP Assigned', withDp, 'delivery boy', withDp ? 'ok' : 'warn'],
+      ['TC Assigned', withTc, 'telecaller', withTc ? 'ok' : 'warn'],
+      ['Unassigned', LEAD_ROWS.length - withDp, 'no delivery boy yet',
+       (LEAD_ROWS.length - withDp) ? 'bad' : 'ok'],
+      ['Team', tr.total || 0, `${tr.dp || 0} DP · ${tr.tc || 0} TC`, 'purple'],
+    ];
+    $('#leadKpis').innerHTML = kp.map(c => `
+      <div class="kpi ${c[3]}">
+        <div class="kpi-label">${esc(c[0])}</div>
+        <div class="kpi-val">${esc(c[1])}</div>
+        <div class="kpi-sub">${esc(c[2])}</div>
+      </div>`).join('');
+    const opt = (list, label) => `<option value="">${label}</option>` +
+      list.map(m => `<option value="${esc(m.mobile)}">${esc(m.name)}
+        (${esc(m.mobile)})</option>`).join('');
+    $('#leadDp').innerHTML = opt(TEAM.dps || [], '— Delivery boy —');
+    $('#leadTc').innerHTML = opt(TEAM.tcs || [], '— Telecaller —');
+    renderTeam();
+    renderLeadRows();
+  } catch (e) {
+    tb.innerHTML = `<tr><td colspan="9" class="dim pad">${esc(e.message)}</td></tr>`;
+  }
+}
+
+function renderTeam() {
+  const g = $('#teamGrid');
+  const card = (title, list, cls) => `
+    <div class="team-card">
+      <h3>${title} <span class="count">${list.length}</span></h3>
+      <div class="team-list">${list.length ? list.map(m => `
+        <div class="team-row">
+          <span class="n" title="${esc(m.name)}">${esc(m.name)}</span>
+          <span class="m">${esc(m.mobile)}</span>
+          <span class="chip ${m.role === 'tc' ? 'purple' : 'info'}">
+            ${esc(m.role)}</span>
+        </div>`).join('') : '<div class="muted">No members</div>'}</div>
+    </div>`;
+  g.innerHTML = card('Delivery Boys', TEAM.dps || [], 'dp') +
+    card('Telecallers', TEAM.tcs || [], 'tc');
+}
+
+function leadFiltered() {
+  const q = (($('#leadSearch') || {}).value || '').trim().toLowerCase();
+  const f = ($('#leadFilter') || {}).value || '';
+  return LEAD_ROWS.filter(r => {
+    if (q) {
+      const hay = (`${r.shipment_id} ${r.item || ''} ${r.hub || ''} ` +
+        `${r.pincode || ''} ${r.dp_name || ''} ${r.tc_name || ''}`).toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    if (f === 'unassigned' && r.assigned) return false;
+    if (f === 'dp' && !r.dp) return false;
+    if (f === 'tc' && !r.tc) return false;
+    if (f === 'both' && !(r.dp && r.tc)) return false;
+    return true;
+  });
+}
+
+function renderLeadRows() {
+  const tb = $('#leadTbl tbody');
+  const rows = leadFiltered();
+  const badge = (v, n, cls) => v
+    ? `<span class="assign-badge ${cls}"><span class="dot"></span>
+       ${esc(n || v)}</span>` : '<span class="assign-badge none">—</span>';
+  tb.innerHTML = rows.map(r => `<tr data-sid="${esc(r.shipment_id)}">
+    <td class="sel"><input type="checkbox" data-sid="${esc(r.shipment_id)}"
+      ${LEAD_SEL.has(r.shipment_id) ? 'checked' : ''}></td>
+    <td class="mono">${esc(r.shipment_id)}</td>
+    <td class="wrap" title="${esc(r.item)}">${esc(r.item || '—')}</td>
+    <td class="dim">${esc(r.hub || '—')}</td>
+    <td>${esc(r.pincode || '—')}</td>
+    <td class="num">${r.cod != null && r.cod !== ''
+      ? Number(r.cod).toLocaleString('en-IN') : '—'}</td>
+    <td>${badge(r.dp, r.dp_name, 'dp')}</td>
+    <td>${badge(r.tc, r.tc_name, 'tc')}</td>
+    <td>${groupChip(r.status_group)}</td>
+  </tr>`).join('') || '<tr><td colspan="9" class="dim pad">No shipments</td></tr>';
+  $$('#leadTbl tbody input[type=checkbox]').forEach(cb => cb.onclick = ev => {
+    ev.stopPropagation();
+    if (cb.checked) LEAD_SEL.add(cb.dataset.sid); else LEAD_SEL.delete(cb.dataset.sid);
+    $('#leadSelInfo').textContent = LEAD_SEL.size + ' selected';
+  });
+  $$('#leadTbl tbody tr[data-sid]').forEach(tr => tr.onclick = () =>
+    openShipment(tr.dataset.sid));
+  $('#leadSelInfo').textContent = LEAD_SEL.size + ' selected';
+}
+
+async function leadAction(url, body, okMsg) {
+  try {
+    const r = await api(url, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body || {})
+    });
+    if (r.ok === false) { toast(r.error || 'fail', 'bad'); return false; }
+    toast(okMsg + (r.assigned ? ' (' + r.assigned + ')' : '') +
+      (r.removed ? ' (' + r.removed + ')' : ''), 'ok');
+    return true;
+  } catch (e) {
+    toast('Fail: ' + e.message, 'bad');
+    return false;
+  }
+}
+
+/* ── SMART SEARCH ── */
+let SM_MODE = 'shipment_single';
+
+/* VPN laptop status - search se pehle dikhao (2-3 sec) */
+async function checkVpn() {
+  const el = $('#vpnStatus');
+  if (!el) return;
+  try {
+    const d = await api('/api/status');
+    const devs = d.devices || [];
+    const main = devs.find(v => String(v.host || '').toUpperCase()
+      .indexOf('3631') >= 0) || devs[0];
+    if (!d.ok || !main) {
+      el.className = 'msg warn show';
+      el.textContent = 'Relay status nahi mila - search try kar sakte ho.';
+      return;
+    }
+    const vpn = String(main.vpn || '');
+    const off = vpn.toLowerCase().indexOf('vpn off') >= 0;
+    el.className = 'msg ' + (off ? 'bad' : 'ok') + ' show';
+    el.textContent = off
+      ? `VPN laptop ${main.host}: ${vpn} - VPN ON hone ka wait karo.`
+      : `VPN laptop ${main.host}: ${vpn || 'connected'} - search ready.`;
+  } catch (e) {
+    el.className = 'msg warn show';
+    el.textContent = 'VPN status check nahi hua: ' + e.message;
+  }
+}
+
+function smIds() {
+  if (SM_MODE.endsWith('_single')) {
+    return ($('#searchSingle').value || '').trim();
+  }
+  return ($('#searchBulk').value || '').trim();
+}
+
+async function runSmartSearch() {
+  const ids = smIds();
+  const msg = $('#searchMsg');
+  const btn = $('#searchRun');
+  const out = $('#searchResults');
+  if (!ids) { msg.className = 'msg bad show'; msg.textContent = 'ID daalo'; return; }
+  btn.disabled = true; btn.textContent = 'Searching…';
+  msg.className = 'msg show';
+  msg.textContent = 'Relay → VPN laptop → TMS ja raha hai… (1-3 min lag sakte hain)';
+  out.innerHTML = '<div class="card"><div class="pad muted">Searching…</div></div>';
+  checkVpn();
+  try {
+    const r = await fetch('/api/smart-search', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: SM_MODE, ids,
+        with_bridge: $('#searchBridge').checked,
+        bridge_phone: $('#searchBridgePhone').value.trim(),
+        save: $('#searchSave').checked
+      })
+    });
+    const d = await r.json();
+    if (!d.ok) {
+      msg.className = 'msg bad show'; msg.textContent = d.error || 'fail';
+      out.innerHTML = '';
+      btn.disabled = false; btn.textContent = '🔍 Search';
+      return;
+    }
+    const savedTxt = d.saved && (d.saved.new || d.saved.updated)
+      ? ` · ${d.saved.new || 0} new / ${d.saved.updated || 0} updated saved` : '';
+    msg.className = 'msg ok show';
+    msg.textContent = `Done — ${d.found}/${d.requested} found` +
+      (d.bridge_count ? ` · ${d.bridge_count} bridge numbers` : '') + savedTxt;
+    renderSearchResults(d);
+    toast('Search complete', 'ok');
+    boot();
+  } catch (e) {
+    msg.className = 'msg bad show'; msg.textContent = e.message;
+    out.innerHTML = '';
+  }
+  btn.disabled = false; btn.textContent = '🔍 Search';
+}
+
+function renderSearchResults(d) {
+  const out = $('#searchResults');
+  if (d.mode && d.mode.startsWith('bag')) {
+    const rows = d.bags || [];
+    out.innerHTML = `
+      <div class="card tight">
+        <div class="card-head"><h2>Bags (${rows.length})</h2>
+          <span class="hint">${d.shipment_links || 0} shipment links</span></div>
+        <div class="table-wrap"><table class="tbl">
+          <thead><tr><th>Bag ID</th><th>Status</th><th class="num">Shipments</th>
+            <th>Source Hub</th><th>Dest Hub</th><th>Current Hub</th>
+            <th>Shipment IDs</th></tr></thead>
+          <tbody>${rows.map(b => `<tr>
+            <td class="mono">${esc(b.bag_tracking_id)}</td>
+            <td><span class="chip ${b.bag_status === 'IN_TRANSIT' ? 'info'
+              : b.bag_status === 'TERMINATED' ? '' : 'ok'}">
+              ${esc(b.bag_status || (b.error ? 'not found' : '—'))}</span></td>
+            <td class="num">${b.shipment_count || 0}</td>
+            <td class="dim">${esc(b.source_hub_name || '—')}</td>
+            <td>${esc(b.destination_hub_name || '—')}</td>
+            <td class="dim">${esc(b.current_hub_name || '—')}</td>
+            <td class="mono dim wrap">${esc((b.shipment_ids || []).join(', '))}</td>
+          </tr>`).join('')}</tbody></table></div>
+      </div>`;
+    return;
+  }
+  const list = d.shipments || [];
+  out.innerHTML = list.map(s => {
+    if (s.error) {
+      return `<div class="card" style="margin-bottom:12px"><div class="pad">
+        <div class="mono" style="font-weight:700">${esc(s.shipment_id)}</div>
+        <div class="msg bad show" style="margin-top:8px">${esc(s.error)}</div>
+      </div></div>`;
+    }
+    const items = (s.item_names || '').split(' | ').filter(Boolean);
+    return `<div class="card" style="margin-bottom:12px">
+      <div class="card-head">
+        <div>
+          <h2 class="mono">${esc(s.shipment_id)}</h2>
+          <span class="hint">${esc(s.status || '')} · ${esc(s.delivery_hub || '')}
+            · pin ${esc(s.delivery_pincode || '—')} · COD ₹${esc(s.total_price ?? '—')}</span>
+        </div>
+        <div>${groupChip(s.status_group || '')}</div>
+      </div>
+      <div class="pad">
+        <div class="d-grid">
+          <div class="d-item"><div class="d-lab">Customer</div>
+            <div class="d-val">${esc(s.customer_name || '—')}</div></div>
+          <div class="d-item"><div class="d-lab">Address</div>
+            <div class="d-val">${esc(s.customer_address || '—')}</div></div>
+          <div class="d-item"><div class="d-lab">Current Hub</div>
+            <div class="d-val">${esc(s.current_hub || '—')}</div></div>
+          <div class="d-item"><div class="d-lab">Bag</div>
+            <div class="d-val">${esc(s.bag_id || '—')}
+              ${s.bag_status ? ' · ' + esc(s.bag_status) : ''}</div></div>
+          <div class="d-item"><div class="d-lab">Attempts</div>
+            <div class="d-val">${esc(s.number_of_attempts ?? '—')}</div></div>
+          <div class="d-item"><div class="d-lab">Last Event</div>
+            <div class="d-val">${esc(s.event_status || '—')}
+              ${s.event_time ? '<br><span class="dim">' + esc(s.event_time) +
+                '</span>' : ''}</div></div>
+        </div>
+        ${items.length ? `<div class="sec-title">Items (${items.length})</div>
+          <div class="d-grid">${items.map(n =>
+            `<div class="d-item"><div class="d-val">${esc(n)}</div></div>`).join('')}</div>` : ''}
+        <div class="sec-title">Bridge / Contact</div>
+        <div class="d-grid">
+          <div class="d-item"><div class="d-lab">Bridge Number</div>
+            <div class="d-val mono">${s.bridge
+              ? esc(s.bridge) + ' <button class="btn sm ghost" data-copy="' +
+                esc(s.bridge) + '">Copy</button>'
+              : '<span class="dim">— (fetch nahi kiya)</span>'}</div></div>
+          <div class="d-item"><div class="d-lab">PIN</div>
+            <div class="d-val mono">${s.pin ? esc(s.pin) : '<span class="dim">—</span>'}</div></div>
+        </div>
+        <div class="row-end"><button class="btn ghost sm" data-open-ship="${esc(s.shipment_id)}">
+          Full details open karo</button></div>
+      </div>
+    </div>`;
+  }).join('');
+  $$('#searchResults [data-copy]').forEach(b => b.onclick = () => {
+    navigator.clipboard.writeText(b.dataset.copy)
+      .then(() => toast('Copied: ' + b.dataset.copy, 'ok'))
+      .catch(() => toast('Copy fail', 'bad'));
+  });
+  $$('#searchResults [data-open-ship]').forEach(b => b.onclick = () =>
+    openShipment(b.dataset.openShip));
+}
+
 /* ── HEALTH ── */
 async function loadHealth() {
   const box = $('#healthBox');
@@ -545,68 +910,51 @@ function showView(v) {
   $('#sidebar').classList.remove('open');
   if (v === 'bags') loadBags();
   if (v === 'items') loadItems();
+  if (v === 'itemmatch') loadItemMatch();
+  if (v === 'leads') loadLeads();
   if (v === 'health') loadHealth();
   if (v === 'shipments') loadShipments();
-}
-
-/* ── REFRESH ── */
-let refreshMode = 'shipments';
-
-async function doRefresh() {
-  const ids = $('#refreshIds').value.trim();
-  const msg = $('#refreshMsg');
-  if (!ids) { msg.className = 'msg bad show'; msg.textContent = 'IDs daalo'; return; }
-  const btn = $('#doRefresh');
-  btn.disabled = true; btn.textContent = 'Running…';
-  msg.className = 'msg show';
-  msg.textContent = refreshMode === 'bags'
-    ? 'Bulk bag search chal raha hai (150 bags/call)…'
-    : 'Bulk search chal raha hai (3000 IDs/call)…';
-  try {
-    const r = await fetch('/api/refresh', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ids, mode: refreshMode })
-    });
-    const d = await r.json();
-    if (d.ok) {
-      msg.className = 'msg ok show';
-      msg.textContent = refreshMode === 'bags'
-        ? `Done — ${d.found}/${d.requested} bags, ${d.unique_shipments} shipments`
-        : `Done — ${d.found}/${d.requested} found, saved ${d.saved}`;
-      toast(msg.textContent, 'ok');
-      setTimeout(() => { $('#refreshModal').classList.add('hidden'); boot(); }, 1200);
-    } else {
-      msg.className = 'msg bad show'; msg.textContent = d.error || 'failed';
-    }
-  } catch (e) {
-    msg.className = 'msg bad show'; msg.textContent = e.message;
-  }
-  btn.disabled = false; btn.textContent = 'Run bulk search';
+  if (v === 'search') checkVpn();
 }
 
 /* ── EVENTS ── */
 function init() {
   $$('.nav-item').forEach(b => b.onclick = () => showView(b.dataset.view));
   $('#menuBtn').onclick = () => $('#sidebar').classList.toggle('open');
-  $('#refreshBtn').onclick = () => {
-    $('#refreshModal').classList.remove('hidden');
-    $('#refreshMsg').className = 'msg';
+  $('#refreshBtn').onclick = () => showView('search');
+  $('#searchRun').onclick = runSmartSearch;
+  $('#searchSingle').onkeydown = e => { if (e.key === 'Enter') runSmartSearch(); };
+  const sbp = $('#saveBridgePhone');
+  if (sbp) sbp.onclick = async () => {
+    const v = ($('#searchBridgePhone').value || '').trim();
+    if (!v) { toast('Telecaller mobile daalo', 'bad'); return; }
+    try {
+      const r = await api('/api/settings', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bridge_phone: v })
+      });
+      if (r.ok === false) { toast(r.error || 'fail', 'bad'); return; }
+      toast('Bridge phone save ho gaya', 'ok');
+    } catch (e) { toast('Fail: ' + e.message, 'bad'); }
   };
-  $('#doRefresh').onclick = doRefresh;
-  $$('.tab[data-mode]').forEach(t => t.onclick = () => {
-    $$('.tab[data-mode]').forEach(x => x.classList.remove('active'));
+  $$('.tab[data-smode]').forEach(t => t.onclick = () => {
+    $$('.tab[data-smode]').forEach(x => x.classList.remove('active'));
     t.classList.add('active');
-    refreshMode = t.dataset.mode;
-    const ta = $('#refreshIds');
-    ta.value = '';
-    ta.placeholder = refreshMode === 'bags'
-      ? 'EAIRDED-546515\nEBBIKOL-2096321\n…'
-      : 'CMDC0006411898\nCMDC0006412451\n…';
-    $('#refreshHint').textContent = refreshMode === 'bags'
-      ? 'Bag IDs paste karo. Bulk bag search: 150 bags per call (300 pe server ' +
-        'HTTP 500 deta hai). Har bag ka shipment list + hub data aata hai.'
-      : 'Tracking IDs paste karo (newline ya comma se alag). Relay VPN laptop ' +
-        'ke through TMS tak jaata hai. 3000 IDs ek call me.';
+    SM_MODE = t.dataset.smode;
+    const single = SM_MODE.endsWith('_single');
+    $('#searchSingleField').classList.toggle('hidden', !single);
+    $('#searchBulkField').classList.toggle('hidden', single);
+    const bag = SM_MODE.startsWith('bag');
+    $('#searchIdLabel').textContent = bag ? 'Bag ID' : 'Tracking ID';
+    $('#searchBulkLabel').textContent = bag
+      ? 'Bag IDs (ek line per ID)' : 'Tracking IDs (ek line per ID)';
+    $('#searchSingle').placeholder = bag
+      ? 'EAIRDED-546515' : 'CMDC0006435087';
+    $('#searchBulk').placeholder = bag
+      ? 'EAIRDED-546515\nEBBIKOL-2096321'
+      : 'CMDC0006435087\nCMDC0006435088';
+    $('#searchBridge').parentElement.style.display = bag ? 'none' : '';
+    $('#searchBridgePhone').style.display = bag ? 'none' : '';
   });
   $('#exportBtn').onclick = () => {
     window.open('/api/export.xlsx?' + queryString(), '_blank');
@@ -642,6 +990,106 @@ function init() {
     Object.keys(S.filters).forEach(k => S.filters[k] = '');
     $$('.filter-bar .sel').forEach(s => s.value = '');
     S.page = 1; loadShipments();
+  };
+
+  /* ── LOGOUT ── */
+  $('#logoutBtn').onclick = async () => {
+    try { await fetch('/api/logout', { method: 'POST' }); } catch (e) {}
+    location.href = '/login';
+  };
+
+  /* ── ITEM MATCH search ── */
+  let it;
+  $('#imSearch').oninput = e => {
+    clearTimeout(it);
+    it = setTimeout(() => loadItemMatch(), 300);
+  };
+
+  /* ── LEADS ── */
+  $('#leadSearch').oninput = () => renderLeadRows();
+  $('#leadFilter').onchange = () => renderLeadRows();
+  $('#leadAll').onchange = e => {
+    const rows = leadFiltered();
+    if (e.target.checked) rows.forEach(r => LEAD_SEL.add(r.shipment_id));
+    else rows.forEach(r => LEAD_SEL.delete(r.shipment_id));
+    renderLeadRows();
+  };
+  $('#assignBtn').onclick = async () => {
+    const ids = Array.from(LEAD_SEL);
+    const dp = $('#leadDp').value;
+    const tc = $('#leadTc').value;
+    if (!ids.length) { toast('Pehle shipments select karo', 'bad'); return; }
+    if (!dp && !tc) { toast('Delivery boy ya telecaller select karo', 'bad'); return; }
+    const body = { ids };
+    if (dp) body.dp = dp;
+    if (tc) body.tc = tc;
+    if (await leadAction('/api/assign', body, 'Assigned')) {
+      LEAD_SEL.clear();
+      loadLeads();
+    }
+  };
+  $('#unassignBtn').onclick = async () => {
+    const ids = Array.from(LEAD_SEL);
+    if (!ids.length) { toast('Pehle shipments select karo', 'bad'); return; }
+    if (await leadAction('/api/unassign', { ids }, 'Cleared')) {
+      LEAD_SEL.clear();
+      loadLeads();
+    }
+  };
+  $('#autoAssignBtn').onclick = async () => {
+    if (!confirm('Saare shipments auto-assign ho jayenge?\n' +
+      'DP = pincode map se, warna round-robin. TC = round-robin.')) return;
+    if (await leadAction('/api/auto-assign', {}, 'Auto-assigned')) loadLeads();
+  };
+  $('#sheetSyncBtn').onclick = async () => {
+    if (!confirm('Assignments Google Sheet "Print" tab me likhni hai?\n' +
+      'Delivery boy -> column K, Telecaller -> column N.\n' +
+      'Naye tracking IDs ke liye rows append hongi.')) return;
+    const r = await leadAction('/api/sheet-sync', { create_rows: true },
+      'Sheet synced');
+    if (r) loadLeads();
+  };
+
+  /* ── TEAM modal ── */
+  let teamMode = 'add';
+  const openTeam = mode => {
+    teamMode = mode;
+    $('#tmAddFields').classList.toggle('hidden', mode !== 'add');
+    $('#teamPasteBox').classList.toggle('hidden', mode !== 'paste');
+    $('#teamModalTitle').textContent = mode === 'add'
+      ? 'Add Team Member' : 'Paste Team List';
+    $('#teamModalSub').textContent = mode === 'add'
+      ? 'Delivery boy ya telecaller add karo'
+      : 'Har line: name,mobile,role  (role optional)';
+    $('#teamMsg').className = 'msg';
+    $('#teamModal').classList.remove('hidden');
+  };
+  $('#teamAddBtn').onclick = () => openTeam('add');
+  $('#teamImportBtn').onclick = () => openTeam('paste');
+  $('#teamSheetBtn').onclick = async () => {
+    const r = await leadAction('/api/team/sheet', {}, 'Team imported');
+    if (r) loadLeads();
+  };
+  $('#tmSave').onclick = async () => {
+    const msg = $('#teamMsg');
+    if (teamMode === 'add') {
+      const r = await api('/api/team', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: $('#tmName').value.trim(),
+          mobile: $('#tmMobile').value.trim(), role: $('#tmRole').value })
+      }).catch(e => ({ ok: false, error: e.message }));
+      if (!r.ok) { msg.className = 'msg bad show'; msg.textContent = r.error; return; }
+      $('#tmName').value = ''; $('#tmMobile').value = '';
+    } else {
+      const r = await api('/api/team/import', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: $('#tmText').value })
+      }).catch(e => ({ ok: false, error: e.message }));
+      if (!r.ok) { msg.className = 'msg bad show'; msg.textContent = r.error; return; }
+      $('#tmText').value = '';
+    }
+    $('#teamModal').classList.add('hidden');
+    loadLeads();
   };
 }
 

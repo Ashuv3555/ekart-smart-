@@ -7,8 +7,8 @@ Hostinger shared hosting pe do options hain. Dono me `git` se deploy hota hai
 
 ## Option A — Python App (Passenger) · RECOMMENDED
 
-Ye zaroori hai agar aapko **live bulk search** chahiye (app ke andar se
-Refresh button) — wo relay secret env var se chalti hai.
+Ye zaroori hai agar aapko **live search** chahiye (Smart Search / Refresh) —
+wo relay secret env var se chalti hai.
 
 ### 1. hPanel → Python App
 - hPanel → **Advanced** → **PHP & Python** → **Python App**
@@ -33,22 +33,46 @@ Ya manual (hPanel File Manager → upload ZIP → extract), ya SFTP/FTP.
 hPanel → Advanced → PHP & Python → Python App → **Environment variables**:
 
 ```
-EKART_RELAY_SECRET = <relay secret>
-EKART_RELAY_URL    = https://ekart.byethost7.com/api/relay.php
-EKART_PREFER_HOST  = DESKTOP-3631OUD
-EKART_TMS_BASE     = http://10.24.1.71
-EKART_MAX_CHUNK    = 3000
-EKART_BAG_MAX_CHUNK= 150
-EKART_DATA_DIR     = ./data
-PORT               = 5000
+EKART_RELAY_SECRET  = <relay secret>
+EKART_RELAY_URL     = https://ekart.byethost7.com/api/relay.php
+EKART_PREFER_HOST   = DESKTOP-3631OUD
+EKART_TMS_BASE      = http://10.24.1.71
+EKART_MAX_CHUNK     = 3000
+EKART_BAG_MAX_CHUNK = 150
+EKART_PROXY_WAIT    = 120
+EKART_CSRF_TTL      = 900
+EKART_DATA_DIR      = ./data
+EKART_ADMIN_ID      = <admin login id>
+EKART_ADMIN_PASS    = <admin password>
+EKART_SESSION_SECRET= <long random string>
+EKART_BRIDGE_PHONE  = <telecaller mobile for bridge numbers>
+EKART_SHEET_CREDENTIALS = /home/<user>/credentials_python.json
+PORT                = 5000
 ```
 
-> `EKART_RELAY_SECRET` hi ek sensitive value hai — GitHub repo me kabhi na ho.
+> Ye **saare** sensitive hain — GitHub repo me kabhi na hon.
+> `EKART_SESSION_SECRET` ke liye: `python -c "import secrets;print(secrets.token_hex(32))"`
 
-### 4. Verify
+### 4. Admin login
+- `EKART_ADMIN_ID` / `EKART_ADMIN_PASS` env se set karo (recommended), ya
+- env set nahi kiya to app pehli baar **random** password bana kar
+  `data/private/admin.json` me likh dega aur **server log me print** karega
+  (hPanel → Python App → Logs).
+- Password change karna ho to app kholo → `POST /api/admin/credentials`
+  `{"id": "...", "pass": "..."}`.
+
+### 5. Google Sheet (team + leads)
+- `credentials_python.json` (service account) ko `data/private/` ya app root me
+  rakho, ya `EKART_SHEET_CREDENTIALS` env se path do.
+- App me **Leads → Import Google Sheet** dabao → `Login` tab se team import.
+- Assignment ke baad **Leads → Sync Sheet** → `Print` tab me col K (DP) aur
+  col N (Telecaller) update — `DeliveryBoyApp` / `TeleCallerApp` wahi padhte hain.
+
+### 6. Verify
 ```
 https://<your-app-url>/health        → {"ok":true,"shipments":950}
-https://<your-app-url>/api/meta       → dashboard JSON
+https://<your-app-url>/               → login page (admin login zaroori)
+https://<your-app-url>/api/meta       → dashboard JSON (login ke baad)
 ```
 
 ### Common issues
@@ -58,8 +82,11 @@ https://<your-app-url>/api/meta       → dashboard JSON
 | `ModuleNotFoundError: flask` | `pip install --user -r requirements.txt` deploy command me chalao |
 | 500 on every request | startup file `passenger_wsgi.py` exactly likha ho? |
 | Data khaali dikh raha hai | `data/` folder upload hua ya nahi — `ls public_html/data` check karo |
+| Login page par "Galat ID ya password" | env vars set karo + Python app **restart** (env change ke baad restart zaroori) |
 | Refresh button "relay secret set nahi" | env var set karo (step 3) + Python app restart |
-| Permission error | `chmod -R 755 public_html/data` |
+| Permission error (data/private likhne me) | `chmod -R 755 public_html/data` ya `chmod -R 775 public_html/data/private` |
+| Search par "VPN OFF" message | VPN laptop `DESKTOP-3631OUD` ka VPN on nahi hai — app wait karega, koi login nahi karna |
+| Relay `certificate has expired` | app apne aap unverified fallback use karta hai; cert renew ho jaye to verification wapas on ho jata hai |
 
 ---
 
@@ -74,29 +101,33 @@ Agar plan me **Python support nahi** hai, app ka dashboard static data
 3. Bas `/api/*` endpoints kaam nahi karenge (no Flask) — filters ke liye
    `data/shipments.json` directly fetch karna padega.
 
-Is option me **live refresh** nahi hoga, sirf snapshot data.
+Is option me **live search**, **login**, **leads** aur **item match API**
+nahi chalega — sirf snapshot data.
 
 ---
 
 ## Data refresh (server pe)
 
-Bulk search naya data lane ke liye options:
+Naya data lane ke liye options:
 
-**A) App ke andar** — Refresh button → `POST /api/refresh` → relay → save →
-dashboard turant update. (Python app me hi kaam karta hai.)
+**A) App ke andar** — Smart Search ya Refresh → relay → save → dashboard turant
+update. (Python app me hi kaam karta hai.)
 
 **B) Local machine se** — relay wahi hai jo Hostinger se reachable hai, to
 local se bhi chala sakte ho:
 ```bash
 # local (Windows)
 set EKART_RELAY_SECRET=<secret>
-python _bulk_search_big.py        # shipments
 python _bulk_bag_search.py        # bags
 # phir data/ files server pe upload
 ```
 
 **C) Git auto-deploy** — `data/` folder repo me hai (PII ke alawa), to GitHub
 push karte hi Hostinger ka `git pull` naya data le aayega.
+
+> ⚠️ `data/private/` **repo me nahi** hai — assignments, team, PII aur bridge
+> numbers server pe local rehte hain. Git se deploy karte waqt ye files
+> server pe manually create/sync karne padenge.
 
 ---
 

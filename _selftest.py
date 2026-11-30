@@ -1,0 +1,289 @@
+"""ekart-smart OFFLINE self-test (no network, no Chrome, no Telegram).
+
+Checks:
+  * python compile of every module
+  * data files integrity + counts
+  * item matching logic (size/qty ignored)
+  * team / assignment store
+  * relay AES challenge solver (known vector)
+  * HTTP API contract via Flask test client (auth guard + endpoints)
+"""
+import json
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, ROOT)
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+FAIL = 0
+WARN = 0
+PASS = 0
+
+
+def ok(msg):
+    global PASS
+    PASS += 1
+    print("  [OK]   %s" % msg)
+
+
+def bad(msg):
+    global FAIL
+    FAIL += 1
+    print("  [FAIL] %s" % msg)
+
+
+def warn(msg):
+    global WARN
+    WARN += 1
+    print("  [WARN] %s" % msg)
+
+
+def section(t):
+    print("\n" + "=" * 74)
+    print("  %s" % t)
+    print("=" * 74)
+
+
+# ── 1. COMPILE ──────────────────────────────────────────────────────────
+section("1. PYTHON COMPILE")
+import py_compile
+FILES = ["app.py", "passenger_wsgi.py", "core/store.py", "core/tms.py",
+         "core/exporter.py", "core/auth.py", "core/leads.py",
+         "core/match.py", "core/ingest.py", "core/relay.py",
+         "tools/build_data.py", "tools/build_bags_data.py"]
+for f in FILES:
+    p = os.path.join(ROOT, f)
+    if not os.path.exists(p):
+        bad("%s missing" % f)
+        continue
+    try:
+        py_compile.compile(p, doraise=True)
+        ok(f)
+    except Exception as e:
+        bad("%s -> %s" % (f, e))
+
+# ── 2. DATA ─────────────────────────────────────────────────────────────
+section("2. DATA FILES")
+DATA = os.path.join(ROOT, "data")
+ship_p = os.path.join(DATA, "shipments.json")
+items_p = os.path.join(DATA, "items.json")
+bags_p = os.path.join(DATA, "bags.json")
+meta_p = os.path.join(DATA, "meta.json")
+
+ships = {}
+if os.path.exists(ship_p):
+    ships = json.load(open(ship_p, encoding="utf-8"))
+    rows = ships.get("shipments") or []
+    ok("shipments.json: %d rows" % len(rows))
+    if len(rows) < 100:
+        bad("shipments.json me sirf %d rows" % len(rows))
+    ids = [r.get("shipment_id") for r in rows]
+    if len(ids) != len(set(ids)):
+        bad("duplicate shipment_id")
+    else:
+        ok("shipment_id unique (%d)" % len(ids))
+    miss = [r for r in rows if r.get("status") == "NOT_FOUND"]
+    if miss:
+        warn("%d NOT_FOUND rows" % len(miss))
+    else:
+        ok("koi NOT_FOUND nahi")
+else:
+    bad("shipments.json missing")
+
+items = {}
+if os.path.exists(items_p):
+    items = json.load(open(items_p, encoding="utf-8"))
+    irows = items.get("items") or []
+    ok("items.json: %d rows" % len(irows))
+else:
+    bad("items.json missing")
+
+bags = {}
+if os.path.exists(bags_p):
+    bags = json.load(open(bags_p, encoding="utf-8"))
+    brows = bags.get("bags") or []
+    ok("bags.json: %d bags, %d shipment links"
+       % (len(brows), bags.get("unique_shipments", 0)))
+else:
+    bad("bags.json missing")
+
+# private PII must be gitignored
+priv = os.path.join(DATA, "private")
+if os.path.isdir(priv):
+    ok("data/private/ exists (gitignored)")
+else:
+    warn("data/private/ nahi hai (PII detail nahi loaded)")
+
+# ── 3. ITEM MATCH ───────────────────────────────────────────────────────
+section("3. ITEM MATCH (size/quantity ignored)")
+from core import match as matcher, store
+g = store.item_groups()
+ok("item_groups -> %d groups" % len(g))
+if g:
+    top = g[0]
+    ok("top group: %r (%d shipments)" % (top["title"][:48], top["count"]))
+summ = store.item_match_summary()
+ok("summary: %s" % json.dumps(summ, default=str)[:140])
+# normalisation checks
+cases = [
+    ("ABC 500ml Pack of 2", "abc", True),
+    ("ABC 500ml", "abc", True),
+    ("XYZ - Large (Pack of 3)", "xyz", True),
+    ("T-Shirt Size: M", "t shirt", True),
+]
+for raw, expect, same in cases:
+    got = matcher.normalize_item(raw)
+    if same and got != expect:
+        bad("normalize_item(%r) = %r (expected %r)" % (raw, got, expect))
+    else:
+        ok("normalize_item(%r) -> %r" % (raw, got))
+if matcher.normalize_item("ABC 500ml Pack of 2") != \
+        matcher.normalize_item("ABC 500ml"):
+    bad("size/quantity ignore nahi ho raha")
+else:
+    ok("size/quantity/pack ignore hota hai")
+
+# ── 4. TEAM / ASSIGNMENTS ───────────────────────────────────────────────
+section("4. TEAM + ASSIGNMENTS")
+from core import leads
+mem = leads.team()
+ok("team members: %d" % len(mem))
+if mem:
+    roles = {}
+    for m in mem:
+        roles[m.get("role")] = roles.get(m.get("role"), 0) + 1
+    ok("roles: %s" % roles)
+asg = leads.assignments()
+ok("assignments: %d" % len(asg))
+if asg:
+    one = list(asg.values())[0]
+    ok("assignment sample keys: %s" % sorted(one.keys()))
+
+# ── 5. RELAY AES SOLVER ─────────────────────────────────────────────────
+section("5. RELAY CHALLENGE SOLVER")
+from core import relay
+key = bytes.fromhex("f655ba9d09a112d4968c63579db590b4")
+iv = bytes.fromhex("98344c2eee86c3994890592585b49f80")
+ct = bytes.fromhex("03e946cb3d2648f1117b6839e479a83a")
+expect = "a4ab21be42c5ca6d5fd36f5acf1e2be0"
+got = relay._aes_cbc_decrypt(key, iv, ct).hex()
+if got == expect:
+    ok("pure-python AES-128-CBC decrypt match")
+else:
+    bad("AES mismatch: %s" % got)
+if len(set(relay._SBOX)) == 256:
+    ok("SBOX 256 unique entries")
+else:
+    bad("SBOX broken")
+
+# ── 6. API CONTRACT (Flask test client) ────────────────────────────────
+section("6. API CONTRACT (offline, Flask test client)")
+# credentials private file / env se - repo me koi password nahi
+_admin_id = os.environ.get("EKART_ADMIN_ID") or ""
+_admin_pwd = os.environ.get("EKART_ADMIN_PASS") or ""
+if not _admin_id:
+    try:
+        _a = json.load(open(os.path.join(DATA, "private", "admin.json"),
+                            encoding="utf-8"))
+        _admin_id = _a.get("id") or ""
+        _admin_pwd = _a.get("pass") or ""
+    except Exception:
+        _admin_id = _admin_pwd = ""
+from app import app as flask_app
+flask_app.config["TESTING"] = True
+c = flask_app.test_client()
+
+r = c.get("/api/meta")
+if r.status_code == 401:
+    ok("no-login /api/meta -> 401")
+else:
+    bad("no-login /api/meta -> %s (expected 401)" % r.status_code)
+
+if _admin_id and _admin_pwd:
+    r = c.post("/api/login", json={"uid": _admin_id,
+                                    "pwd": "wrong-password"})
+    if r.status_code == 401:
+        ok("wrong password -> 401")
+    else:
+        bad("wrong password -> %s" % r.status_code)
+
+    r = c.post("/api/login", json={"uid": _admin_id, "pwd": _admin_pwd})
+    if r.status_code == 200:
+        ok("correct login -> 200")
+    else:
+        bad("correct login -> %s" % r.status_code)
+else:
+    warn("admin credentials nahi mili (private/admin.json) - login test skip")
+
+for path, label in [("/api/meta", "meta"),
+                    ("/api/shipments?per_page=5", "shipments"),
+                    ("/api/facets", "facets"),
+                    ("/api/item-match", "item-match"),
+                    ("/api/team", "team"),
+                    ("/api/leads", "leads"),
+                    ("/api/assignments", "assignments"),
+                    ("/api/bags?per_page=5", "bags"),
+                    ("/api/export.csv", "export csv"),
+                    ("/api/export.xlsx", "export xlsx"),
+                    ("/api/assignments.csv", "assignments csv")]:
+    r = c.get(path)
+    if r.status_code == 200:
+        ok("GET %s -> 200 (%d bytes)" % (path, len(r.data)))
+    else:
+        bad("GET %s -> %s" % (path, r.status_code))
+
+r = c.post("/api/smart-search", json={"mode": "shipment_single", "ids": ""})
+if r.status_code == 400:
+    ok("smart-search empty ids -> 400")
+else:
+    bad("smart-search empty ids -> %s (expected 400)" % r.status_code)
+
+r = c.post("/api/smart-search", json={"mode": "shipment_single",
+                                      "ids": "X", "save": False})
+if r.status_code in (200, 503):
+    ok("smart-search (no relay secret -> %s)" % r.status_code)
+else:
+    bad("smart-search -> %s" % r.status_code)
+
+# ── 7. SECRET SCAN (repo files) ─────────────────────────────────────────
+section("7. SECRET SCAN")
+import re as _re
+SECRET_PAT = ["Ekart@" + "Lavaka", "Lavaka" + "#2026"]
+MOBILE_RE = _re.compile(r"(?<![0-9])[6-9][0-9]{9}(?![0-9])")
+skip_dirs = {".git", "__pycache__", "data"}
+hits = 0
+scanned = 0
+for dirpath, dirnames, filenames in os.walk(ROOT):
+    dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+    for fn in filenames:
+        if not fn.endswith((".py", ".js", ".html", ".md", ".env", ".txt",
+                            ".json", ".htaccess")):
+            continue
+        if fn.startswith("_selftest"):
+            continue
+        p = os.path.join(dirpath, fn)
+        if os.sep + "data" + os.sep in p:
+            continue
+        try:
+            txt = open(p, encoding="utf-8", errors="ignore").read()
+        except Exception:
+            continue
+        scanned += 1
+        for pat in SECRET_PAT:
+            if pat in txt:
+                bad("%s me relay secret pattern" % os.path.relpath(p, ROOT))
+                hits += 1
+        for m in MOBILE_RE.finditer(txt):
+            bad("%s me 10-digit mobile %s" % (os.path.relpath(p, ROOT),
+                                              m.group(0)))
+            hits += 1
+if not hits:
+    ok("%d source files scan - koi relay secret ya staff mobile nahi" % scanned)
+
+print("\n" + "=" * 74)
+print("  OFFLINE SELF-TEST (ekart-smart): FAIL=%d WARN=%d PASS=%d"
+      % (FAIL, WARN, PASS))
+print("  (koi real Chrome/Telegram/Accops-login nahi chala)")
+print("=" * 74)
+sys.exit(1 if FAIL else 0)

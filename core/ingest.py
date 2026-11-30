@@ -1,0 +1,221 @@
+"""INGEST - TMS results ko app ke data files me MERGE karta hai.
+
+Har naya result purane data ke saath merge hota hai (replace + append),
+isliye app ka dataset kabhi overwrite nahi hota - sirf badhta hai.
+
+Files:
+  data/shipments.json          (public, PII-free)
+  data/items.json              (public)
+  data/bags.json               (public)
+  data/meta.json               (public)
+  data/private/detail_pii.json (PII, gitignored)
+  data/private/bridge.json     (bridge numbers, gitignored)
+"""
+import json
+import os
+import sys
+import time
+from collections import Counter
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+
+def _read(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def _write_json(path, obj, indent=1):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=indent)
+    os.replace(tmp, path)
+
+
+def _write_compact(path, obj):
+    """Bade data files compact likho (repo size + load time)."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, separators=(",", ":"))
+    os.replace(tmp, path)
+
+
+# payment transaction identifiers -> public repo me NAHI
+TXN_FIELDS = ("pay_txn_id", "pay_txn_time", "pay_amount", "pay_refund")
+
+# customer PII -> public repo me NAHI (defensive strip)
+PII_FIELDS = ("customer_name", "customer_address", "address1", "address2",
+              "receiver_name", "receiver_address", "cs_notes_customer")
+
+
+def _sanitize_public(rows):
+    """Public data file se txn identifiers + customer PII hata do."""
+    for r in rows:
+        for f in TXN_FIELDS:
+            r.pop(f, None)
+        for f in PII_FIELDS:
+            r.pop(f, None)
+    return rows
+
+
+def _recalc_meta(rows, meta):
+    grp = Counter(s.get("status_group") or "UNKNOWN" for s in rows)
+    stc = Counter(s.get("status") or "UNKNOWN" for s in rows)
+    cod = 0.0
+    for s in rows:
+        try:
+            cod += float(s.get("total_price") or 0)
+        except Exception:
+            pass
+    meta = dict(meta or {})
+    meta.update({
+        "generated": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "total": len(rows),
+        "found": sum(1 for s in rows if s.get("status") != "NOT_FOUND"),
+        "missing": sum(1 for s in rows if s.get("status") == "NOT_FOUND"),
+        "delivered": sum(1 for s in rows if s.get("is_delivered") == "YES"),
+        "non_delivered": sum(1 for s in rows
+                             if s.get("is_delivered") == "NO"
+                             and s.get("status") != "NOT_FOUND"),
+        "cod_total": round(cod, 2),
+        "unique_bags": len(set(s.get("bag_id") for s in rows
+                               if s.get("bag_id"))),
+        "status_counts": dict(stc.most_common()),
+        "group_counts": dict(grp.most_common()),
+    })
+    return meta
+
+
+def merge_shipments(records, data_dir):
+    """records: {tracking_id: raw TMS shipment record} -> merge into app data."""
+    from tools.build_data import build_detail, build_items, build_shipments
+    records = records or {}
+    if not records:
+        return {"shipments": 0, "items": 0, "new": 0, "updated": 0}
+    sp = os.path.join(data_dir, "shipments.json")
+    ip = os.path.join(data_dir, "items.json")
+    mp = os.path.join(data_dir, "meta.json")
+
+    old = _read(sp, {}) or {}
+    rows = list(old.get("shipments") or [])
+    idx = {r.get("shipment_id"): i for i, r in enumerate(rows)}
+
+    mt = {"shipments": records, "ids": sorted(records.keys())}
+    new_rows = build_shipments(mt)
+    new_items = build_items(mt)
+
+    added = 0
+    updated = 0
+    for r in new_rows:
+        sid = r.get("shipment_id")
+        if sid in idx:
+            rows[idx[sid]] = r
+            updated += 1
+        else:
+            idx[sid] = len(rows)
+            rows.append(r)
+            added += 1
+
+    # items merge (shipment_id + item_id)
+    old_items = (_read(ip, {}) or {}).get("items") or []
+    key = lambda it: (it.get("shipment_id"), str(it.get("item_id")))
+    okeys = {key(it): i for i, it in enumerate(old_items)}
+    for it in new_items:
+        k = key(it)
+        if k in okeys:
+            old_items[okeys[k]] = it
+        else:
+            okeys[k] = len(old_items)
+            old_items.append(it)
+
+    _write_compact(sp, {"generated": time.strftime("%Y-%m-%d %H:%M:%S"),
+                         "count": len(rows),
+                         "shipments": _sanitize_public(rows)})
+    _write_compact(ip, {"generated": time.strftime("%Y-%m-%d %H:%M:%S"),
+                         "count": len(old_items), "items": old_items})
+
+    meta = _recalc_meta(rows, _read(mp, {}) or {})
+    meta.setdefault("source", "TMS multi-track (bulk search) via VPN relay tunnel")
+    _write_json(mp, meta, indent=1)
+
+    # PII detail (private)
+    det_path = os.path.join(data_dir, "private", "detail_pii.json")
+    det_old = (_read(det_path, {}) or {}).get("detail") or {}
+    det_new = build_detail({"results": records})
+    det_old.update(det_new)
+    if det_old:
+        _write_json(det_path, {"generated": time.strftime("%Y-%m-%d %H:%M:%S"),
+                               "count": len(det_old), "detail": det_old},
+                    indent=1)
+    return {"shipments": len(rows), "items": len(old_items),
+            "new": added, "updated": updated,
+            "pii": len(det_new)}
+
+
+def merge_bags(records, data_dir):
+    """records: {bag_tracking_id: raw bag record} -> merge into bags.json."""
+    records = records or {}
+    if not records:
+        return {"bags": 0, "new": 0, "updated": 0}
+    bp = os.path.join(data_dir, "bags.json")
+    old = _read(bp, {}) or {}
+    rows = list(old.get("bags") or [])
+    idx = {r.get("bag_tracking_id"): i for i, r in enumerate(rows)}
+    added = 0
+    updated = 0
+    for bid in sorted(records):
+        b = records[bid]
+        sids = b.get("shipment_ids") or []
+        row = {
+            "bag_tracking_id": bid,
+            "bag_status": b.get("bag_status"),
+            "shipment_count": len(sids),
+            "consignment_id": b.get("consignment_id"),
+            "source_hub_name": b.get("source_hub_name"),
+            "destination_hub_name": b.get("destination_hub_name"),
+            "current_hub_name": b.get("current_hub_name"),
+            "bag_receive_time": b.get("bag_receive_time"),
+            "shipment_ids": sids,
+        }
+        if bid in idx:
+            rows[idx[bid]] = row
+            updated += 1
+        else:
+            idx[bid] = len(rows)
+            rows.append(row)
+            added += 1
+    index = {}
+    for r in rows:
+        for s in (r.get("shipment_ids") or []):
+            index.setdefault(s, []).append(r.get("bag_tracking_id"))
+    _write_compact(bp, {"generated": time.strftime("%Y-%m-%d %H:%M:%S"),
+                         "count": len(rows),
+                         "unique_shipments": len(index),
+                         "bags": rows, "index": index})
+    return {"bags": len(rows), "new": added, "updated": updated,
+            "shipments": len(index)}
+
+
+def merge_bridge(bridge_map, data_dir):
+    """bridge_map: {tracking_id: {bridge, pin, source, at}} -> private file."""
+    bridge_map = bridge_map or {}
+    if not bridge_map:
+        return 0
+    p = os.path.join(data_dir, "private", "bridge.json")
+    old = (_read(p, {}) or {}).get("bridge") or {}
+    old.update(bridge_map)
+    _write_json(p, {"updated": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "count": len(old), "bridge": old}, indent=1)
+    return len(bridge_map)
+
+
+def read_bridge(data_dir):
+    p = os.path.join(data_dir, "private", "bridge.json")
+    return (_read(p, {}) or {}).get("bridge") or {}

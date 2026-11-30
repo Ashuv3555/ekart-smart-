@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ekart Smart — Admin Login</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📦</text></svg>">
+</head>
+<body>
+<div class="login-wrap">
+  <div class="login-card">
+    <div class="login-brand">
+      <div class="brand-mark">ES</div>
+      <div>
+        <h1>Ekart Smart</h1>
+        <div class="sub">Shipment Control · Admin Login</div>
+      </div>
+    </div>
+
+    <div class="login-err" id="loginErr">{{ error|default('') }}</div>
+
+    <form method="post" action="{{ url_for('login_page') }}" autocomplete="off">
+      <div class="field">
+        <label for="uid">Admin ID</label>
+        <input id="uid" name="uid" type="text" inputmode="numeric"
+               placeholder="Admin ID" required autofocus>
+      </div>
+      <div class="field">
+        <label for="pwd">Password</label>
+        <input id="pwd" name="pwd" type="password" placeholder="Password" required>
+      </div>
+      <div class="field" style="display:flex;align-items:center;gap:8px">
+        <input id="rem" name="remember" type="checkbox" style="width:auto">
+        <label for="rem" style="margin:0;text-transform:none;letter-spacing:0;
+          font-size:12.5px;color:var(--fg2)">Remember this device</label>
+      </div>
+      <button class="btn primary" type="submit"
+              style="width:100%;padding:11px;font-size:14px">Login →</button>
+    </form>
+
+    <div class="login-hint">
+      Data + assignment ke liye admin login zaroori hai.<br>
+      Access: internal ops team only
+    </div>
+  </div>
+</div>
+
+<script>
+const err = document.getElementById('loginErr');
+if (err && err.textContent.trim()) err.classList.add('show');
+</script>
+</body>
+</html>

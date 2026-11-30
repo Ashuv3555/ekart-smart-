@@ -11,6 +11,11 @@ import os
 import threading
 import time
 
+try:                                    # package import
+    from core import match as matcher
+except ImportError:                     # direct module import
+    from . import match as matcher  # type: ignore
+
 DATA_DIR = os.environ.get(
     "EKART_DATA_DIR",
     os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -311,6 +316,77 @@ def bag_rows():
         })
     out.sort(key=lambda x: -x["shipment_count"])
     return out
+
+
+# ── ITEM MATCHING (same item, size/quantity ignore) ────────────────────
+def item_groups(q=None, min_count=1):
+    """Items ko 'same product' groups me jodo (size/qty ignore).
+
+    Return: [{key, title, count, variants[], shipments[], cod, hubs[], groups[]}]
+    """
+    rows = all_shipments()
+    by_ship = {s.get("shipment_id"): s for s in rows}
+    buckets = {}
+    for it in items():
+        name = (it.get("item_type") or it.get("item_description") or "").strip()
+        if not name or matcher.is_noise(name):
+            continue
+        key = matcher.normalize_item(name) or name.lower()
+        g = buckets.get(key)
+        if g is None:
+            g = buckets[key] = {"key": key, "variants": {}, "shipments": [],
+                                "cod": 0.0, "hubs": {}, "groups": {},
+                                "total_items": 0}
+        g["variants"][name] = g["variants"].get(name, 0) + 1
+        sid = it.get("shipment_id")
+        if sid and sid not in g["shipments"]:
+            g["shipments"].append(sid)
+        g["total_items"] += 1
+        s = by_ship.get(sid) or {}
+        try:
+            g["cod"] += float(s.get("total_price") or 0)
+        except Exception:
+            pass
+        h = s.get("delivery_hub")
+        if h:
+            g["hubs"][h] = g["hubs"].get(h, 0) + 1
+        sg = s.get("status_group") or "UNKNOWN"
+        g["groups"][sg] = g["groups"].get(sg, 0) + 1
+
+    out = []
+    for g in buckets.values():
+        g["count"] = len(g["shipments"])
+        g["variants"] = sorted(
+            [{"name": k, "count": v, "title": matcher.clean_title(k)}
+             for k, v in g["variants"].items()], key=lambda x: -x["count"])
+        g["title"] = matcher.clean_title(g["variants"][0]["name"])
+        g["cod"] = round(g["cod"], 2)
+        g["hubs"] = sorted(g["hubs"].items(), key=lambda kv: -kv[1])[:8]
+        g["groups"] = sorted(g["groups"].items(), key=lambda kv: -kv[1])
+        out.append(g)
+
+    if q:
+        ql = q.strip().lower()
+        out = [g for g in out
+               if ql in g["key"] or ql in g["title"].lower()
+               or any(ql in v["name"].lower() for v in g["variants"])]
+    if min_count:
+        out = [g for g in out if g["count"] >= int(min_count)]
+    out.sort(key=lambda g: (-g["count"], g["title"].lower()))
+    return out
+
+
+def item_match_summary():
+    """Item-match ke top-level numbers."""
+    groups = item_groups()
+    multi = [g for g in groups if g["count"] > 1]
+    return {
+        "groups": len(groups),
+        "multi_groups": len(multi),
+        "multi_shipments": sum(g["count"] for g in multi),
+        "single_groups": len(groups) - len(multi),
+        "top": [{"title": g["title"], "count": g["count"]} for g in groups[:12]],
+    }
 
 
 # ── BULK BAG SEARCH dataset (data/bags.json) ──────────────────────────

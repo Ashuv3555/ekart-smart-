@@ -1,25 +1,47 @@
-"""TMS CLIENT - relay tunnel se bulk search (multi-track).
+"""TMS CLIENT - relay tunnel se search (single + bulk, tracking + bag).
 
-Flow: VPN laptop -> byethost relay -> internal TMS (10.24.1.71).
+Flow: app -> byethost relay -> VPN laptop (DESKTOP-3631OUD) -> TMS 10.24.1.71
 
 Relay secret env var se aata hai (EKART_RELAY_SECRET). Code me hard-coded
 kuch nahi hai - public repo safe rehta hai.
 
-Bulk search ek call me 3000 IDs leta hai; chunk fail ho to half-split
-karke retry hota hai.
+SESSION: TMS BFF ko `session` cookie + `csrf-token` chahiye. Ye relay ke
+`get_config` se aata hai (VPN worker regularly push karta hai). Token 1 ghante
+ka hota hai - 401 aaye to app khud VPN laptop ko "SESSION REFRESH" bhej ke
+naya session le aata hai (user ko kuch na karna padta).
+
+Bulk search ek call me 3000 tracking IDs leta hai; chunk fail ho to
+half-split karke retry hota hai. Bulk BAG search ka safe limit 150 hai
+(300 pe server HTTP 500 deta hai).
 """
 import base64
 import json
 import os
+import re
 import time
-import urllib.error
-import urllib.request
+
+from core import relay as relay_client
 
 RELAY_URL = os.environ.get(
     "EKART_RELAY_URL", "https://ekart.byethost7.com/api/relay.php")
 TMS_BASE = os.environ.get("EKART_TMS_BASE", "http://10.24.1.71")
 PREFER_HOST = os.environ.get("EKART_PREFER_HOST", "DESKTOP-3631OUD")
 MAX_CHUNK = int(os.environ.get("EKART_MAX_CHUNK", "3000"))
+BAG_MAX_CHUNK = int(os.environ.get("EKART_BAG_MAX_CHUNK", "150"))
+CFG_TTL = int(os.environ.get("EKART_CFG_TTL", "240"))
+CSRF_TTL = int(os.environ.get("EKART_CSRF_TTL", "900"))
+PROXY_WAIT = int(os.environ.get("EKART_PROXY_WAIT", "120"))
+TERMINAL_DEFAULT = os.environ.get(
+    "EKART_TERMINAL_ID", "01c22307-631f-4b0e-9c9a-7d3e1b9c8f2a")
+
+_CFG = {"cfg": None, "at": 0.0, "csrf": ""}
+_REFRESH_LOCK = {"at": 0.0}
+_LAST_ERR = {"code": 0, "text": "", "error": ""}
+
+
+def last_error():
+    """Last TMS call ka error (VPN_OFF / TIMEOUT / RELAY_FAIL etc.)."""
+    return dict(_LAST_ERR)
 
 
 def secret():
@@ -27,13 +49,8 @@ def secret():
 
 
 def _post(payload, timeout=120):
-    data = json.dumps(payload).encode()
-    req = urllib.request.Request(
-        RELAY_URL, data=data,
-        headers={"Content-Type": "application/json",
-                 "User-Agent": "ekart-smart/1.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode("utf-8", "replace"))
+    """Relay POST - SSL (expired cert fallback) + byethost JS challenge solve."""
+    return relay_client.post_any(payload, timeout=timeout)
 
 
 def relay(action, timeout=120, **extra):
@@ -42,30 +59,135 @@ def relay(action, timeout=120, **extra):
     return _post(p, timeout=timeout)
 
 
-def client_status():
+# ══ SESSION ═════════════════════════════════════════════════════════════
+def live_config(force=False):
+    """Relay se live config (session cookie + csrf secret)."""
+    now = time.time()
+    if (not force and _CFG["cfg"] and _CFG["cfg"].get("session")
+            and now - _CFG["at"] < CFG_TTL):
+        return _CFG["cfg"]
     try:
-        return relay("client_status", timeout=45)
+        d = relay("get_config", timeout=60)
+    except Exception:
+        return _CFG["cfg"] or {}
+    cj = d.get("config_json") or ""
+    cfg = {}
+    if cj:
+        try:
+            cfg = json.loads(cj)
+        except Exception:
+            cfg = {}
+    if cfg.get("session"):
+        _CFG["cfg"] = cfg
+        _CFG["at"] = now
+        _CFG["csrf"] = ""
+    return cfg or _CFG["cfg"] or {}
+
+
+def session_age(cfg):
+    sess = (cfg or {}).get("session") or ""
+    if not sess:
+        return 10 ** 9
+    try:
+        d = json.loads(base64.b64decode(sess + "=" * (-len(sess) % 4))
+                       .decode("utf-8", "replace"))
+        at = (d.get("hub-ops") or {}).get("accessToken") or ""
+        p = at.split(".")[1]
+        pay = json.loads(base64.urlsafe_b64decode(
+            p + "=" * (-len(p) % 4)).decode("utf-8", "replace"))
+        return int(time.time()) - int(pay.get("iat") or 0)
+    except Exception:
+        return 10 ** 9
+
+
+def session_expired(cfg):
+    sess = (cfg or {}).get("session") or ""
+    if not sess:
+        return True
+    try:
+        d = json.loads(base64.b64decode(sess + "=" * (-len(sess) % 4))
+                       .decode("utf-8", "replace"))
+        at = (d.get("hub-ops") or {}).get("accessToken") or ""
+        p = at.split(".")[1]
+        pay = json.loads(base64.urlsafe_b64decode(
+            p + "=" * (-len(p) % 4)).decode("utf-8", "replace"))
+        return int(pay.get("exp") or 0) <= int(time.time())
+    except Exception:
+        return True
+
+
+def trigger_session_refresh(target=None):
+    """VPN laptop ko remote 'SESSION REFRESH' command bhejo."""
+    tgt = target or PREFER_HOST
+    try:
+        return relay("send_command", timeout=60, command="SESSION REFRESH",
+                     target=tgt)
     except Exception as e:
         return {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
 
 
-def csrf_token():
-    """TMS SPA page se real csrf-token (36 chars)."""
+def refresh_session(wait=150):
+    """Session refresh trigger + naya config wait karo."""
+    trigger_session_refresh()
+    old = (_CFG["cfg"] or {}).get("session", "")
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        cfg = live_config(force=True)
+        if cfg.get("session") and cfg.get("session") != old:
+            return cfg
+        time.sleep(4)
+    return live_config(force=True)
+
+
+def csrf_token(cfg=None):
+    """Asli CSRF token (36 chars) - app page ke <meta name='csrf-token'> se."""
+    now = time.time()
+    if _CFG["csrf"] and now - _CFG.get("csrf_at", 0) < CSRF_TTL:
+        return _CFG["csrf"]
+    cfg = cfg or live_config()
+    if not cfg.get("session"):
+        return ""
     try:
-        from urllib.request import urlopen
-        req = urllib.request.Request(
-            TMS_BASE + "/hub-ops-routes-api/", headers={"User-Agent": "Mozilla/5.0"})
-        with urlopen(req, timeout=30) as r:
-            html = r.read().decode("utf-8", "replace")
-        import re
-        m = re.search(r'name="csrf-token"\s+content="([^"]+)"', html)
+        r = _proxy("GET", TMS_BASE + "/hub-ops/runsheet/list-runsheet/active",
+                   headers=_headers(cfg), timeout=120)
+        html = r.get("text") or ""
+        m = (re.search(r'<meta[^>]+name=["\']csrf-token["\'][^>]+'
+                        r'content=["\']([^"\']+)["\']', html, re.I)
+             or re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+'
+                          r'name=["\']csrf-token["\']', html, re.I))
         if m:
-            return m.group(1)
+            _CFG["csrf"] = m.group(1)
+            _CFG["csrf_at"] = now
+            return _CFG["csrf"]
     except Exception:
         pass
-    return ""
+    return cfg.get("csrf", "") or ""
 
 
+def _headers(cfg=None, csrf=None, content_type="application/json"):
+    cfg = cfg or live_config()
+    h = {
+        "Cookie": ("session=%s; session.sig=%s; ab=%s; X-TERMINAL-ID=%s"
+                   % (cfg.get("session", ""),
+                      cfg.get("session_sig", ""),
+                      cfg.get("ab_cookie", "prodcluster"),
+                      cfg.get("terminal_id", TERMINAL_DEFAULT))),
+        "csrf-token": csrf or cfg.get("csrf", ""),
+        "Accept": "application/json, text/plain, */*",
+        "X-TERMINAL-ID": cfg.get("terminal_id", TERMINAL_DEFAULT),
+        "x_requested_by": "TRFrontEnd",
+        "x_tenant_id": "TRANSPORT",
+        "Origin": TMS_BASE,
+        "Referer": TMS_BASE + "/hub-ops/tracking/shipments",
+        "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                       "AppleWebKit/537.36 Chrome/140.0.0.0 Safari/537.36"),
+    }
+    if content_type:
+        h["Content-Type"] = content_type
+    return h
+
+
+# ══ RELAY PROXY ═════════════════════════════════════════════════════════
 def _proxy(method, url, headers=None, body=None, timeout=180):
     """relay proxy_push + proxy_fetch."""
     import uuid
@@ -76,9 +198,14 @@ def _proxy(method, url, headers=None, body=None, timeout=180):
         "body": base64.b64encode(body).decode() if body else "",
         "session_key": "", "follow": 0, "prefer_host": PREFER_HOST,
     }
-    p = _post(payload, timeout=120)
+    try:
+        p = _post(payload, timeout=120)
+    except Exception as e:
+        return {"status_code": 0, "text": "",
+                "error": "RELAY_FAIL: %s" % (type(e).__name__)}
     if not p.get("ok"):
-        return {"status_code": 0, "text": "", "error": p.get("error", "PUSH_FAIL")}
+        return {"status_code": 0, "text": "",
+                "error": p.get("error", "PUSH_FAIL")}
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:
@@ -88,9 +215,13 @@ def _proxy(method, url, headers=None, body=None, timeout=180):
             r = {}
         if r.get("ok") and r.get("ready"):
             raw = base64.b64decode(r.get("body") or "") if r.get("body") else b""
-            return {"status_code": int(r.get("status_code") or 0),
-                    "text": raw.decode("utf-8", "replace")}
-        time.sleep(3)
+            text = raw.decode("utf-8", "replace")
+            code = int(r.get("status_code") or 0)
+            # VPN OFF laptop claim kar lega -> 502 + connect error
+            if code == 502 and _is_vpn_off(text):
+                return {"status_code": 502, "text": text, "error": "VPN_OFF"}
+            return {"status_code": code, "text": text}
+        time.sleep(2)
     try:
         _post({"key": secret(), "action": "proxy_drop", "request_id": rid},
               timeout=20)
@@ -99,19 +230,58 @@ def _proxy(method, url, headers=None, body=None, timeout=180):
     return {"status_code": 0, "text": "", "error": "TIMEOUT"}
 
 
-def _headers(csrf):
-    return {
-        "Accept": "application/json",
-        "Content-Type": "application/json",
-        "csrf-token": csrf,
-        "X-Requested-With": "XMLHttpRequest",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                      "AppleWebKit/537.36 Chrome/140.0.0.0 Safari/537.36",
-        "Origin": TMS_BASE,
-        "Referer": TMS_BASE + "/hub-ops-routes-api/",
-    }
+def _is_vpn_off(text):
+    t = (text or "").lower()
+    return ("connecttimeout" in t or t.startswith("err:") or
+            "newconnectionerror" in t or "refused" in t or
+            "connection aborted" in t)
 
 
+def _json(resp):
+    try:
+        return json.loads(resp.get("text") or "")
+    except Exception:
+        return {}
+
+
+def _api(method, path, body=None, timeout=240, retries=2):
+    """Central TMS call - session/cookie/csrf manage + 401 pe auto refresh."""
+    url = TMS_BASE + path
+    wait = min(int(timeout), PROXY_WAIT)
+    last = {"status_code": 0, "text": "", "error": "NO_CALL"}
+    for attempt in range(retries):
+        cfg = live_config(force=(attempt > 0))
+        csrf = csrf_token(cfg)
+        hdrs = _headers(cfg, csrf)
+        payload = json.dumps(body).encode() if body is not None else None
+        last = _proxy(method, url, headers=hdrs, body=payload, timeout=wait)
+        _LAST_ERR.update({"code": last.get("status_code") or 0,
+                          "text": (last.get("text") or "")[:300],
+                          "error": last.get("error") or ""})
+        if last.get("error") == "VPN_OFF":
+            return last
+        code = last.get("status_code")
+        if code == 401:
+            # stale session -> VPN laptop se refresh karwao
+            refresh_session()
+            continue
+        if code == 205 and "csrf" in (last.get("text") or "").lower():
+            _CFG["csrf"] = ""
+            meta = csrf_token(cfg)
+            if meta:
+                hdrs = _headers(cfg, meta)
+                last = _proxy(method, url, headers=hdrs, body=payload,
+                              timeout=wait)
+                _LAST_ERR.update({"code": last.get("status_code") or 0,
+                                  "text": (last.get("text") or "")[:300],
+                                  "error": last.get("error") or ""})
+        # 401 ke alawa koi error ho to retry mat karo (time waste)
+        if code in (200, 205, 404) or attempt >= retries - 1:
+            return last
+    return last
+
+
+# ══ BULK / SINGLE SHIPMENT SEARCH ══════════════════════════════════════
 def multi_track(ids, chunk=None, timeout=300, progress=None):
     """Bulk search. Returns dict of shipment_id -> record.
 
@@ -119,27 +289,16 @@ def multi_track(ids, chunk=None, timeout=300, progress=None):
     Fail ho to half-split karke retry.
     """
     ids = [i.strip() for i in ids if i and i.strip()]
-    if not ids:
-        return {}
-    if not secret():
+    if not ids or not secret():
         return {}
     chunk = chunk or MAX_CHUNK
-    csrf = csrf_token()
-    if not csrf:
-        # SPA html nahi mila - relay worker ke paas session hai, csrf
-        # optional maano, headers me bhej do kuch bhi
-        csrf = ""
     out = {}
+    _LAST_ERR.update({"code": 0, "text": "", "error": ""})
 
     def call(ch):
-        body = json.dumps(ch).encode()
-        r = _proxy("POST", TMS_BASE + "/hub-ops-routes-api/sal-proxy/v1/"
-                   "shipment/multi-track",
-                   headers=_headers(csrf), body=body, timeout=timeout)
-        try:
-            d = json.loads(r.get("text") or "")
-        except Exception:
-            d = {}
+        r = _api("POST", "/hub-ops-routes-api/sal-proxy/v1/shipment/multi-track",
+                 body=ch, timeout=timeout)
+        d = _json(r)
         return r.get("status_code") == 200 and isinstance(d.get("shipments"),
                                                           list), d
 
@@ -180,80 +339,31 @@ def save_result(records, out_dir):
     return p, len(ships)
 
 
-# ══ BULK BAG SEARCH ═══════════════════════════════════════════════════
-# TMS loadservice/bag/multi-track
-# NOTE: 300 bags/call pe server HTTP 500 deta hai - safe limit 150 hai.
-BAG_MAX_CHUNK = int(os.environ.get("EKART_BAG_MAX_CHUNK", "150"))
-
-
-def _pick_sids(d):
-    ids = []
-
-    def add(v):
-        if isinstance(v, str) and v.strip():
-            s = v.strip()
-            if s not in ids:
-                ids.append(s)
-        elif isinstance(v, dict):
-            for kk in ("shipment_id", "shipment_tracking_id", "id",
-                       "tracking_id", "waybill"):
-                if kk in v and isinstance(v[kk], str):
-                    add(v[kk])
-                    break
-
-    def walk(o, depth=0):
-        if depth > 6:
-            return
-        if isinstance(o, dict):
-            for k, v in o.items():
-                kl = str(k).lower()
-                if kl in ("shipment_ids", "shipment_id_list") and isinstance(v, list):
-                    for x in v:
-                        add(x)
-                elif kl in ("shipments", "shipment_list", "data",
-                            "results") and isinstance(v, list):
-                    for x in v:
-                        add(x)
-                walk(v, depth + 1)
-        elif isinstance(o, list):
-            for x in v[:300]:
-                walk(x, depth + 1)
-
-    walk(d)
-    good = [x for x in ids if len(x) >= 9 and x[:3].isalpha()]
-    return good or ids
-
-
+# ══ BULK / SINGLE BAG SEARCH ════════════════════════════════════════════
 def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None):
     """Bulk bag search. Returns {bag_tracking_id: record}."""
     ids = [i.strip() for i in bag_ids if i and i.strip()]
     if not ids or not secret():
         return {}
     chunk = chunk or BAG_MAX_CHUNK
-    csrf = csrf_token()
     out = {}
+    _LAST_ERR.update({"code": 0, "text": "", "error": ""})
 
     def call(ch):
-        body = json.dumps({"bag_tracking_ids": ch}).encode()
-        r = _proxy("POST", TMS_BASE + "/hub-ops-routes-api/sal-proxy/v1/"
-                   "loadservice/bag/multi-track",
-                   headers=_headers(csrf), body=body, timeout=timeout)
-        try:
-            d = json.loads(r.get("text") or "")
-        except Exception:
-            d = {}
+        r = _api("POST", "/hub-ops-routes-api/sal-proxy/v1/"
+                 "loadservice/bag/multi-track",
+                 body={"bag_tracking_ids": ch}, timeout=timeout)
+        d = _json(r)
         return r.get("status_code") == 200, d
 
     def go(ch, depth=0):
         ok, d = call(ch)
         if ok:
-            n = 0
             for grp in (d.get("results") or []):
                 for b in (grp.get("data") or []):
                     bid = b.get("bag_tracking_id")
                     if bid:
                         out[bid] = b
-                        n += 1
             if progress:
                 progress(len(out))
             return
@@ -297,3 +407,251 @@ def save_bags(records, out_dir):
                    "bags": rows, "index": index},
                   f, ensure_ascii=False, separators=(",", ":"))
     return p, len(rows), len(index)
+
+
+# ══ SINGLE ITEM SEARCH ═════════════════════════════════════════════════
+def _attrs_of(v):
+    """attributes: [{name,value}] -> dict."""
+    out = {}
+    for a in ((v or {}).get("attributes") or []):
+        if isinstance(a, dict) and a.get("name"):
+            out[str(a["name"])] = a.get("value")
+    return out
+
+
+def _detail_raw(sid, timeout=300):
+    """Per-ID full detail (events, customer, hubs) - raw."""
+    r = _api("GET", "/hub-ops-routes-api/sal-proxy/v1/shipment/%s/track" % sid,
+             timeout=timeout)
+    if r.get("status_code") != 200:
+        return {"_error": "HTTP %s %s" % (r.get("status_code"),
+                                          (r.get("text") or "")[:160])}
+    d = _json(r)
+    res = d.get("results")
+    if isinstance(res, list) and res:
+        return res[0] if isinstance(res[0], dict) else {}
+    if isinstance(res, dict) and res:
+        return res
+    return {}
+
+
+def merge_shipment(mt_s, dt):
+    """multi-track record + per-ID detail -> ek complete record."""
+    rec = dict(mt_s or {})
+    if not dt or dt.get("_error"):
+        rec["_detail_error"] = (dt or {}).get("_error")
+        return rec
+    rec.update({k: dt.get(k) for k in (
+        "customer_info", "events", "event_current_status", "attributes",
+        "hub_info", "source_hub_info", "assigned_hub_info", "seller_info",
+        "receiver_info", "pickup_info", "eta_info", "number_of_attempts",
+        "number_of_cd_attempts", "number_of_ncd_attempts",
+        "is_rto_verification_completed", "is_tradein", "obd_details",
+        "doorstep_payment_details", "fe_app_notes") if dt.get(k) is not None})
+    a = _attrs_of(dt)
+    if a.get("tier_type"):
+        rec["tier_type"] = a["tier_type"]
+    if a.get("customer_promise_date"):
+        rec["customer_promise_date"] = a["customer_promise_date"]
+    if dt.get("shipment_type") and not rec.get("type"):
+        rec["type"] = dt["shipment_type"]
+    if dt.get("total_price") is not None and rec.get("total_price") is None:
+        rec["total_price"] = dt["total_price"]
+    if dt.get("cod_amount") is not None:
+        rec["cod_amount"] = dt["cod_amount"]
+    hi = dt.get("hub_info") or {}
+    if hi.get("hub_name") and not rec.get("current_hub"):
+        rec["current_hub"] = hi["hub_name"]
+    ai = dt.get("assigned_hub_info") or {}
+    if ai.get("hub_name") and not rec.get("delivery_hub"):
+        rec["delivery_hub"] = ai["hub_name"]
+    ci = dt.get("customer_info") or {}
+    if ci.get("pincode") and not rec.get("delivery_pincode"):
+        rec["delivery_pincode"] = ci["pincode"]
+    ecs = dt.get("event_current_status")
+    if isinstance(ecs, list):
+        ecs = (ecs[0] if ecs else {}) or {}
+    if isinstance(ecs, dict):
+        if ecs.get("event_date_time") and not rec.get("latest_update_time"):
+            rec["latest_update_time"] = ecs["event_date_time"]
+        if not rec.get("status") and ecs.get("status"):
+            rec["status"] = ecs["status"]
+    bi = dt.get("bag_info") or {}
+    if bi.get("tracking_id") and not rec.get("bag_id"):
+        rec["bag_id"] = bi["tracking_id"]
+    if bi.get("bag_status") and not rec.get("bag_status"):
+        rec["bag_status"] = bi["bag_status"]
+    return rec
+
+
+def track_one(shipment_id, timeout=300, with_detail=True):
+    """SINGLE tracking ID - complete record.
+
+    2 calls (parallel): multi-track (status/items/hubs) + per-ID track
+    (customer/events/timeline).  Merge karke ek record return hota hai.
+    """
+    sid = str(shipment_id or "").strip()
+    if not sid or not secret():
+        return {}
+    from concurrent.futures import ThreadPoolExecutor
+    mts = {}
+    dt = {}
+    try:
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            f1 = ex.submit(multi_track, [sid], None, timeout, None)
+            f2 = ex.submit(_detail_raw, sid, timeout) if with_detail else None
+            mts = f1.result() or {}
+            dt = f2.result() if f2 is not None else {}
+    except Exception as e:
+        return {"_error": "%s: %s" % (type(e).__name__, e)}
+    if not mts and not dt:
+        return {}
+    rec = merge_shipment(mts.get(sid) or {}, dt)
+    if not rec:
+        return {}
+    rec.setdefault("shipment_id", sid)
+    return rec
+
+
+def bag_one(bag_id, timeout=300):
+    """SINGLE bag ID - bag detail + shipment list.
+
+    Bulk endpoint (loadservice/bag/multi-track) hi use hota hai - 1 ID ke
+    liye bhi wahi rich shape deta hai (hub names + shipment ids).
+    """
+    bid = str(bag_id or "").strip()
+    if not bid or not secret():
+        return {}
+    recs = bag_multi_track([bid], chunk=1, timeout=timeout)
+    b = recs.get(bid)
+    if b:
+        return b
+    r = _api("GET", "/hub-ops-routes-api/sal-proxy/v1/load-service/bag/%s" % bid,
+             timeout=timeout)
+    if r.get("status_code") != 200:
+        return {"_error": "HTTP %s %s" % (r.get("status_code"),
+                                          (r.get("text") or "")[:160])}
+    d = _json(r)
+    res = d.get("results")
+    if isinstance(res, list) and res:
+        res = res[0]
+    if isinstance(res, dict) and res:
+        res = dict(res)
+        sids = res.get("shipments") or []
+        res.setdefault("shipment_ids", sids)
+        res.setdefault("bag_status", res.get("status"))
+        res.setdefault("shipment_count", len(sids))
+        return res
+    return {}
+
+
+def bridge_one(shipment_id, phone="", timeout=180):
+    """Bridge number + PIN (single shipment ke liye).
+
+    1) GET /v1/get-bridge-details/{id}?number={phone}  -> {bridge_number, pin}
+    2) fallback GET /v1/shipment/{id}/bridge-number
+    """
+    sid = str(shipment_id or "").strip()
+    if not sid or not secret():
+        return {"bridge": "", "pin": "", "source": ""}
+    ph = str(phone or "").strip()
+    out = {"bridge": "", "pin": "", "source": ""}
+    if ph:
+        r = _api("GET", "/hub-ops-routes-api/sal-proxy/v1/get-bridge-details/"
+                 "%s?number=%s" % (sid, ph), timeout=timeout)
+        d = _json(r)
+        res = d.get("results")
+        if isinstance(res, list) and res and isinstance(res[0], dict):
+            out["bridge"] = (res[0].get("bridge_number")
+                             or res[0].get("bridge") or "")
+            out["pin"] = res[0].get("pin") or ""
+            out["source"] = "get-bridge-details"
+        elif isinstance(res, dict) and res:
+            out["bridge"] = (res.get("bridge_number") or res.get("bridge") or "")
+            out["pin"] = res.get("pin") or ""
+            out["source"] = "get-bridge-details"
+    if not out["bridge"]:
+        r = _api("GET", "/hub-ops-routes-api/sal-proxy/v1/"
+                 "shipment/%s/bridge-number" % sid, timeout=timeout)
+        d = _json(r)
+        v = (d.get("bridge_number") or d.get("bridge")
+             or d.get("phone_number") or "")
+        res = d.get("results")
+        if not v and isinstance(res, list) and res and isinstance(res[0], dict):
+            v = (res[0].get("bridge_number") or res[0].get("bridge")
+                 or res[0].get("phone_number") or "")
+        if v:
+            out["bridge"] = v
+            out["source"] = "shipment/bridge-number"
+    out["shipment_id"] = sid
+    out["at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    return out
+
+
+def bridge_many(shipment_ids, phone="", timeout=180, progress=None,
+                workers=None):
+    """Multiple bridge numbers (parallel - 3-4 at a time, server safe)."""
+    out = {}
+    ids = [i.strip() for i in shipment_ids if i and i.strip()]
+    if not ids:
+        return out
+    n = workers or int(os.environ.get("EKART_BRIDGE_WORKERS", "3"))
+    n = max(1, min(n, len(ids)))
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    with ThreadPoolExecutor(max_workers=n) as ex:
+        futs = {ex.submit(bridge_one, sid, phone, timeout): sid
+                for sid in ids}
+        done = 0
+        for f in as_completed(futs):
+            sid = futs[f]
+            try:
+                out[sid] = f.result()
+            except Exception as e:
+                out[sid] = {"bridge": "", "pin": "", "shipment_id": sid,
+                            "error": "%s: %s" % (type(e).__name__, e)}
+            done += 1
+            if progress:
+                progress(done, len(ids), sid)
+    return out
+
+
+def client_status():
+    try:
+        d = relay("client_status", timeout=45)
+        devs = d.get("devices") or []
+        return {"ok": bool(d.get("ok")), "devices": [
+            {"host": v.get("host"), "vpn": v.get("vpn"), "last_seen": v.get("last_seen")}
+            for v in devs]}
+    except Exception as e:
+        return {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
+
+
+def vpn_ready(target=None, stale_minutes=12):
+    """VPN laptop ka live status - search se pehle check (2-3 second).
+
+    VPN OFF hua to TMS tak request pahunchegi hi nahi (relay pe job
+    pending reh jata hai) - isliye pehle hi rok dete hain.
+    """
+    tgt = (target or PREFER_HOST).lower()
+    st = client_status()
+    devs = st.get("devices") or []
+    for d in devs:
+        if str(d.get("host") or "").lower() != tgt:
+            continue
+        vpn = str(d.get("vpn") or "")
+        age_min = None
+        try:
+            ls = str(d.get("last_seen") or "")
+            t = time.strptime(ls[:19], "%Y-%m-%d %H:%M:%S")
+            age_min = round((time.time() - time.mktime(t)) / 60.0, 1)
+        except Exception:
+            pass
+        ok = "vpn off" not in vpn.lower()
+        if age_min is not None and age_min > stale_minutes:
+            ok = False
+        return {"ok": ok, "host": d.get("host"), "vpn": vpn,
+                "last_seen": d.get("last_seen"), "age_min": age_min,
+                "reason": "" if ok else vpn or "worker stale"}
+    # device list me nahi mila -> assume ok (worker abhi connect ho raha ho)
+    return {"ok": True, "host": PREFER_HOST, "vpn": "", "last_seen": None,
+            "age_min": None, "reason": ""}

@@ -1,8 +1,9 @@
 # Ekart Smart — Shipment Control
 
-Flask web app jo TMS **bulk search** data (multi-track) aur **bulk bag search**
-data ko manage karta hai — dashboard, filters, sortable tables, detail cards,
-event timeline aur Excel/CSV export.
+Flask web app jo TMS **shipment + bag search** (single & bulk), **item matching**
+aur **delivery boy / telecaller lead assignment** ko ek jagah manage karta hai —
+light-theme dashboard, filters, sortable tables, detail cards, event timeline,
+Google Sheet sync aur Excel/CSV export.
 
 > **Data source:** VPN laptop `DESKTOP-3631OUD` → byethost relay → internal TMS
 > (`10.24.1.71`). App kabhi directly TMS se nahi baat karta — sab relay ke
@@ -15,15 +16,30 @@ event timeline aur Excel/CSV export.
 | View | Kya hai |
 |---|---|
 | **Dashboard** | KPI cards, status donut, ageing buckets, hub bars, shipment mix, exception watchlist |
+| **Smart Search** | 4 modes — Single Tracking ID · Bulk Tracking IDs · Single Bag ID · Bulk Bag IDs. Optional **bridge number + PIN**. Result app data me merge hota hai |
 | **Shipments** | 48-column table — search, 7 filters, sort on any column, pagination, row-click detail modal |
 | **Bags** | Bulk bag search ka poora dataset (397 bags → 19,528 shipments) + status/hub breakdown |
 | **Items** | Line-item listing (1 row per item) |
+| **Item Match** | Same-item groups — **size / quantity / pack ignore** hote hain. Har group me shipment count, COD, hubs, status split |
+| **Leads** | Delivery boy (DP) + Telecaller (TC) assignment board, bulk assign/clear, auto-assign (pincode map + round-robin), Google Sheet sync, CSV export |
 | **Relay Health** | Live VPN laptop status, relay queue depth |
-| **Refresh** | App se hi bulk search chalao — shipment ya bag mode (relay ke through) |
+
+### Smart Search modes
+
+| Mode | TMS call | Limit |
+|---|---|---|
+| `shipment_single` | `multi-track` + per-ID `/track` (parallel) | 20 IDs, dono calls ek saath |
+| `shipment_bulk` | `POST /v1/shipment/multi-track` | 3000 IDs / 1 call |
+| `bag_single` | `POST /v1/loadservice/bag/multi-track` (1 ID) | 20 IDs |
+| `bag_bulk` | `POST /v1/loadservice/bag/multi-track` | 150 bags / call (300 → HTTP 500) |
+
+Bridge number + PIN ke liye **telecaller ka registered mobile** chahiye —
+Smart Search me daal kar **Save** dabao (private config me store hota hai).
 
 ### Exports
 - `/api/export.xlsx` — multi-sheet Excel (Shipments / Items / Bags / Summary)
 - `/api/export.csv` — flattened CSV, UTF-8 BOM (Excel me direct khulta hai)
+- `/api/assignments.csv` — DP/TC assignment sheet
 - Filters lagane ke baad bhi export chalta hai (same query string)
 
 ---
@@ -35,12 +51,19 @@ pip install -r requirements.txt
 python app.py            # http://127.0.0.1:5000
 ```
 
-Optional — live bulk search ke liye relay secret:
+Pehli baar app chalte hi admin login ban jayega (ID `admin`, random password
+server log me print hoga). Ya env vars set kar do:
+
 ```bash
 # Windows PowerShell
-$env:EKART_RELAY_SECRET="<secret>"
+$env:EKART_ADMIN_ID="<admin-id>"
+$env:EKART_ADMIN_PASS="<password>"
+$env:EKART_RELAY_SECRET="<relay-secret>"
+
 # Linux/macOS
-export EKART_RELAY_SECRET="<secret>"
+export EKART_ADMIN_ID="<admin-id>"
+export EKART_ADMIN_PASS="<password>"
+export EKART_RELAY_SECRET="<relay-secret>"
 ```
 
 `config.example.env` me saare env vars documented hain. `.env` kabhi commit
@@ -56,8 +79,14 @@ data/
 ├── items.json        # 1 row per item
 ├── bags.json         # bulk bag search data + shipment→bags index
 ├── meta.json         # counts + status breakdown
-└── private/          # ⚠️ PII — gitignored, public repo me nahi jata
-    └── detail_pii.json
+└── private/          # ⚠️ PII + staff data — gitignored, public repo me nahi jata
+    ├── detail_pii.json    # customer name / address
+    ├── admin.json         # admin login id + password
+    ├── settings.json      # telecaller bridge phone
+    ├── team.json          # delivery boys + telecallers
+    ├── assignments.json   # DP/TC assignments
+    ├── bridge.json        # bridge number + PIN
+    └── session.key        # Flask session secret
 ```
 
 ### Data regenerate karna
@@ -73,29 +102,70 @@ python tools/build_bags_data.py <raw_bags.json>
 `--public` flag PII (customer name/address) aur payment transaction IDs hata
 deta hai — public repo ke liye yahi use karo.
 
+### App se data merge (recommended)
+
+App andar se search karte hi naye results **merge** hote hain — dataset kabhi
+overwrite nahi hota, sirf badhta hai:
+- `core/ingest.py` → `merge_shipments()`, `merge_bags()`, `merge_bridge()`
+
 ---
 
 ## API
 
 | Endpoint | Description |
 |---|---|
-| `GET /api/meta` | overview + facets + has_detail |
+| `GET /api/meta` | overview + facets + item-match summary + assigned count + bridge phone |
 | `GET /api/shipments` | filter/sort/paginate |
-| `GET /api/shipments/<id>` | one shipment (+ PII detail + timeline) |
+| `GET /api/shipments/<id>` | one shipment (+ PII detail + timeline + bridge) |
 | `GET /api/bags` | bulk bag dataset + summary |
 | `GET /api/bags/<bag_id>` | one bag |
 | `GET /api/shipment-bags/<shipment_id>` | kis bag(s) me hai |
 | `GET /api/items` | items list |
 | `GET /api/facets` | filter dropdown values |
+| `GET /api/item-match` | same-item groups (size/qty ignored) |
+| `GET /api/team` | delivery boys + telecallers |
+| `POST /api/team` | member add |
+| `POST /api/team/import` | paste se bulk team import |
+| `POST /api/team/sheet` | Google Sheet `Login` tab se team import |
+| `GET /api/leads` | lead board (shipment + DP/TC) |
+| `GET /api/assignments` | assignments list |
+| `POST /api/assign` | `{"ids": [...], "dp": "mobile", "tc": "mobile"}` |
+| `POST /api/unassign` | `{"ids": [...]}` |
+| `POST /api/auto-assign` | pincode map + round-robin auto assign |
+| `POST /api/sheet-sync` | assignments → Google Sheet `Print` tab (col K = DP, col N = TC) |
+| `GET /api/assignments.csv` | assignment CSV |
 | `GET /api/export.csv` | CSV download |
 | `GET /api/export.xlsx` | Excel download |
 | `GET /api/status` | relay + VPN laptop health |
+| `POST /api/smart-search` | `{"mode": ..., "ids": ..., "with_bridge": true, "save": true}` |
+| `POST /api/bridge/<id>` | on-demand bridge number + PIN |
+| `GET/POST /api/settings` | private settings (bridge phone) |
+| `POST /api/admin/credentials` | admin id/pass change |
 | `POST /api/refresh` | bulk search (`{"ids": [...], "mode": "shipments"\|"bags"}`) |
+| `POST /api/login` / `POST /api/logout` | session login/logout |
 
 ### Query parameters (`/api/shipments`)
 `q` (search), `group`, `status`, `hub`, `tier`, `type`, `delivered`,
 `promise`, `bag`, `attempts`, `days`, `from`, `to`, `sort`, `order`,
 `page`, `per_page` (max 500).
+
+---
+
+## Google Sheet (team + leads)
+
+Sheet id: `1lBo4JQRdefOSTroyWVCg_TijT4J-Hk5tBKkRhx8N3eg`
+
+| Tab | Use |
+|---|---|
+| `Login` | team import — col A id, B pass, C name, D active, N approved, O role (`dp` = delivery boy, blank = telecaller) |
+| `hubs` | auto-assign pincode map — col A pincode, C user, D mobile |
+| `Print` | assignment sync — **col K = DELIVERY PARTNER**, **col N = Telecaller Partner** |
+
+`DeliveryBoyApp` aur `TeleCallerApp` bhi `Print` tab se hi padhte hain, isliye
+sync karne ke baad dono apps me hi assignment dikhega.
+
+Service-account credentials `EKART_SHEET_CREDENTIALS` env se ya
+`credentials_python.json` se (gitignored) padhi jaati hain.
 
 ---
 
@@ -114,6 +184,38 @@ Bag multi-track response me har bag ke 8 fields aate hain:
 `source_hub_name`, `destination_hub_name`, `current_hub_name`,
 `bag_receive_time`.
 
+### Session / CSRF
+
+TMS BFF ko `session` cookie + asli `csrf-token` chahiye. App ye relay ke
+`get_config` se leta hai aur cache karta hai. Token expire (HTTP 401) hone par
+app **khud** VPN laptop ko `SESSION REFRESH` command bhej ke naya session laata
+hai — user ko kuch nahi karna padta.
+
+### VPN off?
+
+VPN down hone par relay job **pending** reh jata hai (koi error nahi aata).
+Isliye app har search se pehle relay se VPN laptop ka live status check karta
+hai (2-3 second) aur VPN OFF hua to **turant clear message** dikhata hai —
+3 minute tak wait karne ki zaroorat nahi.
+
+---
+
+## Item matching (size / quantity ignore)
+
+`core/match.py` item name ko normalise karta hai:
+
+| Hataya jata hai | Example |
+|---|---|
+| pack / quantity | `(Pack of 2)`, `pack of 3`, `x2`, `3 Women's T-Shirts` |
+| volume / weight | `500ml`, `2 kg`, `12 inch` |
+| freebie | `Buy 1 Get 1 Free`, `free` |
+| size tokens | `M`, `L`, `XL`, `XXL`, `Large`, `Small`, `Medium`, `Size: M` |
+| bracket groups | `(Black & Grey, M)`, `[A-127]` |
+
+Isliye *"Lycra Men's Track Pants"*, *"Lycra Men's Track Pants./"* aur
+*"Lycra Men's Track Pants (Black & Grey, M) (Pack of 2)"* — teenon **ek hi
+group** me aa jaate hain aur shipment count jod di jaati hai.
+
 ---
 
 ## Deployment
@@ -127,11 +229,24 @@ Bag multi-track response me har bag ke 8 fields aate hain:
 ## Security notes
 
 - Relay secret **sirf env var** se — code me hard-coded nahi.
-- `data/private/` (customer names, addresses) `.gitignore` me hai.
+- Admin password code me nahi — env var ya `data/private/admin.json` me.
+- `data/private/` (customer names, addresses, staff mobiles, assignments,
+  bridge numbers) `.gitignore` me hai.
 - Payment transaction IDs public build me `***REDACTED***` hote hain.
 - Is app me **customer phone number** nahi hai — TMS server-side mask karta hai
-  (`**********`). Customer se contact ka tareeka bridge number + PIN hai, jo
-  is build me deliberately **skip** kiya gaya hai.
+  (`**********`). Customer se contact ka tareeka **bridge number + PIN** hai.
+
+---
+
+## Tests
+
+```bash
+python _selftest.py
+```
+
+Offline self-test — koi real Chrome nahi, koi real Telegram message nahi, koi
+Accops login nahi. Compile + data integrity + item matching + team/assignments
++ AES challenge solver + API contract + secret scan cover karta hai.
 
 ---
 
