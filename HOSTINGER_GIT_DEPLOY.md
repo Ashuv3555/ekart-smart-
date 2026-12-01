@@ -72,8 +72,8 @@ EKART_BAG_MAX_CHUNK = 150
 EKART_PROXY_WAIT    = 120
 EKART_CSRF_TTL      = 900
 EKART_DATA_DIR      = ./data
-EKART_ADMIN_ID      = <admin-id>
-EKART_ADMIN_PASS    = <admin-id>
+EKART_ADMIN_ID      = <admin login id>
+EKART_ADMIN_PASS    = <admin password>
 EKART_BRIDGE_PHONE  = <telecaller mobile>
 EKART_SHEET_CREDENTIALS = /home/<user>/credentials_python.json
 ```
@@ -114,7 +114,7 @@ https://<your-app-url>/          →  login page (pehli baar setup form)
 ```
 
 1. Login kholo → **"Pehli baar setup"** form aayega → admin ID + password
-   set karo (`<admin-id>` / `<admin-id>`) → app andar.
+   set karo (jo aapne choose kiya) → app andar.
 2. **Smart Search** → telecaller mobile daal kar **Save** (bridge number ke liye)
 3. **Leads** → **Import Google Sheet** → **Auto-assign all** → **Sync to Sheet**
 
