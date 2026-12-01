@@ -13,6 +13,15 @@ data/private/
 data/private/**
 data/*_pii.json
 
+# ── runtime data on the server ──
+# Hostinger ka publish step in paths ko overwrite NAHI karta
+# ("Preserving paths matched by .gitignore") - isliye naye TMS results
+# (Smart Search -> Save) deploy ke baad bhi server par safe rehte hain.
+data/shipments.json
+data/items.json
+data/bags.json
+data/meta.json
+
 # ── python ──
 __pycache__/
 *.py[cod]
