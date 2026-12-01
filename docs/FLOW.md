@@ -181,3 +181,42 @@ data/private/app_tokens.json   app login tokens
 * The TMS does **not** expose the customer mobile number - the telecaller
   collects it during the call, so it only exists in the call log.
 
+## 13. Mobile apps (React Native)
+
+Both apps talk to the **same** `/api/app/*` API as the web portal, so the
+data in the app and the data in the admin panel are always identical.
+
+| App | Path | Login mode | What it shows |
+|---|---|---|---|
+| TeleCaller | `Apps/TeleCallerApp` | EKART SMART (API) / DELIVERY PARTNER (Sheets) | telecaller leads, call form, auto next lead |
+| Delivery Boy | `Apps/DeliveryBoyApp/SwadexLogistic` | EKART SMART (API) / PARTNER LOGIN (Sheets) | hub-wise parcels, Delivered / Cancel |
+
+Shared client: `src/services/ekartApi.js` in both apps.
+
+```
+apiLogin / apiSignup / apiLogout / apiMe    account (token in AsyncStorage)
+apiLeads(limit)                             TC leads or DP hub parcels
+apiSubmit(tracking, details)                TC submit -> {next: lead}
+apiSetStatus(tracking, status, note)        DP delivered / cancelled
+apiHeartbeat(state, current_lead)           HR live / working status
+apiHubs()                                   DP hubs
+apiRowToOrder(row, index)                   API row -> app Order shape
+```
+
+The API mode is the default. The old Google Sheets login stays available
+as a fallback (second tab on the login screen) for the older flow.
+
+The base URL lives in `src/config.js` as `API_BASE`.
+
+## 14. PII protection (customer detail)
+
+Customer names / addresses live **only** in the private store
+`private/detail_pii.json` (gitignored, never in the public repo).
+
+* `POST /api/reload` re-reads the data files from disk (no restart needed).
+* A TMS pull merges **field by field**: an empty customer block in the new
+  payload never overwrites a stored name / address / pincode.
+* The detail view and the app lead rows read the contact block from there,
+  so the customer details always show on top of the lead.
+
+
