@@ -485,8 +485,10 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None):
 
     chunks = [ids[i:i + chunk] for i in range(0, len(ids), chunk)]
     if len(chunks) > 1:
+        # Chunks parallel - worker side bhi parallel execute karta hai, to
+        # 6 chunks ek saath chal sakte hain (batch me 15 ki limit hai).
         from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as ex:
+        with ThreadPoolExecutor(max_workers=min(6, len(chunks))) as ex:
             list(ex.map(go, chunks))
     else:
         for ch in chunks:
@@ -720,12 +722,16 @@ def bridge_one(shipment_id, phone="", timeout=180):
 
 def bridge_many(shipment_ids, phone="", timeout=180, progress=None,
                 workers=None):
-    """Multiple bridge numbers (parallel - 3-4 at a time, server safe)."""
+    """Multiple bridge numbers (parallel - 6 at a time, server safe).
+
+    Worker side bhi parallel proxy execution karta hai (EKART_PROXY_WORKERS),
+    isliye yahan zyada concurrency = proportionally fast bulk bridge.
+    """
     out = {}
     ids = [i.strip() for i in shipment_ids if i and i.strip()]
     if not ids:
         return out
-    n = workers or int(os.environ.get("EKART_BRIDGE_WORKERS", "3"))
+    n = workers or int(os.environ.get("EKART_BRIDGE_WORKERS", "6"))
     n = max(1, min(n, len(ids)))
     from concurrent.futures import ThreadPoolExecutor, as_completed
     with ThreadPoolExecutor(max_workers=n) as ex:
