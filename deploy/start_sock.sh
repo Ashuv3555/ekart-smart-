@@ -55,6 +55,18 @@ if [ -S "$SOCK" ] && sh "$CHK" "$SOCK" >/dev/null 2>&1; then
   exit 0
 fi
 
+# ── busy app safety: ek live serve.py process socket refuse kar sakta hai ───
+# Aapne live app ko maar dobara mat start karna. 3 baar retry karo, phir bhi
+# socket reachable nahi hua TABHI old process ko clean up karo.
+i=0
+while [ $i -lt 3 ]; do
+  i=$((i + 1))
+  sleep 1
+  if [ -S "$SOCK" ] && sh "$CHK" "$SOCK" >/dev/null 2>&1; then
+    exit 0
+  fi
+done
+
 # ── stale socket / dead process -> clean up ─────────────────────────────────
 rm -f "$SOCK"
 for p in $(ls /proc 2>/dev/null | grep -E '^[0-9]+$'); do

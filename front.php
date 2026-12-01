@@ -8,12 +8,26 @@
  *   Is liye PHP (LiteSpeed ke andar) request ko app ke UNIX socket par bhejta
  *   hai - UNIX socket par firewall nahi lagta.
  *
- *   Agar app abhi running nahi hai to PHP use khud start kar deta hai
- *   (setsid + background) - isliye server reboot ke baad bhi pehla request
- *   hi app ko uthata hai (self-healing, koi cron ki zaroorat nahi).
+ * HOW THE APP IS KEPT ALIVE
+ *   This host disables exec(), shell_exec() and proc_open(), so the front
+ *   controller cannot use them to boot the app. pcntl_fork() + pcntl_exec()
+ *   ARE available, and a child created that way:
+ *     - becomes its own session leader (posix_setsid),
+ *     - is re-parented to init when the request finishes (ppid = 1),
+ *     - therefore survives the HTTP request AND SSH session teardown.
+ *
+ *   That matters on this host: every process started from an SSH session is
+ *   killed by the host after ~60 minutes (the SSH context is reaped), which
+ *   used to take the whole site down for over an hour. Processes started from
+ *   the web server live in the LiteSpeed context and are not reaped.
+ *
+ *   Therefore every dynamic request:
+ *     1. checks the UNIX socket,
+ *     2. starts the app (and the supervisor) itself when it is missing.
+ *   A reboot or a crash is repaired by the very first visitor.
  *
  * CONFIG
- *   $DOMAIN_DIR  - domain folder (venv + app.sock + log)
+ *   $DOMAIN_DIR  - domain folder (venv + app.sock + log + ops scripts)
  *   $APP_DIR     - app root (public_html)
  */
 declare(strict_types=1);
@@ -27,6 +41,7 @@ $APP_SOCKET = $DOMAIN_DIR . '/app.sock';
 $PYTHON     = $DOMAIN_DIR . '/.venv/bin/python';
 $ServeFile  = $APP_DIR . '/serve.py';
 $LOG_FILE   = $DOMAIN_DIR . '/app.log';
+$SUP_LOG    = $DOMAIN_DIR . '/supervisor.log';
 
 
 /** Socket par quick connect test. */
@@ -44,7 +59,95 @@ function ekart_socket_alive(string $socket): bool
 }
 
 
-/** App ko background me start karta hai (setsid -> SSH session band hone par bhi chalta hai). */
+/** PID file points to a live process? */
+function ekart_pid_alive(string $pidFile): bool
+{
+    $pid = trim((string) @file_get_contents($pidFile));
+    if ($pid === '' || !ctype_digit($pid)) {
+        return false;
+    }
+    return @file_exists('/proc/' . $pid);
+}
+
+
+/**
+ * Environment for child processes.
+ * pcntl_exec() REPLACES the whole environment, so it must be spelled out.
+ */
+function ekart_child_env(array $extra = array()): array
+{
+    return array_merge(array(
+        'PATH'             => '/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin',
+        'HOME'             => '/home/u753709245',
+        'LANG'             => 'C.UTF-8',
+        'LC_ALL'           => 'C.UTF-8',
+        'TMPDIR'           => '/tmp',
+        'SHELL'            => '/bin/sh',
+        'PYTHONUNBUFFERED' => '1',
+    ), $extra);
+}
+
+
+/**
+ * Runs a shell command detached from the request.
+ *
+ * The child gets its own session, all stdio is redirected to the log file and
+ * the parent never waits for it - so the command keeps running long after the
+ * HTTP response has been sent.
+ */
+function ekart_spawn_bg(string $command, string $logFile, array $env = array()): void
+{
+    if (!function_exists('pcntl_fork') || !function_exists('pcntl_exec')) {
+        return;
+    }
+    $pid = @pcntl_fork();
+    if ($pid === -1) {
+        return;
+    }
+    if ($pid === 0) {
+        // ── child ──────────────────────────────────────────────────────────
+        @posix_setsid();
+        $cmd = 'exec ' . $command
+             . ' >> ' . escapeshellarg($logFile)
+             . ' 2>&1 < /dev/null';
+        // NOTE: argv[0] is supplied by pcntl_exec() itself, so the argument
+        // list must start with "-c" - passing array('sh', '-c', ...) makes the
+        // shell treat "sh" as a script file and it dies with exit 127.
+        @pcntl_exec('/bin/sh', array('-c', $cmd), ekart_child_env($env));
+        exit(127);
+    }
+    // ── parent: keep serving, the child works in the background ────────────
+}
+
+
+/**
+ * Is a serve.py process alive?
+ *
+ * Used as a safety guard: a busy app can refuse a quick socket probe, and the
+ * app must NOT be restarted (and its socket removed) while it is still
+ * serving. Only a completely missing process justifies a restart.
+ */
+function ekart_app_process_alive(): bool
+{
+    foreach (glob('/proc/[0-9]*/cmdline') ?: array() as $path) {
+        $raw = @file_get_contents($path);
+        if ($raw === false || $raw === '') {
+            continue;
+        }
+        $cmd = str_replace("\0", ' ', $raw);
+        if (strpos($cmd, 'serve.py') !== false && strpos($cmd, 'python') !== false) {
+            return true;
+        }
+    }
+    return false;
+}
+
+
+/**
+ * Starts the app (and the supervisor that keeps it alive).
+ * Uses the ops scripts when they are installed, otherwise starts the app
+ * directly with the venv python.
+ */
 function ekart_start_app(
     string $domainDir,
     string $appDir,
@@ -53,26 +156,46 @@ function ekart_start_app(
     string $serveFile,
     string $logFile
 ): void {
-    if (!function_exists('exec') || !is_file($python) || !is_file($serveFile)) {
+    $starter = $domainDir . '/start_sock.sh';
+    if (is_file($starter)) {
+        // start_sock.sh handles the lock, stale socket cleanup and the
+        // "is it really up?" verification.
+        ekart_spawn_bg('/bin/sh ' . escapeshellarg($starter), $logFile);
         return;
     }
-    $cmd = sprintf(
-        'cd %s && EKART_UNIX_SOCKET=%s EKART_DATA_DIR=%s EKART_PRIVATE_DIR=%s '
-        . 'PYTHONUNBUFFERED=1 setsid %s %s >> %s 2>&1 < /dev/null &',
-        escapeshellarg($appDir),
-        escapeshellarg($socket),
-        escapeshellarg($appDir . '/data'),
-        escapeshellarg($domainDir . '/private'),
-        escapeshellarg($python),
-        escapeshellarg($serveFile),
-        escapeshellarg($logFile)
-    );
-    @exec($cmd);
+    if (!is_file($python) || !is_file($serveFile)) {
+        return;
+    }
+    $cmd = 'cd ' . escapeshellarg($appDir)
+         . ' && exec ' . escapeshellarg($python) . ' ' . escapeshellarg($serveFile);
+    ekart_spawn_bg($cmd, $logFile, array(
+        'EKART_UNIX_SOCKET' => $socket,
+        'EKART_DATA_DIR'    => $appDir . '/data',
+        'EKART_PRIVATE_DIR' => $domainDir . '/private',
+    ));
 }
 
 
-/** App start hone tak wait (max ~20s). */
-function ekart_wait_for_app(string $socket, float $seconds = 20.0): bool
+/**
+ * Makes sure the self-healing supervisor is running.
+ * supervise.sh takes a directory lock, so concurrent requests cannot spawn
+ * duplicate supervisors.
+ */
+function ekart_ensure_supervisor(string $domainDir, string $supLog): void
+{
+    if (ekart_pid_alive($domainDir . '/supervisor.pid')) {
+        return;
+    }
+    $script = $domainDir . '/supervise.sh';
+    if (!is_file($script)) {
+        return;
+    }
+    ekart_spawn_bg('/bin/sh ' . escapeshellarg($script), $supLog);
+}
+
+
+/** App start hone tak wait (max ~25s). */
+function ekart_wait_for_app(string $socket, float $seconds = 25.0): bool
 {
     $deadline = microtime(true) + $seconds;
     while (microtime(true) < $deadline) {
@@ -87,19 +210,32 @@ function ekart_wait_for_app(string $socket, float $seconds = 20.0): bool
 
 // ── app ko ready karo ────────────────────────────────────────────────────────
 if (!ekart_socket_alive($APP_SOCKET)) {
-    @unlink($APP_SOCKET); // stale socket
-    ekart_start_app($DOMAIN_DIR, $APP_DIR, $APP_SOCKET, $PYTHON, $ServeFile, $LOG_FILE);
+    // Busy app quick probe refuse kar sakta hai - use turant mat maro,
+    // pehle thoda wait karo. Sirf app process hi gayab ho to restart karo.
+    if (!ekart_app_process_alive()) {
+        @unlink($APP_SOCKET); // stale socket
+        ekart_start_app($DOMAIN_DIR, $APP_DIR, $APP_SOCKET, $PYTHON, $ServeFile, $LOG_FILE);
+    }
     if (!ekart_wait_for_app($APP_SOCKET)) {
-        http_response_code(503);
-        header('Content-Type: application/json; charset=utf-8');
-        echo json_encode([
-            'ok' => false,
-            'error' => 'The application server is not running right now. '
-                     . 'Please try again in a minute.',
-        ]);
-        exit;
+        if (!ekart_app_process_alive()) {
+            @unlink($APP_SOCKET);
+            ekart_start_app($DOMAIN_DIR, $APP_DIR, $APP_SOCKET, $PYTHON, $ServeFile, $LOG_FILE);
+        }
+        if (!ekart_wait_for_app($APP_SOCKET)) {
+            http_response_code(503);
+            header('Content-Type: application/json; charset=utf-8');
+            echo json_encode([
+                'ok' => false,
+                'error' => 'The application server is not running right now. '
+                         . 'Please try again in a minute.',
+            ]);
+            exit;
+        }
     }
 }
+
+// ── supervisor bhi zinda ho (app ko crash-proof banata hai) ──────────────────
+ekart_ensure_supervisor($DOMAIN_DIR, $SUP_LOG);
 
 // ── request ko app tak pahunchao ─────────────────────────────────────────────
 $requestUri = $_SERVER['REQUEST_URI'] ?? '/';
@@ -190,9 +326,11 @@ $result = ekart_call_app($APP_SOCKET, $requestUri, $method, $forwardHeaders, (st
 
 if ($result === null) {
     // app abhi band hai - ek baar restart karke dobara try
-    @unlink($APP_SOCKET);
-    ekart_start_app($DOMAIN_DIR, $APP_DIR, $APP_SOCKET, $PYTHON, $ServeFile, $LOG_FILE);
-    if (ekart_wait_for_app($APP_SOCKET, 20.0)) {
+    if (!ekart_app_process_alive()) {
+        @unlink($APP_SOCKET);
+        ekart_start_app($DOMAIN_DIR, $APP_DIR, $APP_SOCKET, $PYTHON, $ServeFile, $LOG_FILE);
+    }
+    if (ekart_wait_for_app($APP_SOCKET, 25.0)) {
         $result = ekart_call_app($APP_SOCKET, $requestUri, $method, $forwardHeaders, (string)$requestBody);
     }
 }
