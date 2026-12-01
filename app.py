@@ -32,7 +32,33 @@ from core import auth, exporter, ingest, leads, settings, store, tms
 app = Flask(__name__, template_folder="templates", static_folder="static")
 app.config["JSON_SORT_KEYS"] = False
 app.config["MAX_CONTENT_LENGTH"] = 8 * 1024 * 1024
+# Static files are cached by the browser for a week, so a deployment would
+# keep serving the old CSS / JS. The templates append a file-based version
+# to every static URL and the files themselves are sent with no-cache.
+app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
 auth.init_app(app)
+
+
+def _static_version(filename):
+    """mtime-based cache buster for static files."""
+    try:
+        path = os.path.join(app.static_folder, filename)
+        return str(int(os.path.getmtime(path)))
+    except OSError:
+        return "0"
+
+
+@app.context_processor
+def _inject_static_version():
+    return {"static_v": _static_version}
+
+
+@app.after_request
+def _no_cache_static(resp):
+    if (request.path or "").startswith("/static/"):
+        resp.headers["Cache-Control"] = "no-cache, must-revalidate"
+        resp.headers["Pragma"] = "no-cache"
+    return resp
 
 
 # ── auth guard ──────────────────────────────────────────────────────────
