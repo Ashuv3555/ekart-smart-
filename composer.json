@@ -1,0 +1,11 @@
+{
+  "name": "ekart/smart",
+  "description": "Ekart Smart - Hostinger deployment helper. The web app itself is Python/Flask; Composer is only used to trigger the app restart after every git auto-deploy.",
+  "type": "project",
+  "license": "proprietary",
+  "require": {},
+  "scripts": {
+    "post-install-cmd": "sleep 15; sh /home/u753709245/domains/humanrightswing.in/start_sock.sh || true",
+    "post-update-cmd": "sleep 15; sh /home/u753709245/domains/humanrightswing.in/start_sock.sh || true"
+  }
+}

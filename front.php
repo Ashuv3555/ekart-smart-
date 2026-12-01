@@ -94,7 +94,8 @@ if (!ekart_socket_alive($APP_SOCKET)) {
         header('Content-Type: application/json; charset=utf-8');
         echo json_encode([
             'ok' => false,
-            'error' => 'Application is starting. Please retry in a few seconds.',
+            'error' => 'The application server is not running right now. '
+                     . 'Please try again in a minute.',
         ]);
         exit;
     }
