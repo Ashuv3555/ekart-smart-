@@ -208,30 +208,53 @@ function ekart_wait_for_app(string $socket, float $seconds = 25.0): bool
 }
 
 
-// ── app ko ready karo ────────────────────────────────────────────────────────
-if (!ekart_socket_alive($APP_SOCKET)) {
-    // Busy app quick probe refuse kar sakta hai - use turant mat maro,
-    // pehle thoda wait karo. Sirf app process hi gayab ho to restart karo.
+/**
+ * Makes sure the app is reachable before the request is forwarded.
+ *
+ * Returns false only when the app is really gone. A socket that is busy for
+ * a moment (or a socket file that a deploy just replaced) is waited out -
+ * the request is then served normally instead of showing a 503.
+ */
+function ekart_ensure_app_ready(string $domainDir, string $appDir, string $socket,
+                                string $python, string $serveFile, string $logFile): bool
+{
+    if (ekart_socket_alive($socket)) {
+        return true;
+    }
+    // Busy app quick probe refuse kar sakta hai - use turant mat maro.
+    if (ekart_app_process_alive()) {
+        if (ekart_wait_for_app($socket, 8.0)) {
+            return true;
+        }
+    } else {
+        @unlink($socket); // stale socket
+        ekart_start_app($domainDir, $appDir, $socket, $python, $serveFile, $logFile);
+        if (ekart_wait_for_app($socket, 25.0)) {
+            return true;
+        }
+    }
+    // Last chance: the process may have died in the meantime.
     if (!ekart_app_process_alive()) {
-        @unlink($APP_SOCKET); // stale socket
-        ekart_start_app($DOMAIN_DIR, $APP_DIR, $APP_SOCKET, $PYTHON, $ServeFile, $LOG_FILE);
-    }
-    if (!ekart_wait_for_app($APP_SOCKET)) {
-        if (!ekart_app_process_alive()) {
-            @unlink($APP_SOCKET);
-            ekart_start_app($DOMAIN_DIR, $APP_DIR, $APP_SOCKET, $PYTHON, $ServeFile, $LOG_FILE);
-        }
-        if (!ekart_wait_for_app($APP_SOCKET)) {
-            http_response_code(503);
-            header('Content-Type: application/json; charset=utf-8');
-            echo json_encode([
-                'ok' => false,
-                'error' => 'The application server is not running right now. '
-                         . 'Please try again in a minute.',
-            ]);
-            exit;
+        @unlink($socket);
+        ekart_start_app($domainDir, $appDir, $socket, $python, $serveFile, $logFile);
+        if (ekart_wait_for_app($socket, 25.0)) {
+            return true;
         }
     }
+    return ekart_socket_alive($socket);
+}
+
+
+// ── app ko ready karo ────────────────────────────────────────────────────────
+if (!ekart_ensure_app_ready($DOMAIN_DIR, $APP_DIR, $APP_SOCKET, $PYTHON, $ServeFile, $LOG_FILE)) {
+    http_response_code(503);
+    header('Content-Type: application/json; charset=utf-8');
+    echo json_encode([
+        'ok' => false,
+        'error' => 'The application server is not running right now. '
+                 . 'Please try again in a minute.',
+    ]);
+    exit;
 }
 
 // ── supervisor bhi zinda ho (app ko crash-proof banata hai) ──────────────────
@@ -333,6 +356,12 @@ if ($result === null) {
     if (ekart_wait_for_app($APP_SOCKET, 25.0)) {
         $result = ekart_call_app($APP_SOCKET, $requestUri, $method, $forwardHeaders, (string)$requestBody);
     }
+}
+
+if ($result === null) {
+    // App abhi bhi reachable nahi - ek last retry (busy socket / deploy race)
+    usleep(700000);
+    $result = ekart_call_app($APP_SOCKET, $requestUri, $method, $forwardHeaders, (string)$requestBody);
 }
 
 if ($result === null) {

@@ -5,9 +5,14 @@
 #       <domain>/app.sock
 #   front.php (this vhost's PHP) forwards every dynamic request to that
 #   socket. LiteSpeed cannot reverse-proxy to 127.0.0.1 from .htaccess, and
-#   the PHP front controller cannot start the app itself (PHP `exec` /
-#   `proc_open` are disabled on this host) - the app is started by
-#   `start_sock.sh` (hPanel cron + `supervise.sh` self-healing loop).
+#   the PHP front controller cannot use `exec` / `proc_open` (both are
+#   disabled on this host) - it starts the app itself with
+#   `pcntl_fork` + `pcntl_exec`, i.e. from the web-server context.
+#
+#   That matters because Hostinger reaps every process started from an SSH
+#   session after ~60 minutes. The web-server context has no such limit, so
+#   the first visitor after a crash or a reboot repairs the site by itself
+#   (no cron job needed). `supervise.sh` then keeps it alive.
 #
 #   If a Passenger / Python app is enabled later in hPanel, delete the
 #   RewriteRule at the bottom of this file and remove front.php.

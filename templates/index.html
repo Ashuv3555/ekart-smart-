@@ -78,7 +78,16 @@
         <button class="btn ghost" id="refreshBtn" title="Bulk search via relay">
           ⟳ Refresh
         </button>
-        <button class="btn primary" id="exportBtn">Export</button>
+        <div class="export-wrap">
+          <button class="btn primary" id="exportBtn" aria-haspopup="true"
+                  aria-expanded="false">Export ▾</button>
+          <div class="export-menu hidden" id="exportMenu">
+            <button data-export="xlsx">Excel workbook (.xlsx)</button>
+            <button data-export="csv">CSV table (.csv)</button>
+            <button data-export="txt">Plain text report (.txt)</button>
+            <button data-export="json">Raw JSON (.json)</button>
+          </div>
+        </div>
       </div>
     </header>
 

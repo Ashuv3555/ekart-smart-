@@ -956,9 +956,26 @@ function init() {
     $('#searchBridge').parentElement.style.display = bag ? 'none' : '';
     $('#searchBridgePhone').style.display = bag ? 'none' : '';
   });
-  $('#exportBtn').onclick = () => {
-    window.open('/api/export.xlsx?' + queryString(), '_blank');
+  const exportMenu = $('#exportMenu');
+  const exportBtn = $('#exportBtn');
+  const closeExportMenu = () => {
+    exportMenu.classList.add('hidden');
+    exportBtn.setAttribute('aria-expanded', 'false');
   };
+  exportBtn.onclick = e => {
+    e.stopPropagation();
+    const open = exportMenu.classList.toggle('hidden');
+    exportBtn.setAttribute('aria-expanded', open ? 'false' : 'true');
+  };
+  exportMenu.onclick = e => {
+    const b = e.target.closest('button[data-export]');
+    if (!b) return;
+    closeExportMenu();
+    window.open('/api/export.' + b.dataset.export + '?' + queryString(), '_blank');
+  };
+  document.addEventListener('click', e => {
+    if (!e.target.closest('.export-wrap')) closeExportMenu();
+  });
   $$('[data-close]').forEach(b => b.onclick = () =>
     b.closest('.modal').classList.add('hidden'));
 

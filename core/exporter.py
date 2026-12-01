@@ -42,6 +42,43 @@ def to_csv(rows=None):
     return buf.getvalue().encode("utf-8-sig")
 
 
+def to_json(rows=None, indent=2):
+    """Raw JSON report - every field of every shipment, nothing dropped."""
+    import json
+    if rows is None:
+        rows = store.all_shipments()
+    payload = {
+        "generated": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "count": len(rows),
+        "shipments": rows,
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=indent,
+                      default=str).encode("utf-8")
+
+
+TXT_COLS = [
+    "shipment_id", "status", "status_group", "delivery_hub", "current_hub",
+    "delivery_pincode", "shipment_type", "total_price", "bag_id",
+    "bag_status", "items_count", "item_names", "latest_update_time",
+    "promise_date", "number_of_attempts",
+]
+
+
+def to_txt(rows=None):
+    """Plain-text report - tab separated, one shipment per line."""
+    if rows is None:
+        rows = store.all_shipments()
+    lines = ["\t".join(TXT_COLS)]
+    for s in rows:
+        cells = []
+        for c in TXT_COLS:
+            v = _val(s.get(c))
+            cells.append(str(v).replace("\t", " ").replace("\r", " ")
+                         .replace("\n", " "))
+        lines.append("\t".join(cells))
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
 def to_xlsx(rows=None, filename=None):
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill, Alignment

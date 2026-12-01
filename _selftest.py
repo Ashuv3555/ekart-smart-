@@ -256,6 +256,8 @@ for path, label in [("/api/meta", "meta"),
                     ("/api/assignments", "assignments"),
                     ("/api/bags?per_page=5", "bags"),
                     ("/api/export.csv", "export csv"),
+                    ("/api/export.txt", "export txt"),
+                    ("/api/export.json", "export json"),
                     ("/api/export.xlsx", "export xlsx"),
                     ("/api/assignments.csv", "assignments csv")]:
     r = c.get(path)

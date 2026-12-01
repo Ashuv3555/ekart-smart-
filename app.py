@@ -12,6 +12,8 @@ API:
   GET  /api/bags              - bag grouping
   GET  /api/facets            - filter dropdown data
   GET  /api/export.csv        - CSV download
+  GET  /api/export.txt        - plain-text report download
+  GET  /api/export.json       - raw JSON report download
   GET  /api/export.xlsx       - Excel download
   GET  /api/status            - relay / laptop health
   POST /api/refresh           - bulk search (multi-track) via relay
@@ -788,6 +790,44 @@ def api_export_csv():
     return send_file(io.BytesIO(data), mimetype="text/csv",
                      as_attachment=True,
                      download_name="ekart-smart-shipments.csv")
+
+
+@app.route("/api/export.txt")
+def api_export_txt():
+    store.load()
+    a = request.args
+    rows = store.query(
+        q=a.get("q"), status=a.getlist("status"), group=a.getlist("group"),
+        hub=a.getlist("hub"), tier=a.getlist("tier"),
+        stype=a.getlist("type"), delivered=a.get("delivered"),
+        promise=a.get("promise"), bag=a.getlist("bag"),
+        attempts=a.get("attempts"), days=a.get("days"),
+        from_date=a.get("from"), to_date=a.get("to"),
+        sort=a.get("sort", "shipment_id"), order=a.get("order", "asc"),
+        page=1, per_page=500000)["rows"]
+    data = exporter.to_txt(rows)
+    return send_file(io.BytesIO(data), mimetype="text/plain; charset=utf-8",
+                     as_attachment=True,
+                     download_name="ekart-smart-shipments.txt")
+
+
+@app.route("/api/export.json")
+def api_export_json():
+    store.load()
+    a = request.args
+    rows = store.query(
+        q=a.get("q"), status=a.getlist("status"), group=a.getlist("group"),
+        hub=a.getlist("hub"), tier=a.getlist("tier"),
+        stype=a.getlist("type"), delivered=a.get("delivered"),
+        promise=a.get("promise"), bag=a.getlist("bag"),
+        attempts=a.get("attempts"), days=a.get("days"),
+        from_date=a.get("from"), to_date=a.get("to"),
+        sort=a.get("sort", "shipment_id"), order=a.get("order", "asc"),
+        page=1, per_page=500000)["rows"]
+    data = exporter.to_json(rows)
+    return send_file(io.BytesIO(data), mimetype="application/json",
+                     as_attachment=True,
+                     download_name="ekart-smart-shipments.json")
 
 
 @app.route("/api/export.xlsx")
