@@ -169,9 +169,40 @@ ct = bytes.fromhex("03e946cb3d2648f1117b6839e479a83a")
 expect = "a4ab21be42c5ca6d5fd36f5acf1e2be0"
 got = relay._aes_cbc_decrypt(key, iv, ct).hex()
 if got == expect:
-    ok("pure-python AES-128-CBC decrypt match")
+    ok("AES-128-CBC decrypt match")
 else:
     bad("AES mismatch: %s" % got)
+
+# PURE-python path (pycryptodome ke bina) - server par yahi chalta hai.
+# _aes_cbc_decrypt Crypto use kar sakta hai, isliye block-level se verify.
+def _pure_cbc(k, i, c):
+    w = relay._expand_key_128(k)
+    out = b""
+    prev = i
+    for off in range(0, len(c), 16):
+        blk = c[off:off + 16]
+        d = relay._aes128_decrypt_block(blk, w)
+        out += bytes(x ^ y for x, y in zip(d, prev))
+        prev = blk
+    return out
+
+
+if _pure_cbc(key, iv, ct).hex() == expect:
+    ok("pure-python AES (no Crypto lib) match")
+else:
+    bad("pure-python AES mismatch: %s" % _pure_cbc(key, iv, ct).hex())
+
+# FIPS-197 known-answer test (authoritative)
+_fk = bytes.fromhex("000102030405060708090a0b0c0d0e0f")
+_fct = bytes.fromhex("69c4e0d86a7b0430d8cdb78070b4c55a")
+_fpt = bytes.fromhex("00112233445566778899aabbccddeeff")
+_fgot = relay._aes128_decrypt_block(
+    _fct, relay._expand_key_128(_fk))
+if _fgot == _fpt:
+    ok("FIPS-197 AES-128 known-answer test pass")
+else:
+    bad("FIPS-197 AES fail: %s" % _fgot.hex())
+
 if len(set(relay._SBOX)) == 256:
     ok("SBOX 256 unique entries")
 else:

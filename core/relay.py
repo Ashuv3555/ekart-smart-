@@ -132,6 +132,17 @@ def _aes128_decrypt_block(block, w):
                             _gmul(a[2], 14) ^ _gmul(a[3], 11))
             s[3 + 4 * c] = (_gmul(a[0], 11) ^ _gmul(a[1], 13) ^
                             _gmul(a[2], 9) ^ _gmul(a[3], 14))
+    # ── final round (round 0): InvShiftRows + InvSubBytes + AddRoundKey ──
+    # ( InvMixColumns final round me nahi hota - iske bina decrypt galat hota hai )
+    old = list(s)
+    for r in range(4):
+        for c in range(4):
+            s[r + 4 * c] = old[r + 4 * ((c - r) % 4)]
+    for i in range(16):
+        s[i] = _INV_SBOX[s[i]]
+    for c in range(4):
+        for r in range(4):
+            s[r + 4 * c] ^= w[c][r]
     return bytes(s)
 
 
