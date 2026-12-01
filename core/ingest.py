@@ -178,7 +178,19 @@ def merge_shipments(records, data_dir):
     det_path = os.path.join(paths.PRIVATE_DIR, "detail_pii.json")
     det_old = (_read(det_path, {}) or {}).get("detail") or {}
     det_new = build_detail({"results": records})
-    det_old.update(det_new)
+    # ⚠️ PII ko kabhi null se replace mat karo. Kabhi-kabhi TMS ek shipment
+    # ke liye khaali customer_info bhej deta hai - usse purana (asli) naam,
+    # address aur pincode gayab ho jaata tha. Ab sirf khaali fields bhare
+    # jaate hain, bharne wale fields naye data se update hote hain.
+    for sid, rec in det_new.items():
+        cur = det_old.get(sid) or {}
+        for k, v in rec.items():
+            if v in (None, "", [], {}):
+                if cur.get(k) not in (None, "", [], {}):
+                    rec[k] = cur[k]
+            elif k in ("events", "attributes"):
+                rec[k] = v or cur.get(k) or []
+        det_old[sid] = rec
     if det_old:
         _write_json(det_path, {"generated": time.strftime("%Y-%m-%d %H:%M:%S"),
                                "count": len(det_old), "detail": det_old},

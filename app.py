@@ -1672,6 +1672,23 @@ def api_export_xlsx():
                      as_attachment=True, download_name=name)
 
 
+@app.route("/api/reload", methods=["POST"])
+def api_reload():
+    """Data files (shipments / items / bags / PII detail) dobara disk se padho.
+
+    Background job ya manual restore ke baad RAM ka cache stale ho sakta hai -
+    ye endpoint usko turant fresh kar deta hai (restart ki zaroorat nahi).
+    """
+    try:
+        store.reload()
+        ov = store.overview()
+        return jsonify({"ok": True, "shipments": ov.get("total"),
+                        "has_detail": ov.get("has_detail"),
+                        "reloaded_at": time.strftime("%Y-%m-%d %H:%M:%S")})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+
 @app.route("/api/status")
 def api_status():
     """Relay + VPN laptop health."""

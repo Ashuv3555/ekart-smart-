@@ -425,6 +425,54 @@ if r.status_code == 200:
 else:
     bad("GET /portal -> %s" % r.status_code)
 
+r = c.post("/api/reload")
+if r.status_code == 200 and r.get_json().get("ok"):
+    ok("POST /api/reload -> 200 (data cache fresh)")
+else:
+    bad("POST /api/reload -> %s" % r.status_code)
+
+# ── PII protection: TMS pull null customer fields se purana data
+#    overwrite NAHI karna chahiye (pehle server ka PII gayab ho gaya tha)
+_tmp2 = tempfile.mkdtemp(prefix="ekart_pii_")
+try:
+    from core import ingest as _ing
+    _dd = os.path.join(_tmp2, "data")
+    os.makedirs(_dd, exist_ok=True)
+    _priv = os.path.join(_dd, "private")
+    os.makedirs(_priv, exist_ok=True)
+    with open(os.path.join(_priv, "detail_pii.json"), "w",
+              encoding="utf-8") as _f:
+        json.dump({"detail": {"CMDCTEST0001": {
+            "shipment_id": "CMDCTEST0001", "customer_name": "Test Customer",
+            "address1": "Test Address", "city": "Test City",
+            "pincode": "700001", "events": [], "attributes": []}}},
+            _f, ensure_ascii=False)
+    _old_priv = _ing.paths.PRIVATE_DIR
+    _ing.paths.PRIVATE_DIR = _priv
+    try:
+        _recs = {"CMDCTEST0001": {
+            "shipment_id": "CMDCTEST0001",
+            "customer_info": {"name": None, "address1": None, "city": None,
+                              "pincode": None},
+            "hub_info": {}, "bag_info": {}, "events": [],
+            "attributes": [], "number_of_attempts": 1}}
+        _ing.merge_shipments(_recs, _dd)
+        with open(os.path.join(_priv, "detail_pii.json"),
+                  encoding="utf-8") as _f:
+            _dd2 = json.load(_f).get("detail") or {}
+        _rec = _dd2.get("CMDCTEST0001") or {}
+        if (_rec.get("customer_name") == "Test Customer"
+                and _rec.get("address1") == "Test Address"
+                and _rec.get("pincode") == "700001"):
+            ok("TMS null PII se purana customer data bacha (PII merge)")
+        else:
+            bad("TMS null PII ne purana customer data overwrite kar diya: %s"
+                % _rec.get("customer_name"))
+    finally:
+        _ing.paths.PRIVATE_DIR = _old_priv
+finally:
+    shutil.rmtree(_tmp2, ignore_errors=True)
+
 # â”€â”€ 8. SECRET SCAN (repo files) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 section("8. SECRET SCAN")
 import re as _re
