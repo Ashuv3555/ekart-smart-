@@ -36,6 +36,33 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 
 _TEST_COOKIES = {}
 
+# ── keep-alive sessions (TLS handshake har call me 0.5s+ lagta tha) ─────
+try:
+    import requests as _requests
+except Exception:                                   # pragma: no cover
+    _requests = None
+
+_SESSIONS = {}
+
+
+def _session(host):
+    """Per-host requests.Session -> connection reuse (TLS handshake ek hi baar)."""
+    if _requests is None:
+        return None
+    s = _SESSIONS.get(host)
+    if s is None:
+        s = _requests.Session()
+        if INSECURE:
+            s.verify = False
+            try:
+                import urllib3
+                urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+            except Exception:
+                pass
+        _SESSIONS[host] = s
+    return s
+
+
 
 # ── pure python AES-128-CBC decrypt (no deps) ──────────────────────────
 _SBOX = (
@@ -231,6 +258,12 @@ def _post_once(url, payload, timeout, cookie=""):
                "Accept": "application/json, text/plain, */*"}
     if cookie:
         headers["Cookie"] = "__test=" + cookie
+    host = _host(url)
+    sess = _session(host)
+    if sess is not None:
+        # keep-alive: connection reuse -> per-call overhead ~0.15s (pehle ~0.6s)
+        r = sess.post(url, data=data, headers=headers, timeout=timeout)
+        return r.text
     req = urllib.request.Request(url, data=data, headers=headers)
     with _urlopen(req, timeout) as r:
         return r.read().decode("utf-8", "replace")

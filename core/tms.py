@@ -36,14 +36,20 @@ PREFER_HOST = os.environ.get("EKART_PREFER_HOST", "DESKTOP-3631OUD")
 MAX_CHUNK = int(os.environ.get("EKART_MAX_CHUNK", "3000"))
 BAG_MAX_CHUNK = int(os.environ.get("EKART_BAG_MAX_CHUNK", "150"))
 CFG_TTL = int(os.environ.get("EKART_CFG_TTL", "240"))
-CSRF_TTL = int(os.environ.get("EKART_CSRF_TTL", "900"))
+CSRF_TTL = int(os.environ.get("EKART_CSRF_TTL", "3600"))
 PROXY_WAIT = int(os.environ.get("EKART_PROXY_WAIT", "120"))
 TERMINAL_DEFAULT = os.environ.get(
     "EKART_TERMINAL_ID", "01c22307-631f-4b0e-9c9a-7d3e1b9c8f2a")
 
-_CFG = {"cfg": None, "at": 0.0, "csrf": ""}
+_CFG = {"cfg": None, "at": 0.0, "csrf": "", "csrf_at": 0.0, "csrf_session": ""}
 _REFRESH_LOCK = {"at": 0.0}
 _LAST_ERR = {"code": 0, "text": "", "error": ""}
+# Per-ID detail endpoint (/shipment/<id>/track) aksar 500 deta hai jabki
+# multi-track chalta hai -> har search me 2 extra slow calls. Jab tak woh
+# endpoint fail hota rahe, use skip karte hain (har 5 min me ek baar try).
+_DETAIL_STATE = {"fail": 0, "broken_until": 0.0, "last_try": 0.0}
+DETAIL_BROKEN_TTL = int(os.environ.get("EKART_DETAIL_BROKEN_TTL", "300"))
+POLL_SLEEP = float(os.environ.get("EKART_POLL_SLEEP", "0.7"))
 
 
 def last_error():
@@ -104,7 +110,13 @@ def live_config(force=False):
     if cfg.get("session"):
         _CFG["cfg"] = cfg
         _CFG["at"] = now
-        _CFG["csrf"] = ""
+        # csrf token session se juda hota hai - naya session aaya to csrf
+        # invalid ho jayega (tab 205 aakar reset hota hai). Yahan reset
+        # nahi karte, warna har config refresh par 30-45s ka "active"
+        # call dobara lag jata hai.
+        if _CFG.get("csrf_session") and _CFG["csrf_session"] != cfg.get("session"):
+            _CFG["csrf"] = ""
+            _CFG["csrf_at"] = 0.0
     return cfg or _CFG["cfg"] or {}
 
 
@@ -151,7 +163,14 @@ def trigger_session_refresh(target=None):
 
 
 def refresh_session(wait=150):
-    """Session refresh trigger + naya config wait karo."""
+    """Session refresh trigger + naya config wait karo.
+
+    Throttle: 90s ke andar ek hi refresh (har refresh 30-45s leta hai).
+    """
+    now = time.time()
+    if now - (_REFRESH_LOCK.get("at") or 0) < 90:
+        return live_config()
+    _REFRESH_LOCK["at"] = now
     trigger_session_refresh()
     old = (_CFG["cfg"] or {}).get("session", "")
     deadline = time.time() + wait
@@ -164,28 +183,44 @@ def refresh_session(wait=150):
 
 
 def csrf_token(cfg=None):
-    """Asli CSRF token (36 chars) - app page ke <meta name='csrf-token'> se."""
+    """Asili CSRF token (36 chars) - app page ke meta csrf-token se.
+
+    Cache session ke saath bind hota hai. Pehle har config refresh par token
+    dobara fetch hota tha (30-45s per "active" call) - ab wahi token reuse
+    hota hai jab tak session same hai.
+    """
     now = time.time()
-    if _CFG["csrf"] and now - _CFG.get("csrf_at", 0) < CSRF_TTL:
-        return _CFG["csrf"]
     cfg = cfg or live_config()
-    if not cfg.get("session"):
-        return ""
+    sess = cfg.get("session") or ""
+    cached_ok = (_CFG["csrf"]
+                 and now - _CFG.get("csrf_at", 0) < CSRF_TTL
+                 and (not _CFG.get("csrf_session")
+                      or _CFG["csrf_session"] == sess))
+    if cached_ok:
+        return _CFG["csrf"]
+    # NOTE: config ka "csrf" 24-char csrfSecret hai - multi-track POST ke liye
+    # page ka 36-char csrf-token chahiye (csrfSecret se 205 EBADCSRFTOKEN aata
+    # hai). Isliye token page se hi lena padta hai (worker claim fast hone se
+    # ye ab 2-3 second me aata hai).
+    if not sess:
+        return _CFG.get("csrf", "") or ""
     try:
         r = _proxy("GET", TMS_BASE + "/hub-ops/runsheet/list-runsheet/active",
                    headers=_headers(cfg), timeout=120)
         html = r.get("text") or ""
         m = (re.search(r'<meta[^>]+name=["\']csrf-token["\'][^>]+'
-                        r'content=["\']([^"\']+)["\']', html, re.I)
-             or re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+'
+                        r'content=["\']?([^"\']+)["\']?', html, re.I)
+             or re.search(r'<meta[^>]+content=["\']?([^"\']+)["\']?[^>]+'
                           r'name=["\']csrf-token["\']', html, re.I))
         if m:
             _CFG["csrf"] = m.group(1)
             _CFG["csrf_at"] = now
+            _CFG["csrf_session"] = sess
             return _CFG["csrf"]
     except Exception:
         pass
-    return cfg.get("csrf", "") or ""
+    # fetch fail hua to purana token use karo (TMS 205 dega to reset hoga)
+    return _CFG.get("csrf", "") or cfg.get("csrf", "") or ""
 
 
 def _headers(cfg=None, csrf=None, content_type="application/json"):
@@ -245,7 +280,8 @@ def _proxy(method, url, headers=None, body=None, timeout=180):
             if code == 502 and _is_vpn_off(text):
                 return {"status_code": 502, "text": text, "error": "VPN_OFF"}
             return {"status_code": code, "text": text}
-        time.sleep(2)
+        # relay result polling - 2s granularity bahut slow thi
+        time.sleep(POLL_SLEEP)
     try:
         _post({"key": secret(), "action": "proxy_drop", "request_id": rid},
               timeout=20)
@@ -268,8 +304,13 @@ def _json(resp):
         return {}
 
 
-def _api(method, path, body=None, timeout=240, retries=2):
-    """Central TMS call - session/cookie/csrf manage + 401 pe auto refresh."""
+def _api(method, path, body=None, timeout=240, retries=2, allow_refresh=True):
+    """Central TMS call - session/cookie/csrf manage + 401 pe auto refresh.
+
+    allow_refresh=False -> 401/500 par session refresh mat karo (detail
+    endpoint 500 deta hai jabki multi-track chalta hai - extra refresh
+    har search me 30-45s extra leta tha).
+    """
     url = TMS_BASE + path
     wait = min(int(timeout), PROXY_WAIT)
     last = {"status_code": 0, "text": "", "error": "NO_CALL"}
@@ -287,13 +328,16 @@ def _api(method, path, body=None, timeout=240, retries=2):
         code = last.get("status_code")
         if code == 401:
             # stale session -> VPN laptop se refresh karwao
+            if not allow_refresh:
+                return last
             refresh_session()
             continue
         if code == 500 and attempt < retries - 1:
             # TMS expired session pe 500 bhi deta hai - ek baar refresh karo
             body_txt = (last.get("text") or "").lower()
-            if any(k in body_txt for k in ("session", "csrf", "token",
-                                           "expired", "unauthor", "null")):
+            if (allow_refresh
+                    and any(k in body_txt for k in ("session", "csrf", "token",
+                                                    "expired", "unauthor", "null"))):
                 refresh_session()
                 continue
         if code == 205 and "csrf" in (last.get("text") or "").lower():
@@ -365,8 +409,15 @@ def multi_track(ids, chunk=None, timeout=300, progress=None):
         go(ch[:h], depth + 1)
         go(ch[h:], depth + 1)
 
-    for i in range(0, len(ids), chunk):
-        go(ids[i:i + chunk])
+    chunks = [ids[i:i + chunk] for i in range(0, len(ids), chunk)]
+    if len(chunks) > 1:
+        # chunks parallel - worker ek hi cycle me 15 request claim karta hai
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as ex:
+            list(ex.map(go, chunks))
+    else:
+        for ch in chunks:
+            go(ch)
     return out
 
 
@@ -432,8 +483,14 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None):
         go(ch[:h], depth + 1)
         go(ch[h:], depth + 1)
 
-    for i in range(0, len(ids), chunk):
-        go(ids[i:i + chunk])
+    chunks = [ids[i:i + chunk] for i in range(0, len(ids), chunk)]
+    if len(chunks) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as ex:
+            list(ex.map(go, chunks))
+    else:
+        for ch in chunks:
+            go(ch)
     return out
 
 
@@ -477,12 +534,26 @@ def _attrs_of(v):
 
 
 def _detail_raw(sid, timeout=300):
-    """Per-ID full detail (events, customer, hubs) - raw."""
+    """Per-ID full detail (events, customer, hubs) - raw.
+
+    Ye endpoint aksar 500 deta hai (multi-track chalta hai). Do fail ke baad
+    use 5 min ke liye skip kar dete hain - warna har single search me 2 extra
+    slow calls (30-45s each) lagte hain.
+    """
+    now = time.time()
+    if now < (_DETAIL_STATE.get("broken_until") or 0):
+        return {"_error": "detail endpoint temporarily unavailable"}
+    _DETAIL_STATE["last_try"] = now
     r = _api("GET", "/hub-ops-routes-api/sal-proxy/v1/shipment/%s/track" % sid,
-             timeout=timeout)
+             timeout=timeout, allow_refresh=False, retries=1)
     if r.get("status_code") != 200:
+        _DETAIL_STATE["fail"] = (_DETAIL_STATE.get("fail") or 0) + 1
+        if _DETAIL_STATE["fail"] >= 2:
+            _DETAIL_STATE["broken_until"] = now + DETAIL_BROKEN_TTL
+            _DETAIL_STATE["fail"] = 0
         return {"_error": "HTTP %s %s" % (r.get("status_code"),
                                           (r.get("text") or "")[:160])}
+    _DETAIL_STATE["fail"] = 0
     d = _json(r)
     res = d.get("results")
     if isinstance(res, list) and res:
@@ -553,10 +624,12 @@ def track_one(shipment_id, timeout=300, with_detail=True):
     from concurrent.futures import ThreadPoolExecutor
     mts = {}
     dt = {}
+    skip_detail = time.time() < (_DETAIL_STATE.get("broken_until") or 0)
     try:
         with ThreadPoolExecutor(max_workers=2) as ex:
             f1 = ex.submit(multi_track, [sid], None, timeout, None)
-            f2 = ex.submit(_detail_raw, sid, timeout) if with_detail else None
+            f2 = (ex.submit(_detail_raw, sid, timeout)
+                  if (with_detail and not skip_detail) else None)
             mts = f1.result() or {}
             dt = f2.result() if f2 is not None else {}
     except Exception as e:
