@@ -14,7 +14,7 @@
 #   cp deploy/run_supervisor.sh <domain>/run_supervisor.sh
 #   chmod +x <domain>/*.sh && sh <domain>/run_supervisor.sh
 #
-DOM=/home/u753709245/domains/humanrightswing.in
+DOM=${EKART_DOMAIN_DIR:-/home/u753709245/domains/humanrightswing.in}
 APP=$DOM/public_html
 SOCK=$DOM/app.sock
 LOG=$DOM/app.log
@@ -23,6 +23,11 @@ STARTED=$DOM/app.started
 LOCK=$DOM/.start.lock
 PY=$DOM/.venv/bin/python
 CHK=$DOM/check_sock.sh
+
+# Host har background process ko ~60 minute baad maar deta hai (SSH se start
+# kiya ho ya PHP se - dono me). Isliye app ko us limit se pehle hi refresh
+# kar dete hain, taaki host kabhi use chhuu hi na sake.
+APP_MAX_AGE=${EKART_APP_MAX_AGE_SEC:-2700}          # 45 minutes
 
 cd "$APP" || exit 1
 
@@ -68,18 +73,30 @@ code_mtime() {
 }
 CODE_MT=$(code_mtime)
 APP_MT=$(stat -c %Y "$STARTED" 2>/dev/null || echo 0)
+NOW=$(date +%s 2>/dev/null || echo 0)
 RESTART_NEEDED=0
+REASON=""
+
+# ── app ki umar: 60-minute host limit se pehle refresh ───────────────────────
+APP_AGE=0
+[ "$APP_MT" -gt 0 ] && [ "$NOW" -gt 0 ] && APP_AGE=$((NOW - APP_MT))
+if [ "$APP_AGE" -gt "$APP_MAX_AGE" ]; then
+  REASON="app is ${APP_AGE}s old - refreshing before the host kills it"
+  RESTART_NEEDED=1
+fi
 
 # ── already up and reachable? then nothing to do ────────────────────────────
 if [ -S "$SOCK" ] && sh "$CHK" "$SOCK" >/dev/null 2>&1; then
   # APP_MT == 0 -> marker missing (first run after this feature was added):
   # restart once so the marker is written and the running code matches disk.
   if [ "$CODE_MT" -gt 0 ] && { [ "$APP_MT" -eq 0 ] || [ "$CODE_MT" -gt "$APP_MT" ]; }; then
-    echo "$(date -u '+%Y-%m-%d %H:%M:%S') new code deployed - restarting app" >> "$LOG"
+    REASON="new code deployed - restarting app"
     RESTART_NEEDED=1
-  else
+  fi
+  if [ "$RESTART_NEEDED" -eq 0 ]; then
     exit 0
   fi
+  echo "$(date -u '+%Y-%m-%d %H:%M:%S') $REASON" >> "$LOG"
 fi
 
 # ── busy app safety: ek live serve.py process socket refuse kar sakta hai ───
@@ -101,7 +118,8 @@ fi
 rm -f "$SOCK"
 for p in $(ls /proc 2>/dev/null | grep -E '^[0-9]+$'); do
   [ "$p" = "$$" ] && continue
-  cl=$(tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null)
+  # process beech me mar sakta hai - isliye stderr band (log me noise nahi)
+  cl=$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null) || continue
   case "$cl" in
     *python*serve.py*) kill -9 "$p" 2>/dev/null ;;
   esac

@@ -66,7 +66,32 @@ function ekart_pid_alive(string $pidFile): bool
     if ($pid === '' || !ctype_digit($pid)) {
         return false;
     }
-    return @file_exists('/proc/' . $pid);
+    $stat = @file_get_contents('/proc/' . $pid . '/stat');
+    if ($stat === false || $stat === '') {
+        return false;
+    }
+    // A killed process can still be a zombie for a moment - /proc/<pid>
+    // exists but the process is gone. The state field is the 3rd one.
+    if (preg_match('/^\d+\s+\(.*\)\s+([A-Z])/', $stat, $m)) {
+        return $m[1] !== 'Z' && $m[1] !== 'X';
+    }
+    return true;
+}
+
+
+/** Is a supervise.sh process running at all? */
+function ekart_supervisor_running(): bool
+{
+    foreach (glob('/proc/[0-9]*/cmdline') ?: array() as $path) {
+        $raw = @file_get_contents($path);
+        if ($raw === false || $raw === '') {
+            continue;
+        }
+        if (strpos(str_replace("\0", ' ', $raw), 'supervise.sh') !== false) {
+            return true;
+        }
+    }
+    return false;
 }
 
 
@@ -136,6 +161,14 @@ function ekart_app_process_alive(): bool
         }
         $cmd = str_replace("\0", ' ', $raw);
         if (strpos($cmd, 'serve.py') !== false && strpos($cmd, 'python') !== false) {
+            // A zombie still has a /proc entry - check that it really runs.
+            $pid = basename(dirname($path));
+            $stat = @file_get_contents('/proc/' . $pid . '/stat');
+            if ($stat !== false && $stat !== ''
+                && preg_match('/^\d+\s+\(.*\)\s+([A-Z])/', $stat, $m)
+                && ($m[1] === 'Z' || $m[1] === 'X')) {
+                continue;
+            }
             return true;
         }
     }
@@ -217,14 +250,20 @@ function ekart_start_app(
  */
 function ekart_ensure_supervisor(string $domainDir, string $supLog): void
 {
-    if (ekart_pid_alive($domainDir . '/supervisor.pid')) {
+    if (ekart_pid_alive($domainDir . '/supervisor.pid')
+        && ekart_supervisor_running()) {
         return;
     }
     $script = $domainDir . '/supervise.sh';
     if (!is_file($script)) {
         return;
     }
-    ekart_spawn_bg('/bin/sh ' . escapeshellarg($script), $supLog);
+    // The timings are set explicitly: a successor supervisor must never
+    // inherit a shortened test value from whatever started it.
+    ekart_spawn_bg('/bin/sh ' . escapeshellarg($script), $supLog, array(
+        'EKART_SUPERVISE_RENEW_SEC' => '2400',   // renew before 60 min
+        'EKART_APP_MAX_AGE_SEC'     => '2700',   // refresh app before 60 min
+    ));
 }
 
 
