@@ -28,6 +28,8 @@ Notes:
   mat add karein (Hostinger ka deploy composer step fail ho jata hai).
 - `data/*.json` `.gitignore` me hai → Hostinger publish inhe overwrite nahi karta,
   isliye server par saved TMS results deploy ke baad bhi safe rehte hain.
+  Fresh clone / naye domain ke liye seed dataset yahan se laao:
+  `python tools/restore_seed_data.py` (git history se sanitize dataset).
 
 ---
 
