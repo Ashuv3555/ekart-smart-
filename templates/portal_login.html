@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ekart Smart — Team Login</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}?v={{ static_v('css/app.css') }}">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📦</text></svg>">
+</head>
+<body class="portal-body">
+
+<div class="portal-wrap">
+  <div class="portal-card">
+    <div class="portal-brand">
+      <div class="brand-mark">ES</div>
+      <div>
+        <div class="brand-name">Ekart Smart</div>
+        <div class="brand-sub">Team Portal</div>
+      </div>
+    </div>
+
+    <div class="tabs" id="tabs">
+      <button class="tab active" data-tab="login">Login</button>
+      <button class="tab" data-tab="signup">Sign up</button>
+    </div>
+
+    <!-- LOGIN -->
+    <form id="loginForm" class="portal-form">
+      <div class="field"><label for="liMobile">Mobile number</label>
+        <input id="liMobile" class="inp" inputmode="numeric" maxlength="13"
+               autocomplete="username" placeholder="10-digit mobile"></div>
+      <div class="field"><label for="liPass">Password</label>
+        <input id="liPass" class="inp" type="password"
+               autocomplete="current-password" placeholder="Password"></div>
+      <div class="msg" id="loginMsg"></div>
+      <button class="btn primary wide" id="loginBtn" type="button">Login</button>
+      <p class="portal-note">Telecaller and delivery boy accounts use the same
+        login. Admin accounts continue on the
+        <a href="/login">control panel login</a>.</p>
+    </form>
+
+    <!-- SIGNUP -->
+    <form id="signupForm" class="portal-form hidden">
+      <div class="field"><label for="suName">Full name</label>
+        <input id="suName" class="inp" placeholder="Your name"></div>
+      <div class="field"><label for="suMobile">Mobile number</label>
+        <input id="suMobile" class="inp" inputmode="numeric" maxlength="13"
+               placeholder="10-digit mobile"></div>
+      <div class="field"><label for="suRole">I am joining as</label>
+        <select id="suRole" class="inp">
+          <option value="tc">Telecaller</option>
+          <option value="dp">Delivery boy</option>
+        </select></div>
+      <div class="field"><label for="suPass">Password</label>
+        <input id="suPass" class="inp" type="password"
+               autocomplete="new-password" placeholder="Minimum 4 characters"></div>
+      <div class="field"><label for="suPass2">Confirm password</label>
+        <input id="suPass2" class="inp" type="password"
+               autocomplete="new-password" placeholder="Repeat password"></div>
+      <div class="msg" id="signupMsg"></div>
+      <button class="btn primary wide" id="signupBtn" type="button">Create account</button>
+    </form>
+  </div>
+</div>
+
+<div class="toast hidden" id="toast"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+const TOKEN_KEY = 'ekart_app_token';
+
+function setMsg(el, text, kind) {
+  el.textContent = text || '';
+  el.className = 'msg' + (text ? ' show ' + (kind || 'bad') : '');
+}
+function storeToken(t) {
+  try { localStorage.setItem(TOKEN_KEY, t); } catch (e) {}
+}
+function token() {
+  try { return localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; }
+}
+async function api(path, opts) {
+  const o = Object.assign({}, opts || {});
+  o.headers = Object.assign({'Content-Type': 'application/json'}, o.headers || {});
+  if (token()) o.headers['Authorization'] = 'Bearer ' + token();
+  const r = await fetch(path, o);
+  let d = {};
+  try { d = await r.json(); } catch (e) {}
+  if (!r.ok) {
+    if (r.status === 401) {
+      try { localStorage.removeItem(TOKEN_KEY); } catch (e) {}
+    }
+    throw new Error(d.error || ('Request failed (' + r.status + ')'));
+  }
+  return d;
+}
+
+const tabs = Array.from(document.querySelectorAll('.tab'));
+tabs.forEach(b => b.onclick = () => {
+  tabs.forEach(x => x.classList.toggle('active', x === b));
+  $('#loginForm').classList.toggle('hidden', b.dataset.tab !== 'login');
+  $('#signupForm').classList.toggle('hidden', b.dataset.tab !== 'signup');
+});
+
+$('#loginBtn').onclick = async () => {
+  const m = $('#liMobile').value.trim();
+  const p = $('#liPass').value;
+  if (!m || !p) { setMsg($('#loginMsg'), 'Enter your mobile number and password'); return; }
+  $('#loginBtn').disabled = true;
+  try {
+    const d = await api('/api/app/login', {method: 'POST',
+      body: JSON.stringify({mobile: m, password: p})});
+    storeToken(d.token);
+    location.href = '/portal';
+  } catch (e) {
+    setMsg($('#loginMsg'), e.message);
+  }
+  $('#loginBtn').disabled = false;
+};
+
+$('#signupBtn').onclick = async () => {
+  const name = $('#suName').value.trim();
+  const m = $('#suMobile').value.trim();
+  const p = $('#suPass').value;
+  const p2 = $('#suPass2').value;
+  if (!name) { setMsg($('#signupMsg'), 'Enter your full name'); return; }
+  if (!/^\d{10}$/.test(m.replace(/\D/g, ''))) {
+    setMsg($('#signupMsg'), 'Enter a valid 10-digit mobile number'); return;
+  }
+  if (p.length < 4) { setMsg($('#signupMsg'), 'Password must be at least 4 characters'); return; }
+  if (p !== p2) { setMsg($('#signupMsg'), 'Both passwords must match'); return; }
+  $('#signupBtn').disabled = true;
+  try {
+    const d = await api('/api/app/signup', {method: 'POST',
+      body: JSON.stringify({name: name, mobile: m, password: p,
+                            role: $('#suRole').value})});
+    storeToken(d.token);
+    location.href = '/portal';
+  } catch (e) {
+    setMsg($('#signupMsg'), e.message);
+  }
+  $('#signupBtn').disabled = false;
+};
+
+// already logged in? go straight to the portal
+if (token()) {
+  api('/api/app/me').then(() => { location.href = '/portal'; }).catch(() => {});
+}
+</script>
+</body>
+</html>

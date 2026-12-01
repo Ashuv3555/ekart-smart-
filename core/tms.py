@@ -666,6 +666,46 @@ def track_one(shipment_id, timeout=300, with_detail=True):
     return rec
 
 
+def track_many(ids, workers=None, timeout=300, progress=None, deadline=None):
+    """BULK single search - full customer record for every tracking ID.
+
+    1 multi-track call (status/items/hubs for all IDs) + per-ID detail call
+    (customer name/address/events) in parallel. Yahi "single search" hai -
+    bas ek request me, background job ke andar.
+    """
+    ids = [i.strip() for i in ids if i and i.strip()]
+    if not ids or not secret():
+        return {}
+    n = workers or int(os.environ.get("EKART_DETAIL_WORKERS", "6"))
+    n = max(1, min(n, len(ids)))
+    mts = multi_track(ids, timeout=timeout)
+    if progress:
+        progress(0, len(ids), "status fetched")
+
+    def one(sid):
+        if deadline and time.time() >= deadline:
+            return sid, {"_error": "skipped - time limit"}
+        try:
+            dt = _detail_raw(sid, timeout=timeout)
+        except Exception as e:
+            dt = {"_error": "%s: %s" % (type(e).__name__, e)}
+        return sid, dt
+
+    out = {}
+    done = 0
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=n) as ex:
+        for sid, dt in ex.map(one, ids):
+            rec = merge_shipment(mts.get(sid) or {}, dt)
+            if rec:
+                rec.setdefault("shipment_id", sid)
+                out[sid] = rec
+            done += 1
+            if progress:
+                progress(done, len(ids), sid)
+    return out
+
+
 def bag_one(bag_id, timeout=300):
     """SINGLE bag ID - bag detail + shipment list.
 

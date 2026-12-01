@@ -279,6 +279,9 @@ tbody tr.nf td:first-child{box-shadow:inset 3px 0 0 var(--bad)}
 .sec-title{font-size:12px;text-transform:uppercase;letter-spacing:.8px;
   color:var(--fg3);font-weight:700;margin:16px 0 9px;padding-bottom:6px;
   border-bottom:1px solid var(--line)}
+/* clickable id inside a table (bag / tracking id) */
+.lnk{color:var(--acc);text-decoration:none;border-bottom:1px dashed var(--acc)}
+.lnk:hover{color:var(--acc2);border-bottom-style:solid}
 .tl{position:relative;padding-left:20px}
 .tl::before{content:"";position:absolute;left:5px;top:6px;bottom:6px;
   width:2px;background:var(--line2)}
@@ -416,3 +419,44 @@ tbody tr.nf td:first-child{box-shadow:inset 3px 0 0 var(--bad)}
 .team-row .m{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11.5px;
   color:var(--fg3)}
 .team-row .n{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+/* ══ TEAM PORTAL (telecaller / delivery boy) ══ */
+.portal-body{background:var(--bg);min-height:100vh;margin:0}
+.portal-wrap{min-height:100vh;display:flex;align-items:center;
+  justify-content:center;padding:24px}
+.portal-card{width:100%;max-width:430px;background:var(--card);border:1px solid var(--line);
+  border-radius:16px;box-shadow:var(--sh);padding:24px 26px}
+.portal-brand{display:flex;align-items:center;gap:12px;margin-bottom:18px}
+.portal-head{display:flex;align-items:center;justify-content:space-between;
+  gap:14px;padding:12px 20px;background:var(--card);border-bottom:1px solid var(--line);
+  position:sticky;top:0;z-index:20}
+.portal-head .portal-brand{margin:0}
+.portal-head-right{display:flex;align-items:center;gap:9px}
+.portal-main{padding:18px 20px 40px;max-width:1240px;margin:0 auto}
+.portal-grid{display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(360px,1fr))}
+.portal-col{min-width:0}
+.tabs{display:flex;gap:6px;background:var(--card2);border:1px solid var(--line);
+  border-radius:10px;padding:4px;margin-bottom:16px}
+.tabs .tab{flex:1;border:0;background:transparent;color:var(--fg2);font-weight:650;
+  font-size:13px;padding:8px 10px;border-radius:8px;cursor:pointer}
+.tabs .tab.active{background:var(--card);color:var(--acc);box-shadow:var(--sh)}
+.portal-form .field{margin-bottom:12px}
+.portal-note{margin:14px 0 0;font-size:11.5px;color:var(--fg3);line-height:1.5}
+.portal-note a{color:var(--acc)}
+.btn.wide{width:100%;justify-content:center;padding:11px 14px;font-size:13.5px}
+.inp{width:100%;background:var(--card);border:1px solid var(--line2);color:var(--fg);
+  padding:9px 11px;border-radius:9px;outline:none;font-size:13px;font-family:inherit}
+.inp:focus{border-color:var(--acc);box-shadow:0 0 0 3px rgba(37,99,235,.12)}
+select.inp{appearance:none;background-image:linear-gradient(45deg,transparent 50%,
+  var(--fg3) 50%),linear-gradient(135deg,var(--fg3) 50%,transparent 50%);
+  background-position:calc(100% - 16px) 50%,calc(100% - 11px) 50%;
+  background-size:5px 5px,5px 5px;background-repeat:no-repeat;padding-right:32px}
+textarea.inp{resize:vertical;line-height:1.45}
+.d-grid{display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(190px,1fr))}
+.field label{display:block;font-size:11px;color:var(--fg3);text-transform:uppercase;
+  letter-spacing:.6px;font-weight:700;margin-bottom:5px}
+@media(max-width:640px){
+  .portal-head{flex-wrap:wrap}
+  .portal-main{padding:14px 12px 30px}
+  .portal-card{padding:20px 18px}
+}

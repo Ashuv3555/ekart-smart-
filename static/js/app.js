@@ -94,6 +94,8 @@ async function boot() {
     if (d.item_match) {
       const bm = $('#badgeMatch');
       if (bm) bm.textContent = d.item_match.multi_groups || 0;
+      const bil = $('#badgeItemList');
+      if (bil) bil.textContent = d.item_match.groups || 0;
     }
     const bl = $('#badgeLead');
     if (bl) bl.textContent = d.assigned || 0;
@@ -356,6 +358,120 @@ function renderPager(r) {
   });
 }
 
+/* ── BAG DETAIL (Excel-style list of the bag's shipments) ── */
+async function openBag(bid) {
+  const m = $('#modal');
+  m.classList.remove('hidden');
+  $('#mId').textContent = bid;
+  $('#mStatus').innerHTML = '<span class="chip info">loading</span>';
+  $('#mBody').innerHTML = '<div class="muted pad">Loading…</div>';
+  try {
+    const d = await api('/api/bags/' + encodeURIComponent(bid));
+    const bag = d.bag || {};
+    const rows = d.shipments || [];
+    $('#mStatus').innerHTML = `<span class="chip ok">${rows.length} shipments</span>`;
+    let h = `<div class="d-grid">
+      <div class="d-item"><div class="d-lab">Bag ID</div>
+        <div class="d-val mono">${esc(bag.bag_tracking_id || bid)}</div></div>
+      <div class="d-item"><div class="d-lab">Status</div>
+        <div class="d-val">${esc(bag.bag_status || '—')}</div></div>
+      <div class="d-item"><div class="d-lab">Source Hub</div>
+        <div class="d-val">${esc(bag.source_hub_name || '—')}</div></div>
+      <div class="d-item"><div class="d-lab">Destination Hub</div>
+        <div class="d-val">${esc(bag.destination_hub_name || '—')}</div></div>
+      <div class="d-item"><div class="d-lab">Current Hub</div>
+        <div class="d-val">${esc(bag.current_hub_name || '—')}</div></div>
+      <div class="d-item"><div class="d-lab">Received</div>
+        <div class="d-val">${esc(bag.bag_receive_time || '—')}</div></div>
+      <div class="d-item"><div class="d-lab">Shipments</div>
+        <div class="d-val">${rows.length}</div></div>
+      <div class="d-item"><div class="d-lab">COD</div>
+        <div class="d-val">${esc(Number(d.cod || 0).toLocaleString('en-IN'))}</div></div>
+    </div>`;
+    h += `<div class="sec-title">Shipments in this bag (${rows.length})</div>
+      <div class="table-wrap"><table class="tbl hover">
+        <thead><tr><th>Bag ID</th><th>Tracking ID</th><th>Item</th>
+          <th class="num">COD</th><th>Dispatch</th><th>Status</th>
+          <th>Hub</th><th>Pin</th></tr></thead>
+        <tbody>${rows.map(r => `<tr data-sid="${esc(r.shipment_id)}">
+          <td class="mono dim">${esc(r.bag_id || bid)}</td>
+          <td class="mono">${esc(r.shipment_id)}</td>
+          <td class="wrap">${esc(r.item || '—')}</td>
+          <td class="num">${esc(r.cod ?? '—')}</td>
+          <td class="dim">${esc(r.dispatch_time || r.first_receive_time || '—')}</td>
+          <td>${r.error ? `<span class="chip bad">${esc(r.error)}</span>`
+            : groupChip(r.status_group)}</td>
+          <td class="dim">${esc(r.delivery_hub || '—')}</td>
+          <td class="dim">${esc(r.pincode || '—')}</td>
+        </tr>`).join('') || '<tr><td colspan="8" class="dim pad">No shipments</td></tr>'}
+        </tbody></table></div>`;
+    const miss = rows.filter(r => r.error).length;
+    if (miss) {
+      h += `<div class="pad"><div class="msg bad show">
+        ${miss} shipment${miss === 1 ? '' : 's'} is/are not in the local data yet.
+        Fetch them from TMS to fill item, COD and dispatch time.</div>
+        <button class="btn primary" id="bagFetchBtn">
+          Fetch ${miss} missing shipment${miss === 1 ? '' : 's'}</button>
+        <span class="hint" id="bagFetchInfo" style="margin-left:10px"></span></div>`;
+    }
+    $('#mBody').innerHTML = h;
+    $$('#mBody tr[data-sid]').forEach(tr => tr.onclick = () => {
+      if (tr.querySelector('.chip.bad')) { toast('Shipment details not loaded yet', 'bad'); return; }
+      openShipment(tr.dataset.sid);
+    });
+    const fb = $('#bagFetchBtn');
+    if (fb) fb.onclick = () => fetchBagShipments(bid);
+  } catch (e) {
+    $('#mBody').innerHTML = `<div class="pad"><div class="msg bad show">${esc(e.message)}</div></div>`;
+  }
+}
+
+/* Bag ke missing shipments background me fetch karo (60s limit safe) */
+async function fetchBagShipments(bid) {
+  const btn = $('#bagFetchBtn');
+  const info = $('#bagFetchInfo');
+  if (btn) btn.disabled = true;
+  if (info) info.textContent = 'starting…';
+  let jobId = null;
+  try {
+    const r = await api('/api/jobs/bag-shipments', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bag_id: bid })
+    });
+    if (!r.job_id) {
+      if (info) info.textContent = r.message || 'nothing to fetch';
+      return;
+    }
+    jobId = r.job_id;
+  } catch (e) {
+    if (info) info.textContent = e.message;
+    if (btn) btn.disabled = false;
+    return;
+  }
+  const poll = async () => {
+    let job;
+    try {
+      const rr = await api('/api/jobs/' + jobId);
+      job = rr.job;
+    } catch (e) {
+      if (info) info.textContent = e.message;
+      if (btn) btn.disabled = false;
+      return;
+    }
+    if (info) info.textContent = `${job.done}/${job.total} fetched`;
+    if (job.state === 'running') { setTimeout(poll, 1500); return; }
+    if (job.state === 'error') {
+      if (info) info.textContent = job.error || 'failed';
+      if (btn) btn.disabled = false;
+      return;
+    }
+    const res = job.result || {};
+    toast(`Fetched ${res.found || 0}/${res.requested || 0} shipments`, 'ok');
+    openBag(bid);
+  };
+  setTimeout(poll, 800);
+}
+
 /* ── DETAIL ── */
 async function openShipment(sid) {
   const m = $('#modal');
@@ -364,9 +480,59 @@ async function openShipment(sid) {
   try {
     const d = await api('/api/shipments/' + encodeURIComponent(sid));
     const s = d.shipment;
+    if (!s) {
+      $('#mId').textContent = sid;
+      $('#mStatus').innerHTML = '<span class="chip bad">not found</span>';
+      $('#mBody').innerHTML =
+        '<div class="pad"><div class="msg bad show">This shipment is not in the ' +
+        'local data yet. Run a single search for it first.</div></div>';
+      return;
+    }
     $('#mId').textContent = s.shipment_id;
     $('#mStatus').innerHTML = groupChip(s.status_group);
-    let h = '<div class="d-grid">';
+    let h = '';
+    // ── CONTACT FIRST (name / address / mobile on top) ──
+    if (d.detail) {
+      const dt = d.detail;
+      const contact = [dt.address1, dt.address2, dt.city, dt.state, dt.pincode]
+        .filter(Boolean).join(', ');
+      h += `<div class="sec-title">Customer Contact</div><div class="d-grid">`;
+      const p = (l, v) => {
+        h += `<div class="d-item"><div class="d-lab">${esc(l)}</div>
+          <div class="d-val">${esc(v || '—')}</div></div>`;
+      };
+      p('Customer', dt.customer_name);
+      p('Address', contact);
+      p('City', dt.city); p('State', dt.state); p('Pincode', dt.pincode);
+      p('Hub', dt.hub_display_name || dt.hub_name);
+      p('Zone', dt.zone); p('COC', dt.coc_code);
+      p('Merchant', dt.merchant_id);
+      h += '</div>';
+      if (d.call) {
+        h += `<div class="sec-title">Call Log (${d.call.count})</div>
+          <div class="d-grid">
+            <div class="d-item"><div class="d-lab">Last Feedback</div>
+              <div class="d-val">${esc(d.call.feedback || '—')}</div></div>
+            <div class="d-item"><div class="d-lab">Customer Mobile</div>
+              <div class="d-val">${esc(d.call.customer_mobile || '—')}</div></div>
+            <div class="d-item"><div class="d-lab">Landmark</div>
+              <div class="d-val">${esc(d.call.landmark || '—')}</div></div>
+            <div class="d-item"><div class="d-lab">Other Address</div>
+              <div class="d-val">${esc(d.call.alt_address || '—')}</div></div>
+            <div class="d-item"><div class="d-lab">Calls</div>
+              <div class="d-val">${esc(d.call.count)}</div></div>
+          </div>`;
+      }
+    }
+    if (d.bridge && d.bridge.bridge) {
+      h += `<div class="sec-title">Bridge Number</div><div class="d-grid">
+        <div class="d-item"><div class="d-lab">Bridge</div>
+          <div class="d-val mono">${esc(d.bridge.bridge)}</div></div>
+        <div class="d-item"><div class="d-lab">PIN</div>
+          <div class="d-val mono">${esc(d.bridge.pin || '—')}</div></div>
+      </div>`;
+    }
+    h += '<div class="sec-title">Shipment</div><div class="d-grid">';
     const add = (l, v) => {
       h += `<div class="d-item"><div class="d-lab">${esc(l)}</div>
         <div class="d-val">${esc(v === '' || v == null ? '—' : v)}</div></div>`;
@@ -415,21 +581,6 @@ async function openShipment(sid) {
         notes.map(n => `<div class="d-item"><div class="d-lab">${esc(n[0])}</div>
           <div class="d-val">${esc(n[1])}</div></div>`).join('') + '</div>';
     }
-    if (d.detail) {
-      const dt = d.detail;
-      h += '<div class="sec-title">Customer (private dataset)</div><div class="d-grid">';
-      const p = (l, v) => {
-        h += `<div class="d-item"><div class="d-lab">${esc(l)}</div>
-          <div class="d-val">${esc(v || '—')}</div></div>`;
-      };
-      p('Customer', dt.customer_name);
-      p('Address', [dt.address1, dt.address2].filter(Boolean).join(', '));
-      p('City', dt.city); p('State', dt.state); p('Pincode', dt.pincode);
-      p('Hub', dt.hub_display_name || dt.hub_name);
-      p('Zone', dt.zone); p('COC', dt.coc_code);
-      p('Merchant', dt.merchant_id);
-      h += '</div>';
-    }
     if (d.timeline && d.timeline.length) {
       h += `<div class="sec-title">Event Timeline (${d.timeline.length})</div>
         <div class="tl">` + d.timeline.map(e => `
@@ -475,7 +626,8 @@ async function loadBags() {
     barBlock($('#bagStatusBars'), s.status || []);
     barBlock($('#bagDestBars'), (s.dest_hubs || []).slice(0, 16));
     tb.innerHTML = r.bags.map(b => `<tr>
-      <td class="mono">${esc(b.bag_tracking_id)}</td>
+      <td class="mono"><a href="#" class="lnk" data-bag="${esc(b.bag_tracking_id)}"
+        >${esc(b.bag_tracking_id)}</a></td>
       <td><span class="chip ${b.bag_status === 'IN_TRANSIT' ? 'info'
         : b.bag_status === 'TERMINATED' ? '' : 'ok'}">${esc(b.bag_status || '—')}</span></td>
       <td class="num">${b.shipment_count}</td>
@@ -486,6 +638,10 @@ async function loadBags() {
       <td class="mono dim wrap" title="${esc((b.shipment_ids || []).join(', '))}"
         >${esc((b.shipment_ids || []).join(', '))}</td>
     </tr>`).join('') || '<tr><td colspan="8" class="dim pad">No bags</td></tr>';
+    $$('#bagTbl tbody a[data-bag]').forEach(a => a.onclick = ev => {
+      ev.preventDefault(); ev.stopPropagation();
+      openBag(a.dataset.bag);
+    });
   } catch (e) {
     tb.innerHTML = `<tr><td colspan="8" class="dim pad">${esc(e.message)}</td></tr>`;
   }
@@ -508,6 +664,163 @@ async function loadItems() {
   } catch (e) {
     tb.innerHTML = `<tr><td colspan="6" class="dim pad">${esc(e.message)}</td></tr>`;
   }
+}
+
+/* ── ITEM LIST (product selection -> single search) ── */
+let IL_ROWS = [];
+const IL_SEL = new Set();
+
+function ilSelectedShipments() {
+  const ids = [];
+  const seen = new Set();
+  IL_ROWS.filter(r => IL_SEL.has(r.key)).forEach(r => {
+    (r.shipments || []).forEach(sid => {
+      if (!seen.has(sid)) { seen.add(sid); ids.push(sid); }
+    });
+  });
+  return ids;
+}
+
+function ilSelInfo() {
+  const ids = ilSelectedShipments();
+  const el = $('#ilSelInfo');
+  if (el) {
+    el.textContent = `${IL_SEL.size} product${IL_SEL.size === 1 ? '' : 's'} ` +
+      `selected · ${ids.length} shipment${ids.length === 1 ? '' : 's'}`;
+  }
+  const btn = $('#ilSearchBtn');
+  if (btn) btn.disabled = !ids.length;
+}
+
+function renderItemList() {
+  const tb = $('#ilTbl tbody');
+  tb.innerHTML = IL_ROWS.map(r => `<tr data-key="${esc(r.key)}">
+    <td class="sel"><input type="checkbox" data-key="${esc(r.key)}"
+        ${IL_SEL.has(r.key) ? 'checked' : ''}></td>
+    <td class="wrap" title="${esc(r.title)}">${esc(r.title)}
+      ${r.variants && r.variants.length > 1
+        ? `<div class="dim" style="font-size:11px">${r.variants.length} name variants</div>`
+        : ''}</td>
+    <td class="num">${r.count}</td>
+    <td class="num">${esc(Number(r.cod || 0).toLocaleString('en-IN'))}</td>
+    <td class="dim">${esc((r.hubs || []).slice(0, 3).map(h => h[0]).join(' · ') || '—')}</td>
+    <td>${(r.groups || []).slice(0, 3).map(g =>
+      `<span class="chip">${esc(g[0])} ${g[1]}</span>`).join(' ')}</td>
+  </tr>`).join('') || '<tr><td colspan="6" class="dim pad">No products</td></tr>';
+  $$('#ilTbl tbody input[type=checkbox]').forEach(cb => cb.onclick = ev => {
+    ev.stopPropagation();
+    if (cb.checked) IL_SEL.add(cb.dataset.key); else IL_SEL.delete(cb.dataset.key);
+    ilSelInfo();
+  });
+  $$('#ilTbl tbody tr').forEach(tr => tr.onclick = () => {
+    const cb = tr.querySelector('input[type=checkbox]');
+    cb.checked = !cb.checked;
+    cb.onclick({ stopPropagation() {} });
+    ilSelInfo();
+  });
+  ilSelInfo();
+}
+
+async function loadItemList() {
+  const tb = $('#ilTbl tbody');
+  const q = (($('#ilSearch') || {}).value || '').trim();
+  if (!tb.innerHTML) tb.innerHTML = '<tr><td colspan="6" class="dim pad">Loading…</td></tr>';
+  try {
+    const r = await api('/api/item-list' + (q ? '?q=' + encodeURIComponent(q) : ''));
+    IL_ROWS = r.items || [];
+    $('#ilSub').textContent =
+      `${r.total} products · ${r.shipments} shipments · ` +
+      `₹${Number(r.cod || 0).toLocaleString('en-IN')} COD · size/quantity ignore`;
+    const kp = [
+      ['Products', r.total || 0, 'unique items', 'info'],
+      ['Shipments', r.shipments || 0, 'in the product list', 'purple'],
+      ['COD', '₹' + Number(r.cod || 0).toLocaleString('en-IN'), 'total value', 'warn'],
+      ['Selected', IL_SEL.size, 'products checked', IL_SEL.size ? 'ok' : ''],
+    ];
+    $('#ilKpis').innerHTML = kp.map(c => `
+      <div class="kpi ${c[3]}">
+        <div class="kpi-label">${esc(c[0])}</div>
+        <div class="kpi-val">${esc(c[1])}</div>
+        <div class="kpi-sub">${esc(c[2])}</div>
+      </div>`).join('');
+    renderItemList();
+  } catch (e) {
+    tb.innerHTML = `<tr><td colspan="6" class="dim pad">${esc(e.message)}</td></tr>`;
+  }
+}
+
+/* Single search for the selected products - background job (60s limit safe) */
+async function runItemSingleSearch() {
+  const ids = ilSelectedShipments();
+  if (!ids.length) { toast('Select at least one product', 'bad'); return; }
+  const m = $('#modal');
+  m.classList.remove('hidden');
+  $('#mId').textContent = 'Single search';
+  $('#mStatus').innerHTML = '<span class="chip info">running</span>';
+  $('#mBody').innerHTML =
+    `<div class="pad"><div class="muted">Starting…</div>
+     <div class="muted" id="ilJobInfo" style="margin-top:8px"></div></div>`;
+  let jobId = null;
+  try {
+    const r = await api('/api/jobs/single-search', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids: ids, save: true })
+    });
+    jobId = r.job_id;
+  } catch (e) {
+    $('#mBody').innerHTML = `<div class="pad"><div class="msg bad show">${esc(e.message)}</div></div>`;
+    return;
+  }
+  const poll = async () => {
+    let job;
+    try {
+      const r = await api('/api/jobs/' + jobId);
+      job = r.job;
+    } catch (e) {
+      $('#mBody').innerHTML = `<div class="pad"><div class="msg bad show">${esc(e.message)}</div></div>`;
+      return;
+    }
+    const info = $('#ilJobInfo');
+    if (info) {
+      info.textContent = `${job.done}/${job.total} fetched · ${job.message || ''}`;
+    }
+    if (job.state === 'running') { setTimeout(poll, 1500); return; }
+    if (job.state === 'error') {
+      $('#mStatus').innerHTML = '<span class="chip bad">failed</span>';
+      $('#mBody').innerHTML = `<div class="pad"><div class="msg bad show">${esc(job.error || 'failed')}</div></div>`;
+      return;
+    }
+    const res = job.result || {};
+    const rows = res.shipments || [];
+    $('#mStatus').innerHTML = `<span class="chip ok">${rows.length} found</span>`;
+    $('#mBody').innerHTML = renderSearchResultTable(rows);
+    $$('#mBody tr[data-sid]').forEach(tr => tr.onclick = () =>
+      openShipment(tr.dataset.sid));
+    toast(`Single search done — ${res.found || 0}/${res.requested || 0} found`, 'ok');
+    boot();
+  };
+  setTimeout(poll, 800);
+}
+
+/* Result table - contact details FIRST (name / address / mobile on top) */
+function renderSearchResultTable(rows) {
+  if (!rows.length) return '<div class="pad"><div class="muted">No results</div></div>';
+  return `<div class="table-wrap"><table class="tbl hover">
+    <thead><tr><th>Shipment</th><th>Customer</th><th>Contact</th>
+      <th>Item</th><th class="num">COD</th><th>Status</th><th>Hub</th>
+      </tr></thead><tbody>${rows.map(r => {
+        const contact = [r.customer_address, r.customer_pincode]
+          .filter(Boolean).join(', ');
+        return `<tr data-sid="${esc(r.shipment_id)}">
+          <td class="mono">${esc(r.shipment_id)}</td>
+          <td class="wrap">${esc(r.customer_name || '—')}</td>
+          <td class="dim wrap">${esc(contact || '—')}</td>
+          <td class="wrap">${esc(r.item_names || '—')}</td>
+          <td class="num">${esc(r.total_price ?? '—')}</td>
+          <td>${groupChip(r.status_group)}</td>
+          <td class="dim">${esc(r.delivery_hub || '—')}</td>
+        </tr>`;
+      }).join('')}</tbody></table></div>`;
 }
 
 /* ── ITEM MATCH (size/qty ignore) ── */
@@ -790,7 +1103,8 @@ function renderSearchResults(d) {
             <th>Source Hub</th><th>Dest Hub</th><th>Current Hub</th>
             <th>Shipment IDs</th></tr></thead>
           <tbody>${rows.map(b => `<tr>
-            <td class="mono">${esc(b.bag_tracking_id)}</td>
+            <td class="mono"><a href="#" class="lnk" data-bag="${esc(b.bag_tracking_id)}"
+              >${esc(b.bag_tracking_id)}</a></td>
             <td><span class="chip ${b.bag_status === 'IN_TRANSIT' ? 'info'
               : b.bag_status === 'TERMINATED' ? '' : 'ok'}">
               ${esc(b.bag_status || (b.error ? 'not found' : '—'))}</span></td>
@@ -801,6 +1115,10 @@ function renderSearchResults(d) {
             <td class="mono dim wrap">${esc((b.shipment_ids || []).join(', '))}</td>
           </tr>`).join('')}</tbody></table></div>
       </div>`;
+    $$('#searchResults a[data-bag]').forEach(a => a.onclick = ev => {
+      ev.preventDefault();
+      openBag(a.dataset.bag);
+    });
     return;
   }
   const list = d.shipments || [];
@@ -902,6 +1220,265 @@ async function loadHealth() {
   }
 }
 
+/* ── HUBS (hub-wise delivery partner + bridge number) ── */
+let HUB_ROWS = [];
+let HUB_UNASSIGNED = [];
+
+function hubStateChip(active) {
+  return active
+    ? '<span class="chip ok">active</span>'
+    : '<span class="chip gray">inactive</span>';
+}
+
+async function loadHubs() {
+  const tb = $('#hubTbl tbody');
+  tb.innerHTML = '<tr><td colspan="8" class="dim pad">Loading…</td></tr>';
+  try {
+    const q = (($('#hubSearch') || {}).value || '').trim().toLowerCase();
+    const r = await api('/api/hubs');
+    HUB_ROWS = r.hubs || [];
+    HUB_UNASSIGNED = r.unassigned_hubs || [];
+    const s = r.summary || {};
+    $('#hubSub').textContent =
+      `${s.assigned_hubs || 0} of ${s.total_hubs || 0} hubs assigned to a ` +
+      `delivery partner · ${s.unassigned_hubs || 0} hubs pending`;
+    const kp = [
+      ['Hubs', s.total_hubs || 0, 'delivery hubs', 'info'],
+      ['Assigned', s.assigned_hubs || 0, 'partner + bridge set', 'ok'],
+      ['Pending', s.unassigned_hubs || 0, 'partner not set',
+        s.unassigned_hubs ? 'warn' : ''],
+      ['Bridge Numbers', HUB_ROWS.filter(h => h.bridge).length,
+        'instant on every tracking ID', 'purple'],
+    ];
+    $('#hubKpis').innerHTML = kp.map(c => `
+      <div class="kpi ${c[3]}">
+        <div class="kpi-label">${esc(c[0])}</div>
+        <div class="kpi-val">${esc(c[1])}</div>
+        <div class="kpi-sub">${esc(c[2])}</div>
+      </div>`).join('');
+    const bh = $('#badgeHub');
+    if (bh) bh.textContent = s.total_hubs || 0;
+
+    // hub dropdown - assigned + unassigned hubs
+    const pick = $('#hubPick');
+    if (pick) {
+      const all = [
+        ...HUB_ROWS.map(h => ({ hub: h.hub, n: h.shipments })),
+        ...HUB_UNASSIGNED.map(h => ({ hub: h.hub, n: h.shipments })),
+      ].sort((a, b) => (b.n || 0) - (a.n || 0));
+      const cur = pick.value;
+      pick.innerHTML = '<option value="">— Select hub —</option>' +
+        all.map(h => `<option value="${esc(h.hub)}">${esc(h.hub)} ` +
+          `(${h.n || 0})</option>`).join('');
+      if (cur) pick.value = cur;
+    }
+
+    const rows = HUB_ROWS.filter(h => !q ||
+      (h.hub || '').toLowerCase().includes(q) ||
+      (h.dp_name || '').toLowerCase().includes(q) ||
+      (h.dp || '').includes(q));
+    tb.innerHTML = rows.map(h => `<tr data-hub="${esc(h.hub)}">
+      <td class="wrap">${esc(h.hub)}</td>
+      <td class="num">${h.shipments || 0}</td>
+      <td>${esc(h.dp_name || '—')}</td>
+      <td class="mono dim">${esc(h.dp || '—')}</td>
+      <td class="mono">${esc(h.bridge || '—')}</td>
+      <td class="mono dim">${esc(h.pin || '—')}</td>
+      <td class="dim">${esc(h.at || '—')}</td>
+      <td>${hubStateChip(h.active)}
+        <button class="btn sm ghost" data-hub-edit="${esc(h.hub)}">Edit</button></td>
+    </tr>`).join('') || '<tr><td colspan="8" class="dim pad">No hubs assigned yet</td></tr>';
+    $$('#hubTbl tbody tr[data-hub]').forEach(tr => tr.onclick = () => {
+      const h = HUB_ROWS.find(x => x.hub === tr.dataset.hub);
+      if (!h) return;
+      const pick = $('#hubPick');
+      if (pick) pick.value = h.hub;
+      $('#hubDp').value = h.dp || '';
+      $('#hubDpName').value = h.dp_name || '';
+      $('#hubBridge').value = h.bridge || '';
+      $('#hubPin').value = h.pin || '';
+    });
+  } catch (e) {
+    tb.innerHTML = `<tr><td colspan="8" class="dim pad">${esc(e.message)}</td></tr>`;
+  }
+}
+
+async function saveHubAssignment() {
+  const hub = ($('#hubPick') || {}).value || '';
+  if (!hub) { toast('Select a hub first', 'bad'); return; }
+  try {
+    const r = await api('/api/hubs', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        hub: hub,
+        dp: ($('#hubDp') || {}).value || '',
+        dp_name: ($('#hubDpName') || {}).value || '',
+        bridge: ($('#hubBridge') || {}).value || '',
+        pin: ($('#hubPin') || {}).value || ''
+      })
+    });
+    if (!r.ok) { toast(r.error || 'Save failed', 'bad'); return; }
+    toast(`Saved — ${hub} · bridge applied to all its tracking IDs`, 'ok');
+    loadHubs();
+  } catch (e) {
+    toast(e.message, 'bad');
+  }
+}
+
+/* ── CALL REPORTS ── */
+const REP_TABS = {
+  calls: {
+    url: '/api/calls',
+    cols: [
+      ['tracking_id', 'Tracking ID', 'mono'],
+      ['at', 'When', ''],
+      ['by', 'Called by', 'mono'],
+      ['name', 'Name', ''],
+      ['customer_mobile', 'Customer mobile', 'mono'],
+      ['landmark', 'Landmark', ''],
+      ['alt_address', 'Other address', 'wrap'],
+      ['feedback', 'Feedback', 'wrap'],
+      ['outcome', 'Outcome', ''],
+      ['calls_for_lead', 'Calls', 'num'],
+    ],
+  },
+  summary: {
+    url: '/api/calls/summary',
+    cols: [
+      ['tracking_id', 'Tracking ID', 'mono'],
+      ['calls', 'Call count', 'num'],
+      ['lead_status', 'Lead status', ''],
+      ['name', 'Called by', ''],
+      ['by', 'Mobile', 'mono'],
+      ['feedback', 'Feedback', 'wrap'],
+      ['hub', 'Hub', ''],
+      ['item', 'Item', 'wrap'],
+    ],
+  },
+  delivered: {
+    url: '/api/delivered',
+    cols: [
+      ['tracking_id', 'Tracking ID', 'mono'],
+      ['source', 'Marked by', ''],
+      ['marked_by_name', 'Name', ''],
+      ['at', 'When', ''],
+      ['calls', 'Calls', 'num'],
+      ['feedback', 'Feedback', 'wrap'],
+      ['hub', 'Hub', ''],
+      ['item', 'Item', 'wrap'],
+    ],
+  },
+  cancelled: {
+    url: '/api/cancelled',
+    cols: [
+      ['tracking_id', 'Tracking ID', 'mono'],
+      ['cancelled_by_name', 'Cancelled by', ''],
+      ['cancelled_by', 'Mobile', 'mono'],
+      ['at', 'When', ''],
+      ['note', 'Note', 'wrap'],
+      ['feedback', 'Feedback', 'wrap'],
+      ['calls', 'Calls', 'num'],
+      ['hub', 'Hub', ''],
+    ],
+  },
+};
+let REP_TAB = 'calls';
+
+async function loadReports(tab) {
+  REP_TAB = tab || REP_TAB;
+  const cfg = REP_TABS[REP_TAB];
+  const tb = $('#repTbl tbody');
+  $('#repHead').innerHTML = cfg.cols
+    .map(c => `<th class="${c[2] === 'num' ? 'num' : ''}">${esc(c[1])}</th>`).join('');
+  tb.innerHTML = '<tr><td colspan="10" class="dim pad">Loading…</td></tr>';
+  $$('.view [data-rep]').forEach(b =>
+    b.classList.toggle('primary', b.dataset.rep === REP_TAB));
+  try {
+    const r = await api(cfg.url);
+    const rows = r.rows || [];
+    $('#repSub').textContent =
+      `${rows.length} rows · ${REP_TAB} report` +
+      (r.stats ? ` · ${r.stats.total_calls || 0} calls by ` +
+        `${(r.stats.per_user || []).length} telecallers` : '');
+    const sc = r.status_counts || {};
+    const kp = [
+      ['Delivered', sc.delivered || 0, 'marked delivered', 'ok'],
+      ['Not Delivered', sc.not_delivered || 0, 'call failed', 'warn'],
+      ['Cancelled', sc.cancelled || 0, 'order cancelled', 'bad'],
+      ['Called', sc.called || 0, 'call logged', 'info'],
+      ['Calls', (r.stats && r.stats.total_calls) || 0, 'total attempts', 'purple'],
+    ];
+    $('#repKpis').innerHTML = kp.map(c => `
+      <div class="kpi ${c[3]}">
+        <div class="kpi-label">${esc(c[0])}</div>
+        <div class="kpi-val">${esc(c[1])}</div>
+        <div class="kpi-sub">${esc(c[2])}</div>
+      </div>`).join('');
+    const bc = $('#badgeCalls');
+    if (bc) bc.textContent = (r.stats && r.stats.total_calls) || rows.length;
+    tb.innerHTML = rows.map(row => `<tr${row.tracking_id
+      ? ` data-sid="${esc(row.tracking_id)}"` : ''}>
+      ${cfg.cols.map(c => {
+        const v = row[c[0]];
+        const cls = c[2] === 'num' ? 'num' : (c[2] || '');
+        return `<td class="${cls}">${esc(v == null || v === '' ? '—' : v)}</td>`;
+      }).join('')}</tr>`).join('') ||
+      '<tr><td colspan="10" class="dim pad">No data</td></tr>';
+    $$('#repTbl tbody tr[data-sid]').forEach(tr => tr.onclick = () =>
+      openShipment(tr.dataset.sid));
+    const ex = $('#repExport');
+    if (ex) ex.href = cfg.url;
+  } catch (e) {
+    tb.innerHTML = `<tr><td colspan="10" class="dim pad">${esc(e.message)}</td></tr>`;
+  }
+}
+
+/* ── HR ── */
+async function loadHR() {
+  const tb = $('#hrTbl tbody');
+  tb.innerHTML = '<tr><td colspan="9" class="dim pad">Loading…</td></tr>';
+  try {
+    const r = await api('/api/hr');
+    const s = r.summary || {};
+    $('#hrSub').textContent =
+      `${s.total || 0} app users · ${s.working || 0} working · ` +
+      `${s.live || 0} live · ${s.idle || 0} idle · ${s.offline || 0} offline`;
+    const kp = [
+      ['Team', s.total || 0, 'telecallers + delivery boys', 'info'],
+      ['Working', s.working || 0, 'on a lead right now', 'ok'],
+      ['Live', s.live || 0, 'app connected', 'purple'],
+      ['Idle', s.idle || 0, 'connected, not working', 'warn'],
+      ['Offline', s.offline || 0, 'not connected', 'bad'],
+      ['Calls', s.calls_today || 0, 'logged calls', ''],
+    ];
+    $('#hrKpis').innerHTML = kp.map(c => `
+      <div class="kpi ${c[3]}">
+        <div class="kpi-label">${esc(c[0])}</div>
+        <div class="kpi-val">${esc(c[1])}</div>
+        <div class="kpi-sub">${esc(c[2])}</div>
+      </div>`).join('');
+    const bh = $('#badgeHR');
+    if (bh) bh.textContent = s.total || 0;
+    const stateChip = st => {
+      const map = { working: 'ok', live: 'info', idle: 'warn', offline: 'gray' };
+      return `<span class="chip ${map[st] || ''}">${esc(st || 'offline')}</span>`;
+    };
+    tb.innerHTML = (r.rows || []).map(u => `<tr>
+      <td>${esc(u.name)}</td>
+      <td class="mono dim">${esc(u.mobile)}</td>
+      <td>${esc(u.role)}</td>
+      <td>${stateChip(u.state)}</td>
+      <td class="dim">${esc(u.last_seen || '—')}</td>
+      <td class="num">${u.calls || 0}</td>
+      <td class="num">${u.leads_touched || 0}</td>
+      <td class="num">${u.open_leads || 0}</td>
+      <td class="mono dim wrap">${esc(u.current_lead || '—')}</td>
+    </tr>`).join('') || '<tr><td colspan="9" class="dim pad">No app users yet</td></tr>';
+  } catch (e) {
+    tb.innerHTML = `<tr><td colspan="9" class="dim pad">${esc(e.message)}</td></tr>`;
+  }
+}
+
 /* ── NAV ── */
 function showView(v) {
   S.view = v;
@@ -912,8 +1489,12 @@ function showView(v) {
   $('#sidebar').classList.remove('open');
   if (v === 'bags') loadBags();
   if (v === 'items') loadItems();
+  if (v === 'itemlist') loadItemList();
   if (v === 'itemmatch') loadItemMatch();
   if (v === 'leads') loadLeads();
+  if (v === 'hubs') loadHubs();
+  if (v === 'reports') loadReports(REP_TAB);
+  if (v === 'hr') loadHR();
   if (v === 'health') loadHealth();
   if (v === 'shipments') loadShipments();
   if (v === 'search') checkVpn();
@@ -926,6 +1507,40 @@ function init() {
   $('#refreshBtn').onclick = () => showView('search');
   $('#searchRun').onclick = runSmartSearch;
   $('#searchSingle').onkeydown = e => { if (e.key === 'Enter') runSmartSearch(); };
+  // Item List (product selection -> single search)
+  const ilSearch = $('#ilSearch');
+  if (ilSearch) {
+    let ilT = null;
+    ilSearch.oninput = () => {
+      clearTimeout(ilT);
+      ilT = setTimeout(loadItemList, 300);
+    };
+  }
+  const ilAll = $('#ilAllBtn');
+  if (ilAll) ilAll.onclick = () => {
+    IL_ROWS.forEach(r => IL_SEL.add(r.key));
+    renderItemList();
+  };
+  const ilNone = $('#ilNoneBtn');
+  if (ilNone) ilNone.onclick = () => {
+    IL_SEL.clear();
+    renderItemList();
+  };
+  const ilRun = $('#ilSearchBtn');
+  if (ilRun) ilRun.onclick = runItemSingleSearch;
+  // Hubs (hub-wise delivery partner + bridge number)
+  const hubSearch = $('#hubSearch');
+  if (hubSearch) {
+    let hT = null;
+    hubSearch.oninput = () => {
+      clearTimeout(hT);
+      hT = setTimeout(loadHubs, 250);
+    };
+  }
+  const hubSave = $('#hubSaveBtn');
+  if (hubSave) hubSave.onclick = saveHubAssignment;
+  // Call reports tabs
+  $$('[data-rep]').forEach(b => b.onclick = () => loadReports(b.dataset.rep));
   const sbp = $('#saveBridgePhone');
   if (sbp) sbp.onclick = async () => {
     const v = ($('#searchBridgePhone').value || '').trim();

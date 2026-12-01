@@ -1,0 +1,492 @@
+"""OPS - call log, lead status, hub assignment aur app (DP/TC) accounts.
+
+Ye module poore "calling + delivery" flow ka data layer hai. Saara data
+PRIVATE folder me rehta hai (gitignored) - public repo me koi customer PII,
+staff mobile ya password nahi jaata.
+
+Files (data/private/ ya hosting par ../private/):
+  calls.json        {"calls": {"<tracking_id>": [call, ...]}}
+  lead_status.json  {"status": {"<tracking_id>": {status, outcome, at, by}}}
+  hubs.json         {"hubs": {"<hub name>": {dp, dp_name, bridge, pin, at}}}
+  app_users.json    {"users": [{mobile, name, role, pass_hash, salt, ...}]}
+  app_tokens.json   {"tokens": {"<token>": {mobile, role, created, expires}}}
+
+Flow:
+  telecaller  ->  submit (mobile / landmark / other address / feedback)
+               ->  lead status change  ->  next lead auto-load
+  delivery boy ->  hub-wise parcels  ->  delivered / cancelled mark
+  admin       ->  call log, call count per lead, delivered + cancelled list
+  HR          ->  who is working / idle / live / offline and what they do
+"""
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import threading
+import time
+
+try:
+    from core import paths
+except ImportError:                     # direct module import
+    from . import paths  # type: ignore
+
+PRIVATE_DIR = paths.PRIVATE_DIR
+CALLS_FILE = os.path.join(PRIVATE_DIR, "calls.json")
+STATUS_FILE = os.path.join(PRIVATE_DIR, "lead_status.json")
+HUBS_FILE = os.path.join(PRIVATE_DIR, "hubs.json")
+USERS_FILE = os.path.join(PRIVATE_DIR, "app_users.json")
+TOKENS_FILE = os.path.join(PRIVATE_DIR, "app_tokens.json")
+
+_lock = threading.RLock()
+
+# ── lead / delivery statuses ─────────────────────────────────────────────
+STATUS_PENDING = "pending"
+STATUS_CALLED = "called"
+STATUS_DELIVERED = "delivered"
+STATUS_NOT_DELIVERED = "not_delivered"
+STATUS_CANCELLED = "cancelled"
+STATUS_RTO = "rto"
+
+ALL_STATUSES = (STATUS_PENDING, STATUS_CALLED, STATUS_DELIVERED,
+                 STATUS_NOT_DELIVERED, STATUS_CANCELLED, STATUS_RTO)
+
+# telecaller feedback ke options (app + web dono)
+OUTCOMES = ("delivered", "not_delivered", "cancelled", "rto", "callback",
+             "wrong_number", "not_interested")
+
+ROLES = ("tc", "dp", "both")
+
+
+# ── file helpers ─────────────────────────────────────────────────────────
+def _read(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else default
+    except Exception:
+        return default
+
+
+def _write(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def _stamp():
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def norm_mobile(m):
+    d = re.sub(r"\D", "", str(m or ""))
+    if len(d) == 10:
+        return d
+    if len(d) == 12 and d.startswith("91"):
+        return d[2:]
+    return d or str(m or "").strip()
+
+
+# ── CALL LOG ─────────────────────────────────────────────────────────────
+def calls_map():
+    return _read(CALLS_FILE, {}).get("calls") or {}
+
+
+def calls_for(tracking_id):
+    return list(calls_map().get(str(tracking_id).strip()) or [])
+
+
+def call_count(tracking_id):
+    return len(calls_for(tracking_id))
+
+
+def last_call(tracking_id):
+    c = calls_for(tracking_id)
+    return c[-1] if c else None
+
+
+def log_call(tracking_id, by="", name="", feedback="", customer_mobile="",
+             landmark="", alt_address="", outcome="", extra=None):
+    """Ek call record add karo. Return: {"ok":True,"count":n,"call":rec}"""
+    sid = str(tracking_id or "").strip()
+    if not sid:
+        return {"ok": False, "error": "tracking id is required"}
+    rec = {
+        "at": _stamp(),
+        "by": norm_mobile(by),
+        "name": (name or "").strip(),
+        "feedback": (feedback or "").strip(),
+        "customer_mobile": norm_mobile(customer_mobile),
+        "landmark": (landmark or "").strip(),
+        "alt_address": (alt_address or "").strip(),
+        "outcome": (outcome or "").strip(),
+    }
+    if extra:
+        rec["extra"] = extra
+    with _lock:
+        data = _read(CALLS_FILE, {})
+        m = data.get("calls") or {}
+        m.setdefault(sid, []).append(rec)
+        data["calls"] = m
+        data["count"] = sum(len(v) for v in m.values())
+        data["updated"] = _stamp()
+        _write(CALLS_FILE, data)
+    return {"ok": True, "count": len(m.get(sid) or []), "call": rec}
+
+
+def call_report(limit=0):
+    """Poora call log - admin reporting ke liye."""
+    m = calls_map()
+    rows = []
+    for sid, lst in m.items():
+        for i, c in enumerate(lst):
+            rows.append(dict(c, tracking_id=sid,
+                             call_no=i + 1,
+                             calls_for_lead=len(lst)))
+    rows.sort(key=lambda r: (r.get("at") or ""), reverse=True)
+    if limit and limit > 0:
+        rows = rows[:limit]
+    return rows
+
+
+def call_stats():
+    """Per telecaller summary - 'kaun kitne calls kiya'."""
+    m = calls_map()
+    per_user = {}
+    per_lead = {}
+    for sid, lst in m.items():
+        per_lead[sid] = len(lst)
+        for c in lst:
+            k = c.get("by") or "unknown"
+            u = per_user.setdefault(k, {"mobile": k, "name": "",
+                                        "calls": 0, "leads": set(),
+                                        "last_at": ""})
+            u["calls"] += 1
+            u["leads"].add(sid)
+            if c.get("name"):
+                u["name"] = c["name"]
+            if (c.get("at") or "") > u["last_at"]:
+                u["last_at"] = c["at"]
+    out = []
+    for u in per_user.values():
+        u["leads"] = len(u["leads"])
+        out.append(u)
+    out.sort(key=lambda u: -u["calls"])
+    return {"total_calls": sum(per_lead.values()),
+            "leads_called": len(per_lead),
+            "per_user": out}
+
+
+# ── LEAD STATUS ──────────────────────────────────────────────────────────
+def status_map():
+    return _read(STATUS_FILE, {}).get("status") or {}
+
+
+def get_status(tracking_id):
+    return status_map().get(str(tracking_id or "").strip()) or {}
+
+
+def set_status(tracking_id, status=STATUS_CALLED, outcome="", by="",
+               name="", note=""):
+    sid = str(tracking_id or "").strip()
+    if not sid:
+        return {"ok": False, "error": "tracking id is required"}
+    st = (status or STATUS_CALLED).strip().lower()
+    if st not in ALL_STATUSES:
+        st = STATUS_CALLED
+    rec = {"status": st, "outcome": (outcome or "").strip(),
+           "by": norm_mobile(by), "name": (name or "").strip(),
+           "note": (note or "").strip(), "at": _stamp()}
+    with _lock:
+        data = _read(STATUS_FILE, {})
+        m = data.get("status") or {}
+        m[sid] = rec
+        data["status"] = m
+        data["count"] = len(m)
+        data["updated"] = _stamp()
+        _write(STATUS_FILE, data)
+    return {"ok": True, "status": rec}
+
+
+def status_counts():
+    out = {s: 0 for s in ALL_STATUSES}
+    for rec in status_map().values():
+        s = rec.get("status") or STATUS_PENDING
+        out[s] = out.get(s, 0) + 1
+    return out
+
+
+def status_rows():
+    """Tracking ID + status + call count (admin lists ke liye)."""
+    st = status_map()
+    calls = calls_map()
+    rows = []
+    for sid, rec in st.items():
+        lst = calls.get(sid) or []
+        rows.append(dict(rec, tracking_id=sid,
+                         calls=len(lst),
+                         last_feedback=(lst[-1].get("feedback") if lst else ""),
+                         customer_mobile=(lst[-1].get("customer_mobile")
+                                          if lst else "")))
+    rows.sort(key=lambda r: (r.get("at") or ""), reverse=True)
+    return rows
+
+
+# ── HUB WISE DELIVERY BOY ASSIGNMENT ─────────────────────────────────────
+def hubs_map():
+    return _read(HUBS_FILE, {}).get("hubs") or {}
+
+
+def get_hub(hub):
+    return hubs_map().get(str(hub or "").strip()) or {}
+
+
+def set_hub(hub, dp="", dp_name="", bridge="", pin="", by="", active=True):
+    """Ek hub ka delivery partner + bridge number set karo.
+
+    Bridge number yahan se INSTANT apply hota hai - us hub ke har tracking
+    ID par, bina kisi TMS call ke (requirement: 'no delay').
+    """
+    h = str(hub or "").strip()
+    if not h:
+        return {"ok": False, "error": "hub is required"}
+    with _lock:
+        data = _read(HUBS_FILE, {})
+        m = data.get("hubs") or {}
+        rec = m.get(h) or {}
+        rec["hub"] = h
+        rec["dp"] = norm_mobile(dp) if dp else rec.get("dp", "")
+        rec["dp_name"] = (dp_name or rec.get("dp_name") or "").strip()
+        rec["bridge"] = (bridge or "").strip()
+        rec["pin"] = (pin or "").strip()
+        rec["by"] = (by or "").strip()
+        rec["active"] = bool(active)
+        rec["at"] = _stamp()
+        m[h] = rec
+        data["hubs"] = m
+        data["count"] = len(m)
+        data["updated"] = _stamp()
+        _write(HUBS_FILE, data)
+    return {"ok": True, "hub": rec}
+
+
+def remove_hub(hub):
+    h = str(hub or "").strip()
+    with _lock:
+        data = _read(HUBS_FILE, {})
+        m = data.get("hubs") or {}
+        m.pop(h, None)
+        data["hubs"] = m
+        data["count"] = len(m)
+        data["updated"] = _stamp()
+        _write(HUBS_FILE, data)
+    return {"ok": True}
+
+
+def bridge_for_hub(hub):
+    """Hub ka bridge number (+pin) - koi TMS call nahi, instant."""
+    rec = get_hub(hub)
+    if rec.get("active", True) and rec.get("bridge"):
+        return {"bridge": rec.get("bridge"), "pin": rec.get("pin") or "",
+                "source": "hub", "hub": rec.get("hub")}
+    return {}
+
+
+def hub_partner_for_hub(hub):
+    rec = get_hub(hub)
+    return {"dp": rec.get("dp") or "", "dp_name": rec.get("dp_name") or "",
+            "hub": rec.get("hub") or str(hub or "")}
+
+
+# ── APP USERS (telecaller / delivery boy) ────────────────────────────────
+def _hash(password, salt):
+    return hashlib.pbkdf2_hmac(
+        "sha256", str(password).encode("utf-8"),
+        str(salt).encode("utf-8"), 120000).hex()
+
+
+def app_users():
+    return _read(USERS_FILE, {}).get("users") or []
+
+
+def get_user(mobile):
+    mob = norm_mobile(mobile)
+    for u in app_users():
+        if u.get("mobile") == mob:
+            return u
+    return {}
+
+
+def signup(name, mobile, password, role="tc"):
+    """Web app / mobile app dono ke liye signup."""
+    mob = norm_mobile(mobile)
+    if len(mob) != 10:
+        return {"ok": False, "error": "Enter a valid 10-digit mobile number"}
+    if len(str(password or "")) < 4:
+        return {"ok": False, "error": "Password must be at least 4 characters"}
+    r = (role or "tc").strip().lower()
+    if r not in ROLES:
+        r = "tc"
+    with _lock:
+        users = app_users()
+        for u in users:
+            if u.get("mobile") == mob:
+                return {"ok": False, "error": "This mobile number is already registered"}
+        salt = secrets.token_hex(8)
+        rec = {"mobile": mob, "name": (name or "").strip() or mob,
+               "role": r, "salt": salt,
+               "pass_hash": _hash(password, salt),
+               "active": True, "created": _stamp(),
+               "last_login": "", "state": "offline", "last_seen": "",
+               "current_lead": ""}
+        users.append(rec)
+        _write(USERS_FILE, {"updated": _stamp(), "users": users})
+    return {"ok": True, "user": _public_user(rec)}
+
+
+def app_login(mobile, password):
+    mob = norm_mobile(mobile)
+    u = get_user(mob)
+    if not u:
+        return {"ok": False, "error": "Invalid mobile number or password"}
+    if u.get("active", True) is False:
+        return {"ok": False, "error": "This account is inactive"}
+    if not hmac.compare_digest(_hash(password, u.get("salt") or ""),
+                               u.get("pass_hash") or ""):
+        return {"ok": False, "error": "Invalid mobile number or password"}
+    token = issue_token(mob)
+    touch(mob, state="live")
+    return {"ok": True, "token": token, "user": _public_user(get_user(mob))}
+
+
+def set_active(mobile, active=True):
+    """Account activate / deactivate karo (admin side)."""
+    mob = norm_mobile(mobile)
+    with _lock:
+        users = app_users()
+        hit = False
+        for u in users:
+            if u.get("mobile") == mob:
+                u["active"] = bool(active)
+                hit = True
+        if hit:
+            _write(USERS_FILE, {"updated": _stamp(), "users": users})
+    return {"ok": hit}
+
+
+def set_password(mobile, old_password, new_password):
+    mob = norm_mobile(mobile)
+    u = get_user(mob)
+    if not u:
+        return {"ok": False, "error": "User not found"}
+    if not hmac.compare_digest(_hash(old_password, u.get("salt") or ""),
+                               u.get("pass_hash") or ""):
+        return {"ok": False, "error": "Current password is wrong"}
+    if len(str(new_password or "")) < 4:
+        return {"ok": False, "error": "Password must be at least 4 characters"}
+    salt = secrets.token_hex(8)
+    with _lock:
+        users = app_users()
+        for u2 in users:
+            if u2.get("mobile") == mob:
+                u2["salt"] = salt
+                u2["pass_hash"] = _hash(new_password, salt)
+                u2["updated"] = _stamp()
+                _write(USERS_FILE, {"updated": _stamp(), "users": users})
+    return {"ok": True}
+
+
+def _public_user(u):
+    if not u:
+        return {}
+    return {"mobile": u.get("mobile"), "name": u.get("name"),
+            "role": u.get("role"), "active": u.get("active", True),
+            "created": u.get("created"), "last_login": u.get("last_login"),
+            "state": u.get("state", "offline"),
+            "last_seen": u.get("last_seen", ""),
+            "current_lead": u.get("current_lead", "")}
+
+
+def touch(mobile, state=None, current_lead=None):
+    """Activity update - HR section isko use karta hai."""
+    mob = norm_mobile(mobile)
+    with _lock:
+        users = app_users()
+        hit = False
+        for u in users:
+            if u.get("mobile") == mob:
+                hit = True
+                if state:
+                    u["state"] = state
+                if current_lead is not None:
+                    u["current_lead"] = current_lead
+                u["last_seen"] = _stamp()
+        if hit:
+            _write(USERS_FILE, {"updated": _stamp(), "users": users})
+    return hit
+
+
+# ── APP TOKENS ───────────────────────────────────────────────────────────
+TOKEN_TTL_SEC = 60 * 60 * 24 * 30          # 30 din
+
+
+def _tokens():
+    return _read(TOKENS_FILE, {}).get("tokens") or {}
+
+
+def issue_token(mobile):
+    tok = secrets.token_urlsafe(32)
+    with _lock:
+        data = _read(TOKENS_FILE, {})
+        m = data.get("tokens") or {}
+        m[tok] = {"mobile": norm_mobile(mobile),
+                  "created": time.time(),
+                  "expires": time.time() + TOKEN_TTL_SEC}
+        data["tokens"] = m
+        data["updated"] = _stamp()
+        _write(TOKENS_FILE, data)
+    return tok
+
+
+def revoke_token(token):
+    with _lock:
+        data = _read(TOKENS_FILE, {})
+        m = data.get("tokens") or {}
+        m.pop(token, None)
+        data["tokens"] = m
+        data["updated"] = _stamp()
+        _write(TOKENS_FILE, data)
+    return {"ok": True}
+
+
+def user_for_token(token):
+    """Token -> user record (expired token = None)."""
+    tok = str(token or "").strip()
+    if not tok:
+        return {}
+    rec = _tokens().get(tok)
+    if not rec:
+        return {}
+    if (rec.get("expires") or 0) < time.time():
+        return {}
+    return get_user(rec.get("mobile"))
+
+
+def current_user():
+    """Flask request se app user (Authorization: Bearer <token> ya ?token=)."""
+    try:
+        from flask import request
+    except Exception:
+        return {}
+    hdr = request.headers.get("Authorization") or ""
+    tok = ""
+    if hdr.lower().startswith("bearer "):
+        tok = hdr[7:].strip()
+    if not tok:
+        tok = (request.args.get("token") or "").strip()
+    if not tok:
+        tok = (request.headers.get("X-App-Token") or "").strip()
+    return user_for_token(tok)

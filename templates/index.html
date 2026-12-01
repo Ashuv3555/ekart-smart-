@@ -40,6 +40,10 @@
         <span class="nav-ico">◈</span> Items
         <span class="nav-badge" id="badgeItem">0</span>
       </button>
+      <button class="nav-item" data-view="itemlist">
+        <span class="nav-ico">☐</span> Item List
+        <span class="nav-badge" id="badgeItemList">0</span>
+      </button>
       <button class="nav-item" data-view="itemmatch">
         <span class="nav-ico">⧉</span> Item Match
         <span class="nav-badge" id="badgeMatch">0</span>
@@ -47,6 +51,18 @@
       <button class="nav-item" data-view="leads">
         <span class="nav-ico">⚑</span> Leads
         <span class="nav-badge" id="badgeLead">0</span>
+      </button>
+      <button class="nav-item" data-view="hubs">
+        <span class="nav-ico">⌂</span> Hubs
+        <span class="nav-badge" id="badgeHub">0</span>
+      </button>
+      <button class="nav-item" data-view="reports">
+        <span class="nav-ico">☎</span> Call Reports
+        <span class="nav-badge" id="badgeCalls">0</span>
+      </button>
+      <button class="nav-item" data-view="hr">
+        <span class="nav-ico">◍</span> HR
+        <span class="nav-badge" id="badgeHR">0</span>
       </button>
       <button class="nav-item" data-view="health">
         <span class="nav-ico">◉</span> Relay Health
@@ -59,6 +75,7 @@
       <div class="side-stat"><span>Admin</span><b id="footAdmin">—</b></div>
       <a class="side-link" href="/api/export.xlsx">Download Excel ↓</a>
       <a class="side-link" href="/api/export.csv">Download CSV ↓</a>
+      <a class="side-link" href="/portal/login">Team portal (DP / TC) ↗</a>
       <button class="side-link" id="logoutBtn"
               style="cursor:pointer;border:1px solid var(--line2)">Logout ⏻</button>
     </div>
@@ -275,6 +292,32 @@
         </div>
       </section>
 
+      <!-- ─── ITEM LIST (product selection) ─── -->
+      <section class="view hidden" id="view-itemlist">
+        <div class="page-head">
+          <h1>Item List — Product Selection</h1>
+          <p id="ilSub">—</p>
+        </div>
+        <div class="kpi-row" id="ilKpis"></div>
+        <div class="card" style="padding:13px 16px;margin-bottom:14px;
+             display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+          <input id="ilSearch" class="sel" style="max-width:360px"
+                 placeholder="Item name search… (size / quantity ignored)">
+          <button class="btn sm ghost" id="ilAllBtn">Select all</button>
+          <button class="btn sm ghost" id="ilNoneBtn">Clear</button>
+          <span class="hint" id="ilSelInfo">0 products selected · 0 shipments</span>
+          <button class="btn primary" id="ilSearchBtn" style="margin-left:auto">
+            🔍 Single search for selected items</button>
+        </div>
+        <div class="card tight">
+          <div class="table-wrap tall"><table class="tbl hover" id="ilTbl">
+            <thead><tr><th class="sel"></th><th>Product</th>
+              <th class="num">Shipments</th><th class="num">COD</th>
+              <th>Hubs</th><th>Status</th></tr></thead>
+            <tbody></tbody></table></div>
+        </div>
+      </section>
+
       <!-- ─── ITEM MATCH ─── -->
       <section class="view hidden" id="view-itemmatch">
         <div class="page-head">
@@ -338,6 +381,76 @@
               <th>Shipment</th><th>Item</th><th>Hub</th><th>Pin</th>
               <th class="num">COD</th><th>Delivery Boy</th><th>Telecaller</th>
               <th>Status</th></tr></thead>
+            <tbody></tbody></table></div>
+        </div>
+      </section>
+
+      <!-- ─── HUBS (hub-wise delivery boy + bridge number) ─── -->
+      <section class="view hidden" id="view-hubs">
+        <div class="page-head">
+          <h1>Hubs — Delivery Partner & Bridge Numbers</h1>
+          <p id="hubSub">—</p>
+        </div>
+        <div class="kpi-row" id="hubKpis"></div>
+        <div class="card" style="padding:13px 16px;margin-bottom:14px;
+             display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+          <input id="hubSearch" class="sel" style="max-width:320px"
+                 placeholder="Hub name search…">
+          <select id="hubPick" class="sel" style="max-width:320px"></select>
+          <input id="hubDp" class="sel" style="max-width:190px"
+                 placeholder="Delivery boy mobile">
+          <input id="hubDpName" class="sel" style="max-width:190px"
+                 placeholder="Delivery boy name">
+          <input id="hubBridge" class="sel" style="max-width:190px"
+                 placeholder="Bridge number">
+          <input id="hubPin" class="sel" style="max-width:140px"
+                 placeholder="PIN">
+          <button class="btn primary" id="hubSaveBtn">Save assignment</button>
+        </div>
+        <div class="card tight">
+          <div class="table-wrap tall"><table class="tbl hover" id="hubTbl">
+            <thead><tr><th>Hub</th><th class="num">Shipments</th>
+              <th>Delivery Boy</th><th>Mobile</th><th>Bridge</th>
+              <th>PIN</th><th>Assigned</th><th></th></tr></thead>
+            <tbody></tbody></table></div>
+        </div>
+      </section>
+
+      <!-- ─── CALL REPORTS ─── -->
+      <section class="view hidden" id="view-reports">
+        <div class="page-head">
+          <h1>Call Reports — Delivery & Cancellation</h1>
+          <p id="repSub">—</p>
+        </div>
+        <div class="kpi-row" id="repKpis"></div>
+        <div class="card" style="padding:11px 14px;margin-bottom:14px;
+             display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <button class="btn ghost sm" data-rep="calls">Call log</button>
+          <button class="btn ghost sm" data-rep="summary">Call count per lead</button>
+          <button class="btn ghost sm" data-rep="delivered">Delivered list</button>
+          <button class="btn ghost sm" data-rep="cancelled">Cancelled orders</button>
+          <a class="btn ghost sm" id="repExport" href="/api/calls">Export JSON ↓</a>
+        </div>
+        <div class="card tight">
+          <div class="table-wrap tall"><table class="tbl hover" id="repTbl">
+            <thead><tr id="repHead"></tr></thead>
+            <tbody></tbody></table></div>
+        </div>
+      </section>
+
+      <!-- ─── HR ─── -->
+      <section class="view hidden" id="view-hr">
+        <div class="page-head">
+          <h1>HR — Telecaller Activity</h1>
+          <p id="hrSub">—</p>
+        </div>
+        <div class="kpi-row" id="hrKpis"></div>
+        <div class="card tight">
+          <div class="table-wrap tall"><table class="tbl hover" id="hrTbl">
+            <thead><tr><th>Name</th><th>Mobile</th><th>Role</th>
+              <th>State</th><th>Last seen</th><th class="num">Calls</th>
+              <th class="num">Leads touched</th><th class="num">Open leads</th>
+              <th>Working on</th></tr></thead>
             <tbody></tbody></table></div>
         </div>
       </section>

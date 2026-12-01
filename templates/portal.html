@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ekart Smart — Work Portal</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}?v={{ static_v('css/app.css') }}">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📦</text></svg>">
+</head>
+<body class="portal-body">
+
+<header class="portal-head">
+  <div class="portal-brand">
+    <div class="brand-mark">ES</div>
+    <div>
+      <div class="brand-name">Ekart Smart</div>
+      <div class="brand-sub" id="whoRole">—</div>
+    </div>
+  </div>
+  <div class="portal-head-right">
+    <span class="chip info" id="whoName">—</span>
+    <span class="chip" id="netState">connecting</span>
+    <button class="btn ghost sm" id="logoutBtn">Logout</button>
+  </div>
+</header>
+
+<div class="portal-main">
+
+  <!-- ══ TELECALLER ══ -->
+  <section id="tcPane" class="hidden">
+    <div class="portal-grid">
+      <!-- lead card -->
+      <div class="portal-col">
+        <div class="card">
+          <div class="card-head"><h2>Current lead</h2>
+            <span class="hint" id="tcPos">—</span></div>
+          <div id="tcLead" class="pad"><div class="muted">Loading…</div></div>
+          <div class="lead-actions" style="padding:11px 14px;border-top:1px solid var(--line)">
+            <button class="btn ghost sm" id="tcPrev">← Previous</button>
+            <button class="btn primary sm" id="tcNext">Next lead →</button>
+            <button class="btn ghost sm" id="tcRefresh">Refresh</button>
+            <span class="hint" id="tcCount" style="margin-left:auto">—</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- call form -->
+      <div class="portal-col">
+        <div class="card">
+          <div class="card-head"><h2>Call details</h2>
+            <span class="hint" id="tcCallCount">0 calls so far</span></div>
+          <form id="tcForm" class="pad">
+            <div class="field"><label for="tcMobile">Customer mobile number</label>
+              <input id="tcMobile" class="inp" inputmode="numeric" maxlength="13"
+                     placeholder="10-digit mobile"></div>
+            <div class="field"><label for="tcLandmark">Landmark</label>
+              <input id="tcLandmark" class="inp" placeholder="Nearby landmark"></div>
+            <div class="field"><label for="tcAddress">Other address</label>
+              <textarea id="tcAddress" class="inp" rows="2"
+                        placeholder="Alternate address or extra details"></textarea></div>
+            <div class="field"><label for="tcFeedback">Feedback</label>
+              <textarea id="tcFeedback" class="inp" rows="3"
+                        placeholder="What happened on the call"></textarea></div>
+            <div class="field"><label for="tcOutcome">Outcome</label>
+              <select id="tcOutcome" class="inp">
+                <option value="delivered">Delivered</option>
+                <option value="not_delivered">Not delivered</option>
+                <option value="cancelled">Cancelled by customer</option>
+                <option value="rto">Return to origin</option>
+                <option value="callback">Call back later</option>
+                <option value="wrong_number">Wrong number</option>
+                <option value="not_interested">Not interested</option>
+              </select></div>
+            <div class="msg" id="tcMsg"></div>
+            <button class="btn primary wide" id="tcSubmit" type="button">Submit</button>
+          </form>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ══ DELIVERY BOY ══ -->
+  <section id="dpPane" class="hidden">
+    <div class="card">
+      <div class="card-head"><h2>My parcels</h2>
+        <span class="hint" id="dpSub">—</span></div>
+      <div class="filter-bar" style="padding:11px 14px;margin:0;border-bottom:1px solid var(--line)">
+        <select id="dpHub" class="sel"><option value="">All my hubs</option></select>
+        <input id="dpSearch" class="sel" placeholder="Tracking ID / item…">
+        <button class="btn ghost sm" id="dpRefresh">Refresh</button>
+      </div>
+      <div class="table-wrap"><table class="tbl hover" id="dpTbl">
+        <thead><tr><th>Tracking ID</th><th>Item</th><th class="num">COD</th>
+          <th>Hub</th><th>Bag</th><th>Bridge</th><th>Customer</th>
+          <th>Status</th><th>Action</th></tr></thead>
+        <tbody></tbody></table></div>
+    </div>
+  </section>
+
+</div>
+
+<div class="toast hidden" id="toast"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+const $$ = s => Array.from(document.querySelectorAll(s));
+const ENT = {'&': '&' + 'amp;', '<': '&' + 'lt;', '>': '&' + 'gt;',
+             '"': '&' + 'quot;', "'": '&' + '#39;'};
+const esc = v => String(v == null ? '' : v)
+  .replace(/[&<>"']/g, c => ENT[c]);
+const TOKEN_KEY = 'ekart_app_token';
+
+function token() {
+  try { return localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; }
+}
+async function api(path, opts) {
+  const o = Object.assign({}, opts || {});
+  o.headers = Object.assign({'Content-Type': 'application/json'}, o.headers || {});
+  if (token()) o.headers['Authorization'] = 'Bearer ' + token();
+  const r = await fetch(path, o);
+  let d = {};
+  try { d = await r.json(); } catch (e) {}
+  if (!r.ok) {
+    if (r.status === 401) {
+      try { localStorage.removeItem(TOKEN_KEY); } catch (e) {}
+      location.href = '/portal/login';
+    }
+    throw new Error(d.error || ('Request failed (' + r.status + ')'));
+  }
+  return d;
+}
+function setMsg(el, text, kind) {
+  el.textContent = text || '';
+  el.className = 'msg' + (text ? ' show ' + (kind || 'bad') : '');
+}
+function toast(msg, kind) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.className = 'toast ' + (kind || '');
+  t.classList.remove('hidden');
+  clearTimeout(t._t);
+  t._t = setTimeout(() => t.classList.add('hidden'), 3500);
+}
+
+let ME = null;
+let CUR = null;          // current lead row
+let HISTORY = [];
+
+// ── boot ──────────────────────────────────────────────────────────────
+async function boot() {
+  if (!token()) { location.href = '/portal/login'; return; }
+  try {
+    const d = await api('/api/app/me');
+    ME = d.user || {};
+  } catch (e) {
+    location.href = '/portal/login';
+    return;
+  }
+  $('#whoName').textContent = ME.name || ME.mobile;
+  $('#whoRole').textContent = ME.role === 'dp' ? 'Delivery Boy'
+    : (ME.role === 'tc' ? 'Telecaller' : 'Telecaller / Delivery Boy');
+  const role = ME.role || 'tc';
+  if (role === 'dp' || role === 'both') { $('#dpPane').classList.remove('hidden'); }
+  if (role === 'tc' || role === 'both') { $('#tcPane').classList.remove('hidden'); }
+  if (role === 'dp') { loadDP(); } else { loadLead(); }
+  beat();
+  setInterval(beat, 60000);
+}
+
+function beat() {
+  api('/api/app/heartbeat', {method: 'POST',
+    body: JSON.stringify({state: CUR ? 'working' : 'live',
+                          current_lead: CUR ? CUR.tracking_id : ''})})
+    .then(() => { $('#netState').textContent = 'live';
+                  $('#netState').className = 'chip ok'; })
+    .catch(() => { $('#netState').textContent = 'offline';
+                   $('#netState').className = 'chip bad'; });
+}
+
+$('#logoutBtn').onclick = async () => {
+  try { await api('/api/app/logout', {method: 'POST'}); } catch (e) {}
+  try { localStorage.removeItem(TOKEN_KEY); } catch (e) {}
+  location.href = '/portal/login';
+};
+
+// ── TELECALLER ────────────────────────────────────────────────────────
+function leadCard(r) {
+  const contact = [r.address1, r.address2, r.city, r.state, r.customer_pincode]
+    .filter(Boolean).join(', ');
+  return `<div class="d-grid">
+    <div class="d-item"><div class="d-lab">Customer</div>
+      <div class="d-val">${esc(r.customer_name || '—')}</div></div>
+    <div class="d-item"><div class="d-lab">Tracking ID</div>
+      <div class="d-val mono">${esc(r.tracking_id)}</div></div>
+    <div class="d-item" style="grid-column:1/-1"><div class="d-lab">Contact details</div>
+      <div class="d-val">${esc(contact || '—')}</div></div>
+    <div class="d-item"><div class="d-lab">Bridge number</div>
+      <div class="d-val mono">${esc(r.bridge || '—')}
+        ${r.bridge_pin ? `<span class="dim"> PIN ${esc(r.bridge_pin)}</span>` : ''}</div></div>
+    <div class="d-item"><div class="d-lab">Item</div>
+      <div class="d-val">${esc(r.item || '—')}</div></div>
+    <div class="d-item"><div class="d-lab">COD amount</div>
+      <div class="d-val">${esc(r.cod ?? '—')}</div></div>
+    <div class="d-item"><div class="d-lab">Hub</div>
+      <div class="d-val">${esc(r.hub || '—')}</div></div>
+    <div class="d-item"><div class="d-lab">Pincode</div>
+      <div class="d-val">${esc(r.pincode || '—')}</div></div>
+    <div class="d-item"><div class="d-lab">Bag ID</div>
+      <div class="d-val mono">${esc(r.bag_id || '—')}</div></div>
+    <div class="d-item"><div class="d-lab">Lead status</div>
+      <div class="d-val">${esc(r.lead_status || 'pending')}</div></div>
+    <div class="d-item"><div class="d-lab">Previous calls</div>
+      <div class="d-val">${r.calls || 0}</div></div>
+  </div>`;
+}
+
+async function loadLead(id) {
+  const box = $('#tcLead');
+  box.innerHTML = '<div class="muted">Loading…</div>';
+  try {
+    const url = id ? '/api/app/leads?limit=200' : '/api/app/leads?limit=200';
+    const d = await api(url);
+    const rows = d.rows || [];
+    $('#tcCount').textContent = rows.length + ' open leads';
+    let pick = rows.find(r => r.tracking_id === id);
+    if (!pick) pick = rows[0];
+    CUR = pick || null;
+    if (!pick) {
+      box.innerHTML = '<div class="muted">No open leads for you right now.</div>';
+      $('#tcCallCount').textContent = '0 calls so far';
+      clearForm();
+      return;
+    }
+    box.innerHTML = leadCard(pick);
+    $('#tcMobile').value = pick.customer_mobile || '';
+    $('#tcLandmark').value = pick.landmark || '';
+    $('#tcAddress').value = pick.alt_address || '';
+    $('#tcFeedback').value = '';
+    $('#tcCallCount').textContent = (pick.calls || 0) + ' calls so far';
+    $('#tcPos').textContent = 'Tracking ' + pick.tracking_id;
+    HISTORY.push(pick.tracking_id);
+  } catch (e) {
+    box.innerHTML = `<div class="msg bad show">${esc(e.message)}</div>`;
+  }
+}
+function clearForm() {
+  $('#tcMobile').value = ''; $('#tcLandmark').value = '';
+  $('#tcAddress').value = ''; $('#tcFeedback').value = '';
+}
+$('#tcNext').onclick = () => loadLead();
+$('#tcRefresh').onclick = () => loadLead(CUR ? CUR.tracking_id : '');
+$('#tcPrev').onclick = () => {
+  const id = HISTORY[HISTORY.length - 2];
+  if (id) loadLead(id); else toast('No previous lead', 'bad');
+};
+
+$('#tcSubmit').onclick = async () => {
+  if (!CUR) { toast('No lead loaded', 'bad'); return; }
+  const body = {
+    tracking_id: CUR.tracking_id,
+    customer_mobile: $('#tcMobile').value.trim(),
+    landmark: $('#tcLandmark').value.trim(),
+    alt_address: $('#tcAddress').value.trim(),
+    feedback: $('#tcFeedback').value.trim(),
+    outcome: $('#tcOutcome').value
+  };
+  $('#tcSubmit').disabled = true;
+  try {
+    const d = await api('/api/app/submit', {method: 'POST',
+      body: JSON.stringify(body)});
+    setMsg($('#tcMsg'), 'Saved — next lead loaded', 'ok');
+    toast('Feedback saved for ' + CUR.tracking_id, 'ok');
+    // next lead auto-load
+    if (d.next) {
+      CUR = d.next;
+      $('#tcLead').innerHTML = leadCard(d.next);
+      $('#tcMobile').value = d.next.customer_mobile || '';
+      $('#tcLandmark').value = d.next.landmark || '';
+      $('#tcAddress').value = d.next.alt_address || '';
+      $('#tcFeedback').value = '';
+      $('#tcCallCount').textContent = (d.next.calls || 0) + ' calls so far';
+      $('#tcPos').textContent = 'Tracking ' + d.next.tracking_id;
+      HISTORY.push(d.next.tracking_id);
+      beat();
+    } else {
+      CUR = null;
+      $('#tcLead').innerHTML = '<div class="muted">No more open leads. Great work.</div>';
+      clearForm();
+    }
+  } catch (e) {
+    setMsg($('#tcMsg'), e.message);
+  }
+  $('#tcSubmit').disabled = false;
+};
+
+// ── DELIVERY BOY ──────────────────────────────────────────────────────
+let DP_ROWS = [];
+async function loadDP() {
+  const tb = $('#dpTbl tbody');
+  tb.innerHTML = '<tr><td colspan="9" class="dim pad">Loading…</td></tr>';
+  try {
+    const d = await api('/api/app/leads?limit=200');
+    DP_ROWS = d.rows || [];
+    const hubs = Array.from(new Set(DP_ROWS.map(r => r.hub).filter(Boolean)));
+    const pick = $('#dpHub');
+    const cur = pick.value;
+    pick.innerHTML = '<option value="">All my hubs</option>' +
+      hubs.map(h => `<option value="${esc(h)}">${esc(h)}</option>`).join('');
+    if (cur) pick.value = cur;
+    $('#dpSub').textContent = DP_ROWS.length + ' parcels · ' + hubs.length + ' hubs';
+    renderDP();
+  } catch (e) {
+    tb.innerHTML = `<tr><td colspan="9" class="dim pad">${esc(e.message)}</td></tr>`;
+  }
+}
+function renderDP() {
+  const q = (($('#dpSearch') || {}).value || '').trim().toLowerCase();
+  const hub = ($('#dpHub') || {}).value || '';
+  const tb = $('#dpTbl tbody');
+  const rows = DP_ROWS.filter(r => (!hub || r.hub === hub) && (!q ||
+    (r.tracking_id || '').toLowerCase().includes(q) ||
+    (r.item || '').toLowerCase().includes(q) ||
+    (r.customer_name || '').toLowerCase().includes(q)));
+  tb.innerHTML = rows.map(r => `<tr>
+    <td class="mono">${esc(r.tracking_id)}</td>
+    <td class="wrap">${esc(r.item || '—')}</td>
+    <td class="num">${esc(r.cod ?? '—')}</td>
+    <td>${esc(r.hub || '—')}</td>
+    <td class="mono dim">${esc(r.bag_id || '—')}</td>
+    <td class="mono">${esc(r.bridge || '—')}</td>
+    <td class="wrap">${esc(r.customer_name || '—')}
+      <div class="dim">${esc([r.address1, r.city].filter(Boolean).join(', '))}</div></td>
+    <td><span class="chip ${r.lead_status === 'delivered' ? 'ok' : ''}">
+      ${esc(r.lead_status || 'pending')}</span></td>
+    <td><button class="btn sm primary" data-dp-done="${esc(r.tracking_id)}">Delivered</button>
+        <button class="btn sm ghost" data-dp-cancel="${esc(r.tracking_id)}">Cancel</button></td>
+  </tr>`).join('') || '<tr><td colspan="9" class="dim pad">No parcels</td></tr>';
+  $$('#dpTbl tbody [data-dp-done]').forEach(b => b.onclick = () =>
+    dpStatus(b.dataset.dpDone, 'delivered'));
+  $$('#dpTbl tbody [data-dp-cancel]').forEach(b => b.onclick = () =>
+    dpStatus(b.dataset.dpCancel, 'cancelled'));
+}
+async function dpStatus(id, st) {
+  try {
+    await api('/api/app/status', {method: 'POST',
+      body: JSON.stringify({tracking_id: id, status: st,
+                            note: st === 'cancelled' ? 'Cancelled by delivery boy' : ''})});
+    toast((st === 'delivered' ? 'Marked delivered: ' : 'Cancelled: ') + id, 'ok');
+    loadDP();
+  } catch (e) {
+    toast(e.message, 'bad');
+  }
+}
+$('#dpRefresh').onclick = loadDP;
+$('#dpSearch').oninput = renderDP;
+$('#dpHub').onchange = renderDP;
+
+boot();
+</script>
+</body>
+</html>

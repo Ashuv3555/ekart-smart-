@@ -1,4 +1,4 @@
-"""ekart-smart OFFLINE self-test (no network, no Chrome, no Telegram).
+﻿"""ekart-smart OFFLINE self-test (no network, no Chrome, no Telegram).
 
 Checks:
   * python compile of every module
@@ -45,12 +45,13 @@ def section(t):
     print("=" * 74)
 
 
-# ── 1. COMPILE ──────────────────────────────────────────────────────────
+# â”€â”€ 1. COMPILE â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 section("1. PYTHON COMPILE")
 import py_compile
 FILES = ["app.py", "passenger_wsgi.py", "core/store.py", "core/tms.py",
          "core/exporter.py", "core/auth.py", "core/leads.py",
-         "core/match.py", "core/ingest.py", "core/relay.py",
+         "core/match.py", "core/ingest.py", "core/relay.py", "core/jobs.py",
+         "core/ops.py",
          "tools/build_data.py", "tools/build_bags_data.py"]
 for f in FILES:
     p = os.path.join(ROOT, f)
@@ -63,7 +64,7 @@ for f in FILES:
     except Exception as e:
         bad("%s -> %s" % (f, e))
 
-# ── 2. DATA ─────────────────────────────────────────────────────────────
+# â”€â”€ 2. DATA â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 section("2. DATA FILES")
 DATA = os.path.join(ROOT, "data")
 ship_p = os.path.join(DATA, "shipments.json")
@@ -115,7 +116,7 @@ if os.path.isdir(priv):
 else:
     warn("data/private/ nahi hai (PII detail nahi loaded)")
 
-# ── 3. ITEM MATCH ───────────────────────────────────────────────────────
+# â”€â”€ 3. ITEM MATCH â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 section("3. ITEM MATCH (size/quantity ignored)")
 from core import match as matcher, store
 g = store.item_groups()
@@ -144,7 +145,7 @@ if matcher.normalize_item("ABC 500ml Pack of 2") != \
 else:
     ok("size/quantity/pack ignore hota hai")
 
-# ── 4. TEAM / ASSIGNMENTS ───────────────────────────────────────────────
+# â”€â”€ 4. TEAM / ASSIGNMENTS â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 section("4. TEAM + ASSIGNMENTS")
 from core import leads
 mem = leads.team()
@@ -160,7 +161,7 @@ if asg:
     one = list(asg.values())[0]
     ok("assignment sample keys: %s" % sorted(one.keys()))
 
-# ── 5. RELAY AES SOLVER ─────────────────────────────────────────────────
+# â”€â”€ 5. RELAY AES SOLVER â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 section("5. RELAY CHALLENGE SOLVER")
 from core import relay
 key = bytes.fromhex("f655ba9d09a112d4968c63579db590b4")
@@ -208,7 +209,7 @@ if len(set(relay._SBOX)) == 256:
 else:
     bad("SBOX broken")
 
-# ── 6. API CONTRACT (Flask test client) ────────────────────────────────
+# â”€â”€ 6. API CONTRACT (Flask test client) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 section("6. API CONTRACT (offline, Flask test client)")
 # credentials private file / env se - repo me koi password nahi
 _admin_id = os.environ.get("EKART_ADMIN_ID") or ""
@@ -251,10 +252,12 @@ for path, label in [("/api/meta", "meta"),
                     ("/api/shipments?per_page=5", "shipments"),
                     ("/api/facets", "facets"),
                     ("/api/item-match", "item-match"),
+                    ("/api/item-list", "item-list"),
                     ("/api/team", "team"),
                     ("/api/leads", "leads"),
                     ("/api/assignments", "assignments"),
                     ("/api/bags?per_page=5", "bags"),
+                    ("/api/jobs", "jobs"),
                     ("/api/export.csv", "export csv"),
                     ("/api/export.txt", "export txt"),
                     ("/api/export.json", "export json"),
@@ -279,8 +282,151 @@ if r.status_code in (200, 503):
 else:
     bad("smart-search -> %s" % r.status_code)
 
-# ── 7. SECRET SCAN (repo files) ─────────────────────────────────────────
-section("7. SECRET SCAN")
+r = c.post("/api/jobs/single-search", json={"ids": ""})
+if r.status_code == 400:
+    ok("single-search job empty ids -> 400")
+else:
+    bad("single-search job empty ids -> %s (expected 400)" % r.status_code)
+
+# â”€â”€ 7. OPS (calls / lead status / hubs / app users) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+section("7. OPS FLOW (calls, status, hubs, app users)")
+import shutil
+import tempfile
+from core import ops as _ops
+
+_tmp = tempfile.mkdtemp(prefix="ekart_ops_")
+_saved = {k: getattr(_ops, k) for k in
+          ("PRIVATE_DIR", "CALLS_FILE", "STATUS_FILE", "HUBS_FILE",
+           "USERS_FILE", "TOKENS_FILE")}
+_ops.PRIVATE_DIR = _tmp
+_ops.CALLS_FILE = os.path.join(_tmp, "calls.json")
+_ops.STATUS_FILE = os.path.join(_tmp, "lead_status.json")
+_ops.HUBS_FILE = os.path.join(_tmp, "hubs.json")
+_ops.USERS_FILE = os.path.join(_tmp, "app_users.json")
+_ops.TOKENS_FILE = os.path.join(_tmp, "app_tokens.json")
+
+try:
+    r = _ops.log_call("CMDC0006400074", by="1000000001", name="Test User",
+                      feedback="Customer will collect tomorrow",
+                      customer_mobile="1000000002", landmark="Near park",
+                      alt_address="Flat 4B", outcome="callback")
+    if r.get("ok") and r.get("count") == 1:
+        ok("log_call -> count 1")
+    else:
+        bad("log_call -> %s" % r)
+    _ops.log_call("CMDC0006400074", by="1000000001", name="Test User",
+                  feedback="Second attempt", outcome="delivered")
+    if _ops.call_count("CMDC0006400074") == 2:
+        ok("call_count per lead -> 2")
+    else:
+        bad("call_count -> %s" % _ops.call_count("CMDC0006400074"))
+    rep = _ops.call_report()
+    if rep and rep[0].get("tracking_id") == "CMDC0006400074":
+        ok("call_report -> rows with tracking_id + call_no")
+    else:
+        bad("call_report -> %s" % (rep[:1],))
+    st = _ops.call_stats()
+    if st.get("total_calls") == 2 and st.get("per_user"):
+        ok("call_stats -> total 2 + per-user breakdown")
+    else:
+        bad("call_stats -> %s" % st)
+
+    _ops.set_status("CMDC0006400074", "delivered", outcome="delivered",
+                    by="1000000001", name="Test User")
+    _ops.set_status("CMDC0006400075", "cancelled", outcome="cancelled",
+                    by="1000000001", name="Test User")
+    sc = _ops.status_counts()
+    if sc.get("delivered") == 1 and sc.get("cancelled") == 1:
+        ok("set_status + status_counts -> delivered 1 / cancelled 1")
+    else:
+        bad("status_counts -> %s" % sc)
+
+    _ops.set_hub("Bhiwandi Hub", dp="1000000003", dp_name="Delivery One",
+                 bridge="18001230000", pin="4321", by="admin")
+    br = _ops.bridge_for_hub("Bhiwandi Hub")
+    if br.get("bridge") == "18001230000" and br.get("pin") == "4321":
+        ok("set_hub -> bridge number instant (no TMS call)")
+    else:
+        bad("bridge_for_hub -> %s" % br)
+    if _ops.bridge_for_hub("Unknown Hub") == {}:
+        ok("bridge_for_hub (unknown hub) -> empty")
+    else:
+        bad("bridge_for_hub unknown hub -> %s" % _ops.bridge_for_hub("Unknown Hub"))
+
+    su = _ops.signup("Portal User", "1000000004", "testpass", "tc")
+    if su.get("ok"):
+        ok("signup -> account created")
+    else:
+        bad("signup -> %s" % su)
+    if _ops.signup("Dup", "1000000004", "testpass", "tc").get("ok") is False:
+        ok("signup duplicate mobile -> rejected")
+    else:
+        bad("signup duplicate mobile -> allowed")
+    lg = _ops.app_login("1000000004", "testpass")
+    if lg.get("ok") and lg.get("token"):
+        ok("app_login -> token issued")
+    else:
+        bad("app_login -> %s" % lg)
+    if _ops.app_login("1000000004", "wrongpass").get("ok") is False:
+        ok("app_login wrong password -> rejected")
+    else:
+        bad("app_login wrong password -> allowed")
+    u = _ops.user_for_token(lg.get("token") or "")
+    if u.get("mobile") == "1000000004" and u.get("role") == "tc":
+        ok("user_for_token -> correct user + role")
+    else:
+        bad("user_for_token -> %s" % u)
+    if _ops.user_for_token("garbage-token") == {}:
+        ok("user_for_token (bad token) -> empty")
+    else:
+        bad("user_for_token bad token -> not empty")
+finally:
+    for k, v in _saved.items():
+        setattr(_ops, k, v)
+    shutil.rmtree(_tmp, ignore_errors=True)
+
+# API routes (admin session)
+for path in ["/api/hubs", "/api/calls", "/api/calls/summary",
+             "/api/delivered", "/api/cancelled", "/api/hr",
+             "/api/app/users"]:
+    r = c.get(path)
+    if r.status_code == 200:
+        ok("GET %s -> 200" % path)
+    else:
+        bad("GET %s -> %s" % (path, r.status_code))
+
+r = c.post("/api/hubs", json={"hub": "", "dp": "1"})
+if r.status_code == 400:
+    ok("POST /api/hubs (no hub) -> 400")
+else:
+    bad("POST /api/hubs no hub -> %s (expected 400)" % r.status_code)
+
+r = c.post("/api/app/submit", json={"tracking_id": "X"})
+if r.status_code == 401:
+    ok("POST /api/app/submit (no token) -> 401")
+else:
+    bad("POST /api/app/submit no token -> %s (expected 401)" % r.status_code)
+
+r = c.get("/api/app/leads")
+if r.status_code == 401:
+    ok("GET /api/app/leads (no token) -> 401")
+else:
+    bad("GET /api/app/leads no token -> %s (expected 401)" % r.status_code)
+
+r = c.get("/portal/login")
+if r.status_code == 200:
+    ok("GET /portal/login -> 200 (team portal signup/login)")
+else:
+    bad("GET /portal/login -> %s" % r.status_code)
+
+r = c.get("/portal")
+if r.status_code == 200:
+    ok("GET /portal -> 200 (team work screen)")
+else:
+    bad("GET /portal -> %s" % r.status_code)
+
+# â”€â”€ 8. SECRET SCAN (repo files) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+section("8. SECRET SCAN")
 import re as _re
 SECRET_PAT = ["Ekart@" + "Lavaka", "Lavaka" + "#2026"]
 MOBILE_RE = _re.compile(r"(?<![0-9])[6-9][0-9]{9}(?![0-9])")
@@ -320,3 +466,4 @@ print("  OFFLINE SELF-TEST (ekart-smart): FAIL=%d WARN=%d PASS=%d"
 print("  (koi real Chrome/Telegram/Accops-login nahi chala)")
 print("=" * 74)
 sys.exit(1 if FAIL else 0)
+

@@ -1,0 +1,183 @@
+# Ekart Smart - Product flow (authoritative)
+
+This document is the source of truth for how the system must work. Every
+feature must fit into this flow; nothing else is built before it.
+
+## 0. The chain (in order)
+
+```
+Bulk Bag IDs  ->  tracking IDs  ->  Bulk tracking search  ->  data set
+      |
+      v
+Item list (products, count desc, checkbox)
+      |
+      v  (only checked items -> their shipments)
+Single search (full customer record)
+      |
+      v
+Assigned ACTIVE telecaller (bridge number already on the lead)
+      |
+      v
+Telecaller app: call -> confirm -> submit (mobile / landmark / address / feedback)
+      |
+      v
+Admin sees: who was called, how many attempts, delivered vs not
+      |
+      v
+Delivery boy app: hub-wise parcels -> delivered / cancelled
+```
+
+## 1. Bulk bag search
+
+* Input: many bag IDs at once.
+* Output: every tracking ID inside those bags.
+* One TMS call per chunk of **200 bags** (300+ bags makes TMS hang for 90s),
+  chunks run **6 in parallel** - 600 bags in ~11s.
+
+## 2. Bulk tracking search
+
+* Input: many tracking IDs (the ~950 ID batch, `CMDC000641…/642…/643…`).
+* Output: status, hub, item name, COD, dispatch time, promise date, attempts.
+* **No bridge number and no PIN for bulk search** (requirement).
+* One TMS call for up to 3000 IDs - 950 IDs in ~10s.
+
+## 3. Item list (the selection step)
+
+* Built from the bulk result: every product, how many shipments it has,
+  total COD, hubs.
+* Name matching **ignores size / pack / quantity** (same rule as Item Match).
+* Sorted **by shipment count, most first** (descending).
+* Every row has a **checkbox**.
+* "Save selected" persists the selection and continues with **only the
+  selected items' shipments**.
+
+## 4. Single search (the customer record)
+
+* For every shipment of the selected items: the complete record.
+* The TMS gives: customer name, address1, address2, city, state, pincode,
+  hub, bag, events, attempts, COD.
+* The TMS does **not** give the customer mobile number - the telecaller
+  collects it during the call (that is why the app has the field).
+* All fields are shown, **contact details (name / address / mobile / landmark)
+  at the top**, then the operational fields.
+
+## 5. Telecaller hand-off
+
+* Every lead has a telecaller assigned; only **active** telecallers get leads.
+* The telecaller's **bridge number + PIN** are already on the lead
+  (no waiting, no TMS call at assignment time).
+* The telecaller app serves leads one by one: after **Submit** the status
+  changes and the **next lead loads automatically**.
+
+### Telecaller submit form (exact fields)
+
+| Field | Meaning |
+|---|---|
+| Customer mobile number | confirmed on the call |
+| Landmark | confirmed on the call |
+| Other address | only if the customer gives one |
+| Feedback | what the customer said |
+| Submit | saves + moves to the next lead |
+
+## 6. Admin call reporting
+
+* Which leads were called, by which telecaller, **how many calls**.
+* **Delivered vs not delivered** split.
+* A separate list of **delivered tracking IDs**.
+* A separate list of **cancelled orders**: who cancelled and the status.
+
+## 7. Delivery boy: hub-wise work
+
+* Delivery partners are assigned **one hub each**.
+* A delivery boy sees **only the parcels of his hub** - no area sorting,
+  no manual picking.
+* Marking **delivered** or **cancelled** from the delivery app updates the
+  admin lists immediately.
+
+## 8. Bridge numbers
+
+* **Telecaller**: the telecaller's own bridge number (+ PIN) on each lead.
+* **Delivery boy**: the hub's delivery boy gets his bridge number on
+  **every tracking ID of that hub**, with **no delay** - assigned locally
+  the moment the hub assignment exists, never blocked on a TMS call.
+
+## 9. Accounts (web app + both apps)
+
+* **Sign up** as telecaller and as delivery boy (web app and the app itself).
+* Login for both roles.
+* The apps talk to the **same API** as the web app, so all reporting is
+  visible in the web app.
+
+## 10. HR section (telecallers only)
+
+* Who is **working**, who is **idle**, who is **live**, who is **offline**.
+* What each telecaller is doing (calls done, leads pending, last activity).
+
+## 11. Hard limits (learned from production)
+
+| Limit | Value | Reason |
+|---|---|---|
+| nginx front proxy timeout | **60 s** | requests above it die with 504/307 |
+| App search budget | **45 s** | returns partial data + a note |
+| Bag multi-track chunk | **200 bags** | 300 bags hang for 90 s |
+| Chunks in parallel | **6** | relay batch limit is 15 |
+| Bridge calls per bulk request | **24** | one call takes 6-10 s |
+| Process age on Hostinger | **60 min** | supervisor renews at 40, app at 45 |
+
+## 12. Implementation order (priority) - STATUS
+
+| # | Step | Status | Where |
+|---|---|---|---|
+| 1 | Item list with counts + sorting + checkboxes -> single search for the selection (async job, so it cannot hit the 60 s limit) | **DONE** | `GET /api/item-list`, `POST /api/jobs/single-search`, nav "Item List" |
+| 2 | Bag popup: click a bag -> Excel-like list of its shipments (item name, COD, dispatch time) + bag ID column | **DONE** | `GET /api/bags/<id>`, modal in `static/js/app.js` |
+| 3 | Tracking detail view: full data, contact details on top | **DONE** | `GET /api/shipments/<id>` + detail modal |
+| 4 | Bridge number on delivery-boy hub assignment (instant) | **DONE** | `core/ops.py:set_hub` -> `bridge_for_hub` (no TMS call) |
+| 5 | Telecaller submit form + auto next lead; delivery app delivered / cancelled | **DONE** | `POST /api/app/submit`, `POST /api/app/status` |
+| 6 | Sign up for both roles (web app + apps) + API auth for the apps | **DONE** | `/api/app/signup`, `/api/app/login`, `/portal/login`, app `src/services/ekartApi.js` |
+| 7 | Admin reporting: call log, call count, delivered list, cancelled list | **DONE** | `/api/calls`, `/api/calls/summary`, `/api/delivered`, `/api/cancelled` |
+| 8 | Hub-wise delivery-boy assignment and hub-filtered leads | **DONE** | `/api/hubs` (POST/GET), `GET /api/app/leads` (DP) |
+| 9 | HR section for telecaller status | **DONE** | `/api/hr` + nav "HR" |
+
+### 12.1 New API (web app + both mobile apps)
+
+```
+POST /api/app/signup          {name, mobile, password, role}  -> token
+POST /api/app/login            {mobile, password}              -> token
+GET  /api/app/me                                             -> user
+POST /api/app/logout
+POST /api/app/heartbeat        {state, current_lead}           -> HR live
+GET  /api/app/leads?limit=200                                -> TC leads / DP parcels
+POST /api/app/submit           {tracking_id, customer_mobile,
+                                landmark, alt_address, feedback,
+                                outcome}                       -> {next: lead}
+POST /api/app/status           {tracking_id, status, note}     -> DP mark
+GET  /api/app/hubs                                            -> DP hubs
+```
+
+Admin side: `/api/hubs` (GET/POST), `/api/calls`, `/api/calls/summary`,
+`/api/delivered`, `/api/cancelled`, `/api/hr`, `/api/lead-status`,
+`/api/item-list`, `/api/jobs/single-search`, `/api/jobs/bag-shipments`.
+
+### 12.2 New private files (gitignored, never public)
+
+```
+data/private/calls.json        every call attempt (who / when / feedback)
+data/private/lead_status.json  lead status (called / delivered / cancelled)
+data/private/hubs.json         hub -> delivery partner + bridge number
+data/private/app_users.json    telecaller / delivery boy accounts
+data/private/app_tokens.json   app login tokens
+```
+
+### 12.3 Status values
+
+`pending` · `called` · `delivered` · `not_delivered` · `cancelled` · `rto`
+
+### 12.4 Known limits
+
+* The bag index can reference shipments that are **not in the local store**
+  (bag data and shipment data come from different TMS pulls). The bag popup
+  shows them as "not in local data" and offers **Fetch missing shipments**
+  (background job) to fill item / COD / dispatch time.
+* The TMS does **not** expose the customer mobile number - the telecaller
+  collects it during the call, so it only exists in the call log.
+

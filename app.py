@@ -26,9 +26,9 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from flask import (Flask, Response, jsonify, redirect, render_template, request,
-                   send_file, url_for)
+                   send_file, session, url_for)
 
-from core import auth, exporter, ingest, leads, settings, store, tms
+from core import auth, exporter, ingest, jobs, leads, ops, settings, store, tms
 
 # Hostinger ke nginx front proxy ka hard timeout 60 second hai (uske
 # baad 504/307 milta hai). Isliye har search ko usse pehle complete karna
@@ -76,6 +76,13 @@ def _guard():
     p = request.path or "/"
     if (p in auth.PUBLIC_PATHS or p.startswith("/static/")
             or p.startswith("/api/login")):
+        return None
+    # Team portal (telecaller / delivery boy) - token based, page open hai
+    if p in ("/portal", "/portal/login"):
+        return None
+    # App API (telecaller / delivery boy) apna token-based auth khud
+    # karta hai - admin session ki zaroorat nahi.
+    if p.startswith("/api/app/"):
         return None
     # first-run setup - sirf jab admin credential set nahi hai
     if p == "/api/setup" and not auth.configured():
@@ -159,6 +166,18 @@ def shipment_page(sid):
     return render_template("index.html", focus=sid)
 
 
+@app.route("/portal/login")
+def portal_login_page():
+    """Telecaller / delivery boy login + signup."""
+    return render_template("portal_login.html")
+
+
+@app.route("/portal")
+def portal_page():
+    """Telecaller / delivery boy work screen (token based)."""
+    return render_template("portal.html")
+
+
 @app.route("/health")
 def health():
     return jsonify({"ok": True, "shipments": len(store.all_shipments())})
@@ -212,8 +231,28 @@ def api_shipment(sid):
     d = store.detail(sid)
     out = {"shipment": s}
     br = ingest.read_bridge(store.DATA_DIR).get(sid)
+    if not br:
+        # hub-wise delivery partner ka bridge number (instant, no TMS call)
+        hb = ops.bridge_for_hub(s.get("delivery_hub") or "")
+        if hb:
+            br = hb
     if br:
         out["bridge"] = br
+    # call log + lead status
+    lst = ops.calls_for(sid)
+    last = lst[-1] if lst else {}
+    out["call"] = {"count": len(lst),
+                   "feedback": last.get("feedback") or "",
+                   "customer_mobile": last.get("customer_mobile") or "",
+                   "landmark": last.get("landmark") or "",
+                   "alt_address": last.get("alt_address") or "",
+                   "by": last.get("by") or "",
+                   "name": last.get("name") or "",
+                   "at": last.get("at") or "",
+                   "calls": lst}
+    st = ops.get_status(sid)
+    if st:
+        out["status"] = st
     if d:
         out["detail"] = d
         evs = d.get("events") or []
@@ -583,12 +622,50 @@ def api_bags():
 
 @app.route("/api/bags/<bid>")
 def api_bag(bid):
+    """Bag detail + uske saare shipments (Excel-style list ke liye)."""
     store.load()
     rows, index = store.bag_dataset()
+    bag = None
     for b in rows:
         if b.get("bag_tracking_id") == bid:
-            return jsonify({"bag": b})
-    return jsonify({"error": "not found", "bag_tracking_id": bid}), 404
+            bag = b
+            break
+    if bag is None:
+        return jsonify({"error": "not found", "bag_tracking_id": bid}), 404
+    # bag ke shipments - item name, COD, dispatch time, status, hub
+    sids = bag.get("shipment_ids") or []
+    ship_rows = []
+    cod = 0.0
+    for sid in sids:
+        s = store.get(sid) or {}
+        if not s:
+            ship_rows.append({"shipment_id": sid, "error": "not in local data"})
+            continue
+        try:
+            cod += float(s.get("total_price") or 0)
+        except Exception:
+            pass
+        ship_rows.append({
+            "shipment_id": sid,
+            "bag_id": s.get("bag_id") or bid,
+            "item": s.get("item_names") or "",
+            "items_count": s.get("items_count"),
+            "cod": s.get("total_price"),
+            "status": s.get("status"),
+            "status_group": s.get("status_group"),
+            "delivery_hub": s.get("delivery_hub"),
+            "current_hub": s.get("current_hub"),
+            "pincode": s.get("delivery_pincode"),
+            "dispatch_time": s.get("first_receive_time"),
+            "first_receive_time": s.get("first_receive_time"),
+            "last_receive_time": s.get("last_receive_time"),
+            "latest_update_time": s.get("latest_update_time"),
+            "promise_date": s.get("promise_date"),
+            "attempts": s.get("number_of_attempts"),
+        })
+    return jsonify({"bag": bag, "shipments": ship_rows,
+                    "shipment_count": len(ship_rows),
+                    "cod": round(cod, 2)})
 
 
 @app.route("/api/shipment-bags/<sid>")
@@ -620,6 +697,136 @@ def api_item_match():
     groups = store.item_groups(q=q, min_count=mn)
     return jsonify({"total": len(groups), "groups": groups,
                     "summary": store.item_match_summary()})
+
+
+# ── ITEM LIST (selection step of the flow) ───────────────────────────────
+@app.route("/api/item-list")
+def api_item_list():
+    """Product list with shipment counts (desc) - the selection screen.
+
+    Names are matched ignoring size / pack / quantity, same rule as
+    Item Match. Every row carries its shipment IDs so the admin can run a
+    single search for the selected products only.
+    """
+    store.load()
+    q = request.args.get("q")
+    mn = request.args.get("min_count", 1)
+    try:
+        mn = int(mn)
+    except Exception:
+        mn = 1
+    groups = store.item_groups(q=q, min_count=mn)
+    rows = []
+    for g in groups:
+        rows.append({
+            "key": g["key"],
+            "title": g["title"],
+            "count": g["count"],
+            "cod": g["cod"],
+            "hubs": g["hubs"],
+            "groups": g["groups"],
+            "variants": [{"name": v["name"], "count": v["count"]}
+                         for v in g["variants"]],
+            "shipments": g["shipments"],
+        })
+    return jsonify({
+        "total": len(rows),
+        "items": rows,
+        "shipments": sum(r["count"] for r in rows),
+        "cod": round(sum(r["cod"] for r in rows), 2),
+        "summary": store.item_match_summary(),
+    })
+
+
+# ── BACKGROUND JOBS (long searches) ──────────────────────────────────────
+@app.route("/api/jobs/single-search", methods=["POST"])
+def api_job_single_search():
+    """Bade single searches background me - 60s nginx limit se safe.
+
+    Body: {"ids": [...], "save": true}
+    """
+    p = request.get_json(silent=True) or {}
+    ids = _split_ids(p.get("ids"))
+    do_save = p.get("save", True)
+    if not ids:
+        return jsonify({"ok": False, "error": "Enter at least one ID"}), 400
+    if not tms.secret():
+        return jsonify({"ok": False, "error": "Relay secret is not configured"}), 503
+    ids = ids[:3000]
+
+    def work(progress):
+        recs = tms.track_many(ids, progress=progress)
+        rows = []
+        for sid in ids:
+            r = recs.get(sid)
+            if r:
+                rows.append(_ship_card(sid, r))
+            else:
+                rows.append({"shipment_id": sid, "error": "not found"})
+        saved = {}
+        if do_save and recs:
+            saved = ingest.merge_shipments(recs, store.DATA_DIR)
+            store.reload()
+        return {"requested": len(ids), "found": len(recs),
+                "shipments": rows, "saved": saved}
+
+    job_id = jobs.start(work, kind="single-search",
+                        meta={"requested": len(ids)})
+    return jsonify({"ok": True, "job_id": job_id, "requested": len(ids)})
+
+
+@app.route("/api/jobs/bag-shipments", methods=["POST"])
+def api_job_bag_shipments():
+    """Bag ke missing shipments background me fetch karo.
+
+    Body: {"bag_id": "..."} - jo shipments local store me nahi hain unhe
+    TMS se laate hain, store me merge karte hain, phir wahi Excel-style
+    list wapas dete hain. 60s nginx limit kabhi nahi cross hota.
+    """
+    p = request.get_json(silent=True) or {}
+    bid = (p.get("bag_id") or "").strip()
+    if not bid:
+        return jsonify({"ok": False, "error": "bag_id is required"}), 400
+    store.load()
+    rows, _index = store.bag_dataset()
+    bag = None
+    for b in rows:
+        if b.get("bag_tracking_id") == bid:
+            bag = b
+            break
+    if bag is None:
+        return jsonify({"ok": False, "error": "bag not found"}), 404
+    sids = bag.get("shipment_ids") or []
+    missing = [s for s in sids if not store.get(s)]
+    if not missing:
+        return jsonify({"ok": True, "job_id": None, "missing": 0,
+                        "message": "All shipments are already in the local data"})
+    if not tms.secret():
+        return jsonify({"ok": False,
+                        "error": "Relay secret is not configured"}), 503
+
+    def work(progress):
+        recs = tms.track_many(missing, progress=progress)
+        if recs:
+            ingest.merge_shipments(recs, store.DATA_DIR)
+            store.reload()
+        return {"requested": len(missing), "found": len(recs)}
+
+    job_id = jobs.start(work, kind="bag-shipments",
+                        meta={"bag_id": bid, "missing": len(missing)})
+    return jsonify({"ok": True, "job_id": job_id, "missing": len(missing)})
+
+
+@app.route("/api/jobs/<job_id>")
+def api_job(job_id):
+    rec = jobs.get(job_id)
+    if not rec:
+        return jsonify({"ok": False, "error": "job not found"}), 404
+    return jsonify({"ok": True, "job": rec})
+
+@app.route("/api/jobs")
+def api_jobs_list():
+    return jsonify({"jobs": jobs.list_jobs()})
 
 
 # ── LEADS (delivery boy + telecaller assignment) ────────────────────────
@@ -655,6 +862,554 @@ def api_team_sheet():
         return jsonify(leads.import_team_from_sheet())
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 502
+
+
+# ══ OPS - calls, lead status, hub assignment, app API ═══════════════════
+def _lead_row(sid, s=None, a=None, mem=None, status_map=None, calls_map=None,
+              bridge_map=None):
+    """Lead + customer contact + bridge + status (apps aur web dono ke liye)."""
+    store.load()
+    s = s if s is not None else (store.get(sid) or {})
+    a = a if a is not None else (leads.assignments().get(sid) or {})
+    mem = mem if mem is not None else {m["mobile"]: m for m in leads.team()}
+    status_map = status_map if status_map is not None else ops.status_map()
+    calls_map = calls_map if calls_map is not None else ops.calls_map()
+    bridge_map = bridge_map if bridge_map is not None else \
+        ingest.read_bridge(store.DATA_DIR)
+    det = store.detail(sid) or {}
+    hub = s.get("delivery_hub") or det.get("hub_display_name") or ""
+    br = (bridge_map or {}).get(sid) or {}
+    if not br.get("bridge"):
+        br = ops.bridge_for_hub(hub)
+    lst = calls_map.get(sid) or []
+    last = lst[-1] if lst else {}
+    dp = a.get("dp") or ""
+    tc = a.get("tc") or ""
+    return {
+        "tracking_id": sid,
+        "shipment_id": sid,
+        "status": s.get("status"),
+        "status_group": s.get("status_group"),
+        "is_delivered": s.get("is_delivered"),
+        "item": s.get("item_names"),
+        "items_count": s.get("items_count"),
+        "cod": s.get("total_price"),
+        "hub": hub,
+        "current_hub": s.get("current_hub"),
+        "pincode": s.get("delivery_pincode"),
+        "bag_id": s.get("bag_id"),
+        "attempts": s.get("number_of_attempts"),
+        "customer_name": det.get("customer_name") or "",
+        "address1": det.get("address1") or "",
+        "address2": det.get("address2") or "",
+        "city": det.get("city") or "",
+        "state": det.get("state") or "",
+        "customer_pincode": det.get("pincode") or s.get("delivery_pincode"),
+        "customer_mobile": last.get("customer_mobile") or "",
+        "landmark": last.get("landmark") or "",
+        "alt_address": last.get("alt_address") or "",
+        "feedback": last.get("feedback") or "",
+        "bridge": br.get("bridge") or "",
+        "bridge_pin": br.get("pin") or "",
+        "bridge_source": br.get("source") or "",
+        "dp": dp, "dp_name": (mem.get(dp) or {}).get("name", dp),
+        "tc": tc, "tc_name": (mem.get(tc) or {}).get("name", tc),
+        "lead_status": (status_map.get(sid) or {}).get("status") or "pending",
+        "lead_status_at": (status_map.get(sid) or {}).get("at") or "",
+        "lead_status_by": (status_map.get(sid) or {}).get("by") or "",
+        "calls": len(lst),
+        "last_call_at": last.get("at") or "",
+    }
+
+
+# ── HUB WISE DELIVERY BOY ASSIGNMENT ─────────────────────────────────────
+@app.route("/api/hubs", methods=["GET"])
+def api_hubs():
+    """Hub list + unka delivery partner + bridge number + parcel count."""
+    store.load()
+    hm = ops.hubs_map()
+    mem = {m["mobile"]: m for m in leads.team()}
+    counts = {}
+    for s in store.all_shipments():
+        h = s.get("delivery_hub") or ""
+        if h:
+            counts[h] = counts.get(h, 0) + 1
+    rows = []
+    for h, rec in hm.items():
+        rows.append({
+            "hub": h, "dp": rec.get("dp") or "",
+            "dp_name": rec.get("dp_name") or (mem.get(rec.get("dp")) or {}).get("name", ""),
+            "bridge": rec.get("bridge") or "", "pin": rec.get("pin") or "",
+            "active": rec.get("active", True), "at": rec.get("at") or "",
+            "shipments": counts.get(h, 0),
+        })
+    rows.sort(key=lambda r: (-r["shipments"], r["hub"].lower()))
+    # hubs jinka assignment nahi hai - sirf count ke liye
+    unassigned = [{"hub": h, "shipments": n}
+                  for h, n in counts.items() if h not in hm]
+    unassigned.sort(key=lambda r: -r["shipments"])
+    return jsonify({"total": len(rows), "hubs": rows,
+                    "unassigned_hubs": unassigned,
+                    "summary": {"assigned_hubs": len(rows),
+                                "total_hubs": len(counts),
+                                "unassigned_hubs": len(unassigned)}})
+
+
+@app.route("/api/hubs", methods=["POST"])
+def api_hub_set():
+    """Delivery partner + bridge number set karo (hub-wise, instant)."""
+    p = request.get_json(silent=True) or {}
+    hub = (p.get("hub") or "").strip()
+    if not hub:
+        return jsonify({"ok": False, "error": "Hub is required"}), 400
+    r = ops.set_hub(hub, dp=p.get("dp") or "", dp_name=p.get("dp_name") or "",
+                    bridge=p.get("bridge") or "", pin=p.get("pin") or "",
+                    by=session.get("admin_id") or "admin")
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+@app.route("/api/hubs/<path:hub>", methods=["DELETE"])
+def api_hub_delete(hub):
+    ops.remove_hub(hub)
+    return jsonify({"ok": True})
+
+
+# ── ADMIN REPORTING: calls, delivered, cancelled ────────────────────────
+@app.route("/api/calls")
+def api_calls():
+    """Call log - kaun kis lead ko call kiya, kitni baar, feedback kya tha."""
+    limit = request.args.get("limit", 0)
+    try:
+        limit = int(limit)
+    except Exception:
+        limit = 0
+    rows = ops.call_report(limit=limit)
+    st = ops.status_counts()
+    return jsonify({"total": len(rows), "rows": rows,
+                    "stats": ops.call_stats(),
+                    "status_counts": st})
+
+
+@app.route("/api/calls/summary")
+def api_calls_summary():
+    """Per-lead call count + delivered / not-delivered split."""
+    store.load()
+    cm = ops.calls_map()
+    sm = ops.status_map()
+    rows = []
+    for sid, lst in cm.items():
+        s = store.get(sid) or {}
+        rec = sm.get(sid) or {}
+        last = lst[-1] if lst else {}
+        rows.append({
+            "tracking_id": sid,
+            "item": s.get("item_names"),
+            "hub": s.get("delivery_hub"),
+            "cod": s.get("total_price"),
+            "status_group": s.get("status_group"),
+            "calls": len(lst),
+            "lead_status": rec.get("status") or "called",
+            "by": last.get("by") or "",
+            "name": last.get("name") or "",
+            "feedback": last.get("feedback") or "",
+            "customer_mobile": last.get("customer_mobile") or "",
+            "at": last.get("at") or "",
+        })
+    rows.sort(key=lambda r: (-r["calls"], r["tracking_id"]))
+    return jsonify({"total": len(rows), "rows": rows,
+                    "stats": ops.call_stats(),
+                    "status_counts": ops.status_counts()})
+
+
+@app.route("/api/delivered")
+def api_delivered():
+    """Delivered tracking ID list (TMS + app se mark kiye gaye)."""
+    store.load()
+    sm = ops.status_map()
+    cm = ops.calls_map()
+    rows = []
+    for s in store.all_shipments():
+        sid = s.get("shipment_id")
+        rec = sm.get(sid) or {}
+        app_delivered = rec.get("status") == ops.STATUS_DELIVERED
+        tms_delivered = str(s.get("is_delivered") or "").upper() == "YES"
+        if not (app_delivered or tms_delivered):
+            continue
+        lst = cm.get(sid) or []
+        last = lst[-1] if lst else {}
+        rows.append({
+            "tracking_id": sid,
+            "item": s.get("item_names"),
+            "hub": s.get("delivery_hub"),
+            "cod": s.get("total_price"),
+            "status": s.get("status"),
+            "status_group": s.get("status_group"),
+            "source": "app" if app_delivered else "tms",
+            "marked_by": rec.get("by") or "",
+            "marked_by_name": rec.get("name") or "",
+            "at": rec.get("at") or s.get("latest_update_time") or "",
+            "calls": len(lst),
+            "feedback": last.get("feedback") or "",
+        })
+    rows.sort(key=lambda r: str(r.get("tracking_id")))
+    return jsonify({"total": len(rows), "rows": rows,
+                    "status_counts": ops.status_counts(),
+                    "stats": ops.call_stats(),
+                    "app_marked": sum(1 for r in rows if r["source"] == "app"),
+                    "tms_marked": sum(1 for r in rows if r["source"] == "tms")})
+
+
+@app.route("/api/cancelled")
+def api_cancelled():
+    """Cancelled order list - kaun cancel kiya, kab, feedback kya tha."""
+    store.load()
+    sm = ops.status_map()
+    cm = ops.calls_map()
+    rows = []
+    for sid, rec in sm.items():
+        if rec.get("status") != ops.STATUS_CANCELLED:
+            continue
+        s = store.get(sid) or {}
+        lst = cm.get(sid) or []
+        last = lst[-1] if lst else {}
+        rows.append({
+            "tracking_id": sid,
+            "item": s.get("item_names"),
+            "hub": s.get("delivery_hub"),
+            "cod": s.get("total_price"),
+            "status": s.get("status"),
+            "status_group": s.get("status_group"),
+            "cancelled_by": rec.get("by") or "",
+            "cancelled_by_name": rec.get("name") or "",
+            "at": rec.get("at") or "",
+            "note": rec.get("note") or "",
+            "feedback": last.get("feedback") or "",
+            "calls": len(lst),
+        })
+    rows.sort(key=lambda r: str(r.get("tracking_id")))
+    return jsonify({"total": len(rows), "rows": rows,
+                    "status_counts": ops.status_counts(),
+                    "stats": ops.call_stats()})
+
+
+# ── HR SECTION ───────────────────────────────────────────────────────────
+@app.route("/api/hr")
+def api_hr():
+    """Telecaller HR view - kaun kaam kar raha hai, live hai, kya kar raha hai."""
+    users = ops.app_users()
+    cm = ops.calls_map()
+    sm = ops.status_map()
+    now = time.time()
+    rows = []
+    for u in users:
+        mob = u.get("mobile")
+        last_seen = u.get("last_seen") or ""
+        age_min = None
+        if last_seen:
+            try:
+                age_min = int((now - time.mktime(
+                    time.strptime(last_seen[:19], "%Y-%m-%d %H:%M:%S"))) / 60)
+            except Exception:
+                age_min = None
+        calls = 0
+        leads = set()
+        for sid, lst in cm.items():
+            for c in lst:
+                if c.get("by") == mob:
+                    calls += 1
+                    leads.add(sid)
+        pending = 0
+        for sid, rec in sm.items():
+            if rec.get("by") == mob and rec.get("status") in (
+                    ops.STATUS_CALLED, ops.STATUS_PENDING):
+                pending += 1
+        st = (u.get("state") or "offline")
+        if st == "live" and age_min is not None and age_min > 15:
+            st = "offline"
+        rows.append({
+            "mobile": mob, "name": u.get("name") or mob,
+            "role": u.get("role"), "active": u.get("active", True),
+            "state": st,
+            "live": st == "live",
+            "working": st == "working",
+            "idle": st == "idle",
+            "last_seen": last_seen,
+            "idle_minutes": age_min,
+            "calls": calls,
+            "leads_touched": len(leads),
+            "open_leads": pending,
+            "current_lead": u.get("current_lead") or "",
+        })
+    tcs = [r for r in rows if r["role"] in ("tc", "both")]
+    dps = [r for r in rows if r["role"] in ("dp", "both")]
+    return jsonify({
+        "total": len(rows), "rows": rows,
+        "telecallers": tcs, "delivery_boys": dps,
+        "summary": {
+            "total": len(rows),
+            "working": sum(1 for r in rows if r["working"]),
+            "idle": sum(1 for r in rows if r["idle"]),
+            "live": sum(1 for r in rows if r["live"]),
+            "offline": sum(1 for r in rows if r["state"] == "offline"),
+            "calls_today": sum(r["calls"] for r in rows),
+        },
+    })
+
+
+@app.route("/api/lead-status", methods=["POST"])
+def api_lead_status():
+    """Lead ka status set karo (admin side)."""
+    p = request.get_json(silent=True) or {}
+    ids = _split_ids(p.get("ids"))
+    if not ids:
+        return jsonify({"ok": False, "error": "Enter at least one tracking ID"}), 400
+    st = (p.get("status") or ops.STATUS_CALLED).lower()
+    out = []
+    for sid in ids:
+        r = ops.set_status(sid, st, outcome=p.get("outcome") or "",
+                           by=p.get("by") or session.get("admin_id") or "admin",
+                           name=p.get("name") or "", note=p.get("note") or "")
+        out.append(r.get("status"))
+    return jsonify({"ok": True, "updated": len(out), "status": st})
+
+
+# ══ APP API - web app + TeleCallerApp + DeliveryBoyApp (same API) ═══════
+def _app_user():
+    """Token se app user (telecaller / delivery boy)."""
+    return ops.current_user()
+
+
+def _app_guard():
+    """(user, error_response) - user nahi to 401."""
+    u = _app_user()
+    if not u:
+        return None, (jsonify({"ok": False, "error": "login required",
+                                "need_login": True}), 401)
+    if u.get("active", True) is False:
+        return None, (jsonify({"ok": False, "error": "Account is inactive"}), 403)
+    return u, None
+
+
+@app.route("/api/app/signup", methods=["POST"])
+def api_app_signup():
+    """Telecaller / delivery boy signup (web app aur mobile apps dono)."""
+    p = request.get_json(silent=True) or {}
+    r = ops.signup(p.get("name") or "", p.get("mobile") or "",
+                   p.get("password") or "", p.get("role") or "tc")
+    if r.get("ok"):
+        tok = ops.issue_token(r["user"]["mobile"])
+        r["token"] = tok
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+@app.route("/api/app/login", methods=["POST"])
+def api_app_login():
+    p = request.get_json(silent=True) or {}
+    r = ops.app_login(p.get("mobile") or "", p.get("password") or "")
+    return jsonify(r) if r.get("ok") else (jsonify(r), 401)
+
+
+@app.route("/api/app/me")
+def api_app_me():
+    u, err = _app_guard()
+    if err:
+        return err
+    return jsonify({"ok": True, "user": ops._public_user(u)})
+
+
+@app.route("/api/app/logout", methods=["POST", "GET"])
+def api_app_logout():
+    tok = (request.headers.get("Authorization") or "")[7:].strip() \
+        if (request.headers.get("Authorization") or "").lower().startswith("bearer ") \
+        else (request.args.get("token") or "")
+    ops.revoke_token(tok)
+    ops.touch(ops.current_user().get("mobile"), state="offline")
+    return jsonify({"ok": True})
+
+
+@app.route("/api/app/heartbeat", methods=["POST"])
+def api_app_heartbeat():
+    """App regularly heartbeat bhejta hai - HR 'live' status ke liye."""
+    u, err = _app_guard()
+    if err:
+        return err
+    p = request.get_json(silent=True) or {}
+    st = (p.get("state") or "live").lower()
+    if st not in ("live", "working", "idle", "offline"):
+        st = "live"
+    ops.touch(u.get("mobile"), state=st,
+              current_lead=p.get("current_lead") or "")
+    return jsonify({"ok": True, "state": st, "at": time.strftime(
+        "%Y-%m-%d %H:%M:%S")})
+
+
+@app.route("/api/app/leads")
+def api_app_leads():
+    """Telecaller ke next leads ya delivery boy ke hub-wise parcels."""
+    u, err = _app_guard()
+    if err:
+        return err
+    store.load()
+    role = u.get("role") or "tc"
+    mob = u.get("mobile")
+    try:
+        limit = int(request.args.get("limit", 1))
+    except Exception:
+        limit = 1
+    limit = max(1, min(limit, 200))
+    a = leads.assignments()
+    sm = ops.status_map()
+    cm = ops.calls_map()
+    mem = {m["mobile"]: m for m in leads.team()}
+    bm = ingest.read_bridge(store.DATA_DIR)
+
+    if role in ("dp", "both"):
+        hm = ops.hubs_map()
+        my_hubs = [h for h, rec in hm.items() if rec.get("dp") == mob]
+        if my_hubs:
+            rows = []
+            for s in store.all_shipments():
+                h = s.get("delivery_hub") or ""
+                if h not in my_hubs:
+                    continue
+                sid = s.get("shipment_id")
+                stt = (sm.get(sid) or {}).get("status") or ""
+                if stt in (ops.STATUS_DELIVERED, ops.STATUS_CANCELLED):
+                    continue
+                rows.append(_lead_row(sid, s, a.get(sid), mem, sm, cm, bm))
+            rows.sort(key=lambda r: str(r["tracking_id"]))
+            return jsonify({"ok": True, "role": "dp", "hubs": my_hubs,
+                            "total": len(rows), "rows": rows[:limit]})
+
+    if role in ("tc", "both"):
+        rows = []
+        for sid, rec in a.items():
+            if rec.get("tc") != mob:
+                continue
+            stt = (sm.get(sid) or {}).get("status") or ""
+            if stt in (ops.STATUS_DELIVERED, ops.STATUS_CANCELLED):
+                continue
+            rows.append(_lead_row(sid, None, rec, mem, sm, cm, bm))
+        # jis lead par abhi tak call nahi hui usse pehle
+        rows.sort(key=lambda r: (r["calls"], str(r["tracking_id"])))
+        return jsonify({"ok": True, "role": "tc", "total": len(rows),
+                        "rows": rows[:limit]})
+
+    return jsonify({"ok": True, "role": role, "total": 0, "rows": []})
+
+
+@app.route("/api/app/submit", methods=["POST"])
+def api_app_submit():
+    """Telecaller apna call feedback submit karta hai.
+
+    Fields: customer_mobile, landmark, alt_address, feedback, outcome.
+    Submit ke baad NEXT lead auto-load ho jaata hai (response me 'next').
+    """
+    u, err = _app_guard()
+    if err:
+        return err
+    p = request.get_json(silent=True) or {}
+    sid = (p.get("tracking_id") or p.get("shipment_id") or "").strip()
+    if not sid:
+        return jsonify({"ok": False, "error": "tracking_id is required"}), 400
+    outcome = (p.get("outcome") or "").strip().lower()
+    if outcome and outcome not in ops.OUTCOMES:
+        outcome = ""
+    if not outcome:
+        outcome = ops.STATUS_CALLED
+    status = {"delivered": ops.STATUS_DELIVERED,
+              "not_delivered": ops.STATUS_NOT_DELIVERED,
+              "cancelled": ops.STATUS_CANCELLED,
+              "rto": ops.STATUS_RTO}.get(outcome, ops.STATUS_CALLED)
+    ops.log_call(sid, by=u.get("mobile"), name=u.get("name") or "",
+                 feedback=p.get("feedback") or "",
+                 customer_mobile=p.get("customer_mobile") or "",
+                 landmark=p.get("landmark") or "",
+                 alt_address=p.get("alt_address") or "",
+                 outcome=outcome)
+    ops.set_status(sid, status, outcome=outcome, by=u.get("mobile"),
+                   name=u.get("name") or "", note=p.get("note") or "")
+    ops.touch(u.get("mobile"), state="working", current_lead=sid)
+
+    # next lead auto-load
+    a = leads.assignments()
+    sm = ops.status_map()
+    cm = ops.calls_map()
+    mem = {m["mobile"]: m for m in leads.team()}
+    bm = ingest.read_bridge(store.DATA_DIR)
+    nxt = None
+    for tid, rec in a.items():
+        if rec.get("tc") != u.get("mobile"):
+            continue
+        stt = (sm.get(tid) or {}).get("status") or ""
+        if stt in (ops.STATUS_DELIVERED, ops.STATUS_CANCELLED):
+            continue
+        if tid == sid:
+            continue
+        nxt = _lead_row(tid, None, rec, mem, sm, cm, bm)
+        break
+    return jsonify({"ok": True, "tracking_id": sid, "status": status,
+                    "outcome": outcome, "next": nxt})
+
+
+@app.route("/api/app/status", methods=["POST"])
+def api_app_status():
+    """Delivery boy: delivered / cancelled / not-delivered mark karta hai."""
+    u, err = _app_guard()
+    if err:
+        return err
+    p = request.get_json(silent=True) or {}
+    sid = (p.get("tracking_id") or p.get("shipment_id") or "").strip()
+    if not sid:
+        return jsonify({"ok": False, "error": "tracking_id is required"}), 400
+    st = (p.get("status") or ops.STATUS_DELIVERED).strip().lower()
+    if st not in ALL_STATUS_ALLOWED:
+        st = ops.STATUS_DELIVERED
+    ops.set_status(sid, st, outcome=p.get("outcome") or st,
+                   by=u.get("mobile"), name=u.get("name") or "",
+                   note=p.get("note") or "")
+    if p.get("feedback"):
+        ops.log_call(sid, by=u.get("mobile"), name=u.get("name") or "",
+                     feedback=p.get("feedback"), outcome=st)
+    ops.touch(u.get("mobile"), state="working", current_lead=sid)
+    return jsonify({"ok": True, "tracking_id": sid, "status": st})
+
+
+ALL_STATUS_ALLOWED = (ops.STATUS_DELIVERED, ops.STATUS_NOT_DELIVERED,
+                       ops.STATUS_CANCELLED, ops.STATUS_RTO,
+                       ops.STATUS_CALLED, ops.STATUS_PENDING)
+
+
+@app.route("/api/app/hubs")
+def api_app_hubs():
+    """Delivery boy ke apne hubs (parcels + bridge number ke liye)."""
+    u, err = _app_guard()
+    if err:
+        return err
+    hm = ops.hubs_map()
+    mine = []
+    for h, rec in hm.items():
+        if rec.get("dp") == u.get("mobile"):
+            mine.append({"hub": h, "bridge": rec.get("bridge") or "",
+                         "pin": rec.get("pin") or "",
+                         "dp": rec.get("dp") or "",
+                         "dp_name": rec.get("dp_name") or u.get("name")})
+    return jsonify({"ok": True, "total": len(mine), "hubs": mine})
+
+
+@app.route("/api/app/users", methods=["GET"])
+def api_app_users():
+    """Admin: app users (telecaller / delivery boy accounts)."""
+    rows = []
+    for u in ops.app_users():
+        rows.append(ops._public_user(u))
+    return jsonify({"total": len(rows), "users": rows})
+
+
+@app.route("/api/app/users/<path:mobile>", methods=["DELETE"])
+def api_app_user_delete(mobile):
+    """Admin: app user deactivate."""
+    return jsonify(ops.set_active(mobile, False))
 
 
 @app.route("/api/assignments")
