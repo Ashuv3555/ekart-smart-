@@ -40,6 +40,23 @@ is host par disabled hain). Web context reap nahi hota, isliye:
 
 > Server par `start_sock.sh` / `supervise.sh` domain root me (web root ke
 > bahar) rehte hain; repo me `deploy/` folder me version-controlled hain.
+> `front.php` har request par repo wale scripts domain root me sync kar deta
+> hai (mtime compare + atomic replace), isliye script ka naya version bina
+> manual copy ke server tak pahunchta hai.
+
+### Deploy ke baad app khud restart hota hai
+
+Git auto-deploy sirf files replace karta hai — running Python process ke
+memory me purana code rehta hai. Isliye naye route deploy ke baad 404 dete
+(the app restart hone tak).
+
+`start_sock.sh` har 20s par app code ka **naya mtime** compare karta hai
+last app-start timestamp se; agar code naya hai to app restart ho jaata
+hai. Isliye **push → deploy → restart** apne aap hota hai, manual step
+ki zaroorat nahi.
+
+> Static files (CSS / JS) bhi cached rehte hain — isliye unke URL par
+> file-mtime based `?v=` lagta hai, jisse naya push turant dikhta hai.
 
 
 ### Search latency (kahan time jaata hai)
@@ -101,10 +118,19 @@ Bridge number + PIN ke liye **telecaller ka registered mobile** chahiye —
 Smart Search me daal kar **Save** dabao (private config me store hota hai).
 
 ### Exports
-- `/api/export.xlsx` — multi-sheet Excel (Shipments / Items / Bags / Summary)
-- `/api/export.csv` — flattened CSV, UTF-8 BOM (Excel me direct khulta hai)
+
+Top bar ke **Export** menu se 4 format milte hain (filters ke saath bhi):
+
+| Format | Route | Kya hai |
+|---|---|---|
+| Excel | `/api/export.xlsx` | multi-sheet workbook (Shipments / Items / Bags / Summary) |
+| CSV | `/api/export.csv` | flattened CSV, UTF-8 BOM (Excel me direct khulta hai) |
+| TXT | `/api/export.txt` | plain-text report, tab-separated, one shipment per line |
+| JSON | `/api/export.json` | raw JSON — har shipment ka har field, kuch drop nahi |
+
 - `/api/assignments.csv` — DP/TC assignment sheet
 - Filters lagane ke baad bhi export chalta hai (same query string)
+- Export hamesha **saare matching rows** deta hai (pagination nahi lagti)
 
 ---
 
@@ -215,6 +241,8 @@ overwrite nahi hota, sirf badhta hai:
 | `POST /api/sheet-sync` | assignments → Google Sheet `Print` tab (col K = DP, col N = TC) |
 | `GET /api/assignments.csv` | assignment CSV |
 | `GET /api/export.csv` | CSV download |
+| `GET /api/export.txt` | plain-text report download |
+| `GET /api/export.json` | raw JSON report download |
 | `GET /api/export.xlsx` | Excel download |
 | `GET /api/status` | relay + VPN laptop health |
 | `POST /api/smart-search` | `{"mode": ..., "ids": ..., "with_bridge": true, "save": true}` |
