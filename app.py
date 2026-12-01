@@ -568,7 +568,7 @@ def api_smart_search():
             ingest.merge_bridge(br, store.DATA_DIR)
 
         # Excluded tracking IDs - dashboard se hidden (data save hota rehta hai)
-        if store.excluded_prefixes():
+        if store.has_exclusion():
             keep = []
             for d in details:
                 if store.is_excluded(d.get("shipment_id")):
@@ -693,7 +693,7 @@ def api_bags():
     store.load()
     rows, index = store.bag_dataset()
     q = (request.args.get("q") or "").strip().lower()
-    prefs = store.excluded_prefixes()
+    active = store.has_exclusion()
     out = []
     for b in rows:
         if q and q not in (str(b.get("bag_tracking_id")) + " "
@@ -702,7 +702,7 @@ def api_bags():
                            + str(b.get("current_hub_name"))).lower():
             continue
         bb = dict(b)
-        if prefs:
+        if active:
             ids = store.bag_visible_ids(b)
             bb["hidden_count"] = len(b.get("shipment_ids") or []) - len(ids)
             bb["shipment_ids"] = ids
@@ -866,7 +866,7 @@ def api_job_single_search():
             store.reload()
         # excluded tracking IDs result se hata do
         hidden = 0
-        if store.excluded_prefixes():
+        if store.has_exclusion():
             keep = []
             for row in rows:
                 if store.is_excluded(row.get("shipment_id")):

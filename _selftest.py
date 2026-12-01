@@ -679,6 +679,26 @@ try:
         ok("POST /api/prefix-filter -> pos4 rule set")
     else:
         bad("POST /api/prefix-filter pos4 -> %s" % _j)
+    # sirf pos4 rule active hai - phir bhi har list filtered honi chahiye
+    r = c.get("/api/bags")
+    _j = r.get_json() or {}
+    _bad = []
+    for _b in (_j.get("bags") or []):
+        for _sid in (_b.get("shipment_ids") or []):
+            if len(_sid) >= 4 and _sid[3].upper() == "P":
+                _bad.append(_sid)
+    if not _bad:
+        ok("GET /api/bags -> 4th char P wale IDs absent")
+    else:
+        bad("GET /api/bags -> %d excluded ID dikhe" % len(_bad))
+    r = c.get("/api/shipments?per_page=500")
+    _j = r.get_json() or {}
+    if not [x for x in (_j.get("rows") or [])
+            if len(str(x.get("shipment_id") or "")) >= 4
+            and str(x.get("shipment_id"))[3].upper() == "P"]:
+        ok("GET /api/shipments -> 4th char P wale IDs absent")
+    else:
+        bad("GET /api/shipments -> excluded ID dikha")
     r = c.post("/api/prefix-filter", json={"exclude_pos4_p": False})
     _j = r.get_json() or {}
     if r.status_code == 200 and _j.get("pos4") == []:

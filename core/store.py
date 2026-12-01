@@ -91,6 +91,12 @@ def exclusion_rules():
     return settings_mod.exclude_prefixes(), settings_mod.exclude_pos4()
 
 
+def has_exclusion():
+    """True agar koi exclusion rule active hai (prefix ya 4th-char)."""
+    prefixes, pos4 = exclusion_rules()
+    return bool(prefixes or pos4)
+
+
 def _match_id(shipment_id, prefixes, pos4):
     """Tracking ID match: prefix rule ya 4th-character rule."""
     sid = str(shipment_id or "").strip().upper()
