@@ -205,6 +205,7 @@ def api_meta():
                     "assigned": assigned,
                     "bridge_phone": settings.get("bridge_phone"),
                     "exclude_prefixes": store.excluded_prefixes(),
+                    "exclude_pos4": store.excluded_pos4(),
                     "hidden_shipments": ov.get("hidden_shipments", 0),
                     "hidden_tracking_ids": ov.get("hidden_tracking_ids", 0),
                     "relay_ok": bool(tms.secret())})
@@ -212,12 +213,16 @@ def api_meta():
 
 # ── TRACKING-ID PREFIX EXCLUSION (admin only) ────────────────────────────
 def _prefix_state():
-    """Current exclusion state (prefixes + kitne IDs hide hue)."""
+    """Current exclusion state (prefixes + pos4 rule + kitne IDs hide hue)."""
     prefs = store.excluded_prefixes()
+    pos4 = store.excluded_pos4()
     total = len(store.load()["shipments"])
     hidden = store.hidden_count()
     return {"ok": True, "prefixes": prefs,
             "prefix_text": ", ".join(prefs),
+            "pos4": pos4,
+            "pos4_text": ", ".join(pos4),
+            "pos4_active": "P" in pos4,
             "hidden": hidden,
             "hidden_shipments": store.hidden_shipment_count(),
             "visible": max(0, total - store.hidden_shipment_count()),
@@ -226,10 +231,14 @@ def _prefix_state():
 
 @app.route("/api/prefix-filter", methods=["GET", "POST"])
 def api_prefix_filter():
-    """Excluded tracking-ID prefixes - read / update.
+    """Excluded tracking-ID rules - read / update.
 
-    POST body: {"prefixes": "FMPP"}  (comma / newline separated bhi chalega)
-    Ye list PRIVATE settings file me save hoti hai aur dashboard ke har
+    POST body:
+      {"prefixes": "FMPP"}            exact prefix list
+      {"pos4": "P"}                   4th character rule (FMPP/MYEP/SDLP...)
+      {"exclude_pos4_p": true}        shorthand for {"pos4": "P"}
+
+    Ye rules PRIVATE settings file me save hoti hain aur dashboard ke har
     view (shipments, items, item list, bags, leads, hubs, reports, app
     API) me same filter lagti hai.
     """
@@ -242,6 +251,16 @@ def api_prefix_filter():
     if raw is None:
         raw = p.get("text")
     prefs = settings.set_exclude_prefixes(raw)
+
+    # 4th-position rule
+    if "pos4" in p:
+        settings.set_exclude_pos4(p.get("pos4"))
+    elif "exclude_pos4" in p:
+        settings.set_exclude_pos4(p.get("exclude_pos4"))
+    elif p.get("exclude_pos4_p"):
+        settings.set_exclude_pos4("P")
+    elif p.get("pos4_p") is False or p.get("exclude_pos4_p") is False:
+        settings.set_exclude_pos4([])
     return jsonify(_prefix_state())
 
 

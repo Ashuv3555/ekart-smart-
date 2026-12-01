@@ -9,7 +9,7 @@ const S = {
   sort: 'shipment_id', order: 'asc',
   page: 1, perPage: 50,
   overview: null, facets: null,
-  prefixes: [],
+  prefixes: [], pos4: [],
   shipCols: [
     ['shipment_id', 'Shipment', 'mono'],
     ['status', 'Status', ''],
@@ -123,27 +123,35 @@ async function boot() {
 /* ── TRACKING-ID PREFIX EXCLUSION ── */
 function renderPrefixUI(d) {
   const prefs = (d && d.exclude_prefixes) || S.prefixes || [];
+  const pos4 = (d && (d.exclude_pos4 || d.pos4)) || S.pos4 || [];
   const hidden = d && d.hidden_tracking_ids != null
     ? d.hidden_tracking_ids
     : ((d && d.overview && d.overview.hidden_tracking_ids) ||
        (d && d.hidden_shipments) ||
        ((d && d.overview && d.overview.hidden_shipments) || 0));
   S.prefixes = prefs;
+  S.pos4 = pos4;
   const inp = $('#prefixInput');
   if (inp && document.activeElement !== inp) inp.value = prefs.join(', ');
+  const box = $('#prefixPos4');
+  if (box) box.checked = !!pos4.length;
   const hint = $('#prefixHint');
   if (hint) {
-    hint.textContent = prefs.length
-      ? (prefs.length + ' prefix(es) active · ' + hidden +
+    const rules = pos4.length + prefs.length;
+    hint.textContent = rules
+      ? (rules + ' rule(s) active · ' + hidden +
          ' tracking ID(s) hidden')
       : 'No prefix excluded';
   }
   const act = $('#prefixActive');
   if (act) {
-    act.innerHTML = prefs.length
+    const chips = [];
+    pos4.forEach(ch => chips.push(
+      `<span class="chip bad">4th char = ${esc(ch)}</span>`));
+    prefs.forEach(p => chips.push(`<span class="chip bad">${esc(p)}</span>`));
+    act.innerHTML = chips.length
       ? 'Hidden in every view (shipments, items, item list, bags, leads, ' +
-        'hubs, reports and the mobile apps): ' +
-        prefs.map(p => `<span class="chip bad">${esc(p)}</span>`).join('') +
+        'hubs, reports and the mobile apps): ' + chips.join('') +
         ` <b>${hidden}</b> tracking ID(s) hidden.`
       : 'All tracking IDs are visible in every view.';
   }
@@ -151,16 +159,19 @@ function renderPrefixUI(d) {
 
 async function applyPrefixFilter() {
   const val = ($('#prefixInput').value || '').trim();
+  const box = $('#prefixPos4');
+  const pos4 = (box && box.checked) ? 'P' : [];
   const btn = $('#prefixApply');
   if (btn) btn.disabled = true;
   try {
     const r = await api('/api/prefix-filter', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prefixes: val })
+      body: JSON.stringify({ prefixes: val, pos4: pos4 })
     });
     if (r.ok === false) { toast(r.error || 'Fail', 'bad'); return; }
-    toast(r.prefixes && r.prefixes.length
-      ? (r.prefixes.length + ' prefix(es) applied · ' + r.hidden +
+    const rules = (r.prefixes || []).length + (r.pos4 || []).length;
+    toast(rules
+      ? (rules + ' rule(s) applied · ' + r.hidden +
          ' tracking ID(s) hidden')
       : 'Prefix filter cleared', 'ok');
     await reloadAfterFilter();
@@ -1713,8 +1724,12 @@ function init() {
   const pClear = $('#prefixClear');
   if (pClear) pClear.onclick = async () => {
     $('#prefixInput').value = '';
+    const box = $('#prefixPos4');
+    if (box) box.checked = false;
     await applyPrefixFilter();
   };
+  const pBox = $('#prefixPos4');
+  if (pBox) pBox.onchange = () => applyPrefixFilter();
   const pInput = $('#prefixInput');
   if (pInput) {
     pInput.onkeydown = e => { if (e.key === 'Enter') applyPrefixFilter(); };

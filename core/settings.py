@@ -61,9 +61,10 @@ def set_value(key, value):
 def all_settings():
     d = _read()
     out = {"bridge_phone": get("bridge_phone"),
-           "exclude_prefixes": exclude_prefixes()}
+           "exclude_prefixes": exclude_prefixes(),
+           "exclude_pos4": exclude_pos4()}
     for k in d:
-        if k not in ("updated", "exclude_prefixes"):
+        if k not in ("updated", "exclude_prefixes", "exclude_pos4"):
             out[k] = d[k]
     return out
 
@@ -108,3 +109,46 @@ def set_exclude_prefixes(raw):
     prefs = parse_prefixes(raw)
     set_value("exclude_prefixes", prefs)
     return prefs
+
+
+# ── 4th-POSITION RULE ────────────────────────────────────────────────────
+# Tracking IDs ka 4th character "P" ho to wo ID dashboard se hide hota hai
+# (FMPP..., MYEP..., SDLP... ). Position ka rule har prefix par lagta hai.
+def parse_chars(raw):
+    """Raw text / list se single-character list (upper-case, unique)."""
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple, set)):
+        parts = list(raw)
+    else:
+        parts = str(raw).replace(",", "\n").replace(";", "\n") \
+            .replace("\t", "\n").replace("\r", "\n").split("\n")
+    out = []
+    seen = set()
+    for p in parts:
+        t = str(p or "").strip().upper()
+        if not t:
+            continue
+        ch = t[0]
+        if ch not in seen:
+            seen.add(ch)
+            out.append(ch)
+    return out
+
+
+def exclude_pos4():
+    """4th position par jo characters hide karne hain (e.g. ['P']).
+
+    Env override : EKART_EXCLUDE_POS4
+    """
+    env = os.environ.get("EKART_EXCLUDE_POS4")
+    if env:
+        return parse_chars(env)
+    return parse_chars(_read().get("exclude_pos4"))
+
+
+def set_exclude_pos4(raw):
+    """4th-position character list save karo - returns the clean list."""
+    chars = parse_chars(raw)
+    set_value("exclude_pos4", chars)
+    return chars

@@ -138,6 +138,7 @@ Delivery boy app: hub-wise parcels -> delivered / cancelled
 | 8 | Hub-wise delivery-boy assignment and hub-filtered leads | **DONE** | `/api/hubs` (POST/GET), `GET /api/app/leads` (DP) |
 | 9 | HR section for telecaller status | **DONE** | `/api/hr` + nav "HR" |
 | 10 | Tracking ID prefix exclusion - hidden in every view + exports + app API | **DONE** | `GET/POST /api/prefix-filter`, `core/store.py`, Dashboard card |
+| 11 | 4th-character rule (4th char = P -> FMPP / MYEP / SDLP, every prefix) | **DONE** | `exclude_pos4` setting, `store._match_id`, Dashboard checkbox |
 
 ### 12.1 New API (web app + both mobile apps)
 
@@ -167,7 +168,8 @@ data/private/lead_status.json  lead status (called / delivered / cancelled)
 data/private/hubs.json         hub -> delivery partner + bridge number
 data/private/app_users.json    telecaller / delivery boy accounts
 data/private/app_tokens.json   app login tokens
-data/private/settings.json     bridge phone + excluded tracking-ID prefixes
+data/private/settings.json     bridge phone + excluded tracking-ID rules
+                                (exclude_prefixes, exclude_pos4)
 ```
 
 ### 12.3 Status values
@@ -223,14 +225,21 @@ Customer names / addresses live **only** in the private store
 
 ## 15. Tracking ID prefix exclusion (dashboard)
 
-The admin can hide a whole family of tracking IDs from the dashboard by
-entering a **prefix** (for example `FMPP` hides `FMPP4492826845`).
+The admin can hide tracking IDs from the dashboard with two rules:
 
-* The list is stored in the **private** settings file
-  (`data/private/settings.json`, key `exclude_prefixes`) - it is never in
-  the public repo.
-* Matching is **case-insensitive prefix matching** (`FMPP`, `fmpp` and
-  `FMPP ` all behave the same).
+| Rule | Example | What it hides |
+|---|---|---|
+| **Prefix list** | `FMPP` | every ID starting with `FMPP` |
+| **4th character** | `P` | every ID whose **4th character is P** - `FMPP…`, `MYEP…`, `SDLP…` (any prefix) |
+
+The 4th-character rule is the one that matters: it covers every prefix
+without typing them one by one. IDs like `CMDC…`, `GOKC…`, `FMPC…` have
+`C` at position 4, so they stay visible.
+
+* The rules live in the **private** settings file
+  (`data/private/settings.json`, keys `exclude_prefixes` and
+  `exclude_pos4`) - never in the public repo.
+* Matching is **case-insensitive** (`FMPP`, `fmpp`, `FMPP ` behave the same).
 * The filter is applied **everywhere**, not in one table:
   Dashboard KPIs, Shipments, Search, Items, Item List, Item Match, Bags
   (list + popup), Leads, Hubs, Call Reports, Delivered / Cancelled lists,
@@ -243,10 +252,12 @@ entering a **prefix** (for example `FMPP` hides `FMPP4492826845`).
   ID back.
 
 ```
-GET  /api/prefix-filter          -> {prefixes, hidden, visible, total}
-POST /api/prefix-filter {prefixes:"FMPP, FMPC"}   -> save + state
+GET  /api/prefix-filter          -> {prefixes, pos4, hidden, visible, total}
+POST /api/prefix-filter {prefixes:"FMPP", pos4:"P"}   -> save + state
+POST /api/prefix-filter {exclude_pos4_p:true}          -> shorthand
 ```
 
-UI: Dashboard -> **Tracking ID Prefix Exclusion** (input + Apply + Clear).
+UI: Dashboard -> **Tracking ID Prefix Exclusion** (prefix input + Apply +
+Clear all, and a checkbox for the 4th-character rule).
 
 

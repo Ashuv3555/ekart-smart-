@@ -70,41 +70,67 @@ def meta():
 
 
 # ── TRACKING-ID PREFIX EXCLUSION ─────────────────────────────────────────
-# Admin dashboard se kuch tracking IDs hide kar sakta hai (jaise unka
-# "FMPP" prefix). Ye list PRIVATE settings file me rehti hai aur har view
-# (shipments, items, item list, bags, leads, hubs, reports, app API) me
-# same filter lagta hai - sirf ek jagah nahi.
+# Admin dashboard se kuch tracking IDs hide kar sakta hai:
+#   * exact prefix list          (jaise "FMPP")
+#   * 4th-position character rule (jaise "P" -> FMPP..., MYEP..., SDLP...)
+# Ye list PRIVATE settings file me rehti hai aur har view (shipments,
+# items, item list, bags, leads, hubs, reports, app API) me same filter
+# lagta hai - sirf ek jagah nahi.
 def excluded_prefixes():
     """Active excluded tracking-ID prefixes (upper-case)."""
     return settings_mod.exclude_prefixes()
 
 
-def is_excluded(shipment_id, prefixes=None):
-    """True agar tracking ID excluded prefix se start hota hai."""
-    prefs = excluded_prefixes() if prefixes is None else prefixes
-    if not prefs or not shipment_id:
+def excluded_pos4():
+    """4th position par jo characters hide karne hain (e.g. ['P'])."""
+    return settings_mod.exclude_pos4()
+
+
+def exclusion_rules():
+    """(prefixes, pos4-chars) - active exclusion rules."""
+    return settings_mod.exclude_prefixes(), settings_mod.exclude_pos4()
+
+
+def _match_id(shipment_id, prefixes, pos4):
+    """Tracking ID match: prefix rule ya 4th-character rule."""
+    sid = str(shipment_id or "").strip().upper()
+    if not sid:
         return False
-    sid = str(shipment_id).strip().upper()
-    for p in prefs:
+    for p in (prefixes or []):
         if p and sid.startswith(p):
+            return True
+    for ch in (pos4 or []):
+        if ch and len(sid) >= 4 and sid[3] == ch:
             return True
     return False
 
 
+def is_excluded(shipment_id, prefixes=None, pos4=None):
+    """True agar tracking ID excluded rule se match hota hai."""
+    if prefixes is None and pos4 is None:
+        prefixes, pos4 = exclusion_rules()
+    elif prefixes is None:
+        prefixes = settings_mod.exclude_prefixes()
+    elif pos4 is None:
+        pos4 = settings_mod.exclude_pos4()
+    return _match_id(shipment_id, prefixes, pos4)
+
+
 def exclude_hidden(rows, key="shipment_id"):
     """Rows list se excluded tracking IDs hata do."""
-    prefs = excluded_prefixes()
-    if not prefs:
+    prefixes, pos4 = exclusion_rules()
+    if not prefixes and not pos4:
         return list(rows)
-    return [r for r in rows if not is_excluded(r.get(key), prefs)]
+    return [r for r in rows
+            if not _match_id(r.get(key), prefixes, pos4)]
 
 
 def filter_ids(ids):
     """Plain ID list se excluded tracking IDs hata do."""
-    prefs = excluded_prefixes()
-    if not prefs:
+    prefixes, pos4 = exclusion_rules()
+    if not prefixes and not pos4:
         return list(ids)
-    return [i for i in ids if not is_excluded(i, prefs)]
+    return [i for i in ids if not _match_id(i, prefixes, pos4)]
 
 
 def all_shipments():
@@ -133,17 +159,17 @@ def hidden_shipment_count():
 
 def hidden_count():
     """Kitne known tracking IDs exclude hue hain (shipments + bags dono)."""
-    prefs = excluded_prefixes()
-    if not prefs:
+    prefixes, pos4 = exclusion_rules()
+    if not prefixes and not pos4:
         return 0
     ids = set()
     for s in load()["shipments"]:
         sid = s.get("shipment_id")
-        if sid and is_excluded(sid, prefs):
+        if sid and _match_id(sid, prefixes, pos4):
             ids.add(sid)
     for b in load()["bags"]:
         for sid in (b.get("shipment_ids") or []):
-            if sid and is_excluded(sid, prefs):
+            if sid and _match_id(sid, prefixes, pos4):
                 ids.add(sid)
     return len(ids)
 

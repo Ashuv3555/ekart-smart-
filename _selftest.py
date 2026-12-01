@@ -493,6 +493,10 @@ try:
         ok("parse_prefixes (empty) -> []")
     else:
         bad("parse_prefixes empty -> %s" % _set.parse_prefixes(""))
+    if _set.parse_chars("p") == ["P"] and _set.parse_chars("P, X") == ["P", "X"]:
+        ok("parse_chars -> single upper-case characters")
+    else:
+        bad("parse_chars -> %s" % _set.parse_chars("P, X"))
 
     # ek real shipment ID choose karo (jo store me hai)
     _all_raw = store.load()["shipments"]
@@ -631,6 +635,56 @@ try:
     else:
         bad("filter clear -> %d vs %d" % (len(store.all_shipments()),
                                          len(_all_raw)))
+
+    # ── 4th-position rule: "P" at position 4 (FMPP / MYEP / SDLP ...) ──
+    _set.set_exclude_prefixes("")
+    _set.set_exclude_pos4("P")
+    if store.is_excluded("FMPP4492826845") and \
+            store.is_excluded("MYEP1147579235") and \
+            store.is_excluded("SDLP1234567890"):
+        ok("pos4 rule -> FMPP / MYEP / SDLP sab hidden")
+    else:
+        bad("pos4 rule -> match nahi hua")
+    if store.is_excluded("fmpp4492826845"):
+        ok("pos4 rule -> case-insensitive")
+    else:
+        bad("pos4 rule -> case-insensitive nahi")
+    if store.is_excluded("CMDC0006400074") is False and \
+            store.is_excluded("GOKC4645056026") is False and \
+            store.is_excluded("FMPC0000000001") is False:
+        ok("pos4 rule -> CMDC / GOKC / FMPC (4th char C) visible")
+    else:
+        bad("pos4 rule -> galat ID hide ho gaye")
+    _vis2 = store.all_shipments()
+    if all(not str(s.get("shipment_id") or "").upper()[3:4] == "P"
+           for s in _vis2):
+        ok("all_shipments -> 4th char P wale IDs gayab")
+    else:
+        bad("all_shipments -> 4th char P wala ID bacha")
+    _bags2, _ = store.bag_dataset()
+    _vis_bag = store.bag_visible_ids(_bags2[0]) if _bags2 else []
+    if all(not str(i).upper()[3:4] == "P" for i in _vis_bag):
+        ok("bag_visible_ids -> 4th char P wale IDs hat gaye")
+    else:
+        bad("bag_visible_ids -> 4th char P wala ID bacha")
+    r = c.get("/api/prefix-filter")
+    _j = r.get_json() or {}
+    if _j.get("pos4") == ["P"] and _j.get("pos4_active") is True:
+        ok("GET /api/prefix-filter -> pos4 rule exposed")
+    else:
+        bad("GET /api/prefix-filter -> %s" % _j)
+    r = c.post("/api/prefix-filter", json={"prefixes": "", "pos4": "P"})
+    _j = r.get_json() or {}
+    if r.status_code == 200 and _j.get("pos4") == ["P"]:
+        ok("POST /api/prefix-filter -> pos4 rule set")
+    else:
+        bad("POST /api/prefix-filter pos4 -> %s" % _j)
+    r = c.post("/api/prefix-filter", json={"exclude_pos4_p": False})
+    _j = r.get_json() or {}
+    if r.status_code == 200 and _j.get("pos4") == []:
+        ok("POST /api/prefix-filter -> pos4 rule clear")
+    else:
+        bad("POST /api/prefix-filter pos4 clear -> %s" % _j)
 finally:
     for k, v in _saved_set.items():
         setattr(_set, k, v)
