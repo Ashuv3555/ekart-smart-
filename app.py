@@ -21,6 +21,7 @@ API:
 import io
 import os
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -28,6 +29,11 @@ from flask import (Flask, Response, jsonify, redirect, render_template, request,
                    send_file, url_for)
 
 from core import auth, exporter, ingest, leads, settings, store, tms
+
+# Hostinger ke nginx front proxy ka hard timeout 60 second hai (uske
+# baad 504/307 milta hai). Isliye har search ko usse pehle complete karna
+# zaroori hai - jo data time bache me mil gaya wahi return karte hain.
+SEARCH_BUDGET_SEC = int(os.environ.get("EKART_SEARCH_BUDGET_SEC", "45"))
 
 app = Flask(__name__, template_folder="templates", static_folder="static")
 app.config["JSON_SORT_KEYS"] = False
@@ -272,31 +278,45 @@ def api_smart_search():
 
     try:
         bag_links = 0
+        stats = {}
+        note = None
+        deadline = time.time() + SEARCH_BUDGET_SEC
         if mode == "bag_single":
             recs = {}
             out_rows = []
-            for bid in ids[:20]:
-                r = tms.bag_one(bid)
-                if r and not r.get("_error"):
-                    recs[bid] = r
-                    sids = r.get("shipment_ids") or []
-                    out_rows.append({
-                        "bag_tracking_id": r.get("bag_tracking_id") or bid,
-                        "bag_status": r.get("bag_status"),
-                        "shipment_count": len(sids),
-                        "consignment_id": r.get("consignment_id"),
-                        "source_hub_name": r.get("source_hub_name"),
-                        "destination_hub_name": r.get("destination_hub_name"),
-                        "current_hub_name": r.get("current_hub_name"),
-                        "bag_receive_time": r.get("bag_receive_time"),
-                        "shipment_ids": sids,
-                        "error": None,
-                    })
-                else:
-                    out_rows.append({"bag_tracking_id": bid,
-                                     "shipment_count": 0, "shipment_ids": [],
-                                     "error": (r or {}).get("_error") or
-                                     "not found"})
+            from concurrent.futures import ThreadPoolExecutor
+            one_ids = ids[:12]
+
+            def _one(bid):
+                try:
+                    return bid, tms.bag_one(bid)
+                except Exception as e:
+                    return bid, {"_error": "%s: %s" % (type(e).__name__, e)}
+
+            # Parallel - ek-ek bag karna 6s leta hai, 12 bags = 72s
+            # (nginx 60s par maarta hai). 6 at a time = ~12s.
+            with ThreadPoolExecutor(max_workers=min(6, len(one_ids))) as ex:
+                for bid, r in ex.map(_one, one_ids):
+                    if r and not r.get("_error"):
+                        recs[bid] = r
+                        sids = r.get("shipment_ids") or []
+                        out_rows.append({
+                            "bag_tracking_id": r.get("bag_tracking_id") or bid,
+                            "bag_status": r.get("bag_status"),
+                            "shipment_count": len(sids),
+                            "consignment_id": r.get("consignment_id"),
+                            "source_hub_name": r.get("source_hub_name"),
+                            "destination_hub_name": r.get("destination_hub_name"),
+                            "current_hub_name": r.get("current_hub_name"),
+                            "bag_receive_time": r.get("bag_receive_time"),
+                            "shipment_ids": sids,
+                            "error": None,
+                        })
+                    else:
+                        out_rows.append({"bag_tracking_id": bid,
+                                         "shipment_count": 0, "shipment_ids": [],
+                                         "error": (r or {}).get("_error") or
+                                         "not found"})
             saved = {}
             if do_save and recs:
                 saved = ingest.merge_bags(recs, store.DATA_DIR)
@@ -319,7 +339,11 @@ def api_smart_search():
 
         if mode == "bag_bulk":
             ids = ids[:3000]
-            recs = tms.bag_multi_track(ids)
+            recs = tms.bag_multi_track(ids, deadline=deadline, stats=stats)
+            if stats.get("chunks_skipped"):
+                note = ("Time limit reached - showing results for %d of %d bags. "
+                        "Search the remaining bags in a second batch."
+                        % (len(recs), len(ids)))
             rows = []
             for bid in ids:
                 b = recs.get(bid)
@@ -358,19 +382,23 @@ def api_smart_search():
                                     "reason": le["error"]}), 502
             return jsonify({"ok": True, "mode": mode, "requested": len(ids),
                             "found": len(recs), "bags": rows,
-                            "shipment_links": links, "saved": saved})
+                            "shipment_links": links, "saved": saved,
+                            "partial": bool(note), "note": note})
 
         # ── shipment modes ──
         br = {}
         if mode == "shipment_single":
-            ids = ids[:20]
+            # 10 se zyada IDs single mode me nahi - har track 2 TMS calls
+            # leta hai aur nginx 60s par maarta hai.
+            ids = ids[:10]
             recs = {}
             details = []
             from concurrent.futures import ThreadPoolExecutor
             # tracking detail + bridge number - parallel (time bachega)
             with ThreadPoolExecutor(max_workers=4) as ex:
                 f_tr = {ex.submit(tms.track_one, sid): sid for sid in ids}
-                f_br = (ex.submit(tms.bridge_many, ids, bridge_phone)
+                f_br = (ex.submit(tms.bridge_many, ids, bridge_phone,
+                                  deadline=deadline, stats=stats)
                         if with_bridge else None)
                 for f, sid in f_tr.items():
                     try:
@@ -409,13 +437,22 @@ def api_smart_search():
                     st = str((r or {}).get("status") or "").lower()
                     if st.startswith("undelivered") or st == "":
                         need.append(sid)
-                need = need[:200]
-                br = tms.bridge_many(need, phone=bridge_phone)
+                # Ek bridge call ~6-10s leti hai aur 6 parallel chalti
+                # hain - 200 calls 60s ke nginx limit se bahar nikal
+                # jayenge. Isliye batch chhota rakha gaya hai.
+                need = need[:24]
+                br = tms.bridge_many(need, phone=bridge_phone, deadline=deadline,
+                                     stats=stats)
                 for d in details:
                     b = br.get(d.get("shipment_id"))
                     if b:
                         d["bridge"] = b.get("bridge")
                         d["pin"] = b.get("pin")
+                if stats.get("bridge_skipped"):
+                    note = ("Bridge numbers fetched for %d of %d undelivered "
+                            "shipments (time limit). Search the rest in a "
+                            "second batch."
+                            % (stats.get("bridge_done") or 0, len(need)))
 
         saved = {}
         if do_save and recs:
@@ -449,6 +486,7 @@ def api_smart_search():
                         "found": len(recs), "shipments": details,
                         "bridge_count": sum(1 for v in br.values()
                                             if v.get("bridge")),
+                        "partial": bool(note), "note": note,
                         "saved": saved})
     except Exception as e:
         return jsonify({"ok": False, "error": "%s: %s" % (type(e).__name__, e)}), 500

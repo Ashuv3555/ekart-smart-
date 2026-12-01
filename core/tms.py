@@ -34,7 +34,9 @@ RELAY_URL = os.environ.get(
 TMS_BASE = os.environ.get("EKART_TMS_BASE", "http://10.24.1.71")
 PREFER_HOST = os.environ.get("EKART_PREFER_HOST", "DESKTOP-3631OUD")
 MAX_CHUNK = int(os.environ.get("EKART_MAX_CHUNK", "3000"))
-BAG_MAX_CHUNK = int(os.environ.get("EKART_BAG_MAX_CHUNK", "150"))
+# Bag multi-track: TMS 250 bags tak fast hai (~8s), 300 par 90s me mar
+# jaata hai. 200 safe hai - aur chunks parallel chalti hain.
+BAG_MAX_CHUNK = int(os.environ.get("EKART_BAG_MAX_CHUNK", "200"))
 CFG_TTL = int(os.environ.get("EKART_CFG_TTL", "240"))
 CSRF_TTL = int(os.environ.get("EKART_CSRF_TTL", "3600"))
 PROXY_WAIT = int(os.environ.get("EKART_PROXY_WAIT", "120"))
@@ -435,8 +437,14 @@ def save_result(records, out_dir):
 
 
 # ══ BULK / SINGLE BAG SEARCH ════════════════════════════════════════════
-def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None):
-    """Bulk bag search. Returns {bag_tracking_id: record}."""
+def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
+                    deadline=None, stats=None):
+    """Bulk bag search. Returns {bag_tracking_id: record}.
+
+    `deadline` (epoch seconds) ke baad naye chunks start nahi hote -
+    nginx front proxy 60s par request maar deta hai, isliye time bache
+    to jo data mil gaya wahi return hota hai (stats["chunks_skipped"]).
+    """
     ids = [i.strip() for i in bag_ids if i and i.strip()]
     if not ids or not secret():
         return {}
@@ -484,15 +492,28 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None):
         go(ch[h:], depth + 1)
 
     chunks = [ids[i:i + chunk] for i in range(0, len(ids), chunk)]
+
+    def run(ch):
+        """Chunk ko chalao - deadline cross ho chuka ho to skip kar do."""
+        if deadline and time.time() >= deadline:
+            return False
+        go(ch)
+        return True
+
     if len(chunks) > 1:
         # Chunks parallel - worker side bhi parallel execute karta hai, to
         # 6 chunks ek saath chal sakte hain (batch me 15 ki limit hai).
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=min(6, len(chunks))) as ex:
-            list(ex.map(go, chunks))
+            results = list(ex.map(run, chunks))
+    elif chunks:
+        results = [run(chunks[0])]
     else:
-        for ch in chunks:
-            go(ch)
+        results = []
+    if stats is not None:
+        stats["chunks_total"] = len(chunks)
+        stats["chunks_done"] = sum(1 for r in results if r)
+        stats["chunks_skipped"] = sum(1 for r in results if not r)
     return out
 
 
@@ -721,11 +742,14 @@ def bridge_one(shipment_id, phone="", timeout=180):
 
 
 def bridge_many(shipment_ids, phone="", timeout=180, progress=None,
-                workers=None):
+                workers=None, deadline=None, stats=None):
     """Multiple bridge numbers (parallel - 6 at a time, server safe).
 
     Worker side bhi parallel proxy execution karta hai (EKART_PROXY_WORKERS),
     isliye yahan zyada concurrency = proportionally fast bulk bridge.
+
+    `deadline` (epoch seconds) ke baad naye bridge calls start nahi hote -
+    nginx front proxy 60s par request maar deta hai.
     """
     out = {}
     ids = [i.strip() for i in shipment_ids if i and i.strip()]
@@ -734,20 +758,32 @@ def bridge_many(shipment_ids, phone="", timeout=180, progress=None,
     n = workers or int(os.environ.get("EKART_BRIDGE_WORKERS", "6"))
     n = max(1, min(n, len(ids)))
     from concurrent.futures import ThreadPoolExecutor, as_completed
+    done = 0
+    skipped = 0
     with ThreadPoolExecutor(max_workers=n) as ex:
-        futs = {ex.submit(bridge_one, sid, phone, timeout): sid
-                for sid in ids}
-        done = 0
-        for f in as_completed(futs):
-            sid = futs[f]
-            try:
-                out[sid] = f.result()
-            except Exception as e:
-                out[sid] = {"bridge": "", "pin": "", "shipment_id": sid,
-                            "error": "%s: %s" % (type(e).__name__, e)}
-            done += 1
-            if progress:
-                progress(done, len(ids), sid)
+        # Wave by wave - har wave se pehle deadline check, taaki time
+        # bache to naye bridge calls start na hon.
+        for i in range(0, len(ids), n):
+            if deadline and time.time() >= deadline:
+                skipped = len(ids) - i
+                break
+            wave = ids[i:i + n]
+            futs = {ex.submit(bridge_one, sid, phone, timeout): sid
+                    for sid in wave}
+            for f in as_completed(futs):
+                sid = futs[f]
+                try:
+                    out[sid] = f.result()
+                except Exception as e:
+                    out[sid] = {"bridge": "", "pin": "", "shipment_id": sid,
+                                "error": "%s: %s" % (type(e).__name__, e)}
+                done += 1
+                if progress:
+                    progress(done, len(ids), sid)
+    if stats is not None:
+        stats["bridge_total"] = len(ids)
+        stats["bridge_done"] = done
+        stats["bridge_skipped"] = skipped
     return out
 
 

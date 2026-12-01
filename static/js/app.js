@@ -762,9 +762,11 @@ async function runSmartSearch() {
     }
     const savedTxt = d.saved && (d.saved.new || d.saved.updated)
       ? ` · ${d.saved.new || 0} new / ${d.saved.updated || 0} updated saved` : '';
+    const noteTxt = d.note ? ` · ${d.note}` : '';
     msg.className = 'msg ok show';
     msg.textContent = `Done — ${d.found}/${d.requested} found` +
-      (d.bridge_count ? ` · ${d.bridge_count} bridge numbers` : '') + savedTxt;
+      (d.bridge_count ? ` · ${d.bridge_count} bridge numbers` : '') + savedTxt +
+      noteTxt;
     renderSearchResults(d);
     toast('Search complete', 'ok');
     boot();
