@@ -11,6 +11,26 @@ Google Sheet sync aur Excel/CSV export.
 
 ---
 
+## Hosting (Hostinger) — deployment notes
+
+| Layer | Kya hai |
+|---|---|
+| Web server | LiteSpeed (`public_html` = git auto-deploy target) |
+| Front controller | `front.php` — har dynamic request Python app tak UNIX socket se |
+| App server | `waitress` (`serve.py`) — socket: `<domain>/app.sock` |
+| Private data | `<domain>/private` (web root ke bahar) — `.htaccess` se bhi block |
+| Restart | `<domain>/start_sock.sh` (hPanel cron) + `supervise.sh` (self-healing) |
+
+Notes:
+- `.htaccess` me LiteSpeed ka `[P]` reverse-proxy **kaam nahi karta** (302 deta hai),
+  isliye PHP front-controller + UNIX socket use kiya gaya hai.
+- Site PHP me `exec` / `proc_open` **disabled** hain — isliye `composer.json`
+  mat add karein (Hostinger ka deploy composer step fail ho jata hai).
+- `data/*.json` `.gitignore` me hai → Hostinger publish inhe overwrite nahi karta,
+  isliye server par saved TMS results deploy ke baad bhi safe rehte hain.
+
+---
+
 ## Features
 
 | View | Kya hai |
