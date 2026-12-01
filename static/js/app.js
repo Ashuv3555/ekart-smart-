@@ -9,6 +9,7 @@ const S = {
   sort: 'shipment_id', order: 'asc',
   page: 1, perPage: 50,
   overview: null, facets: null,
+  prefixes: [],
   shipCols: [
     ['shipment_id', 'Shipment', 'mono'],
     ['status', 'Status', ''],
@@ -109,6 +110,7 @@ async function boot() {
     $('#dashSub').textContent =
       `${d.overview.total} shipments · ${d.overview.found} in TMS · ` +
       `source: ${d.overview.source || 'bulk search'}`;
+    renderPrefixUI(d);
     await Promise.all([loadWatch(), loadShipments()]);
     checkVpn();
   } catch (e) {
@@ -116,6 +118,84 @@ async function boot() {
   }
   const f = document.body.dataset.focus;
   if (f) openShipment(f);
+}
+
+/* ── TRACKING-ID PREFIX EXCLUSION ── */
+function renderPrefixUI(d) {
+  const prefs = (d && d.exclude_prefixes) || S.prefixes || [];
+  const hidden = d && d.hidden_tracking_ids != null
+    ? d.hidden_tracking_ids
+    : ((d && d.overview && d.overview.hidden_tracking_ids) ||
+       (d && d.hidden_shipments) ||
+       ((d && d.overview && d.overview.hidden_shipments) || 0));
+  S.prefixes = prefs;
+  const inp = $('#prefixInput');
+  if (inp && document.activeElement !== inp) inp.value = prefs.join(', ');
+  const hint = $('#prefixHint');
+  if (hint) {
+    hint.textContent = prefs.length
+      ? (prefs.length + ' prefix(es) active · ' + hidden +
+         ' tracking ID(s) hidden')
+      : 'No prefix excluded';
+  }
+  const act = $('#prefixActive');
+  if (act) {
+    act.innerHTML = prefs.length
+      ? 'Hidden in every view (shipments, items, item list, bags, leads, ' +
+        'hubs, reports and the mobile apps): ' +
+        prefs.map(p => `<span class="chip bad">${esc(p)}</span>`).join('') +
+        ` <b>${hidden}</b> tracking ID(s) hidden.`
+      : 'All tracking IDs are visible in every view.';
+  }
+}
+
+async function applyPrefixFilter() {
+  const val = ($('#prefixInput').value || '').trim();
+  const btn = $('#prefixApply');
+  if (btn) btn.disabled = true;
+  try {
+    const r = await api('/api/prefix-filter', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prefixes: val })
+    });
+    if (r.ok === false) { toast(r.error || 'Fail', 'bad'); return; }
+    toast(r.prefixes && r.prefixes.length
+      ? (r.prefixes.length + ' prefix(es) applied · ' + r.hidden +
+         ' tracking ID(s) hidden')
+      : 'Prefix filter cleared', 'ok');
+    await reloadAfterFilter();
+  } catch (e) {
+    toast('Fail: ' + e.message, 'bad');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function reloadAfterFilter() {
+  const d = await api('/api/meta');
+  S.overview = d.overview;
+  S.facets = d.facets;
+  renderKpis(d.overview);
+  renderDonut(d.overview);
+  renderAgeing(d.overview);
+  renderHubs(d.overview);
+  renderMix(d.overview);
+  fillFacets(d.facets);
+  $('#badgeShip').textContent = d.overview.total;
+  $('#badgeBag').textContent = d.overview.bulk_bags || d.overview.unique_bags;
+  $('#badgeItem').textContent = d.overview.items;
+  if (d.item_match) {
+    const bm = $('#badgeMatch');
+    if (bm) bm.textContent = d.item_match.multi_groups || 0;
+    const bil = $('#badgeItemList');
+    if (bil) bil.textContent = d.item_match.groups || 0;
+  }
+  renderPrefixUI(d);
+  $('#dashSub').textContent =
+    `${d.overview.total} shipments · ${d.overview.found} in TMS · ` +
+    `source: ${d.overview.source || 'bulk search'}`;
+  await loadWatch();
+  showView(S.view);
 }
 
 /* ── DASHBOARD ── */
@@ -158,6 +238,7 @@ function renderDonut(o) {
   }).join(',');
   $('#donut').style.background =
     g.length ? `conic-gradient(${segs})` : 'var(--card2)';
+  $('#donut').innerHTML = '';
   $('#donut').insertAdjacentHTML('beforeend',
     `<div class="donut-center"><div><b>${total}</b><span>shipments</span></div></div>`);
   $('#donutTotal').textContent = total + ' total';
@@ -1625,6 +1706,19 @@ function init() {
     $$('.filter-bar .sel').forEach(s => s.value = '');
     S.page = 1; loadShipments();
   };
+
+  /* ── TRACKING-ID PREFIX EXCLUSION ── */
+  const pApply = $('#prefixApply');
+  if (pApply) pApply.onclick = applyPrefixFilter;
+  const pClear = $('#prefixClear');
+  if (pClear) pClear.onclick = async () => {
+    $('#prefixInput').value = '';
+    await applyPrefixFilter();
+  };
+  const pInput = $('#prefixInput');
+  if (pInput) {
+    pInput.onkeydown = e => { if (e.key === 'Enter') applyPrefixFilter(); };
+  }
 
   /* ── LOGOUT ── */
   $('#logoutBtn').onclick = async () => {

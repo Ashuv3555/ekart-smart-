@@ -137,6 +137,7 @@ Delivery boy app: hub-wise parcels -> delivered / cancelled
 | 7 | Admin reporting: call log, call count, delivered list, cancelled list | **DONE** | `/api/calls`, `/api/calls/summary`, `/api/delivered`, `/api/cancelled` |
 | 8 | Hub-wise delivery-boy assignment and hub-filtered leads | **DONE** | `/api/hubs` (POST/GET), `GET /api/app/leads` (DP) |
 | 9 | HR section for telecaller status | **DONE** | `/api/hr` + nav "HR" |
+| 10 | Tracking ID prefix exclusion - hidden in every view + exports + app API | **DONE** | `GET/POST /api/prefix-filter`, `core/store.py`, Dashboard card |
 
 ### 12.1 New API (web app + both mobile apps)
 
@@ -166,6 +167,7 @@ data/private/lead_status.json  lead status (called / delivered / cancelled)
 data/private/hubs.json         hub -> delivery partner + bridge number
 data/private/app_users.json    telecaller / delivery boy accounts
 data/private/app_tokens.json   app login tokens
+data/private/settings.json     bridge phone + excluded tracking-ID prefixes
 ```
 
 ### 12.3 Status values
@@ -218,5 +220,33 @@ Customer names / addresses live **only** in the private store
   payload never overwrites a stored name / address / pincode.
 * The detail view and the app lead rows read the contact block from there,
   so the customer details always show on top of the lead.
+
+## 15. Tracking ID prefix exclusion (dashboard)
+
+The admin can hide a whole family of tracking IDs from the dashboard by
+entering a **prefix** (for example `FMPP` hides `FMPP4492826845`).
+
+* The list is stored in the **private** settings file
+  (`data/private/settings.json`, key `exclude_prefixes`) - it is never in
+  the public repo.
+* Matching is **case-insensitive prefix matching** (`FMPP`, `fmpp` and
+  `FMPP ` all behave the same).
+* The filter is applied **everywhere**, not in one table:
+  Dashboard KPIs, Shipments, Search, Items, Item List, Item Match, Bags
+  (list + popup), Leads, Hubs, Call Reports, Delivered / Cancelled lists,
+  HR, all exports (CSV / TXT / JSON / XLSX) and the app API
+  (`/api/app/leads`).
+* Excluded IDs return **404** on their detail URL, are not fetched by the
+  "Fetch missing shipments" job and do not appear in search results
+  (the response carries a note with the hidden count).
+* The raw data stays on disk - clearing the filter brings every tracking
+  ID back.
+
+```
+GET  /api/prefix-filter          -> {prefixes, hidden, visible, total}
+POST /api/prefix-filter {prefixes:"FMPP, FMPC"}   -> save + state
+```
+
+UI: Dashboard -> **Tracking ID Prefix Exclusion** (input + Apply + Clear).
 
 

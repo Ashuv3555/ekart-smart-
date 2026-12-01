@@ -474,6 +474,168 @@ finally:
     shutil.rmtree(_tmp2, ignore_errors=True)
 
 # â”€â”€ 8. SECRET SCAN (repo files) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ── 9. TRACKING-ID PREFIX EXCLUSION ───────────────────────────────────────
+section("9. PREFIX EXCLUSION (dashboard-wide filter)")
+from core import settings as _set
+
+_tmp3 = tempfile.mkdtemp(prefix="ekart_pfx_")
+_saved_set = {k: getattr(_set, k) for k in ("PRIVATE_DIR", "SETTINGS_FILE")}
+os.environ.pop("EKART_EXCLUDE_PREFIXES", None)
+_set.PRIVATE_DIR = _tmp3
+_set.SETTINGS_FILE = os.path.join(_tmp3, "settings.json")
+try:
+    # parser
+    if _set.parse_prefixes("fmpp, fmpx\nFMPP ; ") == ["FMPP", "FMPX"]:
+        ok("parse_prefixes -> clean, upper-case, unique list")
+    else:
+        bad("parse_prefixes -> %s" % _set.parse_prefixes("fmpp, fmpx\nFMPP ; "))
+    if _set.parse_prefixes("") == [] and _set.parse_prefixes(None) == []:
+        ok("parse_prefixes (empty) -> []")
+    else:
+        bad("parse_prefixes empty -> %s" % _set.parse_prefixes(""))
+
+    # ek real shipment ID choose karo (jo store me hai)
+    _all_raw = store.load()["shipments"]
+    _sample = (_all_raw[0].get("shipment_id") or "") if _all_raw else ""
+    _pfx = (_sample[:4] or "ZZZZ").upper()
+    _other = "CMDC0006400074"
+    for _s in _all_raw:
+        _sid = str(_s.get("shipment_id") or "")
+        if _sid and not _sid.upper().startswith(_pfx):
+            _other = _sid
+            break
+    _set.set_exclude_prefixes(_pfx)
+    if _set.exclude_prefixes() == [_pfx]:
+        ok("set_exclude_prefixes -> saved in private settings")
+    else:
+        bad("set_exclude_prefixes -> %s" % _set.exclude_prefixes())
+
+    # matching (case-insensitive, prefix based)
+    if store.is_excluded(_pfx.lower() + "123456"):
+        ok("is_excluded -> prefix match (case-insensitive)")
+    else:
+        bad("is_excluded -> prefix match nahi hua")
+    if store.is_excluded(_other) is False:
+        ok("is_excluded -> other tracking IDs visible")
+    else:
+        bad("is_excluded -> wrong ID bhi hide ho gaya (%s)" % _other)
+
+    # store-level filter - shipments / items / query / overview
+    _vis = store.all_shipments()
+    if len(_vis) == len(_all_raw) - store.hidden_shipment_count():
+        ok("all_shipments -> %d visible (%d hidden)"
+           % (len(_vis), store.hidden_shipment_count()))
+    else:
+        bad("all_shipments count mismatch: %d vs %d"
+            % (len(_vis), len(_all_raw)))
+    if all(not str(s.get("shipment_id") or "").upper().startswith(_pfx)
+           for s in _vis):
+        ok("all_shipments -> excluded prefix ke IDs gayab")
+    else:
+        bad("all_shipments -> excluded ID abhi bhi hai")
+    if all(not str(i.get("shipment_id") or "").upper().startswith(_pfx)
+           for i in store.items()):
+        ok("items -> excluded shipments ke items gayab")
+    else:
+        bad("items -> excluded shipment ka item abhi bhi hai")
+    _q = store.query(per_page=0)
+    if all(not str(s.get("shipment_id") or "").upper().startswith(_pfx)
+           for s in _q["rows"]):
+        ok("query -> excluded IDs filter hue")
+    else:
+        bad("query -> excluded ID filter nahi hua")
+    _ov = store.overview()
+    if _ov.get("hidden_shipments", 0) == store.hidden_shipment_count() and \
+            _ov.get("excluded_prefixes") == [_pfx]:
+        ok("overview -> hidden count + prefix list")
+    else:
+        bad("overview -> %s" % {k: _ov.get(k) for k in
+                                ("hidden_shipments", "excluded_prefixes")})
+    if store.hidden_count() >= store.hidden_shipment_count():
+        ok("hidden_count -> %d (shipments + bags union)"
+           % store.hidden_count())
+    else:
+        bad("hidden_count -> %s" % store.hidden_count())
+    # item groups (Item List) sirf visible shipments ka count rakhte hain
+    _groups = store.item_groups()
+    if all(not str(s).upper().startswith(_pfx)
+           for g in _groups for s in g["shipments"]):
+        ok("item_groups -> excluded shipments count nahi hue")
+    else:
+        bad("item_groups -> excluded shipment count hua")
+    # bag popup list
+    _bags, _index = store.bag_dataset()
+    _bag = (_bags[0] if _bags else {})
+    _vis_ids = store.bag_visible_ids(_bag)
+    if all(not str(i).upper().startswith(_pfx) for i in _vis_ids):
+        ok("bag_visible_ids -> excluded IDs hat gaye")
+    else:
+        bad("bag_visible_ids -> excluded ID bacha")
+
+    # API (admin session)
+    r = c.get("/api/prefix-filter")
+    if r.status_code == 200 and r.get_json().get("prefixes") == [_pfx]:
+        ok("GET /api/prefix-filter -> 200 (current list)")
+    else:
+        bad("GET /api/prefix-filter -> %s" % r.status_code)
+    r = c.post("/api/prefix-filter", json={"prefixes": "ZZZZ"})
+    if r.status_code == 200 and r.get_json().get("prefixes") == ["ZZZZ"]:
+        ok("POST /api/prefix-filter -> prefix set")
+    else:
+        bad("POST /api/prefix-filter -> %s" % r.status_code)
+    r = c.post("/api/prefix-filter", json={"prefixes": _pfx})
+    if r.status_code == 200 and r.get_json().get("prefixes") == [_pfx]:
+        ok("POST /api/prefix-filter -> prefix update")
+    else:
+        bad("POST /api/prefix-filter update -> %s" % r.status_code)
+    r = c.get("/api/meta")
+    _md = r.get_json() or {}
+    if _md.get("exclude_prefixes") == [_pfx]:
+        ok("GET /api/meta -> exclude_prefixes exposed")
+    else:
+        bad("GET /api/meta -> %s" % _md.get("exclude_prefixes"))
+    # excluded ID detail -> 404
+    if _sample:
+        r = c.get("/api/shipments/%s" % _sample)
+        if r.status_code == 404:
+            ok("GET /api/shipments/<excluded> -> 404 (hidden)")
+        else:
+            bad("GET /api/shipments/<excluded> -> %s (expected 404)"
+                % r.status_code)
+    # list APIs me excluded ID nahi hona chahiye
+    for _path, _key in (("/api/shipments?per_page=500", "rows"),
+                        ("/api/leads", "rows"),
+                        ("/api/item-list", "items"),
+                        ("/api/assignments", "rows")):
+        r = c.get(_path)
+        _j = r.get_json() or {}
+        _rows = _j.get(_key) or []
+        _bad_ids = []
+        for _row in _rows:
+            _sid = (_row.get("shipment_id") or _row.get("tracking_id")
+                    or "")
+            if _sid and str(_sid).upper().startswith(_pfx):
+                _bad_ids.append(_sid)
+        if not _bad_ids:
+            ok("GET %s -> excluded IDs absent" % _path)
+        else:
+            bad("GET %s -> %d excluded ID dikhe" % (_path, len(_bad_ids)))
+    # clear
+    r = c.post("/api/prefix-filter", json={"prefixes": ""})
+    if r.status_code == 200 and r.get_json().get("prefixes") == []:
+        ok("POST /api/prefix-filter (clear) -> empty list")
+    else:
+        bad("POST /api/prefix-filter clear -> %s" % r.get_json())
+    if len(store.all_shipments()) == len(_all_raw):
+        ok("filter clear -> saare tracking IDs wapas")
+    else:
+        bad("filter clear -> %d vs %d" % (len(store.all_shipments()),
+                                         len(_all_raw)))
+finally:
+    for k, v in _saved_set.items():
+        setattr(_set, k, v)
+    shutil.rmtree(_tmp3, ignore_errors=True)
+
 section("8. SECRET SCAN")
 import re as _re
 SECRET_PAT = ["Ekart@" + "Lavaka", "Lavaka" + "#2026"]

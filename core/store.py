@@ -14,9 +14,11 @@ import time
 try:                                    # package import
     from core import match as matcher
     from core import paths
+    from core import settings as settings_mod
 except ImportError:                     # direct module import
     from . import match as matcher  # type: ignore
     from . import paths  # type: ignore
+    from . import settings as settings_mod  # type: ignore
 
 DATA_DIR = paths.DATA_DIR
 
@@ -67,16 +69,83 @@ def meta():
     return st["meta"]
 
 
+# ── TRACKING-ID PREFIX EXCLUSION ─────────────────────────────────────────
+# Admin dashboard se kuch tracking IDs hide kar sakta hai (jaise unka
+# "FMPP" prefix). Ye list PRIVATE settings file me rehti hai aur har view
+# (shipments, items, item list, bags, leads, hubs, reports, app API) me
+# same filter lagta hai - sirf ek jagah nahi.
+def excluded_prefixes():
+    """Active excluded tracking-ID prefixes (upper-case)."""
+    return settings_mod.exclude_prefixes()
+
+
+def is_excluded(shipment_id, prefixes=None):
+    """True agar tracking ID excluded prefix se start hota hai."""
+    prefs = excluded_prefixes() if prefixes is None else prefixes
+    if not prefs or not shipment_id:
+        return False
+    sid = str(shipment_id).strip().upper()
+    for p in prefs:
+        if p and sid.startswith(p):
+            return True
+    return False
+
+
+def exclude_hidden(rows, key="shipment_id"):
+    """Rows list se excluded tracking IDs hata do."""
+    prefs = excluded_prefixes()
+    if not prefs:
+        return list(rows)
+    return [r for r in rows if not is_excluded(r.get(key), prefs)]
+
+
+def filter_ids(ids):
+    """Plain ID list se excluded tracking IDs hata do."""
+    prefs = excluded_prefixes()
+    if not prefs:
+        return list(ids)
+    return [i for i in ids if not is_excluded(i, prefs)]
+
+
 def all_shipments():
-    return load()["shipments"]
+    """Shipments WITHOUT the excluded tracking-ID prefixes."""
+    return exclude_hidden(load()["shipments"])
 
 
 def items():
-    return load()["items"]
+    """Items WITHOUT the excluded shipments."""
+    return exclude_hidden(load()["items"])
 
 
 def get(shipment_id):
+    """Raw shipment record (excluded IDs bhi - internal flow ke liye).
+
+    Listing ke liye hamesha all_shipments() use karo (filter lagega).
+    """
     return load()["by_id"].get(shipment_id)
+
+
+def hidden_shipment_count():
+    """Shipment store me se kitne tracking IDs exclude hue hain."""
+    st = load()
+    return max(0, len(st["shipments"]) - len(exclude_hidden(st["shipments"])))
+
+
+def hidden_count():
+    """Kitne known tracking IDs exclude hue hain (shipments + bags dono)."""
+    prefs = excluded_prefixes()
+    if not prefs:
+        return 0
+    ids = set()
+    for s in load()["shipments"]:
+        sid = s.get("shipment_id")
+        if sid and is_excluded(sid, prefs):
+            ids.add(sid)
+    for b in load()["bags"]:
+        for sid in (b.get("shipment_ids") or []):
+            if sid and is_excluded(sid, prefs):
+                ids.add(sid)
+    return len(ids)
 
 
 def detail(shipment_id):
@@ -260,6 +329,7 @@ def overview():
                 buckets["7-14"] += 1
             else:
                 buckets["14+"] += 1
+    bs = bag_summary()
     return {
         "total": len(rows),
         "found": len(rows) - miss,
@@ -269,7 +339,7 @@ def overview():
         "cod_total": round(cod, 2),
         "unique_bags": len(set(s.get("bag_id") for s in rows
                                if s.get("bag_id"))),
-        "items": len(load()["items"]),
+        "items": len(items()),
         "promise_late": late,
         "groups": sorted(groups.items(), key=lambda kv: -kv[1]),
         "hubs": sorted(hubs.items(), key=lambda kv: -kv[1])[:40],
@@ -279,10 +349,12 @@ def overview():
         "has_detail": has_detail(),
         "meta_generated": m.get("generated"),
         "source": m.get("source"),
-        "bulk_bags": len(load()["bags"]),
-        "bulk_bag_links": sum(b.get("shipment_count") or 0
-                              for b in load()["bags"]),
-        "bulk_bag_shipments": len(load()["bag_index"]),
+        "bulk_bags": bs["bags"],
+        "bulk_bag_links": bs["links"],
+        "bulk_bag_shipments": bs["unique_shipments"],
+        "excluded_prefixes": excluded_prefixes(),
+        "hidden_shipments": hidden_shipment_count(),
+        "hidden_tracking_ids": hidden_count(),
     }
 
 
@@ -398,16 +470,25 @@ def bag_dataset():
     return load()["bags"], load()["bag_index"]
 
 
+def bag_visible_ids(bag):
+    """Bag ke sirf visible (non-excluded) shipment IDs."""
+    ids = bag.get("shipment_ids") or []
+    return filter_ids(ids)
+
+
 def bag_summary():
-    """Aggregates for the bulk bag dataset."""
+    """Aggregates for the bulk bag dataset (excluded IDs ke bina)."""
     bags, index = bag_dataset()
     st = {}
     src = {}
     dst = {}
     cur = {}
     links = 0
+    visible = set()
     for b in bags:
-        links += b.get("shipment_count") or 0
+        ids = bag_visible_ids(b)
+        links += len(ids)
+        visible.update(ids)
         st[b.get("bag_status") or "UNKNOWN"] = \
             st.get(b.get("bag_status") or "UNKNOWN", 0) + 1
         for key, d in (("source_hub_name", src), ("destination_hub_name", dst),
@@ -418,7 +499,7 @@ def bag_summary():
     return {
         "bags": len(bags),
         "links": links,
-        "unique_shipments": len(index),
+        "unique_shipments": len(visible),
         "multi_bag": sum(1 for v in index.values() if len(v) > 1),
         "status": sorted(st.items(), key=lambda kv: -kv[1]),
         "source_hubs": sorted(src.items(), key=lambda kv: -kv[1]),

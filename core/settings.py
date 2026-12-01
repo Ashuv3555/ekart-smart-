@@ -4,7 +4,9 @@ Repo PUBLIC hai, isliye koi secret / staff number code me nahi hai.
 Settings ka storage: data/private/settings.json (gitignored).
 
 Keys:
-  bridge_phone : telecaller ka registered mobile (bridge-number API ke liye)
+  bridge_phone     : telecaller ka registered mobile (bridge-number API ke liye)
+  exclude_prefixes : tracking-ID prefixes jo dashboard se hide karne hain
+                     (list, jaise ["FMPP"])
 """
 import json
 import os
@@ -58,8 +60,51 @@ def set_value(key, value):
 
 def all_settings():
     d = _read()
-    out = {"bridge_phone": get("bridge_phone")}
+    out = {"bridge_phone": get("bridge_phone"),
+           "exclude_prefixes": exclude_prefixes()}
     for k in d:
-        if k != "updated":
+        if k not in ("updated", "exclude_prefixes"):
             out[k] = d[k]
     return out
+
+
+# ── TRACKING-ID PREFIX EXCLUSION ─────────────────────────────────────────
+def parse_prefixes(raw):
+    """Raw text / list se clean prefix list (upper-case, unique, ordered).
+
+    Accepts comma / semicolon / newline / tab separated text.
+    """
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple, set)):
+        parts = list(raw)
+    else:
+        parts = str(raw).replace(",", "\n").replace(";", "\n") \
+            .replace("\t", "\n").replace("\r", "\n").split("\n")
+    out = []
+    seen = set()
+    for p in parts:
+        t = str(p or "").strip().upper()
+        if not t or t in seen:
+            continue
+        seen.add(t)
+        out.append(t)
+    return out
+
+
+def exclude_prefixes():
+    """Active excluded tracking-ID prefixes (upper-case list).
+
+    Env override : EKART_EXCLUDE_PREFIXES (comma separated)
+    """
+    env = os.environ.get("EKART_EXCLUDE_PREFIXES")
+    if env:
+        return parse_prefixes(env)
+    return parse_prefixes(_read().get("exclude_prefixes"))
+
+
+def set_exclude_prefixes(raw):
+    """Excluded prefix list save karo - returns the clean list."""
+    prefs = parse_prefixes(raw)
+    set_value("exclude_prefixes", prefs)
+    return prefs

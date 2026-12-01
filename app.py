@@ -195,7 +195,8 @@ def api_meta():
         assigned = len(leads.assignments() or {})
     except Exception:
         assigned = 0
-    return jsonify({"overview": store.overview(), "meta": store.meta(),
+    ov = store.overview()
+    return jsonify({"overview": ov, "meta": store.meta(),
                     "facets": store.facets(),
                     "has_detail": store.has_detail(),
                     "admin": auth.session.get("admin_id"),
@@ -203,7 +204,45 @@ def api_meta():
                     "item_match": im,
                     "assigned": assigned,
                     "bridge_phone": settings.get("bridge_phone"),
+                    "exclude_prefixes": store.excluded_prefixes(),
+                    "hidden_shipments": ov.get("hidden_shipments", 0),
+                    "hidden_tracking_ids": ov.get("hidden_tracking_ids", 0),
                     "relay_ok": bool(tms.secret())})
+
+
+# ── TRACKING-ID PREFIX EXCLUSION (admin only) ────────────────────────────
+def _prefix_state():
+    """Current exclusion state (prefixes + kitne IDs hide hue)."""
+    prefs = store.excluded_prefixes()
+    total = len(store.load()["shipments"])
+    hidden = store.hidden_count()
+    return {"ok": True, "prefixes": prefs,
+            "prefix_text": ", ".join(prefs),
+            "hidden": hidden,
+            "hidden_shipments": store.hidden_shipment_count(),
+            "visible": max(0, total - store.hidden_shipment_count()),
+            "total": total}
+
+
+@app.route("/api/prefix-filter", methods=["GET", "POST"])
+def api_prefix_filter():
+    """Excluded tracking-ID prefixes - read / update.
+
+    POST body: {"prefixes": "FMPP"}  (comma / newline separated bhi chalega)
+    Ye list PRIVATE settings file me save hoti hai aur dashboard ke har
+    view (shipments, items, item list, bags, leads, hubs, reports, app
+    API) me same filter lagti hai.
+    """
+    if request.method == "GET":
+        return jsonify(_prefix_state())
+    p = request.get_json(silent=True) or {}
+    raw = p.get("prefixes")
+    if raw is None:
+        raw = p.get("prefix")
+    if raw is None:
+        raw = p.get("text")
+    prefs = settings.set_exclude_prefixes(raw)
+    return jsonify(_prefix_state())
 
 
 @app.route("/api/shipments")
@@ -225,6 +264,8 @@ def api_shipments():
 @app.route("/api/shipments/<sid>")
 def api_shipment(sid):
     store.load()
+    if store.is_excluded(sid):
+        return jsonify({"error": "not found", "shipment_id": sid}), 404
     s = store.get(sid)
     if not s:
         return jsonify({"error": "not found", "shipment_id": sid}), 404
@@ -319,6 +360,7 @@ def api_smart_search():
         bag_links = 0
         stats = {}
         note = None
+        hidden_ids = 0
         deadline = time.time() + SEARCH_BUDGET_SEC
         if mode == "bag_single":
             recs = {}
@@ -339,16 +381,18 @@ def api_smart_search():
                     if r and not r.get("_error"):
                         recs[bid] = r
                         sids = r.get("shipment_ids") or []
+                        vis = store.filter_ids(sids)
+                        hidden_ids += len(sids) - len(vis)
                         out_rows.append({
                             "bag_tracking_id": r.get("bag_tracking_id") or bid,
                             "bag_status": r.get("bag_status"),
-                            "shipment_count": len(sids),
+                            "shipment_count": len(vis),
                             "consignment_id": r.get("consignment_id"),
                             "source_hub_name": r.get("source_hub_name"),
                             "destination_hub_name": r.get("destination_hub_name"),
                             "current_hub_name": r.get("current_hub_name"),
                             "bag_receive_time": r.get("bag_receive_time"),
-                            "shipment_ids": sids,
+                            "shipment_ids": vis,
                             "error": None,
                         })
                     else:
@@ -374,6 +418,7 @@ def api_smart_search():
                                     "reason": le["error"]}), 502
             return jsonify({"ok": True, "mode": mode, "requested": len(ids),
                             "found": len(recs), "bags": out_rows,
+                            "hidden": hidden_ids,
                             "saved": saved})
 
         if mode == "bag_bulk":
@@ -391,16 +436,18 @@ def api_smart_search():
                                  "shipment_ids": [], "error": "not found"})
                     continue
                 sids = b.get("shipment_ids") or []
+                vis = store.filter_ids(sids)
+                hidden_ids += len(sids) - len(vis)
                 rows.append({
                     "bag_tracking_id": bid,
                     "bag_status": b.get("bag_status"),
-                    "shipment_count": len(sids),
+                    "shipment_count": len(vis),
                     "consignment_id": b.get("consignment_id"),
                     "source_hub_name": b.get("source_hub_name"),
                     "destination_hub_name": b.get("destination_hub_name"),
                     "current_hub_name": b.get("current_hub_name"),
                     "bag_receive_time": b.get("bag_receive_time"),
-                    "shipment_ids": sids, "error": None})
+                    "shipment_ids": vis, "error": None})
             saved = {}
             if do_save and recs:
                 saved = ingest.merge_bags(recs, store.DATA_DIR)
@@ -422,6 +469,7 @@ def api_smart_search():
             return jsonify({"ok": True, "mode": mode, "requested": len(ids),
                             "found": len(recs), "bags": rows,
                             "shipment_links": links, "saved": saved,
+                            "hidden": hidden_ids,
                             "partial": bool(note), "note": note})
 
         # ── shipment modes ──
@@ -500,6 +548,19 @@ def api_smart_search():
         if br:
             ingest.merge_bridge(br, store.DATA_DIR)
 
+        # Excluded tracking IDs - dashboard se hidden (data save hota rehta hai)
+        if store.excluded_prefixes():
+            keep = []
+            for d in details:
+                if store.is_excluded(d.get("shipment_id")):
+                    hidden_ids += 1
+                else:
+                    keep.append(d)
+            details = keep
+        if hidden_ids and not note:
+            note = ("%d tracking ID(s) hidden by the prefix exclusion filter"
+                    % hidden_ids)
+
         # VPN OFF / relay down - user ko turant clear message
         if not recs and not bag_links:
             le = tms.last_error()
@@ -522,7 +583,10 @@ def api_smart_search():
                                 "reason": le["error"]}), 502
 
         return jsonify({"ok": True, "mode": mode, "requested": len(ids),
-                        "found": len(recs), "shipments": details,
+                        "found": len([s for s in recs
+                                      if not store.is_excluded(s)]),
+                        "shipments": details,
+                        "hidden": hidden_ids,
                         "bridge_count": sum(1 for v in br.values()
                                             if v.get("bridge")),
                         "partial": bool(note), "note": note,
@@ -610,13 +674,22 @@ def api_bags():
     store.load()
     rows, index = store.bag_dataset()
     q = (request.args.get("q") or "").strip().lower()
-    if q:
-        rows = [b for b in rows
-                if q in (str(b.get("bag_tracking_id")) + " "
-                         + str(b.get("source_hub_name")) + " "
-                         + str(b.get("destination_hub_name")) + " "
-                         + str(b.get("current_hub_name"))).lower()]
-    return jsonify({"total": len(rows), "bags": rows,
+    prefs = store.excluded_prefixes()
+    out = []
+    for b in rows:
+        if q and q not in (str(b.get("bag_tracking_id")) + " "
+                           + str(b.get("source_hub_name")) + " "
+                           + str(b.get("destination_hub_name")) + " "
+                           + str(b.get("current_hub_name"))).lower():
+            continue
+        bb = dict(b)
+        if prefs:
+            ids = store.bag_visible_ids(b)
+            bb["hidden_count"] = len(b.get("shipment_ids") or []) - len(ids)
+            bb["shipment_ids"] = ids
+            bb["shipment_count"] = len(ids)
+        out.append(bb)
+    return jsonify({"total": len(out), "bags": out,
                     "summary": store.bag_summary()})
 
 
@@ -634,6 +707,8 @@ def api_bag(bid):
         return jsonify({"error": "not found", "bag_tracking_id": bid}), 404
     # bag ke shipments - item name, COD, dispatch time, status, hub
     sids = bag.get("shipment_ids") or []
+    hidden = len(sids) - len(store.filter_ids(sids))
+    sids = store.filter_ids(sids)
     ship_rows = []
     cod = 0.0
     for sid in sids:
@@ -665,6 +740,7 @@ def api_bag(bid):
         })
     return jsonify({"bag": bag, "shipments": ship_rows,
                     "shipment_count": len(ship_rows),
+                    "hidden_count": hidden,
                     "cod": round(cod, 2)})
 
 
@@ -672,6 +748,8 @@ def api_bag(bid):
 def api_shipment_bags(sid):
     """Kaunse bags me ye shipment hai (bulk bag search index)."""
     store.load()
+    if store.is_excluded(sid):
+        return jsonify({"error": "not found", "shipment_id": sid}), 404
     _, index = store.bag_dataset()
     return jsonify({"shipment_id": sid,
                     "bags": index.get(sid, []),
@@ -767,8 +845,18 @@ def api_job_single_search():
         if do_save and recs:
             saved = ingest.merge_shipments(recs, store.DATA_DIR)
             store.reload()
+        # excluded tracking IDs result se hata do
+        hidden = 0
+        if store.excluded_prefixes():
+            keep = []
+            for row in rows:
+                if store.is_excluded(row.get("shipment_id")):
+                    hidden += 1
+                else:
+                    keep.append(row)
+            rows = keep
         return {"requested": len(ids), "found": len(recs),
-                "shipments": rows, "saved": saved}
+                "shipments": rows, "hidden": hidden, "saved": saved}
 
     job_id = jobs.start(work, kind="single-search",
                         meta={"requested": len(ids)})
@@ -797,6 +885,8 @@ def api_job_bag_shipments():
     if bag is None:
         return jsonify({"ok": False, "error": "bag not found"}), 404
     sids = bag.get("shipment_ids") or []
+    # excluded tracking IDs kabhi fetch nahi karte (dashboard se hidden hain)
+    sids = store.filter_ids(sids)
     missing = [s for s in sids if not store.get(s)]
     if not missing:
         return jsonify({"ok": True, "job_id": None, "missing": 0,
@@ -983,7 +1073,11 @@ def api_calls():
         limit = int(limit)
     except Exception:
         limit = 0
-    rows = ops.call_report(limit=limit)
+    # excluded tracking IDs call log se bhi hide
+    rows = [r for r in ops.call_report(limit=0)
+            if not store.is_excluded(r.get("tracking_id"))]
+    if limit and limit > 0:
+        rows = rows[:limit]
     st = ops.status_counts()
     return jsonify({"total": len(rows), "rows": rows,
                     "stats": ops.call_stats(),
@@ -998,6 +1092,8 @@ def api_calls_summary():
     sm = ops.status_map()
     rows = []
     for sid, lst in cm.items():
+        if store.is_excluded(sid):
+            continue
         s = store.get(sid) or {}
         rec = sm.get(sid) or {}
         last = lst[-1] if lst else {}
@@ -1069,6 +1165,8 @@ def api_cancelled():
     for sid, rec in sm.items():
         if rec.get("status") != ops.STATUS_CANCELLED:
             continue
+        if store.is_excluded(sid):
+            continue
         s = store.get(sid) or {}
         lst = cm.get(sid) or []
         last = lst[-1] if lst else {}
@@ -1114,12 +1212,16 @@ def api_hr():
         calls = 0
         leads = set()
         for sid, lst in cm.items():
+            if store.is_excluded(sid):
+                continue
             for c in lst:
                 if c.get("by") == mob:
                     calls += 1
                     leads.add(sid)
         pending = 0
         for sid, rec in sm.items():
+            if store.is_excluded(sid):
+                continue
             if rec.get("by") == mob and rec.get("status") in (
                     ops.STATUS_CALLED, ops.STATUS_PENDING):
                 pending += 1
@@ -1138,7 +1240,8 @@ def api_hr():
             "calls": calls,
             "leads_touched": len(leads),
             "open_leads": pending,
-            "current_lead": u.get("current_lead") or "",
+            "current_lead": ("" if store.is_excluded(u.get("current_lead"))
+                             else (u.get("current_lead") or "")),
         })
     tcs = [r for r in rows if r["role"] in ("tc", "both")]
     dps = [r for r in rows if r["role"] in ("dp", "both")]
@@ -1286,6 +1389,8 @@ def api_app_leads():
         for sid, rec in a.items():
             if rec.get("tc") != mob:
                 continue
+            if store.is_excluded(sid):
+                continue
             stt = (sm.get(sid) or {}).get("status") or ""
             if stt in (ops.STATUS_DELIVERED, ops.STATUS_CANCELLED):
                 continue
@@ -1340,6 +1445,8 @@ def api_app_submit():
     nxt = None
     for tid, rec in a.items():
         if rec.get("tc") != u.get("mobile"):
+            continue
+        if store.is_excluded(tid):
             continue
         stt = (sm.get(tid) or {}).get("status") or ""
         if stt in (ops.STATUS_DELIVERED, ops.STATUS_CANCELLED):
@@ -1419,6 +1526,8 @@ def api_assignments():
     mem = {m["mobile"]: m for m in leads.team()}
     rows = []
     for sid, rec in a.items():
+        if store.is_excluded(sid):
+            continue
         s = store.get(sid) or {}
         dp = rec.get("dp") or ""
         tc = rec.get("tc") or ""
