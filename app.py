@@ -785,7 +785,7 @@ def api_export_csv():
         attempts=a.get("attempts"), days=a.get("days"),
         from_date=a.get("from"), to_date=a.get("to"),
         sort=a.get("sort", "shipment_id"), order=a.get("order", "asc"),
-        page=1, per_page=500000)["rows"]
+        page=1, per_page=0)["rows"]
     data = exporter.to_csv(rows)
     return send_file(io.BytesIO(data), mimetype="text/csv",
                      as_attachment=True,
@@ -804,7 +804,7 @@ def api_export_txt():
         attempts=a.get("attempts"), days=a.get("days"),
         from_date=a.get("from"), to_date=a.get("to"),
         sort=a.get("sort", "shipment_id"), order=a.get("order", "asc"),
-        page=1, per_page=500000)["rows"]
+        page=1, per_page=0)["rows"]
     data = exporter.to_txt(rows)
     return send_file(io.BytesIO(data), mimetype="text/plain; charset=utf-8",
                      as_attachment=True,
@@ -823,7 +823,7 @@ def api_export_json():
         attempts=a.get("attempts"), days=a.get("days"),
         from_date=a.get("from"), to_date=a.get("to"),
         sort=a.get("sort", "shipment_id"), order=a.get("order", "asc"),
-        page=1, per_page=500000)["rows"]
+        page=1, per_page=0)["rows"]
     data = exporter.to_json(rows)
     return send_file(io.BytesIO(data), mimetype="application/json",
                      as_attachment=True,
@@ -842,7 +842,7 @@ def api_export_xlsx():
         attempts=a.get("attempts"), days=a.get("days"),
         from_date=a.get("from"), to_date=a.get("to"),
         sort=a.get("sort", "shipment_id"), order=a.get("order", "asc"),
-        page=1, per_page=500000)["rows"]
+        page=1, per_page=0)["rows"]
     try:
         data, name = exporter.to_xlsx(rows)
     except ImportError:

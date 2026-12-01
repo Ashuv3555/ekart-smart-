@@ -19,6 +19,7 @@ APP=$DOM/public_html
 SOCK=$DOM/app.sock
 LOG=$DOM/app.log
 PIDF=$DOM/app.pid
+STARTED=$DOM/app.started
 LOCK=$DOM/.start.lock
 PY=$DOM/.venv/bin/python
 CHK=$DOM/check_sock.sh
@@ -50,22 +51,51 @@ fi
 echo $$ > "$LOCK/pid"
 trap 'rm -rf "$LOCK" 2>/dev/null' EXIT INT TERM
 
+# ── code freshness ──────────────────────────────────────────────────────────
+# Git auto-deploy replaces the Python files but the running process keeps the
+# OLD code in memory, so new routes (e.g. /api/export.txt) would answer 404
+# until the app is restarted. The newest mtime of the app code is compared
+# with the timestamp of the last app start; if the code is newer, the app is
+# restarted so the deployment takes effect immediately.
+code_mtime() {
+  newest=0
+  for f in "$APP/app.py" "$APP/serve.py" "$APP"/core/*.py; do
+    [ -f "$f" ] || continue
+    m=$(stat -c %Y "$f" 2>/dev/null || echo 0)
+    [ "$m" -gt "$newest" ] && newest=$m
+  done
+  echo "$newest"
+}
+CODE_MT=$(code_mtime)
+APP_MT=$(stat -c %Y "$STARTED" 2>/dev/null || echo 0)
+RESTART_NEEDED=0
+
 # ── already up and reachable? then nothing to do ────────────────────────────
 if [ -S "$SOCK" ] && sh "$CHK" "$SOCK" >/dev/null 2>&1; then
-  exit 0
+  # APP_MT == 0 -> marker missing (first run after this feature was added):
+  # restart once so the marker is written and the running code matches disk.
+  if [ "$CODE_MT" -gt 0 ] && { [ "$APP_MT" -eq 0 ] || [ "$CODE_MT" -gt "$APP_MT" ]; }; then
+    echo "$(date -u '+%Y-%m-%d %H:%M:%S') new code deployed - restarting app" >> "$LOG"
+    RESTART_NEEDED=1
+  else
+    exit 0
+  fi
 fi
 
 # ── busy app safety: ek live serve.py process socket refuse kar sakta hai ───
 # Aapne live app ko maar dobara mat start karna. 3 baar retry karo, phir bhi
 # socket reachable nahi hua TABHI old process ko clean up karo.
-i=0
-while [ $i -lt 3 ]; do
-  i=$((i + 1))
-  sleep 1
-  if [ -S "$SOCK" ] && sh "$CHK" "$SOCK" >/dev/null 2>&1; then
-    exit 0
-  fi
-done
+# (naya code deploy hua hai to restart zaroori hai - safety check skip)
+if [ "$RESTART_NEEDED" -eq 0 ]; then
+  i=0
+  while [ $i -lt 3 ]; do
+    i=$((i + 1))
+    sleep 1
+    if [ -S "$SOCK" ] && sh "$CHK" "$SOCK" >/dev/null 2>&1; then
+      exit 0
+    fi
+  done
+fi
 
 # ── stale socket / dead process -> clean up ─────────────────────────────────
 rm -f "$SOCK"
@@ -90,6 +120,7 @@ export PYTHONUNBUFFERED=1
 
 setsid "$PY" "$APP/serve.py" >> "$LOG" 2>&1 < /dev/null &
 echo $! > "$PIDF"
+date +%s > "$STARTED"
 echo "$(date -u '+%Y-%m-%d %H:%M:%S') starting app (pid $!)" >> "$LOG"
 
 # ── verify it really came up (12s max) ──────────────────────────────────────

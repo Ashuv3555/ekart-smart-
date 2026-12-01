@@ -181,6 +181,10 @@ def query(q=None, status=None, group=None, hub=None, tier=None,
     out.sort(key=sk, reverse=rev)
 
     total = len(out)
+    # per_page=0 -> no pagination (exports / reports need every row)
+    if int(per_page or 0) == 0:
+        return {"total": total, "page": 1, "per_page": total,
+                "pages": 1, "rows": out}
     per_page = max(1, min(int(per_page or 50), 500))
     page = max(1, int(page or 1))
     start = (page - 1) * per_page
