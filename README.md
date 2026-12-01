@@ -21,6 +21,23 @@ Google Sheet sync aur Excel/CSV export.
 | Private data | `<domain>/private` (web root ke bahar) — `.htaccess` se bhi block |
 | Restart | `<domain>/start_sock.sh` (hPanel cron) + `supervise.sh` (self-healing) |
 
+### Search latency (kahan time jaata hai)
+
+App → relay → VPN laptop → TMS ka chain 4 stages se guzarta hai. Har stage
+optimize kiya gaya hai:
+
+| Stage | Pehle | Ab |
+|---|---|---|
+| App → relay (TLS handshake) | 0.6s / call | **0.2s** (keep-alive `requests.Session`) |
+| Relay → VPN laptop (claim) | **30-60s** (worker ka cycle) | **~2s** (worker me dedicated proxy-poller thread) |
+| CSRF token | har config refresh par 20s page fetch | **session-bound cache** (1 ghanta) |
+| TMS call | — | 4-5s (asli server time) |
+
+Result: single tracking ID **~7s**, 950-ID bulk **~10s**, 100 bags **~6s**.
+
+> Worker ka `relay_worker.py` (VPN laptop pe chalta hai) is repo me nahi hai —
+> wo `hosting_relay/` folder me hai aur relay se `push_update` se distribute hota hai.
+
 Notes:
 - `.htaccess` me LiteSpeed ka `[P]` reverse-proxy **kaam nahi karta** (302 deta hai),
   isliye PHP front-controller + UNIX socket use kiya gaya hai.
