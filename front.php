@@ -144,6 +144,40 @@ function ekart_app_process_alive(): bool
 
 
 /**
+ * Copies the ops scripts from the repo (public_html/deploy) to the domain
+ * folder.
+ *
+ * The domain folder sits outside the web root, so git auto-deploy does not
+ * touch it - the scripts there would keep an old version forever. The repo
+ * copy is newer after every deployment, so it is copied over. The supervisor
+ * reads start_sock.sh on every loop, so a fresh copy takes effect right away.
+ */
+function ekart_sync_ops_scripts(string $domainDir, string $appDir): void
+{
+    $src = $appDir . '/deploy';
+    if (!is_dir($src)) {
+        return;
+    }
+    foreach (array('start_sock.sh', 'supervise.sh', 'check_sock.sh',
+                   'run_supervisor.sh') as $name) {
+        $from = $src . '/' . $name;
+        $to   = $domainDir . '/' . $name;
+        if (!is_file($from)) {
+            continue;
+        }
+        if (is_file($to) && filemtime($to) >= filemtime($from)) {
+            continue;                       // already up to date
+        }
+        $tmp = $to . '.new';
+        if (@copy($from, $tmp)) {
+            @chmod($tmp, 0755);
+            @rename($tmp, $to);             // atomic replace
+        }
+    }
+}
+
+
+/**
  * Starts the app (and the supervisor that keeps it alive).
  * Uses the ops scripts when they are installed, otherwise starts the app
  * directly with the venv python.
@@ -244,6 +278,11 @@ function ekart_ensure_app_ready(string $domainDir, string $appDir, string $socke
     return ekart_socket_alive($socket);
 }
 
+
+// ── ops scripts ko domain folder me sync karo ───────────────────────────────
+// (har request par - sirf mtime compare, koi file tab copy hoti hai jab
+//  repo wala naya ho)
+ekart_sync_ops_scripts($DOMAIN_DIR, $APP_DIR);
 
 // ── app ko ready karo ────────────────────────────────────────────────────────
 if (!ekart_ensure_app_ready($DOMAIN_DIR, $APP_DIR, $APP_SOCKET, $PYTHON, $ServeFile, $LOG_FILE)) {
