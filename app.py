@@ -100,7 +100,7 @@ def api_login():
     uid = (p.get("uid") or p.get("id") or "").strip()
     pwd = p.get("pwd") or p.get("password") or ""
     if not auth.authenticate(uid, pwd):
-        return jsonify({"ok": False, "error": "Galat ID ya password"}), 401
+        return jsonify({"ok": False, "error": "Invalid ID or password"}), 401
     auth.login(uid, remember=bool(p.get("remember")))
     return jsonify({"ok": True, "admin_id": uid})
 
@@ -891,7 +891,7 @@ def api_refresh():
     if not recs:
         return jsonify({"ok": False,
                         "error": "No data came back from the relay "
-                                 "karo)"}), 502
+                                 "(please try again)"}), 502
     try:
         p, n = tms.save_result(recs, store.DATA_DIR)
         store.reload()

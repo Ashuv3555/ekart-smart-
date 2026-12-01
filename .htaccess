@@ -1,18 +1,22 @@
-# ── Ekart Smart - Hostinger (LiteSpeed) ──
+# ── Ekart Smart - Hostinger (LiteSpeed + PHP front controller) ──
 #
-# Python app setup (hPanel -> Advanced -> PHP & Python -> Python App):
-#   startup file    : passenger_wsgi.py
-#   application root: public_html
-#   python version  : 3.11   (venv already prepared at <domain>/.venv)
+# HOW THE APP IS SERVED
+#   The Flask app runs as a local WSGI server (waitress) on a UNIX socket:
+#       <domain>/app.sock
+#   front.php (this vhost's PHP) forwards every dynamic request to that
+#   socket. LiteSpeed cannot reverse-proxy to 127.0.0.1 from .htaccess, and
+#   the PHP front controller also starts the app automatically if it is not
+#   running (self-healing after a reboot, no cron needed).
 #
-# Passenger directives are intentionally NOT set here - hPanel manages the
-# Python application itself, and overriding it from .htaccess breaks it.
+#   If a Passenger / Python app is enabled later in hPanel, delete the
+#   RewriteRule at the bottom of this file and remove front.php.
 #
-# SECURITY: private data (admin password, relay secret, Google service
-# account key, staff list, customer PII) is stored OUTSIDE the web root in
-# <domain>/private. The rules below make sure it can never be downloaded.
+# SECURITY
+#   Private data (admin password, relay secret, Google service-account key,
+#   staff list, customer PII) lives OUTSIDE the web root in <domain>/private.
+#   The rules below make sure it can never be downloaded.
 
-DirectoryIndex index.php index.html
+DirectoryIndex front.php index.php index.html
 Options -Indexes
 
 # ── deny sensitive files by name ─────────────────────────────────────────
@@ -26,4 +30,8 @@ Options -Indexes
   RewriteRule ^(?:.*/)?private(?:/|$) - [F,L]
   # raw data files are served by the app only (never as static content)
   RewriteRule ^data/ - [F,L]
+  # every other request -> PHP front controller -> Python app (UNIX socket)
+  RewriteCond %{REQUEST_FILENAME} !-f
+  RewriteCond %{REQUEST_FILENAME} !-d
+  RewriteRule ^(.*)$ /front.php [L]
 </IfModule>
