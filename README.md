@@ -19,7 +19,28 @@ Google Sheet sync aur Excel/CSV export.
 | Front controller | `front.php` — har dynamic request Python app tak UNIX socket se |
 | App server | `waitress` (`serve.py`) — socket: `<domain>/app.sock` |
 | Private data | `<domain>/private` (web root ke bahar) — `.htaccess` se bhi block |
-| Restart | `<domain>/start_sock.sh` (hPanel cron) + `supervise.sh` (self-healing) |
+| Restart | `front.php` khud app + supervisor start karta hai (auto-heal) |
+| Supervisor | `supervise.sh` — har 20s socket check, crash par restart |
+
+### Auto-heal (site khud apna aap wapas aata hai)
+
+Hostinger par **SSH se start hone wale har process ~60 minute baad host ke
+dusra kar diye jaate hain** (SSH context reap hota hai). Isi wajah se pehle
+site ek ghante se zyada down rehti thi — supervisor ka heartbeat theek
+60 minute par ruk jata tha.
+
+Ab `front.php` khud app aur supervisor ko **web-server context** me start
+karta hai (`pcntl_fork` + `pcntl_exec`; `exec` / `shell_exec` / `proc_open`
+is host par disabled hain). Web context reap nahi hota, isliye:
+
+- crash / reboot ke baad **pehla visitor** hi site theek kar deta hai,
+- koi cron job ki zaroorat nahi,
+- live app ko galti se kill nahi kiya jaata — busy app ko sirf wait kiya
+  jaata hai.
+
+> Server par `start_sock.sh` / `supervise.sh` domain root me (web root ke
+> bahar) rehte hain; repo me `deploy/` folder me version-controlled hain.
+
 
 ### Search latency (kahan time jaata hai)
 
@@ -43,6 +64,10 @@ Notes:
   isliye PHP front-controller + UNIX socket use kiya gaya hai.
 - Site PHP me `exec` / `proc_open` **disabled** hain — isliye `composer.json`
   mat add karein (Hostinger ka deploy composer step fail ho jata hai).
+  `pcntl_fork` + `pcntl_exec` available hain, wahi app start karne ke liye
+  use hote hain.
+- SSH se start kiye gaye processes 60 minute baad host kill kar deta hai —
+  isliye app **web request se** start hota hai, SSH se nahi.
 - `data/*.json` `.gitignore` me hai → Hostinger publish inhe overwrite nahi karta,
   isliye server par saved TMS results deploy ke baad bhi safe rehte hain.
   Fresh clone / naye domain ke liye seed dataset yahan se laao:
