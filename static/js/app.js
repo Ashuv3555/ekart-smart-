@@ -522,7 +522,7 @@ async function loadItemMatch() {
     IM_CACHE = r.groups;
     const s = r.summary || {};
     $('#imSub').textContent =
-      `${s.groups} item groups · ${s.multi_groups} groups me same item ` +
+      `${s.groups} item groups · ${s.multi_groups} groups with the same item ` +
       `(${s.multi_shipments} shipments) · size/quantity ignore`;
     const kp = [
       ['Item Groups', s.groups || 0, 'unique products', 'info'],
@@ -537,7 +537,7 @@ async function loadItemMatch() {
         <div class="kpi-sub">${esc(c[2])}</div>
       </div>`).join('');
     if (!r.groups.length) {
-      list.innerHTML = '<div class="muted pad">Koi item match nahi mila</div>';
+      list.innerHTML = '<div class="muted pad">No item match found</div>';
       return;
     }
     list.innerHTML = r.groups.map((g, i) => `
@@ -710,18 +710,18 @@ async function checkVpn() {
       .indexOf('3631') >= 0) || devs[0];
     if (!d.ok || !main) {
       el.className = 'msg warn show';
-      el.textContent = 'Relay status nahi mila - search try kar sakte ho.';
+      el.textContent = 'Relay status unavailable - you can still try a search.';
       return;
     }
     const vpn = String(main.vpn || '');
     const off = vpn.toLowerCase().indexOf('vpn off') >= 0;
     el.className = 'msg ' + (off ? 'bad' : 'ok') + ' show';
     el.textContent = off
-      ? `VPN laptop ${main.host}: ${vpn} - VPN ON hone ka wait karo.`
+      ? `VPN laptop ${main.host}: ${vpn} - please wait until the VPN is ON.`
       : `VPN laptop ${main.host}: ${vpn || 'connected'} - search ready.`;
   } catch (e) {
     el.className = 'msg warn show';
-    el.textContent = 'VPN status check nahi hua: ' + e.message;
+    el.textContent = 'VPN status check failed: ' + e.message;
   }
 }
 
@@ -737,10 +737,10 @@ async function runSmartSearch() {
   const msg = $('#searchMsg');
   const btn = $('#searchRun');
   const out = $('#searchResults');
-  if (!ids) { msg.className = 'msg bad show'; msg.textContent = 'ID daalo'; return; }
+  if (!ids) { msg.className = 'msg bad show'; msg.textContent = 'Enter an ID'; return; }
   btn.disabled = true; btn.textContent = 'Searching…';
   msg.className = 'msg show';
-  msg.textContent = 'Relay → VPN laptop → TMS ja raha hai… (1-3 min lag sakte hain)';
+  msg.textContent = 'Relay → VPN laptop → TMS is running… (may take 1-3 minutes)';
   out.innerHTML = '<div class="card"><div class="pad muted">Searching…</div></div>';
   checkVpn();
   try {
@@ -846,12 +846,12 @@ function renderSearchResults(d) {
             <div class="d-val mono">${s.bridge
               ? esc(s.bridge) + ' <button class="btn sm ghost" data-copy="' +
                 esc(s.bridge) + '">Copy</button>'
-              : '<span class="dim">— (fetch nahi kiya)</span>'}</div></div>
+              : '<span class="dim">— (not fetched)</span>'}</div></div>
           <div class="d-item"><div class="d-lab">PIN</div>
             <div class="d-val mono">${s.pin ? esc(s.pin) : '<span class="dim">—</span>'}</div></div>
         </div>
         <div class="row-end"><button class="btn ghost sm" data-open-ship="${esc(s.shipment_id)}">
-          Full details open karo</button></div>
+          Open full details</button></div>
       </div>
     </div>`;
   }).join('');
@@ -927,14 +927,14 @@ function init() {
   const sbp = $('#saveBridgePhone');
   if (sbp) sbp.onclick = async () => {
     const v = ($('#searchBridgePhone').value || '').trim();
-    if (!v) { toast('Telecaller mobile daalo', 'bad'); return; }
+    if (!v) { toast('Enter the telecaller mobile number', 'bad'); return; }
     try {
       const r = await api('/api/settings', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ bridge_phone: v })
       });
       if (r.ok === false) { toast(r.error || 'fail', 'bad'); return; }
-      toast('Bridge phone save ho gaya', 'ok');
+      toast('Bridge phone saved', 'ok');
     } catch (e) { toast('Fail: ' + e.message, 'bad'); }
   };
   $$('.tab[data-smode]').forEach(t => t.onclick = () => {
@@ -1018,8 +1018,8 @@ function init() {
     const ids = Array.from(LEAD_SEL);
     const dp = $('#leadDp').value;
     const tc = $('#leadTc').value;
-    if (!ids.length) { toast('Pehle shipments select karo', 'bad'); return; }
-    if (!dp && !tc) { toast('Delivery boy ya telecaller select karo', 'bad'); return; }
+    if (!ids.length) { toast('Select shipments first', 'bad'); return; }
+    if (!dp && !tc) { toast('Select a delivery boy or telecaller', 'bad'); return; }
     const body = { ids };
     if (dp) body.dp = dp;
     if (tc) body.tc = tc;
@@ -1030,21 +1030,21 @@ function init() {
   };
   $('#unassignBtn').onclick = async () => {
     const ids = Array.from(LEAD_SEL);
-    if (!ids.length) { toast('Pehle shipments select karo', 'bad'); return; }
+    if (!ids.length) { toast('Select shipments first', 'bad'); return; }
     if (await leadAction('/api/unassign', { ids }, 'Cleared')) {
       LEAD_SEL.clear();
       loadLeads();
     }
   };
   $('#autoAssignBtn').onclick = async () => {
-    if (!confirm('Saare shipments auto-assign ho jayenge?\n' +
-      'DP = pincode map se, warna round-robin. TC = round-robin.')) return;
+    if (!confirm('Auto-assign all shipments?\n' +
+      'DP = from the pincode map, otherwise round-robin. TC = round-robin.')) return;
     if (await leadAction('/api/auto-assign', {}, 'Auto-assigned')) loadLeads();
   };
   $('#sheetSyncBtn').onclick = async () => {
-    if (!confirm('Assignments Google Sheet "Print" tab me likhni hai?\n' +
+    if (!confirm('Write assignments to the Google Sheet "Print" tab?\n' +
       'Delivery boy -> column K, Telecaller -> column N.\n' +
-      'Naye tracking IDs ke liye rows append hongi.')) return;
+      'New tracking IDs will be appended as new rows.')) return;
     const r = await leadAction('/api/sheet-sync', { create_rows: true },
       'Sheet synced');
     if (r) loadLeads();
@@ -1059,8 +1059,8 @@ function init() {
     $('#teamModalTitle').textContent = mode === 'add'
       ? 'Add Team Member' : 'Paste Team List';
     $('#teamModalSub').textContent = mode === 'add'
-      ? 'Delivery boy ya telecaller add karo'
-      : 'Har line: name,mobile,role  (role optional)';
+      ? 'Add a delivery boy or telecaller'
+      : 'One per line: name,mobile,role  (role optional)';
     $('#teamMsg').className = 'msg';
     $('#teamModal').classList.remove('hidden');
   };

@@ -1,26 +1,29 @@
-# ── Ekart Smart — Hostinger / LiteSpeed ──
-# Server: LiteSpeed (lsws), CloudLinux. Python: /usr/bin/python3.9
-# (server par python3.12 NAHI hai - hPanel me bhi 3.9 select karo)
+# ── Ekart Smart - Hostinger (LiteSpeed) ──
+#
+# Python app setup (hPanel -> Advanced -> PHP & Python -> Python App):
+#   startup file    : passenger_wsgi.py
+#   application root: public_html
+#   python version  : 3.11   (venv already prepared at <domain>/.venv)
+#
+# Passenger directives are intentionally NOT set here - hPanel manages the
+# Python application itself, and overriding it from .htaccess breaks it.
+#
+# SECURITY: private data (admin password, relay secret, Google service
+# account key, staff list, customer PII) is stored OUTSIDE the web root in
+# <domain>/private. The rules below make sure it can never be downloaded.
 
 DirectoryIndex index.php index.html
 Options -Indexes
 
-# ── Python (WSGI) ──
-# hPanel -> Advanced -> PHP & Python -> Python App enable karne ke baad
-# startup file = passenger_wsgi.py, application root = public_html
-<IfModule mod_passenger.c>
-  PassengerAppRoot "%{document_root}"
-  PassengerPython /usr/bin/python3.9
-  PassengerAppType wsgi
-  PassengerStartupFile passenger_wsgi.py
-</IfModule>
+# ── deny sensitive files by name ─────────────────────────────────────────
+<FilesMatch "(?i)(credentials|relay_secret|admin|team|assignments|settings|detail_pii|session\.key)">
+  Require all denied
+</FilesMatch>
 
-# ── static fallback (Python app enable na ho to dashboard data seed) ──
-# data/*.json aur static/ direct serve hote hain
 <IfModule mod_rewrite.c>
   RewriteEngine On
-  RewriteCond %{REQUEST_FILENAME} -f [OR]
-  RewriteCond %{REQUEST_FILENAME} -d
-  RewriteRule ^ - [L]
-  RewriteRule ^api/.*$ index.html [L]
+  # any "private" folder segment is blocked
+  RewriteRule ^(?:.*/)?private(?:/|$) - [F,L]
+  # raw data files are served by the app only (never as static content)
+  RewriteRule ^data/ - [F,L]
 </IfModule>

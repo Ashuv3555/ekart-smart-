@@ -63,13 +63,13 @@ def login_page():
             if auth.setup(uid, pwd):
                 auth.login(uid, remember=bool(request.form.get("remember")))
                 return redirect(nxt if nxt.startswith("/") else "/")
-            error = "ID aur password (min 4 char) daalo"
+            error = "Enter an ID and a password (minimum 4 characters)"
             setup_mode = True
         elif auth.authenticate(uid, pwd):
             auth.login(uid, remember=bool(request.form.get("remember")))
             return redirect(nxt if nxt.startswith("/") else "/")
         else:
-            error = "Galat ID ya password"
+            error = "Invalid ID or password"
     if auth.is_admin():
         return redirect("/")
     return render_template("login.html", error=error, next=nxt,
@@ -80,16 +80,16 @@ def login_page():
 def api_setup():
     """First-run setup - sirf jab koi admin credential set nahi hai."""
     if auth.configured():
-        return jsonify({"ok": False, "error": "admin pehle se set hai"}), 409
+        return jsonify({"ok": False, "error": "Admin credentials are already set"}), 409
     p = request.get_json(silent=True) or {}
     uid = str(p.get("id") or p.get("uid") or "").strip()
     pwd = str(p.get("pass") or p.get("password") or "")
     if not uid or len(pwd) < 4:
         return jsonify({"ok": False,
-                        "error": "id aur password (min 4 char) chahiye"}), 400
+                        "error": "ID and password are required (minimum 4 characters)"}), 400
     if not auth.setup(uid, pwd):
         return jsonify({"ok": False,
-                        "error": "private folder writable nahi hai"}), 500
+                        "error": "The private storage folder is not writable"}), 500
     auth.login(uid)
     return jsonify({"ok": True, "admin_id": uid})
 
@@ -222,22 +222,22 @@ def api_smart_search():
                        or settings.get("bridge_phone") or "").strip()
     do_save = p.get("save", True)
     if not ids:
-        return jsonify({"ok": False, "error": "ID daalo"}), 400
+        return jsonify({"ok": False, "error": "Enter at least one ID"}), 400
     if not tms.secret():
         return jsonify({"ok": False,
-                        "error": "EKART_RELAY_SECRET env var set nahi hai "
-                                 "(relay/VPN connect karo)"}), 503
+                        "error": "EKART_RELAY_SECRET is not configured "
+                                 "(check the relay / VPN connection)"}), 503
     if with_bridge and not bridge_phone:
         return jsonify({"ok": False,
-                        "error": "Bridge number ke liye telecaller mobile "
-                                 "daalo (ya Settings me save karo)"}), 400
+                        "error": "A telecaller mobile number is required to fetch "
+                                 "the bridge number (or save it in Settings)"}), 400
     # VPN laptop check (2-3 sec) - VPN OFF hua to job pending reh jata hai
     vr = tms.vpn_ready()
     if not vr.get("ok"):
         return jsonify({"ok": False,
-                        "error": "VPN laptop (%s) ready nahi hai (%s). "
-                                 "VPN ON hone ka wait karo, phir dobara "
-                                 "search karo."
+                        "error": "VPN laptop (%s) is not ready (%s). "
+                                 "Please wait until the VPN is ON and "
+                                 "try the search again."
                                  % (vr.get("host") or "DESKTOP-3631OUD",
                                     vr.get("reason") or vr.get("vpn") or ""),
                         "reason": "VPN_OFF"}), 503
@@ -277,10 +277,9 @@ def api_smart_search():
                 le = tms.last_error()
                 if le.get("error") == "VPN_OFF":
                     return jsonify({"ok": False, "mode": mode,
-                                    "error": "VPN laptop se TMS connect nahi "
-                                             "ho raha (VPN OFF / tunnel "
-                                             "down). VPN ON hone ka wait "
-                                             "karo, phir dobara search karo.",
+                                    "error": "The VPN laptop cannot reach the TMS "
+                                             "(VPN OFF / tunnel down). Please wait "
+                                             "until the VPN is ON and try again.",
                                     "reason": "VPN_OFF"}), 503
                 if le.get("error"):
                     return jsonify({"ok": False, "mode": mode,
@@ -321,10 +320,9 @@ def api_smart_search():
                 le = tms.last_error()
                 if le.get("error") == "VPN_OFF":
                     return jsonify({"ok": False, "mode": mode,
-                                    "error": "VPN laptop se TMS connect nahi "
-                                             "ho raha (VPN OFF / tunnel "
-                                             "down). VPN ON hone ka wait "
-                                             "karo, phir dobara search karo.",
+                                    "error": "The VPN laptop cannot reach the TMS "
+                                             "(VPN OFF / tunnel down). Please wait "
+                                             "until the VPN is ON and try again.",
                                     "reason": "VPN_OFF"}), 503
                 if le.get("error"):
                     return jsonify({"ok": False, "mode": mode,
@@ -403,16 +401,16 @@ def api_smart_search():
             le = tms.last_error()
             if le.get("error") == "VPN_OFF":
                 return jsonify({"ok": False, "mode": mode,
-                                "error": "VPN laptop se TMS connect nahi ho "
-                                         "raha (VPN OFF / tunnel down). "
-                                         "VPN ON hone ka wait karo, phir "
-                                         "dobara search karo.",
+                                "error": "The VPN laptop cannot reach the TMS "
+                                         "(VPN OFF / tunnel down). "
+                                         "Please wait until the VPN is ON "
+                                         "and try the search again.",
                                 "reason": "VPN_OFF"}), 503
             if le.get("error") == "TIMEOUT":
                 return jsonify({"ok": False, "mode": mode,
-                                "error": "Relay se jawaab nahi aaya (timeout). "
-                                         "Worker ya VPN busy hai - thodi der "
-                                         "me dubara try karo.",
+                                "error": "The relay did not respond in time (timeout). "
+                                         "The worker or VPN may be busy - "
+                                         "please try again shortly.",
                                 "reason": "TIMEOUT"}), 504
             if le.get("error"):
                 return jsonify({"ok": False, "mode": mode,
@@ -475,12 +473,12 @@ def api_bridge(sid):
     """On-demand bridge number + PIN (single shipment)."""
     if not tms.secret():
         return jsonify({"ok": False,
-                        "error": "EKART_RELAY_SECRET set nahi hai"}), 503
+                        "error": "EKART_RELAY_SECRET is not configured"}), 503
     p = request.get_json(silent=True) or {}
     phone = str(p.get("phone") or settings.get("bridge_phone") or "").strip()
     if not phone:
         return jsonify({"ok": False,
-                        "error": "Telecaller mobile daalo"}), 400
+                        "error": "Enter the telecaller mobile number"}), 400
     b = tms.bridge_one(sid, phone=phone)
     if b.get("bridge"):
         ingest.merge_bridge({sid: b}, store.DATA_DIR)
@@ -665,12 +663,12 @@ def api_assign():
         ids = [x.strip() for x in ids.replace(",", "\n").split("\n") if x.strip()]
     ids = [str(i).strip() for i in ids if str(i).strip()]
     if not ids:
-        return jsonify({"ok": False, "error": "tracking IDs chahiye"}), 400
+        return jsonify({"ok": False, "error": "Tracking IDs are required"}), 400
     dp = p.get("dp")
     tc = p.get("tc")
     if dp is None and tc is None:
         return jsonify({"ok": False,
-                        "error": "delivery boy ya telecaller select karo"}), 400
+                        "error": "Select a delivery boy or a telecaller"}), 400
     n = leads.assign(ids, dp=dp, tc=tc,
                      by=(auth.session.get("admin_id") or "admin"),
                      note=p.get("note") or "")
@@ -700,7 +698,7 @@ def api_auto_assign():
         want = set(str(i).strip() for i in ids)
         rows = [s for s in rows if s.get("shipment_id") in want]
     if not rows:
-        return jsonify({"ok": False, "error": "shipment nahi mile"}), 400
+        return jsonify({"ok": False, "error": "No matching shipments were found"}), 400
     try:
         r = leads.auto_assign(rows, by=(auth.session.get("admin_id") or "admin"),
                                use_pincode=p.get("use_pincode", True))
@@ -741,12 +739,12 @@ def api_admin_credentials():
     uid = str(p.get("id") or "").strip()
     pwd = str(p.get("pass") or "")
     if not uid or not pwd:
-        return jsonify({"ok": False, "error": "id aur pass dono chahiye"}), 400
+        return jsonify({"ok": False, "error": "Both ID and password are required"}), 400
     if len(pwd) < 4:
-        return jsonify({"ok": False, "error": "password kam se kam 4 char"}), 400
+        return jsonify({"ok": False, "error": "The password must be at least 4 characters"}), 400
     if not auth.set_credentials(uid, pwd):
         return jsonify({"ok": False,
-                        "error": "private folder writable nahi hai"}), 500
+                        "error": "The private storage folder is not writable"}), 500
     return jsonify({"ok": True, "admin_id": uid})
 
 
@@ -820,7 +818,7 @@ def api_status():
     """Relay + VPN laptop health."""
     if not tms.secret():
         return jsonify({"ok": False,
-                        "error": "EKART_RELAY_SECRET env var set nahi hai"})
+                        "error": "EKART_RELAY_SECRET is not configured"})
     st = tms.client_status()
     devices = st.get("devices") or []
     out = []
@@ -845,12 +843,12 @@ def api_refresh():
     """Bulk search - shipment multi-track ya bag multi-track."""
     if not tms.secret():
         return jsonify({"ok": False,
-                        "error": "EKART_RELAY_SECRET env var set nahi hai"}), 503
+                        "error": "EKART_RELAY_SECRET is not configured"}), 503
     vr = tms.vpn_ready()
     if not vr.get("ok"):
         return jsonify({"ok": False,
-                        "error": "VPN laptop (%s) ready nahi hai (%s). "
-                                 "VPN ON hone ka wait karo."
+                        "error": "VPN laptop (%s) is not ready (%s). "
+                                 "Please wait until the VPN is ON."
                                  % (vr.get("host") or "DESKTOP-3631OUD",
                                     vr.get("reason") or vr.get("vpn") or ""),
                         "reason": "VPN_OFF"}), 503
@@ -870,12 +868,12 @@ def api_refresh():
     if mode == "bags":
         ids = ids[:3000]
         if not ids:
-            return jsonify({"ok": False, "error": "bag IDs chahiye"}), 400
+            return jsonify({"ok": False, "error": "Bag IDs are required"}), 400
         recs = tms.bag_multi_track(ids)
         if not recs:
             return jsonify({"ok": False,
-                            "error": "relay se data nahi aaya (VPN/laptop check "
-                                     "karo)"}), 502
+                            "error": "No data came back from the relay "
+                                     "(check the VPN / laptop connection)"}), 502
         try:
             p, n, uniq = tms.save_bags(recs, store.DATA_DIR)
             store.reload()
@@ -888,11 +886,11 @@ def api_refresh():
 
     ids = ids[:3000]
     if not ids:
-        return jsonify({"ok": False, "error": "tracking IDs chahiye"}), 400
+        return jsonify({"ok": False, "error": "Tracking IDs are required"}), 400
     recs = tms.multi_track(ids)
     if not recs:
         return jsonify({"ok": False,
-                        "error": "relay se data nahi aaya (VPN/laptop check "
+                        "error": "No data came back from the relay "
                                  "karo)"}), 502
     try:
         p, n = tms.save_result(recs, store.DATA_DIR)

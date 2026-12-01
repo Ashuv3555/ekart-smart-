@@ -22,6 +22,11 @@ import time
 
 from core import relay as relay_client
 
+try:
+    from core import paths
+except ImportError:                     # direct module import
+    from . import paths  # type: ignore
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 RELAY_URL = os.environ.get(
@@ -58,7 +63,7 @@ def secret():
     if e:
         return e.strip()
     try:
-        p = os.path.join(ROOT, "data", "private", "relay_secret.txt")
+        p = paths.private_file("relay_secret.txt")
         if os.path.exists(p):
             with open(p, encoding="utf-8") as f:
                 return f.read().strip()

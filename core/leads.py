@@ -22,8 +22,13 @@ import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DATA_DIR = os.environ.get("EKART_DATA_DIR", os.path.join(ROOT, "data"))
-PRIVATE_DIR = os.path.join(DATA_DIR, "private")
+try:
+    from core import paths
+except ImportError:                     # direct module import
+    from . import paths  # type: ignore
+
+DATA_DIR = paths.DATA_DIR
+PRIVATE_DIR = paths.PRIVATE_DIR
 TEAM_FILE = os.path.join(PRIVATE_DIR, "team.json")
 ASSIGN_FILE = os.path.join(PRIVATE_DIR, "assignments.json")
 
@@ -87,7 +92,7 @@ def add_member(name, mobile, role="dp", active=True):
     mem = team()
     mob = _norm_mobile(mobile)
     if not mob:
-        return {"ok": False, "error": "mobile number chahiye"}
+        return {"ok": False, "error": "A mobile number is required"}
     for m in mem:
         if m["mobile"] == mob:
             m["name"] = (name or m["name"]).strip() or mob
@@ -246,8 +251,8 @@ def _sheet():
         return _sheet_cache["sh"]
     p = _creds_path()
     if not p:
-        raise RuntimeError("Google Sheet credentials nahi mili "
-                           "(EKART_SHEET_CREDENTIALS set karo)")
+        raise RuntimeError("Google Sheet credentials were not found "
+                           "(set EKART_SHEET_CREDENTIALS)")
     from google.oauth2.service_account import Credentials
     import gspread
     creds = Credentials.from_service_account_file(
@@ -334,8 +339,8 @@ def auto_assign(shipment_rows, by="admin", use_pincode=True):
     dps = mem["dps"]
     tcs = mem["tcs"]
     if not dps:
-        return {"ok": False, "error": "team list khaali hai - pehle team import "
-                                      "karo (sheet se ya manually)"}
+        return {"ok": False, "error": "the team list is empty - import the team first "
+                                      "(from the sheet or manually)"}
     pinmap = pincode_map() if use_pincode else {}
     dp_i = 0
     tc_i = 0

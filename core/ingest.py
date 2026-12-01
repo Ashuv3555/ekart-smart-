@@ -18,6 +18,11 @@ import sys
 import time
 from collections import Counter
 
+try:
+    from core import paths
+except ImportError:                     # direct module import
+    from . import paths  # type: ignore
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
@@ -169,8 +174,8 @@ def merge_shipments(records, data_dir):
     meta.setdefault("source", "TMS multi-track (bulk search) via VPN relay tunnel")
     _write_json(mp, meta, indent=1)
 
-    # PII detail (private)
-    det_path = os.path.join(data_dir, "private", "detail_pii.json")
+    # PII detail (private folder - web root ke bahar ho sakta hai)
+    det_path = os.path.join(paths.PRIVATE_DIR, "detail_pii.json")
     det_old = (_read(det_path, {}) or {}).get("detail") or {}
     det_new = build_detail({"results": records})
     det_old.update(det_new)
@@ -232,7 +237,7 @@ def merge_bridge(bridge_map, data_dir):
     bridge_map = bridge_map or {}
     if not bridge_map:
         return 0
-    p = os.path.join(data_dir, "private", "bridge.json")
+    p = os.path.join(paths.PRIVATE_DIR, "bridge.json")
     old = (_read(p, {}) or {}).get("bridge") or {}
     old.update(bridge_map)
     _write_json(p, {"updated": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -241,5 +246,5 @@ def merge_bridge(bridge_map, data_dir):
 
 
 def read_bridge(data_dir):
-    p = os.path.join(data_dir, "private", "bridge.json")
+    p = os.path.join(paths.PRIVATE_DIR, "bridge.json")
     return (_read(p, {}) or {}).get("bridge") or {}

@@ -22,8 +22,13 @@ from functools import wraps
 
 from flask import jsonify, redirect, request, session, url_for
 
+try:
+    from core import paths
+except ImportError:                     # direct module import
+    from . import paths  # type: ignore
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PRIVATE_DIR = os.path.join(ROOT, "data", "private")
+PRIVATE_DIR = paths.PRIVATE_DIR
 ADMIN_FILE = os.path.join(PRIVATE_DIR, "admin.json")
 KEY_FILE = os.path.join(PRIVATE_DIR, "session.key")
 

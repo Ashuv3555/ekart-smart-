@@ -13,13 +13,12 @@ import time
 
 try:                                    # package import
     from core import match as matcher
+    from core import paths
 except ImportError:                     # direct module import
     from . import match as matcher  # type: ignore
+    from . import paths  # type: ignore
 
-DATA_DIR = os.environ.get(
-    "EKART_DATA_DIR",
-    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                 "data"))
+DATA_DIR = paths.DATA_DIR
 
 _lock = threading.Lock()
 _state = {"shipments": [], "items": [], "meta": {}, "detail": {},
@@ -45,7 +44,7 @@ def load(force=False):
         sh = _read("shipments.json", {}) or {}
         it = _read("items.json", {}) or {}
         mt = _read("meta.json", {}) or {}
-        dt = _read(os.path.join("private", "detail_pii.json"), {}) or {}
+        dt = _read(os.path.join(paths.PRIVATE_DIR, "detail_pii.json"), {}) or {}
         bg = _read("bags.json", {}) or {}
         _state["shipments"] = sh.get("shipments") or []
         _state["items"] = it.get("items") or []

@@ -192,7 +192,7 @@ kbd{position:absolute;right:11px;top:50%;transform:translateY(-50%);
 .tbl .num{text-align:right;font-variant-numeric:tabular-nums}
 .tbl .mono{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px}
 .tbl .dim{color:var(--fg3)}
-/* td.wrap: cell ko truncate karo - display:block NAHI (table layout todta hai) */
+/* td.wrap: truncate cell content - display:block is NOT used (it breaks table layout) */
 .tbl td.wrap, .tbl th.wrap{max-width:300px;overflow:hidden;
   text-overflow:ellipsis;white-space:nowrap}
 .tbl td.wrap>span{display:block;overflow:hidden;text-overflow:ellipsis;

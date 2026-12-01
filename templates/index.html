@@ -88,8 +88,8 @@
       <section class="view hidden" id="view-search">
         <div class="page-head">
           <h1>Smart Search</h1>
-          <p>Single ya bulk — tracking ID ya bag ID. Sab kuch relay (VPN laptop)
-             ke through TMS tak jaata hai.</p>
+          <p>Single or bulk — tracking ID or bag ID. Every request goes to the
+             TMS through the relay (VPN laptop).</p>
         </div>
 
         <div class="card" style="padding:16px 18px">
@@ -107,7 +107,7 @@
           </div>
 
           <div class="field hidden" id="searchBulkField">
-            <label for="searchBulk" id="searchBulkLabel">Tracking IDs (ek line per ID)</label>
+            <label for="searchBulk" id="searchBulkLabel">Tracking IDs (one ID per line)</label>
             <textarea id="searchBulk" class="ta" rows="8"
               placeholder="CMDC0006435087&#10;CMDC0006435088&#10;EAIRDED-546515"></textarea>
           </div>
@@ -117,22 +117,22 @@
             <label style="display:flex;align-items:center;gap:7px;font-size:13px;
                    color:var(--fg2)">
               <input type="checkbox" id="searchBridge" style="width:auto">
-              Bridge number + PIN nikalo
+              Fetch bridge number + PIN
             </label>
             <input id="searchBridgePhone" type="text" autocomplete="off"
                    placeholder="Telecaller mobile"
                    style="width:150px;padding:8px 10px;border:1px solid var(--line2);
                           border-radius:8px;background:var(--card2);color:var(--fg)">
             <button class="btn ghost sm" id="saveBridgePhone"
-                    title="Ye number app me save karo (private)">Save</button>
+                    title="Save this number in the app (private storage)">Save</button>
             <label style="display:flex;align-items:center;gap:7px;font-size:13px;
                    color:var(--fg2)">
               <input type="checkbox" id="searchSave" checked style="width:auto">
-              App data me save karo
+              Save results to app data
             </label>
             <button class="btn primary" id="searchRun">🔍 Search</button>
           </div>
-          <div id="vpnStatus" class="msg">VPN status check ho raha hai…</div>
+          <div id="vpnStatus" class="msg">Checking VPN status…</div>
           <div id="searchMsg" class="msg"></div>
         </div>
 
@@ -275,9 +275,9 @@
         <div class="kpi-row" id="imKpis"></div>
         <div class="card" style="padding:13px 16px;margin-bottom:14px">
           <input id="imSearch" class="sel" style="max-width:420px"
-                 placeholder="Item name search… (size / quantity ignore)">
+                 placeholder="Item name search… (size / quantity ignored)">
           <span class="hint" style="margin-left:10px">
-            Size, pack aur quantity hatake match hota hai</span>
+            Size, pack and quantity are ignored while matching</span>
         </div>
         <div id="imList"></div>
       </section>

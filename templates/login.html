@@ -24,9 +24,9 @@
       <div class="login-hint" style="margin:0 0 14px;padding:10px 12px;
            background:var(--card2);border:1px solid var(--line2);
            border-radius:10px;color:var(--fg2)">
-        <b style="color:var(--fg)">Pehli baar setup</b><br>
-        Admin ID aur password khud set karo. Ye private file me save hoga
-        (<code>data/private/admin.json</code>) — repo me kabhi commit nahi hoga.
+        <b style="color:var(--fg)">First-time setup</b><br>
+        Choose your own admin ID and password. It is saved in a private file
+        (<code>private/admin.json</code>) and is never committed to the repo.
       </div>
     {% endif %}
 
@@ -39,7 +39,7 @@
                required autofocus>
       </div>
       <div class="field">
-        <label for="pwd">{{ 'Password set karo' if setup_mode else 'Password' }}</label>
+        <label for="pwd">{{ 'Set password' if setup_mode else 'Password' }}</label>
         <input id="pwd" name="pwd" type="password"
                placeholder="{{ 'Minimum 4 characters' if setup_mode else 'Password' }}"
                required>
@@ -55,7 +55,7 @@
     </form>
 
     <div class="login-hint">
-      Data + assignment ke liye admin login zaroori hai.<br>
+      Admin login is required for data and assignments.<br>
       Access: internal ops team only
     </div>
   </div>
