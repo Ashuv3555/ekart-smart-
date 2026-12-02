@@ -35,7 +35,19 @@ INSECURE = os.environ.get("EKART_RELAY_INSECURE", "1").lower() not in (
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36")
 
+# ⚠️ CONNECT timeout alag rakha hai. Dead relay (byethost) TCP connect hi
+# blackhole karta hai - pehle har call 45s x 3 = 135s lagti thi aur nginx
+# 60s par request maar deta tha (browser me "Loading..." atak jaata tha).
+# Ab connect 8s me fail hota hai, read timeout pura chalta hai.
+CONNECT_TIMEOUT = float(os.environ.get("EKART_RELAY_CONNECT_TIMEOUT", "8"))
+
+# Circuit breaker - mar gaya relay 120s ke liye skip (uske baad 1 probe).
+DEAD_TTL = float(os.environ.get("EKART_RELAY_DEAD_TTL", "120"))
+
 _TEST_COOKIES = {}
+
+# host -> last failure epoch (circuit breaker)
+_DEAD = {}
 
 # ── keep-alive sessions (TLS handshake har call me 0.5s+ lagta tha) ─────
 try:
@@ -280,7 +292,10 @@ def _post_once(url, payload, timeout, cookie=""):
     sess = _session(host)
     if sess is not None:
         # keep-alive: connection reuse -> per-call overhead ~0.15s (pehle ~0.6s)
-        r = sess.post(url, data=data, headers=headers, timeout=timeout)
+        # (connect, read) - dead host connect pe hi mar jata hai (8s),
+        # read ka pura timeout healthy host ke liye milta hai.
+        r = sess.post(url, data=data, headers=headers,
+                      timeout=(CONNECT_TIMEOUT, timeout))
         return r.text
     req = urllib.request.Request(url, data=data, headers=headers)
     with _urlopen(req, timeout) as r:
@@ -319,14 +334,168 @@ def post(url, payload, timeout=120, retries=3):
 
 
 def post_any(payload, timeout=120, retries=3):
-    """Har relay URL try karo (pehla jo JSON de wahi)."""
+    """Har relay URL try karo - PARALLEL (pehla jo JSON de wahi).
+
+    ⚠️ Pehle ye SEQUENTIAL tha: ek dead relay (byethost) 45s x 3 = 135s
+    le leta tha, tabhi standby try hota tha - nginx 60s par request maar
+    deta tha (browser me "Loading..." atak jaata tha). Ab:
+      - SAARI URLs parallel try hoti hain,
+      - dead URL connect timeout (8s) me girta hai,
+      - dead URL 120s ke liye skip hota hai (circuit breaker).
+    """
+    tries = max(1, min(int(retries or 1), 3))
+    last = []
+    for attempt in range(tries):
+        urls = _alive_urls()
+        res = _post_parallel(urls, payload, timeout, first_ok=True)
+        # primary order preferred (agar primary bhi jawab de raha ho)
+        for u in RELAY_URLS:
+            for uu, r in res:
+                if uu == u and isinstance(r, dict) and not r.get("_error"):
+                    return r
+        last = res
+        if attempt + 1 >= tries:
+            break
+        time.sleep(1.5)
     errs = []
-    for u in RELAY_URLS:
-        try:
-            return post(u, payload, timeout=timeout, retries=retries)
-        except Exception as e:
-            errs.append("%s: %s" % (_host(u), str(e)[:120]))
+    for u, r in last:
+        errs.append("%s: %s" % (_host(u), (r or {}).get("_error") or "failed"))
     raise RuntimeError("relays failed -> " + " | ".join(errs))
+
+
+def post_all(payload, timeout=60, retries=2, probe=False):
+    """SAARE relay URLs par post karo - list of (url, response|error).
+
+    Proxy push/fetch me ye zaroori hai: VPN laptop jis relay se claim karta
+    hai, request wahi honi chahiye. Isliye har relay par bhejte hain aur jo
+    bhi relay result de, use lete hain.
+
+    `probe=True` -> circuit breaker ignore karo (health check ke liye -
+    mar gaya relay bhi dikhana hai).
+    """
+    urls = RELAY_URLS if probe else _alive_urls()
+    res = _post_parallel(urls, payload, timeout, first_ok=False)
+    out = []
+    for u in RELAY_URLS:
+        hit = None
+        for uu, r in res:
+            if uu == u:
+                hit = r
+                break
+        if hit is None:
+            hit = {"_error": "relay skipped (recently unreachable)"}
+        out.append((u, hit))
+    return out
+
+
+def post_any_with_session(payload, timeout=120, retries=2, need=None):
+    """Relay jiska jawab me `need` (dict) me truthy value ho.
+
+    `need` None -> normal post_any. Ye config ke liye hai: primary par
+    session na ho to standby se le lo.
+    """
+    tries = max(1, min(int(retries or 1), 3))
+    errs = []
+    for attempt in range(tries):
+        urls = _alive_urls()
+        res = _post_parallel(urls, payload, timeout, first_ok=False)
+        for u in RELAY_URLS:
+            for uu, r in res:
+                if uu != u or not isinstance(r, dict) or r.get("_error"):
+                    continue
+                if not need or need(r):
+                    return r
+                errs.append("%s: no match in answer" % _host(u))
+        if attempt + 1 >= tries:
+            break
+        time.sleep(1.5)
+    if not errs:
+        errs = ["no relay answered"]
+    raise RuntimeError("relays failed -> " + " | ".join(errs))
+
+
+# ── circuit breaker ─────────────────────────────────────────────────────
+def _mark_dead(url):
+    _DEAD[_host(url)] = time.time()
+
+
+def _mark_alive(url):
+    _DEAD.pop(_host(url), None)
+
+
+def dead_hosts():
+    """Abhi dead (skipped) hosts + kitne second pehle mar gaye."""
+    now = time.time()
+    return {h: round(now - t, 1) for h, t in _DEAD.items()
+            if now - t < DEAD_TTL}
+
+
+def _alive_urls(urls=None):
+    """Recently mar gaye URLs ko skip karo (circuit breaker)."""
+    urls = list(urls if urls is not None else RELAY_URLS)
+    if not urls:
+        return []
+    now = time.time()
+    out = []
+    for u in urls:
+        t = _DEAD.get(_host(u))
+        if t and now - t < DEAD_TTL:
+            continue
+        out.append(u)
+    if not out:
+        # sab dead maane gaye - ek ko phir try karo (wapas aa sakta hai)
+        return urls[:1]
+    return out
+
+
+def _post_parallel(urls, payload, timeout, first_ok=False):
+    """Parallel POST - [(url, response | {"_error": ...})].
+
+    first_ok=True -> pehla successful answer milte hi return (baaki
+    pending futures cancel). first_ok=False -> sabka jawab collect karo.
+    """
+    from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+    res = []
+    urls = [u for u in (urls or []) if u]
+    if not urls:
+        return res
+    ex = ThreadPoolExecutor(max_workers=min(4, len(urls)))
+    try:
+        futs = {ex.submit(post, u, payload, timeout, 2): u for u in urls}
+        pending = set(futs)
+        while pending:
+            done, pending = wait(pending, timeout=timeout,
+                                 return_when=FIRST_COMPLETED)
+            if not done:
+                break
+            for f in done:
+                u = futs[f]
+                try:
+                    r = f.result()
+                    _mark_alive(u)
+                    res.append((u, r))
+                    if first_ok and isinstance(r, dict) and not r.get("_error"):
+                        for pf in pending:
+                            pf.cancel()
+                        return res
+                except Exception as e:
+                    _mark_dead(u)
+                    res.append((u, {"_error": str(e)[:160]}))
+        # pending futures (timeout / cancel) - best effort result
+        for f in list(pending):
+            u = futs[f]
+            if f.cancel():
+                continue
+            try:
+                r = f.result(timeout=0.2)
+                _mark_alive(u)
+                res.append((u, r))
+            except Exception as e:
+                _mark_dead(u)
+                res.append((u, {"_error": str(e)[:160]}))
+    finally:
+        ex.shutdown(wait=False)
+    return res
 
 
 def challenge_state():

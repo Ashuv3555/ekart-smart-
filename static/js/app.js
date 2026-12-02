@@ -1279,15 +1279,41 @@ function renderSearchResults(d) {
 /* ── HEALTH ── */
 async function loadHealth() {
   const box = $('#healthBox');
-  box.innerHTML = '<div class="pad">Loading…</div>';
+  box.innerHTML = '<div class="pad">Checking the relay…</div>';
+  // ⚠️ nginx 60s par kaat deta hai - client side par bhi timeout rakho
+  // taaki screen "Loading..." par atke na rahe.
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 25000);
   try {
-    const d = await api('/api/status');
-    if (!d.ok) {
+    const r = await fetch('/api/status', { signal: ctl.signal });
+    const d = await r.json();
+    if (!d.secret) {
       box.innerHTML = `<div class="pad"><div class="msg bad show">
-        ${esc(d.error || 'relay unreachable')}</div></div>`;
+        ${esc(d.error || 'EKART_RELAY_SECRET is not configured')}</div>
+        <div class="h-sub" style="margin-top:8px">
+        ${esc(d.hint || '')}</div></div>`;
       return;
     }
     let h = '<div class="pad">';
+    // ── relay servers ──
+    h += '<div class="h-row"><div><div class="h-name">Relay servers</div>' +
+      '<div class="h-sub">active: ' + esc(d.active || 'none') +
+      (d.secs != null ? ' · checked in ' + esc(d.secs) + 's' : '') +
+      '</div></div></div>';
+    (d.relays || []).forEach(rel => {
+      h += `<div class="h-row">
+        <div><div class="h-name">${esc(rel.host || rel.url)}</div>
+          <div class="h-sub">${esc(rel.role || '')} · ${esc(rel.url)}</div>
+          ${rel.error ? `<div class="h-sub" style="color:var(--bad)">${esc(rel.error)}</div>` : ''}
+        </div>
+        <div style="text-align:right">
+          <span class="chip ${rel.ok ? 'ok' : 'bad'}">${rel.ok ? 'up' : 'down'}</span>
+        </div></div>`;
+    });
+    if (!d.ok) {
+      h += `<div class="msg bad show">${esc(d.error || 'No relay answered')}</div>`;
+    }
+    // ── devices (VPN laptop) ──
     (d.devices || []).forEach(v => {
       const ok = v.age_min != null && v.age_min < 8;
       h += `<div class="h-row">
@@ -1299,7 +1325,11 @@ async function loadHealth() {
             · ${esc(v.version || '')}</div>
         </div></div>`;
     });
-    if (d.counts) {
+    if (!(d.devices || []).length) {
+      h += '<div class="h-row"><div class="h-name">VPN laptop</div>' +
+        '<div><span class="chip bad">no heartbeat</span></div></div>';
+    }
+    if (d.counts && d.counts.length) {
       h += '<div class="h-row"><div class="h-name">Relay queue</div><div>' +
         (d.counts || []).map(c =>
           `<span class="chip ${c.status === 'PENDING' ? 'warn' : ''}">
@@ -1308,7 +1338,13 @@ async function loadHealth() {
     h += '</div>';
     box.innerHTML = h;
   } catch (e) {
-    box.innerHTML = `<div class="pad"><div class="msg bad show">${esc(e.message)}</div></div>`;
+    const msg = (e && e.name === 'AbortError')
+      ? 'The relay health check timed out after 25 seconds. The relay ' +
+        'server or the VPN laptop is not answering.'
+      : (e && e.message) || 'health check failed';
+    box.innerHTML = `<div class="pad"><div class="msg bad show">${esc(msg)}</div></div>`;
+  } finally {
+    clearTimeout(timer);
   }
 }
 

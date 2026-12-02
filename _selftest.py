@@ -228,6 +228,13 @@ from app import app as flask_app
 flask_app.config["TESTING"] = True
 c = flask_app.test_client()
 
+# ── OFFLINE MODE: koi network call nahi hogi ─────────────────────────────
+# Relay secret force-empty kar dete hain taaki smart-search / status jaise
+# endpoints TMS tak na chale (selftest ka rule: no network).
+import core.tms as _tms_offline
+_REAL_SECRET = _tms_offline.secret
+_tms_offline.secret = lambda: ""
+
 r = c.get("/api/meta")
 if r.status_code == 401:
     ok("no-login /api/meta -> 401")
@@ -773,6 +780,94 @@ try:
 finally:
     _ing2.paths.PRIVATE_DIR = _old_priv2
     shutil.rmtree(_tmp4, ignore_errors=True)
+
+# ── RELAY RESILIENCE (offline - koi network call nahi) ────────────────────
+section("11. RELAY RESILIENCE (parallel fan-out + circuit breaker)")
+from core import relay as _relay2
+
+# 1. circuit breaker - mar gaya relay skip hota hai
+_dead_saved = dict(_relay2._DEAD)
+_relay2._DEAD.clear()
+_relay2._mark_dead("https://dead.example.invalid/api/relay.php")
+_alive = _relay2._alive_urls(["https://dead.example.invalid/api/relay.php",
+                               "https://live.example.invalid/api/relay.php"])
+if _alive == ["https://live.example.invalid/api/relay.php"]:
+    ok("circuit breaker -> dead relay skip ho gayi")
+else:
+    bad("circuit breaker -> %s" % _alive)
+if "dead.example.invalid" in _relay2.dead_hosts():
+    ok("dead_hosts -> mar gaya relay listed hai")
+else:
+    bad("dead_hosts -> %s" % _relay2.dead_hosts())
+# sab dead hone par ek phir try hoti hai (wapas aane ka chance)
+_relay2._mark_dead("https://live.example.invalid/api/relay.php")
+_alive2 = _relay2._alive_urls(["https://dead.example.invalid/api/relay.php",
+                                "https://live.example.invalid/api/relay.php"])
+if len(_alive2) == 1:
+    ok("circuit breaker -> sab dead ho to ek phir probe hota hai")
+else:
+    bad("circuit breaker (all dead) -> %s" % _alive2)
+_relay2._DEAD.clear()
+_relay2._DEAD.update(_dead_saved)
+
+# 2. parallel helper - empty list safe hai
+if _relay2._post_parallel([], {"a": 1}, 1) == []:
+    ok("_post_parallel (no urls) -> []")
+else:
+    bad("_post_parallel -> %s" % _relay2._post_parallel([], {"a": 1}, 1))
+
+# 3. connect timeout alag hai (dead host jaldi girta hai)
+if 0 < float(_relay2.CONNECT_TIMEOUT) <= 30:
+    ok("connect timeout %.0fs (dead relay jaldi fail hoti hai)"
+       % _relay2.CONNECT_TIMEOUT)
+else:
+    bad("CONNECT_TIMEOUT -> %s" % _relay2.CONNECT_TIMEOUT)
+
+# 4. relay secret UTF-8 BOM safe ho (Windows upload par BAD_KEY hota tha)
+_tmp5 = tempfile.mkdtemp(prefix="ekart_secret_")
+try:
+    _old_priv5 = _tms_offline.paths.PRIVATE_DIR
+    _tms_offline.paths.PRIVATE_DIR = _tmp5
+    with open(os.path.join(_tmp5, "relay_secret.txt"), "w",
+              encoding="utf-8-sig") as _f:
+        _f.write("TEST-RELAY-SECRET-VALUE")
+    if _REAL_SECRET() == "TEST-RELAY-SECRET-VALUE":
+        ok("secret() -> UTF-8 BOM hataya (BAD_KEY fix)")
+    else:
+        bad("secret() -> %r" % _REAL_SECRET())
+finally:
+    _tms_offline.paths.PRIVATE_DIR = _old_priv5
+    shutil.rmtree(_tmp5, ignore_errors=True)
+
+# 5. /api/status - secret missing ho to clear message + hint (no hang)
+r = c.get("/api/status")
+_body = r.get_json() or {}
+if r.status_code == 200 and _body.get("secret") is False \
+        and _body.get("error") and _body.get("hint"):
+    ok("GET /api/status (no secret) -> 200 + clear error + hint")
+else:
+    bad("GET /api/status (no secret) -> %s %s" % (r.status_code, _body))
+
+# 6. /api/status - secret hai to relay health (network ke bina, fake se)
+_tms_offline.secret = _REAL_SECRET
+_tms_offline.relay_health = lambda timeout=12: {
+    "ok": True, "secs": 0.1, "active": "https://relay.invalid/api/relay.php",
+    "dead": {}, "relays": [{
+        "url": "https://relay.invalid/api/relay.php", "host": "relay.invalid",
+        "role": "primary", "ok": True, "error": "",
+        "devices": [{"host": "DESKTOP-TEST", "vpn": "VPN ON",
+                     "last_seen": "2026-01-01 00:00:00", "version": "test"}],
+        "counts": [{"status": "PENDING", "c": 2}]}]}
+try:
+    r = c.get("/api/status")
+    _body = r.get_json() or {}
+    if r.status_code == 200 and _body.get("ok") and _body.get("secret") is True \
+            and _body.get("relays") and _body.get("devices"):
+        ok("GET /api/status -> 200 + relay list + devices (no hang)")
+    else:
+        bad("GET /api/status -> %s %s" % (r.status_code, _body))
+finally:
+    _tms_offline.secret = lambda: ""
 
 section("8. SECRET SCAN")
 import re as _re

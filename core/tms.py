@@ -66,15 +66,18 @@ def secret():
       1. env EKART_RELAY_SECRET
       2. data/private/relay_secret.txt   (FTP upload se set kar sakte ho,
          env var ki zaroorat nahi)
+
+    ⚠️ UTF-8 BOM hataya jata hai - Windows se file upload karne par BOM
+    lag jata hai aur relay "BAD_KEY" de deta tha.
     """
     e = os.environ.get("EKART_RELAY_SECRET")
     if e:
-        return e.strip()
+        return e.strip().lstrip("\ufeff")
     try:
         p = paths.private_file("relay_secret.txt")
         if os.path.exists(p):
-            with open(p, encoding="utf-8") as f:
-                return f.read().strip()
+            with open(p, encoding="utf-8-sig") as f:
+                return f.read().strip().lstrip("\ufeff")
     except Exception:
         pass
     return ""
@@ -99,7 +102,20 @@ def live_config(force=False):
             and now - _CFG["at"] < CFG_TTL):
         return _CFG["cfg"]
     try:
-        d = relay("get_config", timeout=60)
+        # jis relay par session config hai wahi chahiye - primary par
+        # khaali config ho to standby se le lo
+        def _has_session(r):
+            cj = (r or {}).get("config_json") or ""
+            if not cj:
+                return False
+            try:
+                return bool(json.loads(cj).get("session"))
+            except Exception:
+                return False
+
+        d = relay_client.post_any_with_session(
+            {"key": secret(), "action": "get_config"}, timeout=45, retries=2,
+            need=_has_session)
     except Exception:
         return _CFG["cfg"] or {}
     cj = d.get("config_json") or ""
@@ -250,7 +266,12 @@ def _headers(cfg=None, csrf=None, content_type="application/json"):
 
 # ══ RELAY PROXY ═════════════════════════════════════════════════════════
 def _proxy(method, url, headers=None, body=None, timeout=180, poll_sleep=None):
-    """relay proxy_push + proxy_fetch."""
+    """relay proxy_push + proxy_fetch.
+
+    Push/Fetch SAARE relay URLs par hota hai (byethost + apna standby relay):
+    VPN laptop jis relay se claim karta hai, request wahi honi chahiye -
+    warna request PENDING me atak jayegi.
+    """
     import uuid
     rid = uuid.uuid4().hex
     payload = {
@@ -259,14 +280,16 @@ def _proxy(method, url, headers=None, body=None, timeout=180, poll_sleep=None):
         "body": base64.b64encode(body).decode() if body else "",
         "session_key": "", "follow": 0, "prefer_host": PREFER_HOST,
     }
+    pushed = []
     try:
-        p = _post(payload, timeout=120)
+        for u, p in relay_client.post_all(payload, timeout=60, retries=2):
+            if p.get("ok"):
+                pushed.append(u)
     except Exception as e:
         return {"status_code": 0, "text": "",
                 "error": "RELAY_FAIL: %s" % (type(e).__name__)}
-    if not p.get("ok"):
-        return {"status_code": 0, "text": "",
-                "error": p.get("error", "PUSH_FAIL")}
+    if not pushed:
+        return {"status_code": 0, "text": "", "error": "PUSH_FAIL"}
     deadline = time.time() + timeout
     # Poll bahut tez karne se relay (free PHP hosting) saturate ho jata hai
     # - har poll ek extra request hai. Bulk pull me 1.5-2s rakhte hain
@@ -274,23 +297,26 @@ def _proxy(method, url, headers=None, body=None, timeout=180, poll_sleep=None):
     sleep = poll_sleep or POLL_SLEEP
     while time.time() < deadline:
         try:
-            r = _post({"key": secret(), "action": "proxy_fetch",
-                       "request_id": rid}, timeout=60)
+            results = relay_client.post_all(
+                {"key": secret(), "action": "proxy_fetch", "request_id": rid},
+                timeout=45, retries=1)
         except Exception:
-            r = {}
-        if r.get("ok") and r.get("ready"):
-            raw = base64.b64decode(r.get("body") or "") if r.get("body") else b""
-            text = raw.decode("utf-8", "replace")
-            code = int(r.get("status_code") or 0)
-            # VPN OFF laptop claim kar lega -> 502 + connect error
-            if code == 502 and _is_vpn_off(text):
-                return {"status_code": 502, "text": text, "error": "VPN_OFF"}
-            return {"status_code": code, "text": text}
+            results = []
+        for u, r in results:
+            if r.get("ok") and r.get("ready"):
+                raw = base64.b64decode(r.get("body") or "") if r.get("body") else b""
+                text = raw.decode("utf-8", "replace")
+                code = int(r.get("status_code") or 0)
+                # VPN OFF laptop claim kar lega -> 502 + connect error
+                if code == 502 and _is_vpn_off(text):
+                    return {"status_code": 502, "text": text, "error": "VPN_OFF"}
+                return {"status_code": code, "text": text}
         # relay result polling - 2s granularity bahut slow thi
         time.sleep(sleep)
     try:
-        _post({"key": secret(), "action": "proxy_drop", "request_id": rid},
-              timeout=20)
+        relay_client.post_all(
+            {"key": secret(), "action": "proxy_drop", "request_id": rid},
+            timeout=20, retries=1)
     except Exception:
         pass
     return {"status_code": 0, "text": "", "error": "TIMEOUT"}
@@ -838,15 +864,53 @@ def bridge_many(shipment_ids, phone="", timeout=180, progress=None,
     return out
 
 
-def client_status():
+def client_status(timeout=25):
     try:
-        d = relay("client_status", timeout=45)
+        d = relay("client_status", timeout=timeout)
         devs = d.get("devices") or []
         return {"ok": bool(d.get("ok")), "devices": [
             {"host": v.get("host"), "vpn": v.get("vpn"), "last_seen": v.get("last_seen")}
             for v in devs]}
     except Exception as e:
         return {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
+
+
+def relay_health(timeout=12):
+    """Relay health - SAARI relay URLs parallel probe (kabhi hang nahi).
+
+    Har URL ka apna result deta hai (up / down + error + devices + queue),
+    taaki Relay Health screen par pata chale kaunsa relay mar gaya hai.
+    Circuit breaker bypass hota hai (probe=True) - mar gaye relay ko bhi
+    dikhana hai.
+    """
+    t0 = time.time()
+    try:
+        res = relay_client.post_all({"key": secret(), "action": "client_status"},
+                                     timeout=timeout, retries=2, probe=True)
+    except Exception as e:
+        return {"ok": False, "error": "%s: %s" % (type(e).__name__, e),
+                "relays": [], "secs": round(time.time() - t0, 1)}
+    out = []
+    for i, (u, r) in enumerate(res):
+        r = r or {}
+        devs = r.get("devices") or []
+        out.append({
+            "url": u,
+            "host": relay_client._host(u),
+            "role": "primary" if i == 0 else "standby",
+            "ok": bool(r.get("ok")) and not r.get("_error"),
+            "error": r.get("_error") or r.get("error") or "",
+            "devices": [{"host": v.get("host"), "vpn": v.get("vpn"),
+                         "last_seen": v.get("last_seen"),
+                         "version": v.get("version")}
+                        for v in devs],
+            "counts": r.get("counts") or [],
+        })
+    live = [r for r in out if r["ok"]]
+    return {"ok": bool(live), "relays": out,
+            "active": live[0]["url"] if live else "",
+            "dead": relay_client.dead_hosts(),
+            "secs": round(time.time() - t0, 1)}
 
 
 def vpn_ready(target=None, stale_minutes=12):

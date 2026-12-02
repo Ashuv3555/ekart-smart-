@@ -1836,27 +1836,51 @@ def api_reload():
 
 @app.route("/api/status")
 def api_status():
-    """Relay + VPN laptop health."""
+    """Relay + VPN laptop health.
+
+    ⚠️ Ye endpoint kabhi hang nahi hona chahiye - Relay Health screen isi
+    par hai aur nginx 60s par kaat deta hai (browser me "Loading..." atak
+    jaata tha). Isliye SAARI relay URLs parallel probe hoti hain, har ek
+    ka apna timeout (connect 8s) hai.
+    """
     if not tms.secret():
-        return jsonify({"ok": False,
-                        "error": "EKART_RELAY_SECRET is not configured"})
-    st = tms.client_status()
-    devices = st.get("devices") or []
-    out = []
+        return jsonify({
+            "ok": False, "secret": False,
+            "error": "EKART_RELAY_SECRET is not configured",
+            "hint": "Save the relay secret in private/relay_secret.txt "
+                    "(one line, no spaces around it) or set the "
+                    "EKART_RELAY_SECRET environment variable, then "
+                    "restart the app.",
+            "relays": [], "devices": [], "counts": []})
+    hs = tms.relay_health(timeout=12)
     import calendar
-    for d in devices:
-        age = None
-        try:
-            t = __import__("time").strptime(str(d.get("last_seen")),
-                                            "%Y-%m-%d %H:%M:%S")
-            age = round((__import__("time").time() - calendar.timegm(t)) / 60,
-                        1)
-        except Exception:
-            pass
-        out.append({"host": d.get("host"), "age_min": age,
-                    "version": d.get("version"), "vpn": d.get("vpn")})
-    return jsonify({"ok": bool(st.get("ok")), "devices": out,
-                    "counts": st.get("counts")})
+    devices = []
+    counts = []
+    for rel in hs.get("relays") or []:
+        if not rel.get("ok"):
+            continue
+        for d in rel.get("devices") or []:
+            age = None
+            try:
+                t = time.strptime(str(d.get("last_seen")),
+                                  "%Y-%m-%d %H:%M:%S")
+                age = round((time.time() - calendar.timegm(t)) / 60, 1)
+            except Exception:
+                pass
+            devices.append({"host": d.get("host"), "age_min": age,
+                            "version": d.get("version"), "vpn": d.get("vpn"),
+                            "relay": rel.get("role")})
+        if rel.get("counts") and not counts:
+            counts = rel.get("counts") or []
+    return jsonify({"ok": bool(hs.get("ok")), "secret": True,
+                    "relays": hs.get("relays") or [],
+                    "active": hs.get("active") or "",
+                    "dead": hs.get("dead") or {},
+                    "secs": hs.get("secs"),
+                    "devices": devices, "counts": counts,
+                    "error": "" if hs.get("ok") else
+                             ("No relay answered - the relay tunnel or the "
+                              "VPN laptop is down.")})
 
 
 @app.route("/api/refresh", methods=["POST"])
