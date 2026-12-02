@@ -389,8 +389,11 @@ def working_pincodes(cfg=None):
 
     ⚠️ Jo pincode delivery boy ke area me hai, wahi hum serve karte hain.
     Alag "serve pincode" list nahi - areas hi single source of truth hain
-    (core/dpareas.py). Config ki list sirf fallback hai (jab areas abhi
-    define nahi hue).
+    (core/dpareas.py).
+
+    Fallback order (jab admin ne abhi area define nahi kiya):
+        1. config ki list
+        2. purana pincode -> DP map (sheet hubs tab)
     """
     pins = set()
     try:
@@ -401,6 +404,8 @@ def working_pincodes(cfg=None):
         cfg = cfg or config()
         pins = set(str(p).strip() for p in (cfg.get("pincodes") or [])
                    if str(p).strip())
+    if not pins:
+        pins = set(pincode_dp_map().keys())
     return pins
 
 

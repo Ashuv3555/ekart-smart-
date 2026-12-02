@@ -1290,6 +1290,21 @@ try:
         _adv.STATE_FILE = os.path.join(_adv_dir, "advance.json")
         shutil.rmtree(_adv_dir2, ignore_errors=True)
 
+    # 6b. area nahi hai to config list fallback
+    _adv_dir3 = tempfile.mkdtemp(prefix="ekart_advance3_")
+    _adv.STATE_FILE = os.path.join(_adv_dir3, "advance.json")
+    _dpa2.STATE_FILE = os.path.join(_adv_dir3, "dp_areas_empty.json")
+    try:
+        _adv.save_config({"pincodes": "888888"})
+        _pins2 = _adv.working_pincodes()
+        if "888888" in _pins2:
+            ok("advance -> area nahi hai to config list fallback chalega")
+        else:
+            bad("advance -> config fallback %s" % sorted(_pins2)[:8])
+    finally:
+        _adv.STATE_FILE = os.path.join(_adv_dir, "advance.json")
+        _dpa2.STATE_FILE = os.path.join(_dpa_dir, "dp_areas.json")
+        shutil.rmtree(_adv_dir3, ignore_errors=True)
     # 7. API routes
     r = c.get("/api/advance/areas")
     _body = r.get_json() or {}
