@@ -1262,6 +1262,13 @@ def api_hr():
         })
     tcs = [r for r in rows if r["role"] in ("tc", "both")]
     dps = [r for r in rows if r["role"] in ("dp", "both")]
+    # team members jinke app account nahi hai (connect karne hain)
+    accounts = {u.get("mobile") for u in users}
+    try:
+        team = leads.team()
+    except Exception:
+        team = []
+    without = len([m for m in team if m.get("mobile") not in accounts])
     return jsonify({
         "total": len(rows), "rows": rows,
         "telecallers": tcs, "delivery_boys": dps,
@@ -1272,6 +1279,8 @@ def api_hr():
             "live": sum(1 for r in rows if r["live"]),
             "offline": sum(1 for r in rows if r["state"] == "offline"),
             "calls_today": sum(r["calls"] for r in rows),
+            "team_total": len(team),
+            "without_account": without,
         },
     })
 
@@ -1624,11 +1633,40 @@ def _app_guard():
 
 @app.route("/api/app/signup", methods=["POST"])
 def api_app_signup():
-    """Telecaller / delivery boy signup (web app aur mobile apps dono)."""
+    """Telecaller / delivery boy signup (web app aur mobile apps dono).
+
+    * Mobile number team list me hai to uska role aur naam apne aap
+      lag jaata hai (app me role galat chunne par bhi data sahi dikhta hai).
+    * Team list me nahi hai to naya member team me add ho jaata hai - usse
+      turant leads assign ho sakte hain.
+    """
     p = request.get_json(silent=True) or {}
-    r = ops.signup(p.get("name") or "", p.get("mobile") or "",
-                   p.get("password") or "", p.get("role") or "tc")
+    mobile = (p.get("mobile") or "").strip()
+    name = (p.get("name") or "").strip()
+    role = (p.get("role") or "tc").strip().lower()
+    team_role = ""
+    team_name = ""
+    try:
+        for m in leads.team():
+            if m.get("mobile") == mobile:
+                team_role = m.get("role") or ""
+                team_name = m.get("name") or ""
+                break
+    except Exception:
+        pass
+    if team_role in ("dp", "tc", "both"):
+        role = team_role
+    if not name and team_name:
+        name = team_name
+    r = ops.signup(name, mobile, p.get("password") or "", role)
     if r.get("ok"):
+        # naya member team list me bhi add kar do (leads assign karne ke liye)
+        try:
+            mem = {m["mobile"] for m in leads.team()}
+            if mobile not in mem:
+                leads.add_member(name or mobile, mobile, role=role)
+        except Exception:
+            pass
         tok = ops.issue_token(r["user"]["mobile"])
         r["token"] = tok
     return jsonify(r) if r.get("ok") else (jsonify(r), 400)
@@ -1865,11 +1903,66 @@ def api_app_hubs():
 
 @app.route("/api/app/users", methods=["GET"])
 def api_app_users():
-    """Admin: app users (telecaller / delivery boy accounts)."""
+    """Admin: app users (telecaller / delivery boy accounts) + team status."""
     rows = []
     for u in ops.app_users():
         rows.append(ops._public_user(u))
-    return jsonify({"total": len(rows), "users": rows})
+    # team members ka app-account status (connect karne ke liye)
+    accounts = {u.get("mobile"): u for u in ops.app_users()}
+    team = []
+    for m in leads.team():
+        mob = m.get("mobile")
+        acc = accounts.get(mob) or {}
+        team.append({
+            "mobile": mob, "name": m.get("name") or mob,
+            "role": m.get("role") or "dp",
+            "has_account": bool(acc),
+            "active": acc.get("active", True) if acc else False,
+            "state": acc.get("state") or "offline",
+            "last_seen": acc.get("last_seen") or "",
+            "last_login": acc.get("last_login") or "",
+        })
+    team.sort(key=lambda r: (0 if r["role"] in ("dp", "both") else 1,
+                              r["name"].lower()))
+    return jsonify({"total": len(rows), "users": rows, "team": team,
+                    "summary": {
+                        "accounts": len(rows),
+                        "team": len(team),
+                        "without_account": len([t for t in team
+                                                if not t["has_account"]]),
+                    }})
+
+
+@app.route("/api/app/users", methods=["POST"])
+def api_app_user_create():
+    """Admin: team member ka app account banao ya password reset karo.
+
+    Body: {"mobile","name","role","password"}
+    """
+    p = request.get_json(silent=True) or {}
+    mobile = (p.get("mobile") or "").strip()
+    if not mobile:
+        return jsonify({"ok": False, "error": "Mobile number is required"}), 400
+    name = (p.get("name") or "").strip()
+    role = (p.get("role") or "tc").strip().lower()
+    if not name or not role:
+        for m in leads.team():
+            if m.get("mobile") == mobile:
+                name = name or (m.get("name") or "")
+                role = role or (m.get("role") or "tc")
+                break
+    r = ops.create_app_user(name, mobile, p.get("password") or "", role)
+    if not r.get("ok"):
+        return jsonify(r), 400
+    # team me nahi hai to add kar do
+    try:
+        mem = {m["mobile"] for m in leads.team()}
+        if mobile not in mem:
+            leads.add_member(name or mobile, mobile, role=role)
+    except Exception:
+        pass
+    return jsonify({"ok": True, "created": r.get("created"),
+                    "user": r.get("user")})
 
 
 @app.route("/api/app/users/<path:mobile>", methods=["DELETE"])

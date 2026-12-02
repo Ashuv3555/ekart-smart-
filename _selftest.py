@@ -1555,6 +1555,79 @@ finally:
     _dpa2.STATE_FILE = _dpa_file_saved2
     shutil.rmtree(_routes_dir2, ignore_errors=True)
 
+section("15. APP CONNECT (team-linked app accounts)")
+_ac_mem = {"members": [
+    {"mobile": "1111111111", "name": "DP One", "role": "dp", "active": True},
+    {"mobile": "3333333333", "name": "TC One", "role": "tc", "active": True}]}
+_ac_saved = {k: getattr(leads, k) for k in ("team", "save_team")}
+_ac_ops = {k: getattr(_ops, k) for k in ("USERS_FILE", "TOKENS_FILE")}
+_ac_tmp = tempfile.mkdtemp(prefix="ekart_appconnect_")
+try:
+    _ops.USERS_FILE = os.path.join(_ac_tmp, "app_users.json")
+    _ops.TOKENS_FILE = os.path.join(_ac_tmp, "app_tokens.json")
+    leads.team = lambda: [dict(m) for m in _ac_mem["members"]]
+    leads.save_team = lambda members: (_ac_mem.__setitem__(
+        "members", [dict(m) for m in members]), leads.team())[1]
+
+    # 1) team wale mobile se signup -> role apne aap (team se) set hota hai
+    r = c.post("/api/app/signup", json={"name": "", "mobile": "1111111111",
+                                        "password": "Test@1234",
+                                        "role": "tc"})
+    _body = r.get_json() or {}
+    _u = _body.get("user") or {}
+    if (r.status_code == 200 and _body.get("ok")
+            and _u.get("role") == "dp" and _u.get("name") == "DP One"
+            and _body.get("token")):
+        ok("POST /api/app/signup -> team ka role + naam apne aap lag gaya")
+    else:
+        bad("POST /api/app/signup -> %s %s" % (r.status_code, _body))
+
+    # 2) naye mobile se signup -> wo team me bhi add ho jaata hai
+    r = c.post("/api/app/signup", json={"name": "New Guy",
+                                        "mobile": "4444444444",
+                                        "password": "Test@1234",
+                                        "role": "tc"})
+    _body = r.get_json() or {}
+    _mob = [m["mobile"] for m in leads.team()]
+    if (r.status_code == 200 and "4444444444" in _mob):
+        ok("POST /api/app/signup -> naya member team list me add hua")
+    else:
+        bad("POST /api/app/signup team add -> %s %s" % (r.status_code, _mob))
+
+    # 3) GET /api/app/users -> team + app account status
+    r = c.get("/api/app/users")
+    _body = r.get_json() or {}
+    _team = {t["mobile"]: t for t in (_body.get("team") or [])}
+    if (r.status_code == 200 and _body.get("team")
+            and _team.get("1111111111", {}).get("has_account")
+            and not _team.get("3333333333", {}).get("has_account")):
+        ok("GET /api/app/users -> team + app account status (connected / not)")
+    else:
+        bad("GET /api/app/users -> %s %s" % (r.status_code, list(_team)))
+
+    # 4) admin app account banaye + usi password se login
+    r = c.post("/api/app/users", json={"mobile": "3333333333",
+                                       "name": "TC One", "role": "tc",
+                                       "password": "Test@1234"})
+    _body = r.get_json() or {}
+    if not (r.status_code == 200 and _body.get("ok")):
+        bad("POST /api/app/users -> %s %s" % (r.status_code, _body))
+    else:
+        r = c.post("/api/app/login", json={"mobile": "3333333333",
+                                           "password": "Test@1234"})
+        _body = r.get_json() or {}
+        if (r.status_code == 200 and _body.get("ok") and _body.get("token")
+                and (_body.get("user") or {}).get("role") == "tc"):
+            ok("POST /api/app/users + login -> app account se login chala")
+        else:
+            bad("app login -> %s %s" % (r.status_code, _body))
+finally:
+    for _k, _v in _ac_saved.items():
+        setattr(leads, _k, _v)
+    for _k, _v in _ac_ops.items():
+        setattr(_ops, _k, _v)
+    shutil.rmtree(_ac_tmp, ignore_errors=True)
+
 section("8. SECRET SCAN")
 import re as _re
 SECRET_PAT = ["Ekart@" + "Lavaka", "Lavaka" + "#2026"]

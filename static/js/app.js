@@ -2102,6 +2102,63 @@ async function loadHR() {
   }
 }
 
+/* ── APP ACCESS (delivery boy + telecaller app accounts) ── */
+let AA_TEAM = [];
+
+async function loadAppAccess() {
+  const tb = $('#aaTbl tbody');
+  if (!tb) return;
+  tb.innerHTML = '<tr><td colspan="6" class="dim pad">Loading…</td></tr>';
+  try {
+    const r = await api('/api/app/users');
+    AA_TEAM = r.team || [];
+    const sum = r.summary || {};
+    const q = (($('#aaSearch') || {}).value || '').trim().toLowerCase();
+    const f = (($('#aaFilter') || {}).value || 'all');
+    let rows = AA_TEAM.filter(t => {
+      if (q && !((t.name || '') + ' ' + (t.mobile || '')).toLowerCase().includes(q))
+        return false;
+      if (f === 'missing') return !t.has_account;
+      if (f === 'dp') return t.role === 'dp' || t.role === 'both';
+      if (f === 'tc') return t.role === 'tc' || t.role === 'both';
+      return true;
+    });
+    const info = $('#aaInfo');
+    if (info) {
+      info.textContent = `${sum.accounts || 0} app account(s) · ` +
+        `${sum.without_account || 0} team member(s) not connected yet`;
+    }
+    tb.innerHTML = rows.map(t => `<tr>
+      <td>${esc(t.name || '—')}</td>
+      <td class="mono dim">${esc(t.mobile || '—')}</td>
+      <td>${esc(t.role || '—')}</td>
+      <td>${t.has_account
+        ? '<span class="chip green">connected</span>'
+        : '<span class="chip gray">not connected</span>'}</td>
+      <td class="dim">${esc(t.last_seen || '—')}</td>
+      <td><button class="btn sm ${t.has_account ? 'ghost' : 'primary'}"
+        data-aa="${esc(t.mobile || '')}"
+        data-name="${esc(t.name || '')}"
+        data-role="${esc(t.role || 'tc')}">
+        ${t.has_account ? 'Reset password' : 'Connect'}</button></td>
+    </tr>`).join('') || '<tr><td colspan="6" class="dim pad">Nobody here</td></tr>';
+    $$('#aaTbl button[data-aa]').forEach(b => b.onclick = () => {
+      $('#aaTitle').textContent = b.dataset.name
+        ? `App access — ${b.dataset.name}` : 'Connect app account';
+      $('#aaSub').textContent = b.dataset.mobile;
+      $('#aaName').value = b.dataset.name || '';
+      $('#aaMobile').value = b.dataset.mobile || '';
+      $('#aaRole').value = b.dataset.role || 'tc';
+      $('#aaPass').value = '';
+      $('#aaMsg').className = 'msg';
+      $('#aaMsg').textContent = '';
+      $('#aaModal').classList.remove('hidden');
+    });
+  } catch (e) {
+    tb.innerHTML = `<tr><td colspan="6" class="dim pad">${esc(e.message)}</td></tr>`;
+  }
+}
+
 /* ── NAV ── */
 function showView(v) {
   S.view = v;
@@ -2118,7 +2175,7 @@ function showView(v) {
   if (v === 'routes') loadRoutes();
   if (v === 'advance') loadAdvance();
   if (v === 'reports') loadReports(REP_TAB);
-  if (v === 'hr') loadHR();
+  if (v === 'hr') { loadHR(); loadAppAccess(); }
   if (v === 'health') loadHealth();
   if (v === 'shipments') loadShipments();
   if (v === 'search') checkVpn();
@@ -2363,6 +2420,49 @@ function init() {
     const r = await leadAction('/api/sheet-sync', { create_rows: true },
       'Sheet synced');
     if (r) loadLeads();
+  };
+
+  /* ── APP ACCESS modal ── */
+  const aaSearch = $('#aaSearch');
+  if (aaSearch) {
+    let aT = null;
+    aaSearch.oninput = () => {
+      clearTimeout(aT);
+      aT = setTimeout(loadAppAccess, 250);
+    };
+  }
+  const aaFilter = $('#aaFilter');
+  if (aaFilter) aaFilter.onchange = loadAppAccess;
+  const aaSave = $('#aaSave');
+  if (aaSave) aaSave.onclick = async () => {
+    const msg = $('#aaMsg');
+    const mobile = ($('#aaMobile') || {}).value || '';
+    const pass = ($('#aaPass') || {}).value || '';
+    if (!mobile.trim()) { msg.className = 'msg bad show';
+      msg.textContent = 'Mobile number is required'; return; }
+    if (pass.trim().length < 4) { msg.className = 'msg bad show';
+      msg.textContent = 'Password must be at least 4 characters'; return; }
+    try {
+      const r = await api('/api/app/users', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mobile: mobile.trim(),
+          name: ($('#aaName') || {}).value || '',
+          role: ($('#aaRole') || {}).value || 'tc',
+          password: pass.trim(),
+        })
+      });
+      if (!r.ok) { msg.className = 'msg bad show';
+        msg.textContent = r.error || 'Could not create the account'; return; }
+      msg.className = 'msg ok show';
+      msg.textContent = r.created
+        ? 'Account created - share the password with the person.'
+        : 'Password updated.';
+      loadAppAccess();
+    } catch (e) {
+      msg.className = 'msg bad show';
+      msg.textContent = e.message;
+    }
   };
 
   /* ── TEAM modal ── */

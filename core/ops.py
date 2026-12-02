@@ -351,7 +351,9 @@ def app_login(mobile, password):
     mob = norm_mobile(mobile)
     u = get_user(mob)
     if not u:
-        return {"ok": False, "error": "Invalid mobile number or password"}
+        return {"ok": False,
+                "error": "This mobile number has no app account yet - "
+                         "please sign up first (or ask the admin)"}
     if u.get("active", True) is False:
         return {"ok": False, "error": "This account is inactive"}
     if not hmac.compare_digest(_hash(password, u.get("salt") or ""),
@@ -360,6 +362,49 @@ def app_login(mobile, password):
     token = issue_token(mob)
     touch(mob, state="live")
     return {"ok": True, "token": token, "user": _public_user(get_user(mob))}
+
+
+def create_app_user(name, mobile, password, role="tc"):
+    """Admin side: app account banao ya password reset karo.
+
+    Pehle se account hai to sirf password/name/role update hota hai.
+    """
+    mob = norm_mobile(mobile)
+    if len(mob) != 10:
+        return {"ok": False, "error": "Enter a valid 10-digit mobile number"}
+    if len(str(password or "")) < 4:
+        return {"ok": False, "error": "Password must be at least 4 characters"}
+    r = (role or "tc").strip().lower()
+    if r not in ROLES:
+        r = "tc"
+    with _lock:
+        users = app_users()
+        hit = None
+        for u in users:
+            if u.get("mobile") == mob:
+                hit = u
+                break
+        if hit:
+            hit["name"] = (name or hit.get("name") or mob).strip() or mob
+            hit["role"] = r
+            hit["active"] = True
+            salt = secrets.token_hex(8)
+            hit["salt"] = salt
+            hit["pass_hash"] = _hash(password, salt)
+            hit["updated"] = _stamp()
+            out = {"ok": True, "created": False, "user": _public_user(hit)}
+        else:
+            salt = secrets.token_hex(8)
+            rec = {"mobile": mob, "name": (name or "").strip() or mob,
+                   "role": r, "salt": salt,
+                   "pass_hash": _hash(password, salt),
+                   "active": True, "created": _stamp(),
+                   "last_login": "", "state": "offline", "last_seen": "",
+                   "current_lead": ""}
+            users.append(rec)
+            out = {"ok": True, "created": True, "user": _public_user(rec)}
+        _write(USERS_FILE, {"updated": _stamp(), "users": users})
+    return out
 
 
 def set_active(mobile, active=True):

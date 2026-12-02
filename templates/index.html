@@ -639,6 +639,34 @@
               <th>Working on</th></tr></thead>
             <tbody></tbody></table></div>
         </div>
+
+        <div class="card" style="padding:14px 16px;margin-top:14px">
+          <div class="card-head"><h2>App access — delivery boy & telecaller
+              apps</h2>
+            <span class="hint" style="display:flex;gap:8px;align-items:center;
+              flex-wrap:wrap">
+              <input id="aaSearch" class="sel" style="max-width:220px"
+                     placeholder="Search name or mobile…">
+              <select id="aaFilter" class="sel" style="max-width:200px">
+                <option value="all">Everyone</option>
+                <option value="missing">Not connected yet</option>
+                <option value="dp">Delivery boys</option>
+                <option value="tc">Telecallers</option>
+              </select>
+              <span class="hint" id="aaInfo"></span>
+            </span></div>
+          <p class="hint" style="margin:0 0 10px">
+            The apps use the <b>same live web app</b>
+            (<span class="mono">https://humanrightswing.in/api/app/*</span>) —
+            a person's mobile number decides which leads and parcels he sees.
+            Create an account here and share the password, or let the person
+            sign up in the app with the same mobile number.
+          </p>
+          <div class="table-wrap tall"><table class="tbl hover" id="aaTbl">
+            <thead><tr><th>Name</th><th>Mobile</th><th>Role</th>
+              <th>App account</th><th>Last seen</th><th></th></tr></thead>
+            <tbody></tbody></table></div>
+        </div>
       </section>
 
       <!-- ─── HEALTH ─── -->
@@ -666,6 +694,42 @@
       <button class="icon-btn" data-close>✕</button>
     </div>
     <div class="modal-body" id="mBody"></div>
+  </div>
+</div>
+
+<!-- ══ APP ACCESS MODAL ══ -->
+<div class="modal hidden" id="aaModal">
+  <div class="modal-bg" data-close></div>
+  <div class="modal-box narrow">
+    <div class="modal-head">
+      <div><h2 id="aaTitle">Connect app account</h2>
+        <div class="sub" id="aaSub"></div></div>
+      <button class="icon-btn" data-close>✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="field"><label for="aaName">Name</label>
+        <input id="aaName" type="text" placeholder="Full name"></div>
+      <div class="field"><label for="aaMobile">Mobile</label>
+        <input id="aaMobile" type="text" inputmode="numeric"
+               placeholder="10 digit mobile"></div>
+      <div class="field"><label for="aaRole">Role</label>
+        <select id="aaRole">
+          <option value="dp">Delivery boy</option>
+          <option value="tc">Telecaller</option>
+          <option value="both">Both</option>
+        </select></div>
+      <div class="field"><label for="aaPass">Password</label>
+        <input id="aaPass" type="text" placeholder="Password for the app">
+        <div class="hint" style="margin-top:6px">
+          Share it with the person - they sign in with this mobile number
+          and this password in the app.
+        </div></div>
+      <div class="msg" id="aaMsg"></div>
+      <div style="display:flex;gap:9px;margin-top:12px">
+        <button class="btn primary" id="aaSave">Create / reset password</button>
+        <button class="btn ghost" data-close>Cancel</button>
+      </div>
+    </div>
   </div>
 </div>
 
