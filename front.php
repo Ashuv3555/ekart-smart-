@@ -320,6 +320,25 @@ function ekart_ensure_app_ready(string $domainDir, string $appDir, string $socke
 }
 
 
+// ── standby relay (/api/relay.php) ─────────────────────────────────────────
+// Relay ka PHP file web root ke BAHAR (private/relay.php) hota hai - git
+// auto-deploy web root wipe kar deta hai, aur relay file me secret hai
+// (public repo me nahi jaa sakta). Is liye front controller use include
+// karta hai. Ye fallback relay hai: byethost relay down ho to TMS calls
+// yahin se chalte hain.
+$ekartReqPath = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH);
+if (is_string($ekartReqPath) && preg_match('#^/api/relay(\.php)?$#', $ekartReqPath)) {
+    $ekartRelayFile = $DOMAIN_DIR . '/private/relay.php';
+    if (is_file($ekartRelayFile)) {
+        require $ekartRelayFile;
+        exit;
+    }
+    http_response_code(503);
+    header('Content-Type: application/json; charset=utf-8');
+    echo json_encode(['ok' => false, 'error' => 'RELAY_UNAVAILABLE']);
+    exit;
+}
+
 // ── ops scripts ko domain folder me sync karo ───────────────────────────────
 // (har request par - sirf mtime compare, koi file tab copy hoti hai jab
 //  repo wala naya ho)
