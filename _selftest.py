@@ -1209,6 +1209,12 @@ try:
             _adv.ingest.merge_shipments = _ms_saved
             _adv.ingest.merge_bridge = _mb_saved
             _adv.store.reload = _sr_saved
+            # leads ke mocks bhi wapas (test isolation)
+            _adv_leads.team = _saved_members
+            _adv_leads.assignments = _saved_assign
+            _adv_leads.save_assignments = _saved_save
+            _adv_leads.pincode_map = _saved_pin
+            _adv_leads.team_stats = _saved_stats
 finally:
     _adv.PRIVATE_DIR = _priv_saved
     _dpa.STATE_FILE = _dpa_state_saved
@@ -1321,6 +1327,34 @@ try:
         ok("POST /api/advance/areas/order -> 200 + order saved")
     else:
         bad("POST /api/advance/areas/order -> %s %s" % (r.status_code, _body))
+
+    # 8. delivery boy app ko area ke pincodes wale parcels dikhte hain
+    _saved_cur = _ops.current_user
+    _saved_all = store.all_shipments
+    _saved_pinmap = _dpa2.pincode_map
+    try:
+        _ops.current_user = lambda: {"mobile": "1111111111", "name": "DP One",
+                                     "role": "dp", "active": True}
+        _dpa2.pincode_map = lambda: {"110001": "1111111111"}
+        store.all_shipments = lambda: [
+            {"shipment_id": "AA0000000001", "delivery_pincode": "110001",
+             "delivery_hub": "HUB X", "status": "OUT_FOR_DELIVERY"},
+            {"shipment_id": "AA0000000002", "delivery_pincode": "999999",
+             "delivery_hub": "HUB Y", "status": "OUT_FOR_DELIVERY"}]
+        r = c.get("/api/app/leads?limit=50")
+        _body = r.get_json() or {}
+        _ids = [x.get("tracking_id") for x in (_body.get("rows") or [])]
+        if (r.status_code == 200 and "AA0000000001" in _ids
+                and "AA0000000002" not in _ids
+                and "110001" in (_body.get("pincodes") or [])):
+            ok("GET /api/app/leads -> delivery boy ko area ke pincodes ke "
+               "parcels dikhte hain")
+        else:
+            bad("GET /api/app/leads dp -> %s %s" % (r.status_code, _ids))
+    finally:
+        _ops.current_user = _saved_cur
+        store.all_shipments = _saved_all
+        _dpa2.pincode_map = _saved_pinmap
 finally:
     _dpa2.leads.team = _team_saved
     _dpa2.STATE_FILE = _dpa_state_saved

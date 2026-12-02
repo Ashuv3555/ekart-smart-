@@ -1597,19 +1597,34 @@ def api_app_leads():
     if role in ("dp", "both"):
         hm = ops.hubs_map()
         my_hubs = [h for h, rec in hm.items() if rec.get("dp") == mob]
-        if my_hubs:
+        # pincode-wise (delivery boy area) + assignment-wise parcels
+        my_pins = set()
+        try:
+            for pin, dp_mob in (dpareas.pincode_map() or {}).items():
+                if dp_mob == mob:
+                    my_pins.add(str(pin))
+        except Exception:
+            my_pins = set()
+        my_assigned = set(sid for sid, rec in a.items()
+                          if rec.get("dp") == mob)
+        if my_hubs or my_pins or my_assigned:
             rows = []
             for s in store.all_shipments():
-                h = s.get("delivery_hub") or ""
-                if h not in my_hubs:
-                    continue
                 sid = s.get("shipment_id")
+                h = s.get("delivery_hub") or ""
+                pin = str(s.get("delivery_pincode") or "").strip()
+                if h not in my_hubs and pin not in my_pins \
+                        and sid not in my_assigned:
+                    continue
                 stt = (sm.get(sid) or {}).get("status") or ""
                 if stt in (ops.STATUS_DELIVERED, ops.STATUS_CANCELLED):
+                    continue
+                if store.is_excluded(sid):
                     continue
                 rows.append(_lead_row(sid, s, a.get(sid), mem, sm, cm, bm))
             rows.sort(key=lambda r: str(r["tracking_id"]))
             return jsonify({"ok": True, "role": "dp", "hubs": my_hubs,
+                            "pincodes": sorted(my_pins),
                             "total": len(rows), "rows": rows[:limit]})
 
     if role in ("tc", "both"):
