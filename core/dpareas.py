@@ -1,0 +1,264 @@
+"""DELIVERY BOY AREAS & ROUTES - pincode-wise working data ka source.
+
+Ek delivery boy ka **area** = uske route ke pincodes. Admin in areas ko
+drag & drop se order karta hai - wahi order decide karta hai ki kaun sa
+route PEHLE niklega (pehle ki calling, doosri ki calling, teesri ki...).
+
+Rules:
+  * **Serve pincodes = SAARE active areas ke pincodes ka union.**
+    Alag "serve pincode" list ki zaroorat nahi - jo pincode delivery boy
+    ko assign hai, wahi hum serve karte hain.
+  * Pincode-wise filter isi list se aata hai.
+  * Assignment bhi isi map se hoti hai (pincode -> delivery boy).
+  * Area order = route order = calling order.
+
+Storage (PRIVATE - gitignored, public repo safe):
+    private/dp_areas.json
+        {"order":   [<delivery boy mobiles>],
+         "areas":   {"<mobile>": {"name": "North",
+                                  "pincodes": ["110001", ...],
+                                  "active": true}}}
+
+Team ke saath merge: jis delivery boy ka area nahi hai, wo bhi list me
+aata hai (empty pincodes) taki admin usko area de sake.
+"""
+import json
+import os
+import re
+import threading
+import time
+
+try:
+    from core import leads, paths
+except ImportError:                     # direct module import
+    from . import leads, paths          # type: ignore
+
+PRIVATE_DIR = paths.PRIVATE_DIR
+STATE_FILE = os.path.join(PRIVATE_DIR, "dp_areas.json")
+
+_lock = threading.RLock()
+
+
+# ── file helpers ─────────────────────────────────────────────────────────
+def _read(path=None, default=None):
+    # path default me nahi - module ka STATE_FILE runtime par change ho
+    # sakta hai (test me temp folder), isliye yahan se padho.
+    path = path or STATE_FILE
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default if default is not None else {}
+
+
+def _write(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def _stamp():
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _norm_mobile(m):
+    d = re.sub(r"\D", "", str(m or ""))
+    if len(d) == 12 and d.startswith("91"):
+        d = d[2:]
+    return d
+
+
+def _norm_pincodes(v):
+    """Pincodes list - comma / space / newline se split, clean, unique."""
+    if isinstance(v, str):
+        v = re.split(r"[\s,;]+", v)
+    out = []
+    seen = set()
+    for p in (v or []):
+        p = str(p or "").strip()
+        if not p or p in seen:
+            continue
+        seen.add(p)
+        out.append(p)
+    return out
+
+
+# ── raw state ────────────────────────────────────────────────────────────
+def load():
+    d = _read()
+    if not isinstance(d, dict):
+        d = {}
+    d.setdefault("order", [])
+    d.setdefault("areas", {})
+    if not isinstance(d["areas"], dict):
+        d["areas"] = {}
+    return d
+
+
+def save(d):
+    with _lock:
+        d = d or {}
+        d["updated"] = _stamp()
+        _write(STATE_FILE, d)
+    return d
+
+
+# ── team merge ───────────────────────────────────────────────────────────
+def _team_dps():
+    try:
+        return [m for m in leads.team() if m.get("role") in ("dp", "both")]
+    except Exception:
+        return []
+
+
+def dp_order():
+    """Delivery boy mobiles - route order me."""
+    d = load()
+    order = [str(x) for x in (d.get("order") or []) if str(x).strip()]
+    known = set(order)
+    for m in _team_dps():
+        mob = _norm_mobile(m.get("mobile"))
+        if mob and mob not in known:
+            order.append(mob)
+            known.add(mob)
+    for mob in (d.get("areas") or {}).keys():
+        if mob not in known:
+            order.append(mob)
+            known.add(mob)
+    return order
+
+
+def areas():
+    """Ordered area list (route order) + team merge."""
+    d = load()
+    raw = d.get("areas") or {}
+    team = {}
+    for m in _team_dps():
+        team[_norm_mobile(m.get("mobile"))] = m
+    out = []
+    for i, mob in enumerate(dp_order()):
+        rec = raw.get(mob) or {}
+        tm = team.get(mob) or {}
+        pins = _norm_pincodes(rec.get("pincodes") or [])
+        out.append({
+            "mobile": mob,
+            "name": (rec.get("name") or tm.get("name") or mob).strip(),
+            "pincodes": pins,
+            "pincode_count": len(pins),
+            "active": rec.get("active", True) is not False,
+            "route": i + 1,
+            "in_team": bool(tm),
+        })
+    return out
+
+
+def area_map():
+    """{mobile: area} - sirf saved areas."""
+    d = load()
+    raw = d.get("areas") or {}
+    out = {}
+    for mob, rec in raw.items():
+        if not isinstance(rec, dict):
+            continue
+        out[str(mob)] = {
+            "mobile": str(mob),
+            "name": (rec.get("name") or "").strip(),
+            "pincodes": _norm_pincodes(rec.get("pincodes") or []),
+            "active": rec.get("active", True) is not False,
+        }
+    return out
+
+
+# ── mutations ────────────────────────────────────────────────────────────
+def save_area(mobile, name=None, pincodes=None, active=None):
+    """Ek delivery boy ka area save (name + pincodes + active)."""
+    mob = _norm_mobile(mobile)
+    if not mob:
+        return {"ok": False, "error": "a mobile number is required"}
+    with _lock:
+        d = load()
+        raw = d.get("areas") or {}
+        rec = raw.get(mob) or {"name": "", "pincodes": [], "active": True}
+        if name is not None:
+            rec["name"] = str(name).strip()
+        if pincodes is not None:
+            rec["pincodes"] = _norm_pincodes(pincodes)
+        if active is not None:
+            rec["active"] = bool(active)
+        rec["at"] = _stamp()
+        raw[mob] = rec
+        d["areas"] = raw
+        order = [str(x) for x in (d.get("order") or []) if str(x).strip()]
+        if mob not in order:
+            order.append(mob)
+        d["order"] = order
+        save(d)
+    return {"ok": True, "area": area_map().get(mob)}
+
+
+def delete_area(mobile):
+    """Area hatao (delivery boy team me se nahi hata)."""
+    mob = _norm_mobile(mobile)
+    with _lock:
+        d = load()
+        raw = d.get("areas") or {}
+        raw.pop(mob, None)
+        d["areas"] = raw
+        d["order"] = [x for x in (d.get("order") or []) if str(x) != mob]
+        save(d)
+    return {"ok": True, "deleted": mob}
+
+
+def set_order(mobiles):
+    """Drag & drop order save (route / calling order)."""
+    order = []
+    seen = set()
+    for m in (mobiles or []):
+        mob = _norm_mobile(m)
+        if mob and mob not in seen:
+            seen.add(mob)
+            order.append(mob)
+    with _lock:
+        d = load()
+        cur = [str(x) for x in (d.get("order") or []) if str(x).strip()]
+        # jo list me nahi hai unko end me rakho
+        for m in cur + [x["mobile"] for x in areas()]:
+            if m not in seen:
+                seen.add(m)
+                order.append(m)
+        d["order"] = order
+        save(d)
+    return {"ok": True, "order": order}
+
+
+# ── derived data ─────────────────────────────────────────────────────────
+def pincode_map():
+    """pincode -> delivery boy mobile (active areas, route order wins)."""
+    out = {}
+    for a in areas():
+        if not a.get("active"):
+            continue
+        for pin in a.get("pincodes") or []:
+            # pehle wala area (route order) priority rakhta hai
+            out.setdefault(pin, a["mobile"])
+    return out
+
+
+def serve_pincodes():
+    """Serve pincodes = SAARE active areas ke pincodes (sorted)."""
+    return sorted(pincode_map().keys())
+
+
+def summary():
+    a = areas()
+    pins = serve_pincodes()
+    return {
+        "areas": a,
+        "count": len(a),
+        "active_count": len([x for x in a if x.get("active")]),
+        "serve_pincodes": pins,
+        "serve_count": len(pins),
+        "order": dp_order(),
+    }

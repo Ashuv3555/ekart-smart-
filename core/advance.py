@@ -8,14 +8,15 @@ One click se poora kaam:
       -> bulk search (multi-track)
       -> PERMANENT data asset    (private/advance/assets/<run>.json)
       -> pincode-wise filter     == THE MAIN WORKING DATA
+                                 (pincodes = delivery boy areas ka union)
       -> single search           (full customer record for working rows)
-      -> telecaller bridge number
-      -> automatic pincode-wise delivery-boy assignment
-      -> delivery-boy bridge number (per DP)
+      -> delivery-boy assignment (pincode-wise) + EQUAL call distribution
+      -> telecaller bridge number (har telecaller ke apne calls ka)
+      -> delivery-boy bridge number (har delivery boy ke route ka)
 
-Aur delivery status aate hi (delivered / confirmed / succeeded):
-      -> pincode-wise DP assignment (agar nahi hua)
-      -> dono side ke bridge numbers (background me)
+Serve pincodes alag list se nahi aate - **delivery boy areas** (core/
+dpareas.py) se aate hain. Area ka order = route order = calling order
+(drag & drop se set hota hai).
 
 Storage (PRIVATE - gitignored, public repo safe):
     advance.json              config + run history
@@ -31,9 +32,9 @@ import threading
 import time
 
 try:
-    from core import ingest, jobs, leads, ops, paths, store, tms
+    from core import dpareas, ingest, jobs, leads, ops, paths, store, tms
 except ImportError:                     # direct module import
-    from . import ingest, jobs, leads, ops, paths, store, tms  # type: ignore
+    from . import dpareas, ingest, jobs, leads, ops, paths, store, tms  # type: ignore
 
 PRIVATE_DIR = paths.PRIVATE_DIR
 ADVANCE_DIR = os.path.join(PRIVATE_DIR, "advance")
@@ -46,7 +47,8 @@ SIDES = ("tc", "dp")
 DEFAULT_CONFIG = {
     # module level prefix exclusion (global rule ke upar)
     "exclude_prefixes": [],
-    # serve pincodes - pincode-wise filter ka source
+    # serve pincodes - sirf tab use hote hain jab delivery-boy areas
+    # define nahi hue (areas = primary source, see core/dpareas.py)
     "pincodes": [],
     "use_pincode_filter": True,
     # pincode se DP auto assign
@@ -61,8 +63,6 @@ DEFAULT_CONFIG = {
     "chunk": 1000,
     # parallel detail workers for the single search
     "workers": 6,
-    # telecaller mobile for the bridge number (blank = settings value)
-    "tc_mobile": "",
 }
 
 _lock = threading.RLock()
@@ -139,8 +139,6 @@ def save_config(patch):
                     v = max(1, int(v))
                 except Exception:
                     continue
-            elif k == "tc_mobile":
-                v = _norm_mobile(v)
             cfg[k] = v
         d["config"] = cfg
         d["updated"] = _stamp()
@@ -387,15 +385,36 @@ def _pin_for(sid, raw=None):
 
 
 def working_pincodes(cfg=None):
-    """Serve pincodes - sirf admin ne configure kiye hue.
+    """Serve pincodes - DELIVERY BOY AREAS se (union of active areas).
 
-    ⚠️ Pincode MAP (jiska DP hai) filter me nahi aata - wo sirf
-    ASSIGNMENT ke liye hai. Warna sheet me 2-3 pincodes hone par pura
-    working data sirf un 2-3 pincodes tak chota ho jata.
+    ⚠️ Jo pincode delivery boy ke area me hai, wahi hum serve karte hain.
+    Alag "serve pincode" list nahi - areas hi single source of truth hain
+    (core/dpareas.py). Config ki list sirf fallback hai (jab areas abhi
+    define nahi hue).
     """
-    cfg = cfg or config()
-    return set(str(p).strip() for p in (cfg.get("pincodes") or [])
-               if str(p).strip())
+    pins = set()
+    try:
+        pins = set(dpareas.serve_pincodes())
+    except Exception:
+        pins = set()
+    if not pins:
+        cfg = cfg or config()
+        pins = set(str(p).strip() for p in (cfg.get("pincodes") or [])
+                   if str(p).strip())
+    return pins
+
+
+def serve_pincode_list(cfg=None):
+    """Sorted list (UI ke liye)."""
+    return sorted(working_pincodes(cfg))
+
+
+def dp_route_order():
+    """Delivery boy mobiles - route / calling order (drag & drop)."""
+    try:
+        return list(dpareas.dp_order())
+    except Exception:
+        return []
 
 
 # ── BAG -> TRACKING IDs ──────────────────────────────────────────────────
@@ -449,38 +468,72 @@ def tracking_ids_from_bags(bag_ids, progress=None):
 
 # ── AUTO PINCODE-WISE DP ASSIGNMENT ──────────────────────────────────────
 def pincode_dp_map():
-    """pincode -> DP mobile (hubs tab / sheet se)."""
+    """pincode -> DP mobile (delivery-boy areas = primary, sheet = backup)."""
+    out = {}
     try:
         pm = leads.pincode_map() or {}
     except Exception:
         pm = {}
-    out = {}
     for pin, rec in pm.items():
         mob = _norm_mobile((rec or {}).get("mobile"))
         if pin and mob:
             out[str(pin).strip()] = mob
+    # areas ka map upar - admin ki area assignment sabse upar
+    try:
+        for pin, mob in (dpareas.pincode_map() or {}).items():
+            if pin and mob:
+                out[str(pin).strip()] = mob
+    except Exception:
+        pass
+    return out
+
+
+def _dp_list():
+    """Delivery boy mobiles - route order me (area order pehle)."""
+    out = []
+    seen = set()
+    for mob in dp_route_order():
+        if mob not in seen:
+            seen.add(mob)
+            out.append(mob)
+    try:
+        for m in leads.team_stats().get("dps") or []:
+            mob = _norm_mobile(m.get("mobile"))
+            if mob and mob not in seen:
+                seen.add(mob)
+                out.append(mob)
+    except Exception:
+        pass
+    return out
+
+
+def _tc_list():
+    """Telecaller mobiles (equal distribution iske hisaab se)."""
+    out = []
+    seen = set()
+    try:
+        for m in leads.team_stats().get("tcs") or []:
+            mob = _norm_mobile(m.get("mobile"))
+            if mob and mob not in seen:
+                seen.add(mob)
+                out.append(mob)
+    except Exception:
+        pass
     return out
 
 
 def assign_rows(rows, by="advance", tc=None, dp_by_pincode=True,
                 pin_map=None, dps=None):
-    """Pincode-wise DP assignment (ek hi file write).
+    """Pincode-wise DP assignment + EQUAL call distribution (ek file write).
 
     rows: [{shipment_id, pincode}]
-    Returns {assigned, dp_used, pincode_hits, missing_pincode}
+    Returns {assigned, dp_used, pincode_hits, missing_pincode, tc_split}
     """
     if pin_map is None:
         pin_map = pincode_dp_map()
     if dps is None:
-        try:
-            dps = [m["mobile"] for m in leads.team_stats().get("dps") or []]
-        except Exception:
-            dps = []
-    tcs = []
-    try:
-        tcs = [m["mobile"] for m in leads.team_stats().get("tcs") or []]
-    except Exception:
-        tcs = []
+        dps = _dp_list()
+    tcs = _tc_list()
 
     a = leads.assignments()
     now = _stamp()
@@ -489,6 +542,8 @@ def assign_rows(rows, by="advance", tc=None, dp_by_pincode=True,
     n = 0
     hits = 0
     miss = 0
+    tc_split = {}
+    dp_split = {}
     for row in rows:
         sid = str(row.get("shipment_id") or "").strip()
         if not sid:
@@ -504,13 +559,16 @@ def assign_rows(rows, by="advance", tc=None, dp_by_pincode=True,
             miss += 1
         t = tc
         if not t and tcs:
+            # calls EQUALLY distribute (round robin)
             t = tcs[tc_i % len(tcs)]
             tc_i += 1
         rec = a.get(sid) or {}
         if dp:
             rec["dp"] = dp
+            dp_split[dp] = dp_split.get(dp, 0) + 1
         if t:
             rec["tc"] = t
+            tc_split[t] = tc_split.get(t, 0) + 1
         rec["at"] = now
         rec["by"] = by
         if pin:
@@ -521,7 +579,8 @@ def assign_rows(rows, by="advance", tc=None, dp_by_pincode=True,
     return {"assigned": n, "dp_used": len(set(
         r.get("dp") for r in rows if r.get("dp"))),
         "pincode_hits": hits, "missing_pincode": miss,
-        "dps": len(dps), "tcs": len(tcs)}
+        "dps": len(dps), "tcs": len(tcs),
+        "tc_split": tc_split, "dp_split": dp_split}
 
 
 def auto_assign_dp(ids, by="advance-auto"):
@@ -532,11 +591,7 @@ def auto_assign_dp(ids, by="advance-auto"):
     store.load()
     a = leads.assignments()
     pm = pincode_dp_map()
-    dps = []
-    try:
-        dps = [m["mobile"] for m in leads.team_stats().get("dps") or []]
-    except Exception:
-        pass
+    dps = _dp_list()
     if not dps:
         return {"ok": False, "assigned": 0,
                 "error": "no delivery boy in the team list"}
@@ -622,6 +677,12 @@ def working_rows(run_id, pincode=None, q=None, limit=500, offset=0):
             "lead_status": (sm.get(sid) or {}).get("status") or "",
         })
     total = len(rows)
+    # route order: jis delivery boy ko drag & drop me pehle rakha hai,
+    # uska route PEHLE dikhta hai (pehli calling, doosri, teesri...)
+    route = {m: i for i, m in enumerate(dp_route_order())}
+    rows.sort(key=lambda r: (route.get(r.get("dp") or "", 9999),
+                             str(r.get("pincode") or ""),
+                             str(r.get("shipment_id") or "")))
     rows = rows[offset:offset + limit]
     return {"total": total, "rows": rows, "run_id": run_id,
             "run": run, "pincodes": sorted(pins)}
@@ -798,23 +859,36 @@ def _pipeline(run_id, bags, cfg, progress):
                     _log(run_id, "working rows refined with customer pincode -> %d"
                          % len(rows))
 
-            # ── 6. automatic pincode-wise DP assignment ──────────────
+            # ── 6. automatic pincode-wise DP assignment + EQUAL call
+            #       distribution among telecallers ─────────────────────
             update_run(run_id, phase="assigning", step="Assigning delivery boys")
             if cfg.get("auto_dp"):
                 ar = assign_rows(rows, by="advance")
                 _log(run_id, "assigned %d row(s) - pincode hits %d, fallback %d"
                      % (ar["assigned"], ar["pincode_hits"],
                         ar["missing_pincode"]))
-                update_run(run_id, assigned=ar["assigned"])
+                split = ar.get("tc_split") or {}
+                if split:
+                    _log(run_id, "calls equally distributed - %s"
+                         % ", ".join("%s: %d" % (k, split[k])
+                                     for k in sorted(split)))
+                update_run(run_id, assigned=ar["assigned"],
+                           tc_split=split, dp_split=ar.get("dp_split") or {})
             else:
                 _log(run_id, "auto delivery-boy assignment is off")
 
-            # ── 7. bridge numbers (both sides) ──────────────────────
-            if cfg.get("bridge_tc") or cfg.get("bridge_dp"):
-                update_run(run_id, phase="bridge", step="Bridge numbers")
-                bc = _run_bridges(run_id, rows, cfg)
-                update_run(run_id, bridge_tc=bc.get("tc", 0),
-                           bridge_dp=bc.get("dp", 0))
+            # ── 7. telecaller bridge numbers ────────────────────────
+            if cfg.get("bridge_tc"):
+                update_run(run_id, phase="bridge", step="Telecaller bridge number")
+                bc = _run_bridges(run_id, rows, cfg, sides=("tc",))
+                update_run(run_id, bridge_tc=bc.get("tc", 0))
+
+            # ── 8. delivery-boy bridge numbers ──────────────────────
+            if cfg.get("bridge_dp"):
+                update_run(run_id, phase="bridge",
+                           step="Delivery boy bridge number")
+                bd = _run_bridges(run_id, rows, cfg, sides=("dp",))
+                update_run(run_id, bridge_dp=bd.get("dp", 0))
 
             update_run(run_id, status="done", phase="done", step="done")
             _log(run_id, "run finished")
@@ -831,47 +905,58 @@ def _pipeline(run_id, bags, cfg, progress):
             raise
 
 
-def _run_bridges(run_id, rows, cfg):
-    """Telecaller + delivery-boy bridge numbers (per side, per mobile)."""
-    out = {"tc": 0, "dp": 0}
+def _run_bridges(run_id, rows, cfg, sides=("tc", "dp")):
+    """Telecaller + delivery-boy bridge numbers (per side, per mobile).
+
+    * Telecaller side: har telecaller ko uske assign hue calls ka bridge.
+    * Delivery-boy side: har delivery boy ko uske route ka bridge
+      (delivery boy route order me process hota hai).
+    """
+    out = {"tc": 0, "dp": 0, "tc_count": 0, "dp_count": 0}
     a = leads.assignments()
     # ── telecaller side ──
-    if cfg.get("bridge_tc"):
-        tc_mobile = _norm_mobile(cfg.get("tc_mobile")) or \
-            _norm_mobile(_settings_phone())
-        tc_ids = [r["shipment_id"] for r in rows
-                  if (a.get(r["shipment_id"]) or {}).get("tc")]
-        if tc_mobile and tc_ids:
+    if cfg.get("bridge_tc") and "tc" in sides:
+        by_tc = {}
+        for r in rows:
+            rec = a.get(r["shipment_id"]) or {}
+            tc = _norm_mobile(rec.get("tc"))
+            if tc:
+                by_tc.setdefault(tc, []).append(r["shipment_id"])
+        for tc, ids in by_tc.items():
             update_run(run_id, step="Telecaller bridge number")
-            _log(run_id, "telecaller bridge number for %d tracking ID(s)"
-                 % len(tc_ids))
-            bm = tms.bridge_many(tc_ids, phone=tc_mobile, timeout=120,
-                                 workers=6)
-            good = sum(1 for rec in (bm or {}).values()
-                       if rec.get("bridge"))
+            _log(run_id, "telecaller bridge number for %s (%d IDs)"
+                 % (tc, len(ids)))
+            bm = tms.bridge_many(ids, phone=tc, timeout=120, workers=6)
+            good = sum(1 for rec in (bm or {}).values() if rec.get("bridge"))
             if good:
-                set_bridges("tc", tc_mobile, bm)
+                set_bridges("tc", tc, bm)
             try:
                 ingest.merge_bridge(bm, store.DATA_DIR)
             except Exception:
                 pass
-            out["tc"] = good
-            _log(run_id, "telecaller bridge numbers done - %d" % good)
-    # ── delivery boy side (per DP) ──
-    if cfg.get("bridge_dp"):
+            out["tc"] += good
+            out["tc_count"] += 1
+        _log(run_id, "telecaller bridge numbers done - %d (across %d "
+             "telecaller(s))" % (out["tc"], out["tc_count"]))
+    # ── delivery boy side (per DP, route order) ──
+    if cfg.get("bridge_dp") and "dp" in sides:
         by_dp = {}
         for r in rows:
             rec = a.get(r["shipment_id"]) or {}
             dp = _norm_mobile(rec.get("dp"))
             if dp:
                 by_dp.setdefault(dp, []).append(r["shipment_id"])
-        for dp, ids in by_dp.items():
+        order = dp_route_order()
+        dp_list = sorted(by_dp.keys(),
+                         key=lambda m: (order.index(m) if m in order else 9999,
+                                        m))
+        for dp in dp_list:
+            ids = by_dp[dp]
             update_run(run_id, step="Delivery boy bridge number")
             _log(run_id, "delivery-boy bridge number for %s (%d IDs)"
                  % (dp, len(ids)))
             bm = tms.bridge_many(ids, phone=dp, timeout=120, workers=6)
-            good = sum(1 for rec in (bm or {}).values()
-                       if rec.get("bridge"))
+            good = sum(1 for rec in (bm or {}).values() if rec.get("bridge"))
             if good:
                 set_bridges("dp", dp, bm)
             try:
@@ -879,7 +964,9 @@ def _run_bridges(run_id, rows, cfg):
             except Exception:
                 pass
             out["dp"] += good
-        _log(run_id, "delivery-boy bridge numbers done - %d" % out["dp"])
+            out["dp_count"] += 1
+        _log(run_id, "delivery-boy bridge numbers done - %d (across %d "
+             "delivery boy(s))" % (out["dp"], out["dp_count"]))
     return out
 
 
@@ -938,6 +1025,10 @@ def summary():
     if rs:
         latest = sorted(rs.items(),
                         key=lambda kv: -(kv[1].get("created_ts") or 0))[0][0]
+    try:
+        area_sum = dpareas.summary()
+    except Exception:
+        area_sum = {"areas": [], "serve_pincodes": [], "serve_count": 0}
     return {
         "config": cfg,
         "runs": run_list(30),
@@ -948,4 +1039,8 @@ def summary():
                        if f.endswith(".json")]) if os.path.isdir(ASSET_DIR) else 0,
         "pincodes": sorted(working_pincodes(cfg)),
         "dp_pincodes": sorted(pincode_dp_map().keys()),
+        "areas": area_sum.get("areas") or [],
+        "serve_pincodes": area_sum.get("serve_pincodes") or [],
+        "serve_count": area_sum.get("serve_count") or 0,
+        "dp_order": area_sum.get("order") or [],
     }

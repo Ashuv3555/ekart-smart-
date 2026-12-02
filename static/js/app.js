@@ -1378,17 +1378,9 @@ async function loadAdvance() {
     const cfg = a.config || {};
     ADV_RUN = a.latest || '';
     // ── settings form ──
-    const pinEl = $('#advPincodes');
-    if (pinEl && document.activeElement !== pinEl) {
-      pinEl.value = (cfg.pincodes || []).join(', ');
-    }
     const pxEl = $('#advPrefixes');
     if (pxEl && document.activeElement !== pxEl) {
       pxEl.value = (cfg.exclude_prefixes || []).join(', ');
-    }
-    const tcEl = $('#advTcMobile');
-    if (tcEl && document.activeElement !== tcEl) {
-      tcEl.value = cfg.tc_mobile || '';
     }
     const setChk = (id, v) => {
       const el = $(id);
@@ -1419,15 +1411,14 @@ async function loadAdvance() {
     const ba = $('#badgeAdv');
     if (ba) ba.textContent = run.working_count || 0;
 
-    // pincode hint - kitne pincodes par delivery boy mapped hai
-    const dpPins = a.dp_pincodes || [];
-    const pinHint = $('#advPinHint');
-    if (pinHint) {
-      pinHint.textContent = dpPins.length
-        ? `${dpPins.length} pincode(s) have a delivery boy mapped: ` +
-          dpPins.slice(0, 12).join(', ') + (dpPins.length > 12 ? '…' : '')
-        : 'No pincode-to-delivery-boy mapping yet (import the team or the ' +
-          'sheet first)';
+    // serve pincodes = delivery boy areas ka union
+    const serve = a.serve_pincodes || [];
+    const serveInfo = $('#advServeInfo');
+    if (serveInfo) {
+      serveInfo.textContent = serve.length
+        ? ` Serving ${serve.length} pincode(s): ` + serve.slice(0, 14).join(', ') +
+          (serve.length > 14 ? '…' : '')
+        : ' No area has pincodes yet — add them below.';
     }
 
     $('#advSub').textContent = run.status
@@ -1469,6 +1460,7 @@ async function loadAdvance() {
       loadAdvanceRows();
     });
 
+    await loadAreas();
     await loadAdvanceRows();
   } catch (e) {
     tb.innerHTML = `<tr><td colspan="11" class="dim pad">${esc(e.message)}</td></tr>`;
@@ -1528,11 +1520,142 @@ async function loadAdvanceRows() {
   }
 }
 
+/* ── DELIVERY BOY AREAS & ROUTES (serve pincodes + drag order) ── */
+let ADV_AREAS = [];
+
+function renderAreas() {
+  const list = $('#advAreaList');
+  if (!list) return;
+  if (!ADV_AREAS.length) {
+    list.innerHTML = '<li class="dim pad">No delivery boy yet — add one below</li>';
+    return;
+  }
+  list.innerHTML = ADV_AREAS.map((a, i) => `<li class="dpa-item" draggable="true"
+      data-mobile="${esc(a.mobile || '')}">
+    <div class="dpa-head">
+      <span class="dpa-grip" title="Drag to reorder">&#8942;&#8942;</span>
+      <span class="dpa-route">${i + 1}</span>
+      <input class="dpa-name sel" value="${esc(a.name || '')}"
+             placeholder="Route name">
+      <span class="mono dim dpa-mob">${esc(a.mobile || '')}</span>
+      <label class="chk"><input type="checkbox" class="dpa-active"
+        ${a.active ? 'checked' : ''}> Active</label>
+      <span class="hint dpa-count">${a.pincode_count || 0} pincode(s)</span>
+      <button class="btn ghost sm dpa-del" type="button">Remove</button>
+    </div>
+    <textarea class="dpa-pins ta" rows="2"
+      placeholder="Pincodes, comma separated">${esc((a.pincodes || []).join(', '))}</textarea>
+  </li>`).join('');
+  wireAreaEvents();
+}
+
+function wireAreaEvents() {
+  const list = $('#advAreaList');
+  if (!list) return;
+  let dragFrom = -1;
+  $$('#advAreaList .dpa-item').forEach((it, idx) => {
+    it.ondragstart = ev => {
+      dragFrom = idx;
+      it.classList.add('dragging');
+      try { ev.dataTransfer.effectAllowed = 'move'; } catch (e) {}
+    };
+    it.ondragend = () => {
+      it.classList.remove('dragging');
+      $$('#advAreaList .dpa-item').forEach(x => x.classList.remove('over'));
+    };
+    it.ondragover = ev => {
+      ev.preventDefault();
+      it.classList.add('over');
+    };
+    it.ondragleave = () => it.classList.remove('over');
+    it.ondrop = ev => {
+      ev.preventDefault();
+      it.classList.remove('over');
+      const to = idx;
+      if (dragFrom < 0 || dragFrom === to) return;
+      const moved = ADV_AREAS.splice(dragFrom, 1)[0];
+      ADV_AREAS.splice(to, 0, moved);
+      dragFrom = -1;
+      renderAreas();
+    };
+    const pins = it.querySelector('.dpa-pins');
+    if (pins) {
+      pins.oninput = () => {
+        const c = it.querySelector('.dpa-count');
+        const n = pins.value.split(/[\s,;]+/).filter(Boolean).length;
+        if (c) c.textContent = n + ' pincode(s)';
+      };
+    }
+    const del = it.querySelector('.dpa-del');
+    if (del) del.onclick = async () => {
+      if (!confirm('Remove this delivery boy area?')) return;
+      try {
+        await api('/api/advance/areas/' + encodeURIComponent(it.dataset.mobile),
+          { method: 'DELETE' });
+        toast('Area removed', 'ok');
+        loadAdvance();
+      } catch (e) { toast('Fail: ' + e.message, 'bad'); }
+    };
+  });
+}
+
+async function loadAreas() {
+  try {
+    const r = await api('/api/advance/areas');
+    ADV_AREAS = (r.areas && r.areas.areas) || [];
+    renderAreas();
+  } catch (e) {
+    const list = $('#advAreaList');
+    if (list) list.innerHTML = `<li class="dim pad">${esc(e.message)}</li>`;
+  }
+}
+
+async function saveAreas() {
+  const items = $$('#advAreaList .dpa-item');
+  if (!items.length) { toast('Nothing to save', 'bad'); return; }
+  const msg = $('#advAreaMsg');
+  try {
+    for (const it of items) {
+      const body = {
+        mobile: it.dataset.mobile,
+        name: (it.querySelector('.dpa-name') || {}).value || '',
+        pincodes: (it.querySelector('.dpa-pins') || {}).value || '',
+        active: !!(it.querySelector('.dpa-active') || {}).checked,
+      };
+      await api('/api/advance/areas', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+    }
+    await api('/api/advance/areas/order', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ order: items.map(it => it.dataset.mobile) })
+    });
+    if (msg) msg.textContent = 'Saved just now';
+    toast('Delivery boy areas saved', 'ok');
+    loadAdvance();
+  } catch (e) { toast('Fail: ' + e.message, 'bad'); }
+}
+
+async function addArea() {
+  const name = (($('#advAreaName') || {}).value || '').trim();
+  const mobile = (($('#advAreaMobile') || {}).value || '').trim();
+  const pins = (($('#advAreaPins') || {}).value || '').trim();
+  if (!mobile) { toast('Delivery boy mobile is required', 'bad'); return; }
+  try {
+    await api('/api/advance/areas', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mobile, name, pincodes: pins, active: true })
+    });
+    const n = $('#advAreaName'), m = $('#advAreaMobile'), p = $('#advAreaPins');
+    if (n) n.value = ''; if (m) m.value = ''; if (p) p.value = '';
+    toast('Delivery boy added', 'ok');
+    loadAdvance();
+  } catch (e) { toast('Fail: ' + e.message, 'bad'); }
+}
+
 async function saveAdvanceConfig() {
   const body = {
-    pincodes: ($('#advPincodes') || {}).value || '',
-    exclude_prefixes: ($('#advPrefixes') || {}).value || '',
-    tc_mobile: ($('#advTcMobile') || {}).value || '',
     use_pincode_filter: ($('#advUsePin') || {}).checked,
     auto_dp: ($('#advAutoDp') || {}).checked,
     bridge_tc: ($('#advBrTc') || {}).checked,
@@ -1545,7 +1668,20 @@ async function saveAdvanceConfig() {
       body: JSON.stringify(body)
     });
     if (r.ok === false) { toast(r.error || 'Save failed', 'bad'); return; }
-    toast('Advance Filter settings saved', 'ok');
+    toast('Advance Filter options saved', 'ok');
+    loadAdvance();
+  } catch (e) { toast('Fail: ' + e.message, 'bad'); }
+}
+
+async function saveAdvancePrefixes() {
+  const body = { exclude_prefixes: ($('#advPrefixes') || {}).value || '' };
+  try {
+    const r = await api('/api/advance/config', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    if (r.ok === false) { toast(r.error || 'Save failed', 'bad'); return; }
+    toast('Prefix exclusion saved', 'ok');
     loadAdvance();
   } catch (e) { toast('Fail: ' + e.message, 'bad'); }
 }
@@ -1924,6 +2060,14 @@ function init() {
   };
   const advCfg = $('#advSaveCfgBtn');
   if (advCfg) advCfg.onclick = saveAdvanceConfig;
+  const advPre = $('#advSavePrefixBtn');
+  if (advPre) advPre.onclick = saveAdvancePrefixes;
+  const advAreaSave = $('#advAreaSaveBtn');
+  if (advAreaSave) advAreaSave.onclick = saveAreas;
+  const advAreaReload = $('#advAreaReloadBtn');
+  if (advAreaReload) advAreaReload.onclick = loadAreas;
+  const advAreaAdd = $('#advAreaAddBtn');
+  if (advAreaAdd) advAreaAdd.onclick = addArea;
   const advSrch = $('#advSearch');
   if (advSrch) {
     let aT = null;

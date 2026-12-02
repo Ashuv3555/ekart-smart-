@@ -461,38 +461,70 @@
         </div>
 
         <div class="card" style="padding:14px 16px;margin-bottom:14px">
-          <div class="card-head"><h2>2 · Settings</h2>
-            <span class="hint">Saved on the server</span></div>
+          <div class="card-head"><h2>2 · Delivery boy areas & routes</h2>
+            <span class="hint">Drag to set the route order — the first area is
+              called first</span></div>
+          <p class="hint" style="margin:0 0 10px">
+            Assign pincodes to every delivery boy. <b>These assigned pincodes
+            are the serve pincodes</b> — the pincode-wise filter uses exactly
+            this list, so there is no separate serve-pincode setting.
+            <span id="advServeInfo"></span>
+          </p>
+          <ol class="dpa-list" id="advAreaList"></ol>
+          <div class="dpa-add">
+            <input id="advAreaName" class="sel" style="max-width:180px"
+                   placeholder="Route name">
+            <input id="advAreaMobile" class="sel" style="max-width:170px"
+                   placeholder="Delivery boy mobile">
+            <input id="advAreaPins" class="sel" style="flex:1;min-width:220px"
+                   placeholder="Pincodes, comma separated">
+            <button class="btn ghost" id="advAreaAddBtn">Add delivery boy</button>
+          </div>
+          <div style="display:flex;gap:9px;margin-top:11px;align-items:center;
+               flex-wrap:wrap">
+            <button class="btn ghost" id="advAreaSaveBtn">Save areas</button>
+            <button class="btn ghost" id="advAreaReloadBtn">Reload</button>
+            <span class="hint" id="advAreaMsg"></span>
+          </div>
+        </div>
+
+        <div class="card" style="padding:14px 16px;margin-bottom:14px">
+          <div class="card-head"><h2>3 · Tracking ID prefix exclusion</h2>
+            <span class="hint">Extra prefixes for this module only</span></div>
           <div style="display:flex;gap:11px;align-items:center;flex-wrap:wrap">
-            <label style="flex:1;min-width:280px">
-              <span class="hint">Serve pincodes (comma or space separated)</span>
-              <input id="advPincodes" class="sel" style="width:100%;margin-top:4px"
-                     placeholder="722150, 722151">
-              <span class="hint" id="advPinHint" style="display:block;margin-top:4px"></span>
-            </label>
-            <label style="flex:1;min-width:230px">
+            <label style="flex:1;min-width:260px">
               <span class="hint">Extra tracking-ID prefixes to exclude</span>
               <input id="advPrefixes" class="sel" style="width:100%;margin-top:4px"
                      placeholder="FMPP, MYEP">
             </label>
-            <label style="width:170px">
-              <span class="hint">Telecaller mobile</span>
-              <input id="advTcMobile" class="sel" style="width:100%;margin-top:4px"
-                     placeholder="optional">
-            </label>
-            <button class="btn ghost" id="advSaveCfgBtn">Save settings</button>
+            <button class="btn ghost" id="advSavePrefixBtn">Save prefixes</button>
           </div>
-          <div style="display:flex;gap:16px;flex-wrap:wrap;margin-top:12px">
+          <p class="hint" style="margin:8px 0 0">
+            The global 4th-character rule (every ID whose 4th character is “P”)
+            is always applied on top of this list — it cannot be switched off
+            here.
+          </p>
+        </div>
+
+        <div class="card" style="padding:14px 16px;margin-bottom:14px">
+          <div class="card-head"><h2>4 · Run options</h2>
+            <span class="hint">Saved on the server</span></div>
+          <div style="display:flex;gap:16px;flex-wrap:wrap;margin-top:4px">
             <label class="chk"><input type="checkbox" id="advUsePin"> Pincode-wise filter</label>
             <label class="chk"><input type="checkbox" id="advAutoDp"> Auto delivery-boy assignment</label>
             <label class="chk"><input type="checkbox" id="advBrTc"> Telecaller bridge</label>
             <label class="chk"><input type="checkbox" id="advBrDp"> Delivery-boy bridge</label>
             <label class="chk"><input type="checkbox" id="advSingle"> Single search</label>
+            <button class="btn ghost" id="advSaveCfgBtn">Save options</button>
           </div>
+          <p class="hint" style="margin:9px 0 0">
+            Calls are always shared equally among all telecallers, and the
+            bridge number is made for each telecaller and each delivery boy.
+          </p>
         </div>
 
         <div class="card" style="padding:14px 16px;margin-bottom:14px">
-          <div class="card-head"><h2>3 · Working data (pincode-wise)</h2>
+          <div class="card-head"><h2>5 · Working data (pincode-wise)</h2>
             <span class="hint" style="display:flex;gap:7px">
               <select id="advPinPick" class="sel" style="max-width:220px"></select>
               <input id="advSearch" class="sel" style="max-width:200px"
@@ -509,7 +541,7 @@
         </div>
 
         <div class="card" style="padding:14px 16px;margin-bottom:14px">
-          <div class="card-head"><h2>Bridge numbers</h2>
+          <div class="card-head"><h2>6 · Bridge numbers</h2>
             <span class="hint">Telecaller and delivery-boy side</span></div>
           <div class="table-wrap"><table class="tbl" id="advBrTbl">
             <thead><tr><th>Side</th><th>Name</th><th>Mobile</th><th>Bridge</th>
@@ -518,7 +550,7 @@
         </div>
 
         <div class="card" style="padding:14px 16px">
-          <div class="card-head"><h2>Run history</h2></div>
+          <div class="card-head"><h2>7 · Run history</h2></div>
           <div class="table-wrap"><table class="tbl" id="advRunTbl">
             <thead><tr><th>Run</th><th>Created</th><th>Status</th>
               <th class="num">Bags</th><th class="num">IDs</th>

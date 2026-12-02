@@ -242,6 +242,29 @@ tbody tr.nf td:first-child{box-shadow:inset 3px 0 0 var(--bad)}
   color:var(--fg2);cursor:pointer;user-select:none}
 .chk input{width:15px;height:15px;accent-color:var(--acc);cursor:pointer}
 
+/* ── DELIVERY BOY AREAS (drag & drop route order) ── */
+.dpa-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;
+  gap:9px}
+.dpa-item{border:1px solid var(--line2);border-radius:10px;padding:10px 12px;
+  background:var(--card2);display:flex;flex-direction:column;gap:8px;
+  transition:border-color .12s,box-shadow .12s}
+.dpa-item.dragging{opacity:.55}
+.dpa-item.over{border-color:var(--acc);box-shadow:0 0 0 2px rgba(37,99,235,.14)}
+.dpa-head{display:flex;gap:9px;align-items:center;flex-wrap:wrap}
+.dpa-grip{cursor:grab;color:var(--fg3);font-size:15px;letter-spacing:-2px;
+  user-select:none;padding:0 3px}
+.dpa-grip:active{cursor:grabbing}
+.dpa-route{width:23px;height:23px;border-radius:50%;background:var(--acc);
+  color:#fff;font-size:11.5px;font-weight:700;display:inline-flex;
+  align-items:center;justify-content:center;flex:0 0 auto}
+.dpa-name{max-width:190px}
+.dpa-mob{font-size:12px}
+.dpa-count{font-size:11.5px;white-space:nowrap}
+.dpa-pins{width:100%;font-family:ui-monospace,Menlo,Consolas,monospace;
+  font-size:12px}
+.dpa-add{display:flex;gap:9px;align-items:center;flex-wrap:wrap;margin-top:11px;
+  padding-top:11px;border-top:1px dashed var(--line2)}
+
 /* ── PAGER ── */
 .pager{display:flex;gap:6px;align-items:center;padding:11px 14px;
   border-top:1px solid var(--line);flex-wrap:wrap}

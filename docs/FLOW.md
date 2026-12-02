@@ -297,7 +297,7 @@ runs in the background:
 | 4 | **permanent data asset** saved | `private/advance/assets/<run>.json` |
 | 5 | pincode-wise filter = **the main working data** | config pincodes + pincode map |
 | 6 | single search (full customer record) for the working rows | `tms.track_many` |
-| 7 | automatic **pincode-wise delivery-boy assignment** (one file write) | `core/leads.py` |
+| 7 | automatic **pincode-wise delivery-boy assignment** (one file write) + **equal call distribution** among telecallers | `core/leads.py` |
 | 8 | bridge numbers - telecaller side **and** delivery-boy side | `private/bridge_sides.json` |
 
 ### API
@@ -305,7 +305,7 @@ runs in the background:
 | Route | Method | Purpose |
 |---|---|---|
 | `/api/advance` | GET | config + run history + bridge table |
-| `/api/advance/config` | POST | save settings (pincodes, prefixes, toggles) |
+| `/api/advance/config` | POST | save settings (prefixes, toggles) |
 | `/api/advance/run` | POST | start a run (background job - never hits the 60 s limit) |
 | `/api/advance/rows` | GET | working data (pincode-wise rows) |
 | `/api/advance/pincodes` | GET | pincode-wise counts + the delivery boy of each pincode |
@@ -329,5 +329,33 @@ The moment a lead is marked **delivered / confirmed / succeeded**
   again any time.
 * All customer data stays in the **private** folder (gitignored) - the public
   repo never sees a name, address or payment transaction ID.
+
+## 18. Delivery boy areas & routes (serve pincodes)
+
+There is **no separate "serve pincode" list**. A delivery boy's **area** is
+the set of pincodes he serves, and the union of all active areas **is** the
+serve-pincode list - so the pincode-wise filter and the assignment always
+agree.
+
+| Item | Where | Notes |
+|---|---|---|
+| area list + drag order | `private/dp_areas.json` | private, gitignored |
+| module | `core/dpareas.py` | save / delete / order / pincode map |
+| API | `/api/advance/areas` (GET, POST), `/api/advance/areas/order` (POST), `/api/advance/areas/<mobile>` (DELETE) | |
+| UI | Advance Filter, card **2 · Delivery boy areas & routes** | drag the grip to reorder |
+
+Rules:
+
+* **Drag order = route order = calling order.** The first area in the list is
+  called first, the second area second, and so on. The working-data table is
+  sorted in the same order.
+* An **inactive** area is not served at all - its pincodes leave the filter.
+* A delivery boy added from this screen is added to the team list as well, so
+  assignment and the apps see him immediately.
+* The pincode -> delivery-boy map from the areas wins over the old sheet map.
+* Calls are **always split equally** among all telecallers (round robin);
+  the bridge number is then made for each telecaller and each delivery boy -
+  there is no "telecaller mobile" setting anywhere.
+
 
 

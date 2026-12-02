@@ -931,6 +931,7 @@ section("12. AUTOMATIC ADVANCE FILTER")
 
 # ── private storage (temp dir - real data touch nahi hota) ───────────────
 from core import advance as _adv
+from core import dpareas as _dpa
 
 _adv_dir = tempfile.mkdtemp(prefix="ekart_advance_")
 _priv_saved = _adv.PRIVATE_DIR
@@ -939,6 +940,9 @@ _adv.STATE_FILE = os.path.join(_adv_dir, "advance.json")
 _adv.ADVANCE_DIR = os.path.join(_adv_dir, "advance")
 _adv.ASSET_DIR = os.path.join(_adv_dir, "advance", "assets")
 _adv.BRIDGE_FILE = os.path.join(_adv_dir, "bridge_sides.json")
+# delivery-boy areas bhi temp folder me (real private data touch nahi hota)
+_dpa_state_saved = _dpa.STATE_FILE
+_dpa.STATE_FILE = os.path.join(_adv_dir, "dp_areas.json")
 try:
     # 1. config round trip
     _cfg = _adv.save_config({"pincodes": "722150, 722151",
@@ -1207,7 +1211,105 @@ try:
             _adv.store.reload = _sr_saved
 finally:
     _adv.PRIVATE_DIR = _priv_saved
+    _dpa.STATE_FILE = _dpa_state_saved
     shutil.rmtree(_adv_dir, ignore_errors=True)
+
+section("13. DELIVERY BOY AREAS & ROUTES")
+
+from core import dpareas as _dpa2
+
+_dpa_dir = tempfile.mkdtemp(prefix="ekart_areas_")
+_dpa_state_saved = _dpa2.STATE_FILE
+_dpa2.STATE_FILE = os.path.join(_dpa_dir, "dp_areas.json")
+_team_saved = _dpa2.leads.team
+try:
+    # 1. team ke delivery boy ka area banao
+    _dpa2.leads.team = lambda: [
+        {"mobile": "1111111111", "name": "DP One", "role": "dp", "active": True},
+        {"mobile": "2222222222", "name": "DP Two", "role": "dp", "active": True},
+        {"mobile": "3333333333", "name": "TC One", "role": "tc", "active": True}]
+    _dpa2.save_area("1111111111", name="North route",
+                    pincodes="110001, 110002,110003")
+    _dpa2.save_area("2222222222", name="South route",
+                    pincodes="400001, 400002")
+    _areas = _dpa2.areas()
+    if (len(_areas) == 2
+            and _areas[0]["mobile"] == "1111111111"
+            and _areas[0]["name"] == "North route"
+            and _areas[0]["pincodes"] == ["110001", "110002", "110003"]
+            and _areas[1]["name"] == "South route"):
+        ok("areas -> delivery boy area save (name + pincodes)")
+    else:
+        bad("areas -> %s" % _areas)
+
+    # 2. serve pincodes = areas ka union (alag list nahi)
+    _serve = _dpa2.serve_pincodes()
+    if (_serve == ["110001", "110002", "110003", "400001", "400002"]
+            and len(_serve) == 5):
+        ok("areas -> serve pincodes = areas ka union")
+    else:
+        bad("areas -> serve pincodes %s" % _serve)
+
+    # 3. pincode -> DP map
+    _pm = _dpa2.pincode_map()
+    if (_pm.get("110001") == "1111111111"
+            and _pm.get("400002") == "2222222222"):
+        ok("areas -> pincode se delivery boy map")
+    else:
+        bad("areas -> pincode map %s" % _pm)
+
+    # 4. drag & drop order save (route / calling order)
+    _dpa2.set_order(["2222222222", "1111111111"])
+    _ord = [a["mobile"] for a in _dpa2.areas()]
+    if _ord == ["2222222222", "1111111111"]:
+        ok("areas -> drag order save (route order badla)")
+    else:
+        bad("areas -> order %s" % _ord)
+
+    # 5. inactive area serve nahi hota
+    _dpa2.save_area("2222222222", active=False)
+    if "400001" not in _dpa2.serve_pincodes():
+        ok("areas -> inactive area ka pincode serve nahi hota")
+    else:
+        bad("areas -> inactive area pincode serve ho raha")
+    _dpa2.save_area("2222222222", active=True)
+
+    # 6. advance module: serve pincodes areas se aate hain
+    _adv_dir2 = tempfile.mkdtemp(prefix="ekart_advance2_")
+    _adv_priv = _adv.PRIVATE_DIR
+    _adv.STATE_FILE = os.path.join(_adv_dir2, "advance.json")
+    try:
+        _adv.save_config({"pincodes": "999999"})
+        _pins = _adv.working_pincodes()
+        if "110001" in _pins and "999999" not in _pins:
+            ok("advance -> serve pincodes delivery-boy areas se (config "
+               "list sirf fallback)")
+        else:
+            bad("advance -> serve pincodes %s" % sorted(_pins)[:8])
+    finally:
+        _adv.STATE_FILE = os.path.join(_adv_dir, "advance.json")
+        shutil.rmtree(_adv_dir2, ignore_errors=True)
+
+    # 7. API routes
+    r = c.get("/api/advance/areas")
+    _body = r.get_json() or {}
+    if (r.status_code == 200 and _body.get("ok")
+            and "areas" in (_body.get("areas") or {})):
+        ok("GET /api/advance/areas -> 200 + areas")
+    else:
+        bad("GET /api/advance/areas -> %s %s" % (r.status_code, _body))
+    r = c.post("/api/advance/areas/order",
+               json={"order": ["1111111111", "2222222222"]})
+    _body = r.get_json() or {}
+    if (r.status_code == 200 and _body.get("ok")
+            and (_body.get("order") or [])[0] == "1111111111"):
+        ok("POST /api/advance/areas/order -> 200 + order saved")
+    else:
+        bad("POST /api/advance/areas/order -> %s %s" % (r.status_code, _body))
+finally:
+    _dpa2.leads.team = _team_saved
+    _dpa2.STATE_FILE = _dpa_state_saved
+    shutil.rmtree(_dpa_dir, ignore_errors=True)
 
 section("8. SECRET SCAN")
 import re as _re

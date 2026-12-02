@@ -29,8 +29,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from flask import (Flask, Response, jsonify, redirect, render_template, request,
                    send_file, session, url_for)
 
-from core import (advance, auth, bulkpull, exporter, ingest, jobs, leads, ops,
-                   settings, store, tms)
+from core import (advance, auth, bulkpull, dpareas, exporter, ingest, jobs,
+                   leads, ops, settings, store, tms)
 
 # Hostinger ke nginx front proxy ka hard timeout 60 second hai (uske
 # baad 504/307 milta hai). Isliye har search ko usse pehle complete karna
@@ -1324,11 +1324,60 @@ def api_advance():
 
 @app.route("/api/advance/config", methods=["POST"])
 def api_advance_config():
-    """Advance Filter config save (pincodes, prefixes, toggles)."""
+    """Advance Filter config save (prefixes + toggles)."""
     p = request.get_json(silent=True) or {}
     cfg = advance.save_config(p)
     return jsonify({"ok": True, "config": cfg,
                     "pincodes": sorted(advance.working_pincodes(cfg))})
+
+
+# ══ DELIVERY BOY AREAS & ROUTES (serve pincodes + drag order) ═══════════
+@app.route("/api/advance/areas", methods=["GET"])
+def api_advance_areas():
+    """Delivery boy areas (routes) - order + pincodes."""
+    return jsonify({"ok": True, "areas": dpareas.summary(),
+                    "team": leads.team_stats()})
+
+
+@app.route("/api/advance/areas", methods=["POST"])
+def api_advance_area_save():
+    """Ek delivery boy ka area save (name + pincodes + active)."""
+    p = request.get_json(silent=True) or {}
+    mobile = (p.get("mobile") or "").strip()
+    name = (p.get("name") or "").strip()
+    # team me nahi hai to delivery boy ke roop me add kar do
+    mem = {m["mobile"] for m in leads.team()}
+    if mobile and mobile not in mem:
+        try:
+            leads.add_member(name or mobile, mobile, role="dp")
+        except Exception:
+            pass
+    r = dpareas.save_area(mobile, name=name,
+                           pincodes=p.get("pincodes"),
+                           active=p.get("active"))
+    if not r.get("ok"):
+        return jsonify(r), 400
+    return jsonify({"ok": True, "area": r.get("area"),
+                    "areas": dpareas.summary()})
+
+
+@app.route("/api/advance/areas/order", methods=["POST"])
+def api_advance_area_order():
+    """Drag & drop order save (route / calling order)."""
+    p = request.get_json(silent=True) or {}
+    order = p.get("order") or []
+    if isinstance(order, str):
+        order = [x for x in order.replace(",", " ").split() if x]
+    r = dpareas.set_order(order)
+    return jsonify({"ok": True, "order": r.get("order"),
+                    "areas": dpareas.summary()})
+
+
+@app.route("/api/advance/areas/<mobile>", methods=["DELETE"])
+def api_advance_area_delete(mobile):
+    """Area hatao (delivery boy team me se nahi hata)."""
+    r = dpareas.delete_area(mobile)
+    return jsonify({"ok": True, "areas": dpareas.summary()})
 
 
 @app.route("/api/advance/run", methods=["POST"])
