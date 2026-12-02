@@ -18,6 +18,21 @@ APP_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 DATA_DIR = os.environ.get("EKART_DATA_DIR", os.path.join(APP_ROOT, "data"))
 
+
+def trim_memory():
+    """Free khaali heap ko OS ko wapas de do (Linux malloc_trim).
+
+    19k+ shipment rows load karne ke baad Python freed memory ko RAM me
+    hold karta hai - server par app 300MB+ RSS pe atak jati thi. Ye helper
+    big merge/reload ke baad call karke RSS wapas normal level pe laata hai.
+    """
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+        return True
+    except Exception:
+        return False
+
 # private folder ki pehchaan (marker files)
 _MARKERS = ("admin.json", "relay_secret.txt", "team.json",
             "credentials.json", "settings.json", "assignments.json")

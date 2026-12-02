@@ -31,9 +31,14 @@ PRIVATE_DIR = paths.PRIVATE_DIR
 STATE_FILE = os.path.join(PRIVATE_DIR, "pull_state.json")
 
 MULTI_CHUNK = int(os.environ.get("EKART_PULL_CHUNK", "1000"))
-DETAIL_WORKERS = int(os.environ.get("EKART_PULL_WORKERS", "20"))
-DETAIL_BATCH = int(os.environ.get("EKART_PULL_BATCH", "200"))
-RELOAD_EVERY = int(os.environ.get("EKART_PULL_RELOAD_EVERY", "1000"))
+DETAIL_WORKERS = int(os.environ.get("EKART_PULL_WORKERS", "10"))
+DETAIL_BATCH = int(os.environ.get("EKART_PULL_BATCH", "100"))
+RELOAD_EVERY = int(os.environ.get("EKART_PULL_RELOAD_EVERY", "2000"))
+# Relay (free PHP hosting) har poll request me bottleneck hota hai - 0.7s
+# poll se relay saturate ho jata tha aur fetch fail hote the. 1.5s safe hai
+# (worker 2s me claim karta hai).
+POLL_SLEEP = float(os.environ.get("EKART_PULL_POLL_SLEEP", "1.5"))
+DETAIL_TIMEOUT = int(os.environ.get("EKART_PULL_DETAIL_TIMEOUT", "90"))
 
 _lock = threading.Lock()
 _run_lock = threading.Lock()
@@ -137,11 +142,13 @@ def start(reset=False):
 
 def _detail_one(sid):
     """Per-ID detail - circuit breaker off (bulk me har ID retry karti hai)."""
+    t0 = time.time()
     try:
-        dt = tms._detail_raw(sid, timeout=240, circuit=False)
+        dt = tms._detail_raw(sid, timeout=DETAIL_TIMEOUT, circuit=False,
+                             poll_sleep=POLL_SLEEP)
     except Exception as e:
         dt = {"_error": "%s: %s" % (type(e).__name__, e)}
-    return sid, (dt or {})
+    return sid, (dt or {}), round(time.time() - t0, 1)
 
 
 def _run(progress):
@@ -197,8 +204,15 @@ def _phase_multi(st, progress):
             store.reload()
         except Exception:
             pass
+        print("[PULL] multi %d/%d (got %d)" % (st["multi_done"],
+                                                st.get("total") or 0,
+                                                len(recs)), flush=True)
         if progress:
             progress(st["multi_done"], st.get("total") or 0, "bulk status")
+    try:
+        paths.trim_memory()
+    except Exception:
+        pass
 
 
 def _phase_detail(st, progress):
@@ -214,6 +228,8 @@ def _phase_detail(st, progress):
                          "is_delivered") != "YES" else 1)
     st["detail_pending"] = pending
     _write_state(st)
+    print("[PULL] detail phase start - %d IDs (%d workers)"
+          % (len(pending), DETAIL_WORKERS), flush=True)
 
     from concurrent.futures import ThreadPoolExecutor, as_completed
     done_set = set()
@@ -241,16 +257,20 @@ def _phase_detail(st, progress):
                     pass
 
     def _pass(ids):
-        """Ek wave - list of ids -> (ok_ids, retry_ids, error_count)."""
+        """Ek wave - list of ids -> (retry_ids, error_count)."""
         nonlocal batch, errors, empty, last_fail, since_reload
         retry_ids = []
         err_count = 0
-        with ThreadPoolExecutor(max_workers=DETAIL_WORKERS) as ex:
+        t_start = time.time()
+        n_done = 0
+        err_sample = ""
+        ex = ThreadPoolExecutor(max_workers=DETAIL_WORKERS)
+        try:
             futs = {ex.submit(_detail_one, sid): sid for sid in ids}
             for f in as_completed(futs):
                 sid = futs[f]
                 try:
-                    _, dt = f.result()
+                    _, dt, _sec = f.result()
                 except Exception as e:
                     dt = {"_error": "%s" % e}
                 err = str(dt.get("_error") or "")
@@ -262,16 +282,35 @@ def _phase_detail(st, progress):
                 elif err:
                     err_count += 1
                     last_fail += 1
+                    if not err_sample:
+                        err_sample = err[:160]
                     retry_ids.append(sid)
                 else:
                     # 200 par koi result nahi - shipment hi nahi hai
                     empty += 1
                     done_set.add(sid)
                 since_reload += 1
+                n_done += 1
                 if progress:
                     progress(st.get("detail_done", 0), len(pending),
                              "customer detail")
+                if n_done % 25 == 0:
+                    el = time.time() - t_start
+                    rate = n_done / el if el else 0
+                    print("[PULL] detail %d/%d ok=%d err=%d rate=%.2f/s %s"
+                          % (n_done, len(ids), n_done - err_count, err_count,
+                             rate, ("last_err=" + err_sample) if err_sample
+                             else ""), flush=True)
                 flush()
+                # sab fail ho raha hai (relay/TMS down) - ruk jao, warna
+                # 18k IDs × 90s timeout = kai din ka wait
+                if err_count >= 30 and err_count == n_done:
+                    print("[PULL] detail paused - first %d calls all failed: %s"
+                          % (err_count, err_sample), flush=True)
+                    ex.shutdown(wait=False, cancel_futures=True)
+                    break
+        finally:
+            ex.shutdown(wait=True)
         return retry_ids, err_count
 
     # ── main pass ────────────────────────────────────────────────────────
@@ -280,15 +319,16 @@ def _phase_detail(st, progress):
 
     # ── retry pass (transient errors / endpoint busy) ────────────────────
     for rnd in range(3):
-        if not retry:
+        remaining = [x for x in pending if x not in done_set]
+        if not remaining:
             break
         if last_fail > 20:
             # endpoint lag raha hai - thoda ruko, phir try karo
             time.sleep(60)
-        st["detail_pending"] = list(retry)
+        st["detail_pending"] = remaining
         st["updated"] = _stamp()
         _write_state(st)
-        retry, err_count = _pass(retry)
+        retry, err_count = _pass(remaining)
         flush(force=True)
         if err_count:
             errors += err_count
@@ -297,7 +337,8 @@ def _phase_detail(st, progress):
         errors += len(retry)
     st["errors"] = st.get("errors", 0) + errors
     st["empty"] = st.get("empty", 0) + empty
-    st["detail_pending"] = list(retry)
+    # jo complete nahi hua (fail / cancel / abort) - wahi pending me rahe
+    st["detail_pending"] = [x for x in pending if x not in done_set]
     st["updated"] = _stamp()
     _write_state(st)
 

@@ -18,6 +18,7 @@ import json
 import os
 import re
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -42,14 +43,22 @@ try:
 except Exception:                                   # pragma: no cover
     _requests = None
 
-_SESSIONS = {}
+# ⚠️ requests.Session THREAD-SAFE NAHI hai. Ek hi session ko 20 threads
+# me share karne se connection pool corrupt hota hai (responses mix /
+# "pool full" warnings) - bulk pull me har fetch fail ho raha tha.
+# Isliye har thread ka apna session + apna pool hota hai.
+_TLS = threading.local()
 
 
 def _session(host):
-    """Per-host requests.Session -> connection reuse (TLS handshake ek hi baar)."""
+    """Per-thread, per-host requests.Session -> connection reuse."""
     if _requests is None:
         return None
-    s = _SESSIONS.get(host)
+    sessions = getattr(_TLS, "sessions", None)
+    if sessions is None:
+        sessions = {}
+        _TLS.sessions = sessions
+    s = sessions.get(host)
     if s is None:
         s = _requests.Session()
         if INSECURE:
@@ -59,7 +68,16 @@ def _session(host):
                 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
             except Exception:
                 pass
-        _SESSIONS[host] = s
+        try:
+            from requests.adapters import HTTPAdapter
+            pool = int(os.environ.get("EKART_RELAY_POOL", "4") or 4)
+            ad = HTTPAdapter(pool_connections=pool, pool_maxsize=pool,
+                             max_retries=0)
+            s.mount("https://", ad)
+            s.mount("http://", ad)
+        except Exception:
+            pass
+        sessions[host] = s
     return s
 
 

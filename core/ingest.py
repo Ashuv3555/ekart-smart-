@@ -203,6 +203,10 @@ def merge_shipments(records, data_dir):
         _write_json(det_path, {"generated": time.strftime("%Y-%m-%d %H:%M:%S"),
                                "count": len(det_old), "detail": det_old},
                     indent=1)
+    try:
+        paths.trim_memory()
+    except Exception:
+        pass
     return {"shipments": len(rows), "items": len(old_items),
             "new": added, "updated": updated,
             "pii": len(det_new)}
@@ -244,6 +248,10 @@ def merge_details(records, data_dir=None, compact=False):
         _write_json(det_path, {"generated": time.strftime("%Y-%m-%d %H:%M:%S"),
                                "count": len(det_old), "detail": det_old},
                     indent=1)
+    try:
+        paths.trim_memory()
+    except Exception:
+        pass
     return {"pii": len(det_new), "total": len(det_old)}
 
 

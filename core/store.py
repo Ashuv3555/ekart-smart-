@@ -57,6 +57,10 @@ def load(force=False):
         _state["by_id"] = {s.get("shipment_id"): s
                            for s in _state["shipments"]}
         _state["loaded_at"] = time.time()
+        try:
+            paths.trim_memory()
+        except Exception:
+            pass
         return _state
 
 

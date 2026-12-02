@@ -249,7 +249,7 @@ def _headers(cfg=None, csrf=None, content_type="application/json"):
 
 
 # ══ RELAY PROXY ═════════════════════════════════════════════════════════
-def _proxy(method, url, headers=None, body=None, timeout=180):
+def _proxy(method, url, headers=None, body=None, timeout=180, poll_sleep=None):
     """relay proxy_push + proxy_fetch."""
     import uuid
     rid = uuid.uuid4().hex
@@ -268,6 +268,10 @@ def _proxy(method, url, headers=None, body=None, timeout=180):
         return {"status_code": 0, "text": "",
                 "error": p.get("error", "PUSH_FAIL")}
     deadline = time.time() + timeout
+    # Poll bahut tez karne se relay (free PHP hosting) saturate ho jata hai
+    # - har poll ek extra request hai. Bulk pull me 1.5-2s rakhte hain
+    # (worker 2s me claim karta hai).
+    sleep = poll_sleep or POLL_SLEEP
     while time.time() < deadline:
         try:
             r = _post({"key": secret(), "action": "proxy_fetch",
@@ -283,7 +287,7 @@ def _proxy(method, url, headers=None, body=None, timeout=180):
                 return {"status_code": 502, "text": text, "error": "VPN_OFF"}
             return {"status_code": code, "text": text}
         # relay result polling - 2s granularity bahut slow thi
-        time.sleep(POLL_SLEEP)
+        time.sleep(sleep)
     try:
         _post({"key": secret(), "action": "proxy_drop", "request_id": rid},
               timeout=20)
@@ -306,7 +310,8 @@ def _json(resp):
         return {}
 
 
-def _api(method, path, body=None, timeout=240, retries=2, allow_refresh=True):
+def _api(method, path, body=None, timeout=240, retries=2, allow_refresh=True,
+         poll_sleep=None):
     """Central TMS call - session/cookie/csrf manage + 401 pe auto refresh.
 
     allow_refresh=False -> 401/500 par session refresh mat karo (detail
@@ -321,7 +326,8 @@ def _api(method, path, body=None, timeout=240, retries=2, allow_refresh=True):
         csrf = csrf_token(cfg)
         hdrs = _headers(cfg, csrf)
         payload = json.dumps(body).encode() if body is not None else None
-        last = _proxy(method, url, headers=hdrs, body=payload, timeout=wait)
+        last = _proxy(method, url, headers=hdrs, body=payload, timeout=wait,
+                      poll_sleep=poll_sleep)
         _LAST_ERR.update({"code": last.get("status_code") or 0,
                           "text": (last.get("text") or "")[:300],
                           "error": last.get("error") or ""})
@@ -348,7 +354,7 @@ def _api(method, path, body=None, timeout=240, retries=2, allow_refresh=True):
             if meta:
                 hdrs = _headers(cfg, meta)
                 last = _proxy(method, url, headers=hdrs, body=payload,
-                              timeout=wait)
+                              timeout=wait, poll_sleep=poll_sleep)
                 _LAST_ERR.update({"code": last.get("status_code") or 0,
                                   "text": (last.get("text") or "")[:300],
                                   "error": last.get("error") or ""})
@@ -556,7 +562,7 @@ def _attrs_of(v):
     return out
 
 
-def _detail_raw(sid, timeout=300, circuit=True):
+def _detail_raw(sid, timeout=300, circuit=True, poll_sleep=None):
     """Per-ID full detail (events, customer, hubs) - raw.
 
     Ye endpoint aksar 500 deta hai (multi-track chalta hai). Do fail ke baad
@@ -571,7 +577,8 @@ def _detail_raw(sid, timeout=300, circuit=True):
         return {"_error": "detail endpoint temporarily unavailable"}
     _DETAIL_STATE["last_try"] = now
     r = _api("GET", "/hub-ops-routes-api/sal-proxy/v1/shipment/%s/track" % sid,
-             timeout=timeout, allow_refresh=False, retries=1)
+             timeout=timeout, allow_refresh=False, retries=1,
+             poll_sleep=poll_sleep)
     if r.get("status_code") != 200:
         if circuit:
             _DETAIL_STATE["fail"] = (_DETAIL_STATE.get("fail") or 0) + 1
