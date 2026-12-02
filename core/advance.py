@@ -729,6 +729,19 @@ def start(bag_ids, cfg=None, run_id=None):
     bags = [str(b).strip() for b in (bag_ids or []) if str(b).strip()]
     if not bags:
         return {"ok": False, "error": "Enter at least one bag ID"}
+    # VPN check - tunnel down hai to TMS tak koi request nahi pahunchegi,
+    # run fail hoga. Abhi hi rok do aur clear reason batao.
+    try:
+        vr = tms.vpn_ready()
+        if not vr.get("ok"):
+            return {"ok": False,
+                    "error": "The VPN laptop is not connected to Accops "
+                             "(%s). Open Accops HySecure on the VPN laptop, "
+                             "log in, then run again."
+                             % (vr.get("reason") or "VPN OFF"),
+                    "vpn": vr}
+    except Exception:
+        pass
     if _run_lock.locked():
         return {"ok": False, "error": "An advance run is already in progress"}
     cfg = cfg or config()

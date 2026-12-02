@@ -1112,7 +1112,22 @@ try:
     else:
         bad("advance run -> blank run id se record ban gaya")
 
-    # 10. FULL PIPELINE (offline - TMS calls mocked, koi real network nahi)
+    # 10. VPN down par run block hota hai (clear reason ke saath)
+    _sec_saved = _adv.tms.secret
+    _vpn_saved = _adv.tms.vpn_ready
+    try:
+        _adv.tms.secret = lambda: "x" * 21
+        _adv.tms.vpn_ready = lambda *a, **k: {"ok": False, "reason": "VPN OFF"}
+        _r = _adv.start(["EAACWNR-937856"])
+        if (not _r.get("ok") and "VPN" in (_r.get("error") or "")):
+            ok("advance run -> VPN down par block (clear reason ke saath)")
+        else:
+            bad("advance run -> vpn block %s" % _r)
+    finally:
+        _adv.tms.secret = _sec_saved
+        _adv.tms.vpn_ready = _vpn_saved
+
+    # 11. FULL PIPELINE (offline - TMS calls mocked, koi real network nahi)
     _bag_rows, _bag_idx = _adv.store.bag_dataset()
     _test_bag = ""
     _test_ids = []
