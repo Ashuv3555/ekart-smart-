@@ -927,6 +927,282 @@ finally:
     _tms_offline.client_status = _cs_saved
     _tms_offline.vpn_canary = _can_saved
 
+section("12. AUTOMATIC ADVANCE FILTER")
+
+# ── private storage (temp dir - real data touch nahi hota) ───────────────
+from core import advance as _adv
+
+_adv_dir = tempfile.mkdtemp(prefix="ekart_advance_")
+_priv_saved = _adv.PRIVATE_DIR
+_adv.PRIVATE_DIR = _adv_dir
+_adv.STATE_FILE = os.path.join(_adv_dir, "advance.json")
+_adv.ADVANCE_DIR = os.path.join(_adv_dir, "advance")
+_adv.ASSET_DIR = os.path.join(_adv_dir, "advance", "assets")
+_adv.BRIDGE_FILE = os.path.join(_adv_dir, "bridge_sides.json")
+try:
+    # 1. config round trip
+    _cfg = _adv.save_config({"pincodes": "722150, 722151",
+                             "exclude_prefixes": "fmpp, myep",
+                             "auto_dp": True, "chunk": 500})
+    if ("722150" in _cfg["pincodes"] and "722151" in _cfg["pincodes"]
+            and _cfg["exclude_prefixes"] == ["FMPP", "MYEP"]
+            and _cfg["auto_dp"] is True and _cfg["chunk"] == 500):
+        ok("advance config -> save + read back (pincodes / prefixes)")
+    else:
+        bad("advance config -> %s" % _cfg)
+
+    # 2. prefix exclusion (module + global 4th-char rule)
+    _kept, _hid = _adv.filter_tracking_ids(
+        ["CMDC0006400074", "FMPP4494320850", "MYEP1234567890",
+         "FMPC1111111111", "MYEC2222222222"], _cfg)
+    if ("FMPP4494320850" not in _kept and "MYEP1234567890" not in _kept
+            and "CMDC0006400074" in _kept and "FMPC1111111111" in _kept
+            and "MYEC2222222222" in _kept and _hid == 2):
+        ok("advance filter -> 4th-char 'P' hidden, 'C' visible")
+    else:
+        bad("advance filter -> kept=%s hidden=%s" % (_kept, _hid))
+
+    # 3. module prefix exclusion (module-level, global rule se alag)
+    _cfg2 = _adv.save_config({"exclude_prefixes": "ZZZZ"})
+    _kept2, _hid2 = _adv.filter_tracking_ids(
+        ["CMDC0006400074", "ZZZZ0000000001"], _cfg2)
+    if ("ZZZZ0000000001" not in _kept2 and "CMDC0006400074" in _kept2
+            and _hid2 == 1):
+        ok("advance filter -> module prefix (ZZZZ) excluded")
+    else:
+        bad("advance filter -> module prefix failed: %s" % _kept2)
+    _adv.save_config({"exclude_prefixes": "FMPP,MYEP"})
+
+    # 4. pincode-wise DP assignment (ek hi write)
+    _adv_leads = _adv.leads
+    _saved_members = _adv_leads.team
+    _saved_assign = _adv_leads.assignments
+    _saved_save = _adv_leads.save_assignments
+    _saved_pin = _adv_leads.pincode_map
+    _saved_stats = _adv_leads.team_stats
+    _writes = []
+    _saved_dict = []
+    try:
+        _adv_leads.team = lambda: [
+            {"mobile": "1111111111", "name": "DP One", "role": "dp",
+             "active": True},
+            {"mobile": "2222222222", "name": "DP Two", "role": "dp",
+             "active": True},
+            {"mobile": "3333333333", "name": "TC One", "role": "tc",
+             "active": True}]
+        _adv_leads.pincode_map = lambda: {
+            "722150": {"user": "DP One", "mobile": "1111111111"}}
+        _adv_leads.team_stats = lambda: {
+            "dps": [{"mobile": "1111111111"}, {"mobile": "2222222222"}],
+            "tcs": [{"mobile": "3333333333"}]}
+        _adv_leads.assignments = lambda: {}
+        _adv_leads.save_assignments = lambda a: (
+            _writes.append(len(a)),
+            _saved_dict.append(dict(a)),
+            a)[-1]
+        _res = _adv.assign_rows([
+            {"shipment_id": "AA0000000001", "pincode": "722150"},
+            {"shipment_id": "AA0000000002", "pincode": "722151"},
+            {"shipment_id": "AA0000000003", "pincode": "722150"}],
+            by="selftest")
+        _a = _saved_dict[-1] if _saved_dict else {}
+        if (_res["assigned"] == 3 and _res["pincode_hits"] == 2
+                and len(_writes) == 1
+                and _a["AA0000000001"]["dp"] == "1111111111"
+                and _a["AA0000000003"]["dp"] == "1111111111"
+                and _a["AA0000000002"]["dp"] == "1111111111"
+                and _a["AA0000000001"]["tc"] == "3333333333"):
+            ok("advance assignment -> pincode-wise DP + telecaller, one write")
+        else:
+            bad("advance assignment -> %s writes=%s" % (_res, _writes))
+    finally:
+        _adv_leads.team = _saved_members
+        _adv_leads.assignments = _saved_assign
+        _adv_leads.save_assignments = _saved_save
+        _adv_leads.pincode_map = _saved_pin
+        _adv_leads.team_stats = _saved_stats
+
+    # 5. bridge sides (telecaller + delivery boy)
+    _adv.set_bridge("tc", "3333333333", {"bridge": "18001230000",
+                                         "pin": "4321", "source": "test"})
+    _adv.set_bridge("dp", "1111111111", {"bridge": "18004560000",
+                                         "pin": "1111", "source": "test"})
+    if (_adv.bridge_for("tc", "3333333333") == "18001230000"
+            and _adv.bridge_for("dp", "1111111111") == "18004560000"
+            and _adv.bridge_for("dp", "3333333333") == ""):
+        ok("advance bridge -> tc and dp side alag-alag store hote hain")
+    else:
+        bad("advance bridge -> %s" % _adv.bridge_table())
+
+    # 6. permanent data asset
+    _adv.save_asset("adv_test", {"tracking_ids": ["AA0000000001"],
+                                  "records": {"AA0000000001": {"x": 1}},
+                                  "count": 1})
+    if (_adv.asset_exists("adv_test")
+            and (_adv.load_asset("adv_test") or {}).get("count") == 1):
+        ok("advance asset -> permanent data asset save + read")
+    else:
+        bad("advance asset -> save failed")
+
+    # 7. run record
+    _adv.update_run("adv_test", status="done", phase="done",
+                    working_count=7, tracking_ids=12, excluded=2)
+    _ri = _adv.run_info("adv_test")
+    if _ri.get("status") == "done" and _ri.get("working_count") == 7:
+        ok("advance run -> record save + read back")
+    else:
+        bad("advance run -> %s" % _ri)
+
+    # 8. API routes (offline - koi network call nahi)
+    r = c.get("/api/advance")
+    _body = r.get_json() or {}
+    if r.status_code == 200 and _body.get("ok") \
+            and "config" in (_body.get("advance") or {}):
+        ok("GET /api/advance -> 200 + config + runs")
+    else:
+        bad("GET /api/advance -> %s %s" % (r.status_code, _body))
+    r = c.post("/api/advance/config",
+               json={"pincodes": "722150", "auto_dp": False})
+    _body = r.get_json() or {}
+    if r.status_code == 200 and _body.get("ok") \
+            and _body["config"]["pincodes"] == ["722150"]:
+        ok("POST /api/advance/config -> 200 + saved")
+    else:
+        bad("POST /api/advance/config -> %s %s" % (r.status_code, _body))
+    r = c.get("/api/advance/rows?run_id=adv_test")
+    _body = r.get_json() or {}
+    if r.status_code == 200 and _body.get("ok") and "rows" in _body:
+        ok("GET /api/advance/rows -> 200 + rows")
+    else:
+        bad("GET /api/advance/rows -> %s %s" % (r.status_code, _body))
+    r = c.get("/api/advance/pincodes?run_id=adv_test")
+    _body = r.get_json() or {}
+    if r.status_code == 200 and _body.get("ok") and "pincodes" in _body:
+        ok("GET /api/advance/pincodes -> 200 + summary")
+    else:
+        bad("GET /api/advance/pincodes -> %s %s" % (r.status_code, _body))
+    r = c.post("/api/advance/run", json={"bags": ""})
+    _body = r.get_json() or {}
+    if r.status_code == 400 and _body.get("ok") is False:
+        ok("POST /api/advance/run -> 400 (bag IDs required)")
+    else:
+        bad("POST /api/advance/run -> %s %s" % (r.status_code, _body))
+    # secret missing -> run block hona chahiye (network call nahi hona)
+    r = c.post("/api/advance/run", json={"bags": "EAACWNR-937856"})
+    _body = r.get_json() or {}
+    if r.status_code == 400 and _body.get("ok") is False:
+        ok("POST /api/advance/run -> relay secret missing = blocked")
+    else:
+        bad("POST /api/advance/run -> %s %s" % (r.status_code, _body))
+
+    # 9. delivery hook - non-delivered status skip
+    _hook = _adv.on_status_changed(["AA0000000001"], "called")
+    if _hook.get("ok") and _hook.get("skipped"):
+        ok("advance delivery hook -> non-delivered status skipped")
+    else:
+        bad("advance delivery hook -> %s" % _hook)
+
+    # 10. FULL PIPELINE (offline - TMS calls mocked, koi real network nahi)
+    _bag_rows, _bag_idx = _adv.store.bag_dataset()
+    _test_bag = ""
+    _test_ids = []
+    for _b in _bag_rows:
+        _ids = _b.get("shipment_ids") or []
+        if len(_ids) >= 3:
+            _test_bag = _b.get("bag_tracking_id") or _b.get("bag_id") or ""
+            _test_ids = list(_ids[:3])
+            break
+    if not _test_bag:
+        bad("advance pipeline -> local store me koi bag nahi mila")
+    else:
+        _mt_saved = _adv.tms.multi_track
+        _tm_saved = _adv.tms.track_many
+        _bm_saved = _adv.tms.bridge_many
+        _ms_saved = _adv.ingest.merge_shipments
+        _mb_saved = _adv.ingest.merge_bridge
+        _sr_saved = _adv.store.reload
+        _calls = {"multi": 0, "single": 0, "bridge": 0}
+        try:
+            def _fake_multi(ids, chunk=None, timeout=300, progress=None):
+                _calls["multi"] += 1
+                return {i: {"shipment_id": i, "status": "OUT_FOR_DELIVERY",
+                            "delivery_pincode": "722150",
+                            "delivery_hub": "TEST HUB",
+                            "total_price": 100, "bag_id": _test_bag}
+                        for i in ids}
+
+            def _fake_single(ids, workers=None, timeout=300, progress=None,
+                             deadline=None):
+                _calls["single"] += 1
+                return {i: {"shipment_id": i, "status": "OUT_FOR_DELIVERY",
+                            "delivery_pincode": "722150", "customer_name": "X",
+                            "customer_info": {"pincode": "722150"}}
+                        for i in ids}
+
+            def _fake_bridge(ids, phone="", timeout=180, progress=None,
+                             workers=None, deadline=None, stats=None):
+                _calls["bridge"] += 1
+                return {i: {"bridge": "1800000%04d" % (n % 10000),
+                            "pin": "9999", "source": "mock",
+                            "shipment_id": i}
+                        for n, i in enumerate(ids)}
+
+            _adv.tms.multi_track = _fake_multi
+            _adv.tms.track_many = _fake_single
+            _adv.tms.bridge_many = _fake_bridge
+            _adv.ingest.merge_shipments = lambda recs, d: {"shipments": 0,
+                                                            "items": 0,
+                                                            "new": 0,
+                                                            "updated": 0}
+            _adv.ingest.merge_bridge = lambda bm, d: 0
+            _adv.store.reload = lambda: None
+            _adv_leads.team = lambda: [
+                {"mobile": "1111111111", "name": "DP One", "role": "dp",
+                 "active": True},
+                {"mobile": "3333333333", "name": "TC One", "role": "tc",
+                 "active": True}]
+            _adv_leads.pincode_map = lambda: {
+                "722150": {"user": "DP One", "mobile": "1111111111"}}
+            _adv_leads.team_stats = lambda: {
+                "dps": [{"mobile": "1111111111"}],
+                "tcs": [{"mobile": "3333333333"}]}
+            _adv_leads.assignments = lambda: (
+                _saved_dict[-1] if _saved_dict else {})
+            _adv_leads.save_assignments = lambda a: (
+                _saved_dict.append(dict(a)), a)[-1]
+
+            _cfg3 = _adv.save_config({"pincodes": "722150", "auto_dp": True,
+                                       "bridge_tc": True, "bridge_dp": True,
+                                       "single_search": True,
+                                       "tc_mobile": "3333333333",
+                                       "exclude_prefixes": ""})
+            _adv.update_run("adv_pipe", status="running")
+            _out = _adv._pipeline("adv_pipe", [_test_bag], _cfg3, None)
+            _pr = _adv.run_info("adv_pipe")
+            if (_pr.get("status") == "done"
+                    and _calls["multi"] >= 1 and _calls["single"] >= 1
+                    and _calls["bridge"] >= 2
+                    and _adv.asset_exists("adv_pipe")
+                    and (_adv.load_asset("adv_pipe") or {}).get("count", 0) >= 1
+                    and _pr.get("working_count", 0) >= 1
+                    and _pr.get("assigned", 0) >= 1
+                    and _adv.bridge_for("tc", "3333333333")
+                    and _adv.bridge_for("dp", "1111111111")):
+                ok("advance pipeline -> bags to asset to pincode to assign to "
+                   "both bridges (offline)")
+            else:
+                bad("advance pipeline -> %s calls=%s" % (_pr, _calls))
+        finally:
+            _adv.tms.multi_track = _mt_saved
+            _adv.tms.track_many = _tm_saved
+            _adv.tms.bridge_many = _bm_saved
+            _adv.ingest.merge_shipments = _ms_saved
+            _adv.ingest.merge_bridge = _mb_saved
+            _adv.store.reload = _sr_saved
+finally:
+    _adv.PRIVATE_DIR = _priv_saved
+    shutil.rmtree(_adv_dir, ignore_errors=True)
+
 section("8. SECRET SCAN")
 import re as _re
 SECRET_PAT = ["Ekart@" + "Lavaka", "Lavaka" + "#2026"]

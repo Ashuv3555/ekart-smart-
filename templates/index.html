@@ -56,6 +56,10 @@
         <span class="nav-ico">⌂</span> Hubs
         <span class="nav-badge" id="badgeHub">0</span>
       </button>
+      <button class="nav-item" data-view="advance">
+        <span class="nav-ico">⚡</span> Advance Filter
+        <span class="nav-badge" id="badgeAdv">0</span>
+      </button>
       <button class="nav-item" data-view="reports">
         <span class="nav-ico">☎</span> Call Reports
         <span class="nav-badge" id="badgeCalls">0</span>
@@ -430,6 +434,95 @@
             <thead><tr><th>Hub</th><th class="num">Shipments</th>
               <th>Delivery Boy</th><th>Mobile</th><th>Bridge</th>
               <th>PIN</th><th>Assigned</th><th></th></tr></thead>
+            <tbody></tbody></table></div>
+        </div>
+      </section>
+
+      <!-- ─── AUTOMATIC ADVANCE FILTER ─── -->
+      <section class="view hidden" id="view-advance">
+        <div class="page-head">
+          <h1>Automatic Advance Filter</h1>
+          <p id="advSub">Bag IDs in, pincode-wise working data out — bulk search,
+             assignment and bridge numbers in one run.</p>
+        </div>
+        <div class="kpi-row" id="advKpis"></div>
+
+        <div class="card" style="padding:14px 16px;margin-bottom:14px">
+          <div class="card-head"><h2>1 · Bag IDs</h2>
+            <span class="hint">One bag ID per line</span></div>
+          <textarea id="advBags" class="ta" rows="4"
+            placeholder="EAACWNR-937856&#10;EAACWNR-937857"></textarea>
+          <div style="display:flex;gap:9px;align-items:center;flex-wrap:wrap;
+               margin-top:11px">
+            <button class="btn primary" id="advRunBtn">Run Advance Filter</button>
+            <button class="btn ghost" id="advStopBtn" disabled>Stop</button>
+            <span class="hint" id="advProgress">No run yet</span>
+          </div>
+        </div>
+
+        <div class="card" style="padding:14px 16px;margin-bottom:14px">
+          <div class="card-head"><h2>2 · Settings</h2>
+            <span class="hint">Saved on the server</span></div>
+          <div style="display:flex;gap:11px;align-items:center;flex-wrap:wrap">
+            <label style="flex:1;min-width:280px">
+              <span class="hint">Serve pincodes (comma or space separated)</span>
+              <input id="advPincodes" class="sel" style="width:100%;margin-top:4px"
+                     placeholder="722150, 722151">
+            </label>
+            <label style="flex:1;min-width:230px">
+              <span class="hint">Extra tracking-ID prefixes to exclude</span>
+              <input id="advPrefixes" class="sel" style="width:100%;margin-top:4px"
+                     placeholder="FMPP, MYEP">
+            </label>
+            <label style="width:170px">
+              <span class="hint">Telecaller mobile</span>
+              <input id="advTcMobile" class="sel" style="width:100%;margin-top:4px"
+                     placeholder="optional">
+            </label>
+            <button class="btn ghost" id="advSaveCfgBtn">Save settings</button>
+          </div>
+          <div style="display:flex;gap:16px;flex-wrap:wrap;margin-top:12px">
+            <label class="chk"><input type="checkbox" id="advUsePin"> Pincode-wise filter</label>
+            <label class="chk"><input type="checkbox" id="advAutoDp"> Auto delivery-boy assignment</label>
+            <label class="chk"><input type="checkbox" id="advBrTc"> Telecaller bridge</label>
+            <label class="chk"><input type="checkbox" id="advBrDp"> Delivery-boy bridge</label>
+            <label class="chk"><input type="checkbox" id="advSingle"> Single search</label>
+          </div>
+        </div>
+
+        <div class="card" style="padding:14px 16px;margin-bottom:14px">
+          <div class="card-head"><h2>3 · Working data (pincode-wise)</h2>
+            <span class="hint" style="display:flex;gap:7px">
+              <select id="advPinPick" class="sel" style="max-width:220px"></select>
+              <input id="advSearch" class="sel" style="max-width:200px"
+                     placeholder="Search…">
+              <a class="btn ghost sm" id="advCsv" href="#">CSV</a>
+              <a class="btn ghost sm" id="advAsset" href="#">Data asset</a>
+            </span></div>
+          <div class="table-wrap"><table class="tbl hover" id="advTbl">
+            <thead><tr><th>Shipment</th><th>Pin</th><th>Customer</th><th>Item</th>
+              <th class="num">COD</th><th>Hub</th><th>Delivery Boy</th>
+              <th>Telecaller</th><th>Bridge (TC)</th><th>Bridge (DP)</th>
+              <th>Status</th></tr></thead>
+            <tbody></tbody></table></div>
+        </div>
+
+        <div class="card" style="padding:14px 16px;margin-bottom:14px">
+          <div class="card-head"><h2>Bridge numbers</h2>
+            <span class="hint">Telecaller and delivery-boy side</span></div>
+          <div class="table-wrap"><table class="tbl" id="advBrTbl">
+            <thead><tr><th>Side</th><th>Name</th><th>Mobile</th><th>Bridge</th>
+              <th>PIN</th><th>Updated</th></tr></thead>
+            <tbody></tbody></table></div>
+        </div>
+
+        <div class="card" style="padding:14px 16px">
+          <div class="card-head"><h2>Run history</h2></div>
+          <div class="table-wrap"><table class="tbl" id="advRunTbl">
+            <thead><tr><th>Run</th><th>Created</th><th>Status</th>
+              <th class="num">Bags</th><th class="num">IDs</th>
+              <th class="num">Excluded</th><th class="num">Found</th>
+              <th class="num">Working</th><th class="num">Assigned</th></tr></thead>
             <tbody></tbody></table></div>
         </div>
       </section>

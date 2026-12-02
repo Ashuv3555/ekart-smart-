@@ -1314,20 +1314,32 @@ async function loadHealth() {
       h += `<div class="msg bad show">${esc(d.error || 'No relay answered')}</div>`;
     }
     // ── devices (VPN laptop) ──
+    let vpnDown = false;
     (d.devices || []).forEach(v => {
-      const ok = v.age_min != null && v.age_min < 8;
+      const note = String(v.vpn || '');
+      const off = note.toLowerCase().indexOf('vpn off') >= 0;
+      if (off) vpnDown = true;
+      const ok = !off && v.age_min != null && v.age_min < 8;
       h += `<div class="h-row">
         <div><div class="h-name">${esc(v.host || '?')}</div>
-          <div class="h-sub">${esc(v.vpn || '')}</div></div>
+          <div class="h-sub" ${off ? 'style="color:var(--bad)"' : ''}>${esc(note)}</div></div>
         <div style="text-align:right">
-          <span class="chip ${ok ? 'ok' : 'bad'}">${ok ? 'online' : 'stale'}</span>
+          <span class="chip ${ok ? 'ok' : 'bad'}">${off ? 'vpn down' : (ok ? 'online' : 'stale')}</span>
           <div class="h-sub">${v.age_min != null ? v.age_min + ' min ago' : ''}
             · ${esc(v.version || '')}</div>
         </div></div>`;
     });
     if (!(d.devices || []).length) {
+      vpnDown = true;
       h += '<div class="h-row"><div class="h-name">VPN laptop</div>' +
         '<div><span class="chip bad">no heartbeat</span></div></div>';
+    }
+    if (vpnDown) {
+      h += `<div class="msg bad show">
+        The VPN laptop is not connected to Accops. Open Accops HySecure on
+        DESKTOP-3631OUD and log in (a "Login into HySecure" or "Idle timeout"
+        dialog is waiting). Searches cannot reach TMS until the tunnel is up.
+      </div>`;
     }
     if (d.counts && d.counts.length) {
       h += '<div class="h-row"><div class="h-name">Relay queue</div><div>' +
@@ -1346,6 +1358,225 @@ async function loadHealth() {
   } finally {
     clearTimeout(timer);
   }
+}
+
+/* ── AUTOMATIC ADVANCE FILTER ── */
+let ADV_RUN = '';
+let ADV_JOB = '';
+let ADV_TIMER = null;
+
+function advChip(on, label) {
+  return `<span class="chip ${on ? 'ok' : 'gray'}">${esc(label)}</span>`;
+}
+
+async function loadAdvance() {
+  const tb = $('#advTbl tbody');
+  tb.innerHTML = '<tr><td colspan="11" class="dim pad">Loading…</td></tr>';
+  try {
+    const r = await api('/api/advance');
+    const a = r.advance || {};
+    const cfg = a.config || {};
+    ADV_RUN = a.latest || '';
+    // ── settings form ──
+    const pinEl = $('#advPincodes');
+    if (pinEl && document.activeElement !== pinEl) {
+      pinEl.value = (cfg.pincodes || []).join(', ');
+    }
+    const pxEl = $('#advPrefixes');
+    if (pxEl && document.activeElement !== pxEl) {
+      pxEl.value = (cfg.exclude_prefixes || []).join(', ');
+    }
+    const tcEl = $('#advTcMobile');
+    if (tcEl && document.activeElement !== tcEl) {
+      tcEl.value = cfg.tc_mobile || '';
+    }
+    const setChk = (id, v) => {
+      const el = $(id);
+      if (el && document.activeElement !== el) el.checked = !!v;
+    };
+    setChk('#advUsePin', cfg.use_pincode_filter);
+    setChk('#advAutoDp', cfg.auto_dp);
+    setChk('#advBrTc', cfg.bridge_tc);
+    setChk('#advBrDp', cfg.bridge_dp);
+    setChk('#advSingle', cfg.single_search);
+
+    // ── KPIs ──
+    const run = a.latest_run || {};
+    const kp = [
+      ['Working data', run.working_count || 0, 'pincode-wise rows', 'info'],
+      ['Tracking IDs', run.tracking_ids || 0, 'from the bag IDs', ''],
+      ['Excluded', run.excluded || 0, 'prefix rule applied', 'warn'],
+      ['Assigned', run.assigned || 0, 'delivery boys (auto)', 'ok'],
+      ['Bridge TC / DP', (run.bridge_tc || 0) + ' / ' + (run.bridge_dp || 0),
+        'bridge numbers', 'purple'],
+    ];
+    $('#advKpis').innerHTML = kp.map(c => `
+      <div class="kpi ${c[3]}">
+        <div class="kpi-label">${esc(c[0])}</div>
+        <div class="kpi-val">${esc(c[1])}</div>
+        <div class="kpi-sub">${esc(c[2])}</div>
+      </div>`).join('');
+    const ba = $('#badgeAdv');
+    if (ba) ba.textContent = run.working_count || 0;
+
+    $('#advSub').textContent = run.status
+      ? `Run ${ADV_RUN} · ${run.status} · ${run.step || ''} ` +
+        `(${run.created || ''})`
+      : 'Bag IDs in, pincode-wise working data out — bulk search, ' +
+        'assignment and bridge numbers in one run.';
+
+    // ── bridge table ──
+    const br = a.bridges || {};
+    const brRows = [];
+    ['tc', 'dp'].forEach(side => {
+      (br[side] || []).forEach(x => brRows.push(
+        `<tr><td>${side === 'tc' ? 'Telecaller' : 'Delivery boy'}</td>` +
+        `<td>${esc(x.name || '—')}</td>` +
+        `<td class="mono dim">${esc(x.mobile || '—')}</td>` +
+        `<td class="mono">${esc(x.bridge || '—')}</td>` +
+        `<td class="mono dim">${esc(x.pin || '—')}</td>` +
+        `<td class="dim">${esc(x.at || '—')}</td></tr>`));
+    });
+    $('#advBrTbl tbody').innerHTML = brRows.join('') ||
+      '<tr><td colspan="6" class="dim pad">No bridge numbers yet</td></tr>';
+
+    // ── run history ──
+    $('#advRunTbl tbody').innerHTML = (a.runs || []).map(x => `<tr>
+      <td class="mono"><a href="#" data-adv-run="${esc(x.id)}">${esc(x.id)}</a></td>
+      <td class="dim">${esc(x.created || '—')}</td>
+      <td>${advChip(x.status === 'done', x.status || '—')}</td>
+      <td class="num">${x.bags || 0}</td>
+      <td class="num">${x.tracking_ids || 0}</td>
+      <td class="num">${x.excluded || 0}</td>
+      <td class="num">${x.found || 0}</td>
+      <td class="num">${x.working || 0}</td>
+      <td class="num">${x.assigned || 0}</td>
+    </tr>`).join('') || '<tr><td colspan="9" class="dim pad">No runs yet</td></tr>';
+    $$('#advRunTbl a[data-adv-run]').forEach(a2 => a2.onclick = e => {
+      e.preventDefault();
+      ADV_RUN = a2.dataset.advRun;
+      loadAdvanceRows();
+    });
+
+    await loadAdvanceRows();
+  } catch (e) {
+    tb.innerHTML = `<tr><td colspan="11" class="dim pad">${esc(e.message)}</td></tr>`;
+  }
+}
+
+async function loadAdvanceRows() {
+  const tb = $('#advTbl tbody');
+  if (!ADV_RUN) {
+    tb.innerHTML = '<tr><td colspan="11" class="dim pad">No run yet — ' +
+      'paste bag IDs and press Run</td></tr>';
+    return;
+  }
+  try {
+    const q = (($('#advSearch') || {}).value || '').trim();
+    const pin = (($('#advPinPick') || {}).value || '').trim();
+    const url = '/api/advance/rows?run_id=' + encodeURIComponent(ADV_RUN) +
+      '&limit=2000' + (q ? '&q=' + encodeURIComponent(q) : '') +
+      (pin ? '&pincode=' + encodeURIComponent(pin) : '');
+    const r = await api(url);
+    const rows = r.rows || [];
+    tb.innerHTML = rows.map(x => `<tr>
+      <td class="mono">${esc(x.shipment_id)}</td>
+      <td>${esc(x.pincode || '—')}</td>
+      <td>${esc(x.customer_name || '—')}</td>
+      <td class="wrap">${esc(x.item || '—')}</td>
+      <td class="num">${esc(x.cod || 0)}</td>
+      <td>${esc(x.hub || '—')}</td>
+      <td>${esc(x.dp_name || '—')}</td>
+      <td>${esc(x.tc_name || '—')}</td>
+      <td class="mono">${esc(x.bridge_tc || '—')}</td>
+      <td class="mono">${esc(x.bridge_dp || '—')}</td>
+      <td>${esc(x.status || '—')}</td>
+    </tr>`).join('') ||
+      '<tr><td colspan="11" class="dim pad">No rows for this run</td></tr>';
+    $('#advSub').textContent = `Run ${ADV_RUN} · ${r.total || 0} working row(s)`;
+
+    // pincode dropdown
+    const pc = await api('/api/advance/pincodes?run_id=' +
+      encodeURIComponent(ADV_RUN));
+    const pick = $('#advPinPick');
+    if (pick) {
+      const cur = pick.value;
+      pick.innerHTML = '<option value="">— All pincodes —</option>' +
+        (pc.pincodes || []).map(p =>
+          `<option value="${esc(p.pincode)}">${esc(p.pincode)} (${p.count})` +
+          ` · ${esc(p.dp || 'no DP')}</option>`).join('');
+      if (cur) pick.value = cur;
+    }
+    const csv = $('#advCsv');
+    if (csv) csv.href = '/api/advance/export.csv?run_id=' +
+      encodeURIComponent(ADV_RUN);
+    const asset = $('#advAsset');
+    if (asset) asset.href = '/api/advance/asset/' + encodeURIComponent(ADV_RUN);
+  } catch (e) {
+    tb.innerHTML = `<tr><td colspan="11" class="dim pad">${esc(e.message)}</td></tr>`;
+  }
+}
+
+async function saveAdvanceConfig() {
+  const body = {
+    pincodes: ($('#advPincodes') || {}).value || '',
+    exclude_prefixes: ($('#advPrefixes') || {}).value || '',
+    tc_mobile: ($('#advTcMobile') || {}).value || '',
+    use_pincode_filter: ($('#advUsePin') || {}).checked,
+    auto_dp: ($('#advAutoDp') || {}).checked,
+    bridge_tc: ($('#advBrTc') || {}).checked,
+    bridge_dp: ($('#advBrDp') || {}).checked,
+    single_search: ($('#advSingle') || {}).checked,
+  };
+  try {
+    const r = await api('/api/advance/config', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    if (r.ok === false) { toast(r.error || 'Save failed', 'bad'); return; }
+    toast('Advance Filter settings saved', 'ok');
+    loadAdvance();
+  } catch (e) { toast('Fail: ' + e.message, 'bad'); }
+}
+
+async function runAdvance() {
+  const bags = ($('#advBags') || {}).value || '';
+  if (!bags.trim()) { toast('Enter at least one bag ID', 'bad'); return; }
+  try {
+    const r = await api('/api/advance/run', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bags })
+    });
+    if (r.ok === false) { toast(r.error || 'Run failed', 'bad'); return; }
+    ADV_RUN = r.run_id;
+    ADV_JOB = r.job_id;
+    $('#advRunBtn').disabled = true;
+    $('#advStopBtn').disabled = false;
+    $('#advProgress').textContent = 'Run started…';
+    pollAdvanceJob();
+  } catch (e) { toast('Fail: ' + e.message, 'bad'); }
+}
+
+function pollAdvanceJob() {
+  if (ADV_TIMER) clearTimeout(ADV_TIMER);
+  ADV_TIMER = setTimeout(async () => {
+    if (!ADV_JOB) return;
+    try {
+      const j = await api('/api/jobs/' + ADV_JOB);
+      const msg = j.message || j.state;
+      $('#advProgress').textContent = `${j.state} · ${j.done}/${j.total} · ${msg}`;
+      if (j.state === 'running') { pollAdvanceJob(); return; }
+      $('#advRunBtn').disabled = false;
+      $('#advStopBtn').disabled = true;
+      if (j.state === 'error') toast('Run failed: ' + (j.error || ''), 'bad');
+      else toast('Advance Filter run finished', 'ok');
+      loadAdvance();
+    } catch (e) {
+      $('#advProgress').textContent = 'poll failed: ' + e.message;
+      $('#advRunBtn').disabled = false;
+      $('#advStopBtn').disabled = true;
+    }
+  }, 1500);
 }
 
 /* ── HUBS (hub-wise delivery partner + bridge number) ── */
@@ -1621,6 +1852,7 @@ function showView(v) {
   if (v === 'itemmatch') loadItemMatch();
   if (v === 'leads') loadLeads();
   if (v === 'hubs') loadHubs();
+  if (v === 'advance') loadAdvance();
   if (v === 'reports') loadReports(REP_TAB);
   if (v === 'hr') loadHR();
   if (v === 'health') loadHealth();
@@ -1667,6 +1899,30 @@ function init() {
   }
   const hubSave = $('#hubSaveBtn');
   if (hubSave) hubSave.onclick = saveHubAssignment;
+  // Automatic Advance Filter
+  const advRun = $('#advRunBtn');
+  if (advRun) advRun.onclick = runAdvance;
+  const advStop = $('#advStopBtn');
+  if (advStop) advStop.onclick = () => {
+    if (ADV_TIMER) clearTimeout(ADV_TIMER);
+    ADV_TIMER = null;
+    $('#advRunBtn').disabled = false;
+    $('#advStopBtn').disabled = true;
+    $('#advProgress').textContent = 'Stopped watching (the server run keeps ' +
+      'going until it finishes)';
+  };
+  const advCfg = $('#advSaveCfgBtn');
+  if (advCfg) advCfg.onclick = saveAdvanceConfig;
+  const advSrch = $('#advSearch');
+  if (advSrch) {
+    let aT = null;
+    advSrch.oninput = () => {
+      clearTimeout(aT);
+      aT = setTimeout(loadAdvanceRows, 300);
+    };
+  }
+  const advPick = $('#advPinPick');
+  if (advPick) advPick.onchange = loadAdvanceRows;
   // Call reports tabs
   $$('[data-rep]').forEach(b => b.onclick = () => loadReports(b.dataset.rep));
   const sbp = $('#saveBridgePhone');

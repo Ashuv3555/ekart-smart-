@@ -29,8 +29,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from flask import (Flask, Response, jsonify, redirect, render_template, request,
                    send_file, session, url_for)
 
-from core import (auth, bulkpull, exporter, ingest, jobs, leads, ops, settings,
-                   store, tms)
+from core import (advance, auth, bulkpull, exporter, ingest, jobs, leads, ops,
+                   settings, store, tms)
 
 # Hostinger ke nginx front proxy ka hard timeout 60 second hai (uske
 # baad 504/307 milta hai). Isliye har search ko usse pehle complete karna
@@ -1309,7 +1309,150 @@ def api_lead_status():
                            by=p.get("by") or session.get("admin_id") or "admin",
                            name=p.get("name") or "", note=p.get("note") or "")
         out.append(r.get("status"))
-    return jsonify({"ok": True, "updated": len(out), "status": st})
+    # delivered hua to pincode-wise DP assignment + bridge numbers
+    hook = advance.on_status_changed(ids, st, by="admin")
+    return jsonify({"ok": True, "updated": len(out), "status": st,
+                    "advance": hook})
+
+
+# ══ AUTOMATIC ADVANCE FILTER ════════════════════════════════════════════
+@app.route("/api/advance", methods=["GET"])
+def api_advance():
+    """Advance Filter - config + run history + bridge table."""
+    return jsonify({"ok": True, "advance": advance.summary()})
+
+
+@app.route("/api/advance/config", methods=["POST"])
+def api_advance_config():
+    """Advance Filter config save (pincodes, prefixes, toggles)."""
+    p = request.get_json(silent=True) or {}
+    cfg = advance.save_config(p)
+    return jsonify({"ok": True, "config": cfg,
+                    "pincodes": sorted(advance.working_pincodes(cfg))})
+
+
+@app.route("/api/advance/run", methods=["POST"])
+def api_advance_run():
+    """Advance Filter run start (background job - 60s limit safe).
+
+    Body: {"bags": "EAACWNR-937856\\nEAACWNR-937857"}
+    """
+    p = request.get_json(silent=True) or {}
+    bags = _split_ids(p.get("bags") or p.get("ids"))
+    if not bags:
+        return jsonify({"ok": False, "error": "Enter at least one bag ID"}), 400
+    r = advance.start(bags)
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+@app.route("/api/advance/rows")
+def api_advance_rows():
+    """Working data (pincode-wise rows) of a run."""
+    run_id = request.args.get("run_id") or ""
+    if not run_id:
+        run_id = advance.summary().get("latest") or ""
+    if not run_id:
+        return jsonify({"ok": False, "error": "no advance run yet",
+                        "total": 0, "rows": []})
+    try:
+        limit = int(request.args.get("limit", 500))
+    except Exception:
+        limit = 500
+    limit = max(1, min(limit, 5000))
+    try:
+        offset = int(request.args.get("offset", 0))
+    except Exception:
+        offset = 0
+    out = advance.working_rows(run_id, pincode=request.args.get("pincode") or "",
+                               q=request.args.get("q") or "",
+                               limit=limit, offset=offset)
+    out["ok"] = True
+    return jsonify(out)
+
+
+@app.route("/api/advance/pincodes")
+def api_advance_pincodes():
+    """Pincode-wise summary of a run (counts + delivery boy)."""
+    run_id = request.args.get("run_id") or ""
+    if not run_id:
+        run_id = advance.summary().get("latest") or ""
+    if not run_id:
+        return jsonify({"ok": True, "total": 0, "pincodes": []})
+    out = advance.pincode_summary(run_id)
+    out["ok"] = True
+    return jsonify(out)
+
+
+@app.route("/api/advance/asset/<run_id>")
+def api_advance_asset(run_id):
+    """Permanent data asset download (JSON)."""
+    if not advance.asset_exists(run_id):
+        return jsonify({"ok": False, "error": "asset not found"}), 404
+    return send_file(advance.asset_path(run_id), mimetype="application/json",
+                     as_attachment=True,
+                     download_name="advance_%s.json" % run_id)
+
+
+@app.route("/api/advance/bridge", methods=["POST"])
+def api_advance_bridge():
+    """Bridge number generate (side = tc | dp) for the given tracking IDs."""
+    p = request.get_json(silent=True) or {}
+    side = (p.get("side") or "tc").strip().lower()
+    if side not in advance.SIDES:
+        return jsonify({"ok": False, "error": "side must be tc or dp"}), 400
+    mobile = (p.get("mobile") or "").strip()
+    ids = _split_ids(p.get("ids"))
+    if not mobile and not ids:
+        return jsonify({"ok": False,
+                        "error": "a mobile number or tracking IDs are required"}), 400
+    if not ids:
+        run_id = p.get("run_id") or advance.summary().get("latest") or ""
+        if run_id:
+            rows = advance.working_rows(run_id, limit=5000).get("rows") or []
+            ids = [r["shipment_id"] for r in rows]
+    if not ids:
+        return jsonify({"ok": False, "error": "no tracking IDs to work on"}), 400
+    if not mobile:
+        a = leads.assignments()
+        rec = a.get(ids[0]) or {}
+        mobile = rec.get(side) or ""
+    if not mobile:
+        return jsonify({"ok": False,
+                        "error": "a mobile number is required"}), 400
+    bm = tms.bridge_many(ids, phone=mobile, timeout=120, workers=6)
+    good = 0
+    for sid, rec in (bm or {}).items():
+        if rec.get("bridge"):
+            advance.set_bridge(side, mobile, rec)
+            good += 1
+    try:
+        ingest.merge_bridge(bm, store.DATA_DIR)
+    except Exception:
+        pass
+    return jsonify({"ok": True, "side": side, "mobile": mobile,
+                    "requested": len(ids), "bridge": good,
+                    "bridge_number": advance.bridge_for(side, mobile)})
+
+
+@app.route("/api/advance/export.csv")
+def api_advance_export_csv():
+    """Working data CSV (pincode-wise)."""
+    import csv
+    run_id = request.args.get("run_id") or ""
+    if not run_id:
+        run_id = advance.summary().get("latest") or ""
+    rows = advance.working_rows(run_id, limit=5000).get("rows") or []
+    buf = io.StringIO()
+    cols = ["shipment_id", "pincode", "customer_name", "customer_mobile",
+            "item", "cod", "hub", "status", "dp", "dp_name", "tc", "tc_name",
+            "bridge_tc", "bridge_dp", "lead_status"]
+    w = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
+    w.writeheader()
+    for r in rows:
+        w.writerow(r)
+    out = io.BytesIO(buf.getvalue().encode("utf-8-sig"))
+    return send_file(out, mimetype="text/csv", as_attachment=True,
+                     download_name="advance_%s.csv" % (run_id or "data"))
 
 
 # ══ APP API - web app + TeleCallerApp + DeliveryBoyApp (same API) ═══════
@@ -1472,6 +1615,9 @@ def api_app_submit():
                    name=u.get("name") or "", note=p.get("note") or "")
     ops.touch(u.get("mobile"), state="working", current_lead=sid)
 
+    # delivered hua to pincode-wise DP assignment + bridge numbers
+    advance.on_status_changed([sid], status, by=u.get("mobile") or "tc")
+
     # next lead auto-load
     a = leads.assignments()
     sm = ops.status_map()
@@ -1515,7 +1661,10 @@ def api_app_status():
         ops.log_call(sid, by=u.get("mobile"), name=u.get("name") or "",
                      feedback=p.get("feedback"), outcome=st)
     ops.touch(u.get("mobile"), state="working", current_lead=sid)
-    return jsonify({"ok": True, "tracking_id": sid, "status": st})
+    # delivered hua to pincode-wise DP assignment + bridge numbers
+    hook = advance.on_status_changed([sid], st, by=u.get("mobile") or "dp")
+    return jsonify({"ok": True, "tracking_id": sid, "status": st,
+                    "advance": hook})
 
 
 ALL_STATUS_ALLOWED = (ops.STATUS_DELIVERED, ops.STATUS_NOT_DELIVERED,

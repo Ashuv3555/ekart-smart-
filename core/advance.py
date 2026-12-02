@@ -1,0 +1,942 @@
+"""AUTOMATIC ADVANCE FILTER - the daily 5-minute routine.
+
+One click se poora kaam:
+
+    bag IDs
+      -> tracking IDs            (TMS bag multi-track, ya local store se)
+      -> prefix exclusion        (global 4th-char rule + module prefixes)
+      -> bulk search (multi-track)
+      -> PERMANENT data asset    (private/advance/assets/<run>.json)
+      -> pincode-wise filter     == THE MAIN WORKING DATA
+      -> single search           (full customer record for working rows)
+      -> telecaller bridge number
+      -> automatic pincode-wise delivery-boy assignment
+      -> delivery-boy bridge number (per DP)
+
+Aur delivery status aate hi (delivered / confirmed / succeeded):
+      -> pincode-wise DP assignment (agar nahi hua)
+      -> dono side ke bridge numbers (background me)
+
+Storage (PRIVATE - gitignored, public repo safe):
+    advance.json              config + run history
+    advance/assets/<id>.json  permanent bulk-search data asset
+    bridge_sides.json         bridge number per side (tc / dp)
+
+Public repo me koi customer PII nahi - sab private folder me hai.
+"""
+import json
+import os
+import re
+import threading
+import time
+
+try:
+    from core import ingest, jobs, leads, ops, paths, store, tms
+except ImportError:                     # direct module import
+    from . import ingest, jobs, leads, ops, paths, store, tms  # type: ignore
+
+PRIVATE_DIR = paths.PRIVATE_DIR
+ADVANCE_DIR = os.path.join(PRIVATE_DIR, "advance")
+ASSET_DIR = os.path.join(ADVANCE_DIR, "assets")
+STATE_FILE = os.path.join(PRIVATE_DIR, "advance.json")
+BRIDGE_FILE = os.path.join(PRIVATE_DIR, "bridge_sides.json")
+
+SIDES = ("tc", "dp")
+
+DEFAULT_CONFIG = {
+    # module level prefix exclusion (global rule ke upar)
+    "exclude_prefixes": [],
+    # serve pincodes - pincode-wise filter ka source
+    "pincodes": [],
+    "use_pincode_filter": True,
+    # pincode se DP auto assign
+    "auto_dp": True,
+    # bridge numbers
+    "bridge_tc": True,
+    "bridge_dp": True,
+    # single search for the working rows
+    "single_search": True,
+    "single_limit": 2000,
+    # bulk search chunk (multi-track)
+    "chunk": 1000,
+    # parallel detail workers for the single search
+    "workers": 6,
+    # telecaller mobile for the bridge number (blank = settings value)
+    "tc_mobile": "",
+}
+
+_lock = threading.RLock()
+_run_lock = threading.Lock()
+
+
+# ── file helpers ─────────────────────────────────────────────────────────
+def _read(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def _write(path, data, compact=False):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        if compact:
+            json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+        else:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def _stamp():
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _norm_mobile(m):
+    d = re.sub(r"\D", "", str(m or ""))
+    if len(d) == 12 and d.startswith("91"):
+        d = d[2:]
+    return d
+
+
+# ── CONFIG ───────────────────────────────────────────────────────────────
+def config():
+    """Current config (defaults + saved)."""
+    d = _read(STATE_FILE, {}) or {}
+    cfg = dict(DEFAULT_CONFIG)
+    saved = d.get("config") or {}
+    for k, v in saved.items():
+        if k in cfg:
+            cfg[k] = v
+    cfg["pincodes"] = [str(p).strip() for p in (cfg.get("pincodes") or [])
+                       if str(p).strip()]
+    cfg["exclude_prefixes"] = [str(p).strip().upper()
+                               for p in (cfg.get("exclude_prefixes") or [])
+                               if str(p).strip()]
+    return cfg
+
+
+def save_config(patch):
+    """Config update (sirf known keys)."""
+    with _lock:
+        d = _read(STATE_FILE, {}) or {}
+        cfg = dict(d.get("config") or {})
+        for k, v in (patch or {}).items():
+            if k not in DEFAULT_CONFIG:
+                continue
+            if k in ("pincodes", "exclude_prefixes"):
+                if isinstance(v, str):
+                    v = re.split(r"[\s,;]+", v)
+                v = [str(x).strip() for x in (v or []) if str(x).strip()]
+                if k == "exclude_prefixes":
+                    v = [x.upper() for x in v]
+            elif k in ("use_pincode_filter", "auto_dp", "bridge_tc",
+                       "bridge_dp", "single_search"):
+                v = bool(v)
+            elif k in ("single_limit", "chunk", "workers"):
+                try:
+                    v = max(1, int(v))
+                except Exception:
+                    continue
+            elif k == "tc_mobile":
+                v = _norm_mobile(v)
+            cfg[k] = v
+        d["config"] = cfg
+        d["updated"] = _stamp()
+        _write(STATE_FILE, d)
+    return config()
+
+
+# ── RUNS ─────────────────────────────────────────────────────────────────
+def runs():
+    d = _read(STATE_FILE, {}) or {}
+    r = d.get("runs") or {}
+    return r if isinstance(r, dict) else {}
+
+
+def save_runs(runs_map):
+    with _lock:
+        d = _read(STATE_FILE, {}) or {}
+        d["runs"] = runs_map or {}
+        d["updated"] = _stamp()
+        _write(STATE_FILE, d)
+
+
+def update_run(run_id, **fields):
+    with _lock:
+        rs = runs()
+        rec = rs.get(run_id) or {}
+        rec.update(fields)
+        rec["updated"] = _stamp()
+        rs[run_id] = rec
+        save_runs(rs)
+        return rec
+
+
+def run_info(run_id):
+    return runs().get(run_id) or {}
+
+
+def run_list(limit=25):
+    rs = runs()
+    out = []
+    for rid, rec in sorted(rs.items(),
+                           key=lambda kv: -(kv[1].get("created_ts") or 0)):
+        out.append({
+            "id": rid,
+            "created": rec.get("created"),
+            "status": rec.get("status"),
+            "phase": rec.get("phase"),
+            "step": rec.get("step"),
+            "bags": rec.get("bags_total"),
+            "tracking_ids": rec.get("tracking_ids"),
+            "excluded": rec.get("excluded"),
+            "found": rec.get("found"),
+            "working": rec.get("working_count"),
+            "assigned": rec.get("assigned"),
+            "bridge_tc": rec.get("bridge_tc"),
+            "bridge_dp": rec.get("bridge_dp"),
+            "error": rec.get("error") or "",
+        })
+    return out[:limit]
+
+
+def _log(run_id, msg):
+    with _lock:
+        rec = update_run(run_id)
+        log = list(rec.get("log") or [])
+        log.append("%s  %s" % (_stamp(), msg))
+        rec["log"] = log[-80:]
+        rs = runs()
+        rs[run_id] = rec
+        save_runs(rs)
+    print("[ADVANCE] %s" % msg, flush=True)
+
+
+# ── ASSET (permanent bulk-search data) ───────────────────────────────────
+def asset_path(run_id):
+    return os.path.join(ASSET_DIR, "%s.json" % run_id)
+
+
+def save_asset(run_id, payload):
+    os.makedirs(ASSET_DIR, exist_ok=True)
+    _write(asset_path(run_id), payload, compact=True)
+    return asset_path(run_id)
+
+
+def load_asset(run_id):
+    return _read(asset_path(run_id), {}) or {}
+
+
+def asset_exists(run_id):
+    return os.path.exists(asset_path(run_id))
+
+
+# ── BRIDGE SIDES (telecaller / delivery boy) ─────────────────────────────
+def bridge_sides():
+    return _read(BRIDGE_FILE, {}) or {}
+
+
+def set_bridge(side, mobile, rec):
+    """Bridge number store (side = tc | dp)."""
+    side = side if side in SIDES else "tc"
+    mob = _norm_mobile(mobile)
+    if not mob:
+        return {"ok": False, "error": "mobile number required"}
+    with _lock:
+        d = bridge_sides()
+        d.setdefault(side, {})
+        d[side][mob] = {"bridge": (rec or {}).get("bridge") or "",
+                        "pin": (rec or {}).get("pin") or "",
+                        "source": (rec or {}).get("source") or "",
+                        "at": _stamp()}
+        d["updated"] = _stamp()
+        _write(BRIDGE_FILE, d)
+    return {"ok": True, "side": side, "mobile": mob,
+            "bridge": d[side][mob]["bridge"]}
+
+
+def set_bridges(side, mobile, records):
+    """Ek mobile ke saare bridge records ek hi write me save karo.
+
+    `records`: {tracking_id: {bridge, pin, source}} - har shipment ke liye
+    alag-alag write nahi, ek hi file write (fast + safe).
+    """
+    side = side if side in SIDES else "tc"
+    mob = _norm_mobile(mobile)
+    if not mob or not records:
+        return {"ok": False, "error": "mobile number or records required"}
+    best = None
+    for rec in records.values():
+        if (rec or {}).get("bridge"):
+            best = rec
+            break
+    if not best:
+        return {"ok": False, "error": "no bridge number found"}
+    with _lock:
+        d = bridge_sides()
+        d.setdefault(side, {})
+        d[side][mob] = {"bridge": best.get("bridge") or "",
+                        "pin": best.get("pin") or "",
+                        "source": best.get("source") or "",
+                        "at": _stamp()}
+        d["updated"] = _stamp()
+        _write(BRIDGE_FILE, d)
+    return {"ok": True, "side": side, "mobile": mob,
+            "bridge": best.get("bridge") or ""}
+
+
+def bridge_for(side, mobile):
+    mob = _norm_mobile(mobile)
+    rec = (bridge_sides().get(side) or {}).get(mob) or {}
+    return rec.get("bridge") or ""
+
+
+def bridge_table():
+    d = bridge_sides()
+    mem = {m["mobile"]: m for m in leads.team()}
+    out = {"tc": [], "dp": []}
+    for side in SIDES:
+        for mob, rec in (d.get(side) or {}).items():
+            out[side].append({
+                "mobile": mob,
+                "name": (mem.get(mob) or {}).get("name", mob),
+                "bridge": rec.get("bridge") or "",
+                "pin": rec.get("pin") or "",
+                "source": rec.get("source") or "",
+                "at": rec.get("at") or "",
+            })
+    return out
+
+
+# ── FILTERING ────────────────────────────────────────────────────────────
+def _module_excluded(sid, prefixes):
+    up = str(sid or "").upper()
+    for p in prefixes or []:
+        if p and up.startswith(p):
+            return True
+    return False
+
+
+def filter_tracking_ids(ids, cfg=None):
+    """Global exclusion rule + module prefixes.
+
+    Returns (kept, hidden_count).
+    """
+    cfg = cfg or config()
+    prefixes = cfg.get("exclude_prefixes") or []
+    kept = []
+    hidden = 0
+    for sid in ids:
+        sid = str(sid or "").strip()
+        if not sid:
+            continue
+        if store.is_excluded(sid) or _module_excluded(sid, prefixes):
+            hidden += 1
+            continue
+        kept.append(sid)
+    # order me rakho, duplicate hatao
+    seen = set()
+    out = []
+    for s in kept:
+        if s in seen:
+            continue
+        seen.add(s)
+        out.append(s)
+    return out, hidden
+
+
+def _pin_of(row, det=None):
+    """Customer pincode (detail se) warna delivery pincode."""
+    pin = str((det or {}).get("pincode") or "").strip()
+    if not pin:
+        pin = str((row or {}).get("delivery_pincode") or "").strip()
+    return pin
+
+
+def _pin_for(sid, raw=None):
+    """Pincode for one tracking ID - sabse fresh source pehle.
+
+    1. customer detail ka pincode (sabse accurate)
+    2. is run ke bulk-search record ka delivery_pincode (fresh)
+    3. local store ka delivery_pincode (purana par sahi)
+    """
+    det = {}
+    try:
+        det = store.detail(sid) or {}
+    except Exception:
+        det = {}
+    pin = str(det.get("pincode") or "").strip()
+    if not pin:
+        pin = str((raw or {}).get("delivery_pincode") or "").strip()
+    if not pin:
+        try:
+            pin = str((store.get(sid) or {}).get("delivery_pincode")
+                      or "").strip()
+        except Exception:
+            pin = ""
+    return pin
+
+
+def working_pincodes(cfg=None):
+    """Serve pincodes - config + pincode map (jo DP hai)."""
+    cfg = cfg or config()
+    out = set(cfg.get("pincodes") or [])
+    try:
+        out.update(str(k).strip() for k in (leads.pincode_map() or {}).keys())
+    except Exception:
+        pass
+    return out
+
+
+# ── BAG -> TRACKING IDs ──────────────────────────────────────────────────
+def tracking_ids_from_bags(bag_ids, progress=None):
+    """Bag IDs se tracking IDs (local store pehle, phir TMS)."""
+    bags, index = store.bag_dataset()
+    local = {}
+    for b in bags:
+        bid = (b.get("bag_tracking_id") or b.get("bag_id") or "").strip()
+        if bid:
+            local[bid.upper()] = b.get("shipment_ids") or []
+    for sid, ids in (index or {}).items():
+        local.setdefault(str(sid).upper(), list(ids or []))
+
+    out = []
+    seen = set()
+    missing = []
+    for bid in bag_ids:
+        key = str(bid or "").strip().upper()
+        ids = local.get(key)
+        if ids:
+            for s in ids:
+                if s and s not in seen:
+                    seen.add(s)
+                    out.append(s)
+        else:
+            missing.append(str(bid or "").strip())
+        if progress:
+            progress(len(out), 0, "bags: %s" % bid)
+
+    # local store me nahi jo bags -> TMS se
+    if missing:
+        try:
+            recs = tms.bag_multi_track(missing, chunk=200, timeout=280)
+        except Exception:
+            recs = {}
+        for bid, rec in (recs or {}).items():
+            ids = (rec or {}).get("shipment_ids") or []
+            for s in ids:
+                if s and s not in seen:
+                    seen.add(s)
+                    out.append(s)
+        try:
+            if recs:
+                ingest.merge_bags(recs, store.DATA_DIR)
+                store.reload()
+        except Exception:
+            pass
+    return out, missing
+
+
+# ── AUTO PINCODE-WISE DP ASSIGNMENT ──────────────────────────────────────
+def pincode_dp_map():
+    """pincode -> DP mobile (hubs tab / sheet se)."""
+    try:
+        pm = leads.pincode_map() or {}
+    except Exception:
+        pm = {}
+    out = {}
+    for pin, rec in pm.items():
+        mob = _norm_mobile((rec or {}).get("mobile"))
+        if pin and mob:
+            out[str(pin).strip()] = mob
+    return out
+
+
+def assign_rows(rows, by="advance", tc=None, dp_by_pincode=True,
+                pin_map=None, dps=None):
+    """Pincode-wise DP assignment (ek hi file write).
+
+    rows: [{shipment_id, pincode}]
+    Returns {assigned, dp_used, pincode_hits, missing_pincode}
+    """
+    if pin_map is None:
+        pin_map = pincode_dp_map()
+    if dps is None:
+        try:
+            dps = [m["mobile"] for m in leads.team_stats().get("dps") or []]
+        except Exception:
+            dps = []
+    tcs = []
+    try:
+        tcs = [m["mobile"] for m in leads.team_stats().get("tcs") or []]
+    except Exception:
+        tcs = []
+
+    a = leads.assignments()
+    now = _stamp()
+    dp_i = 0
+    tc_i = 0
+    n = 0
+    hits = 0
+    miss = 0
+    for row in rows:
+        sid = str(row.get("shipment_id") or "").strip()
+        if not sid:
+            continue
+        pin = str(row.get("pincode") or "").strip()
+        dp = ""
+        if dp_by_pincode and pin and pin in pin_map:
+            dp = pin_map[pin]
+            hits += 1
+        if not dp and dps:
+            dp = dps[dp_i % len(dps)]
+            dp_i += 1
+            miss += 1
+        t = tc
+        if not t and tcs:
+            t = tcs[tc_i % len(tcs)]
+            tc_i += 1
+        rec = a.get(sid) or {}
+        if dp:
+            rec["dp"] = dp
+        if t:
+            rec["tc"] = t
+        rec["at"] = now
+        rec["by"] = by
+        if pin:
+            rec["pincode"] = pin
+        a[sid] = rec
+        n += 1
+    leads.save_assignments(a)          # ek hi write
+    return {"assigned": n, "dp_used": len(set(
+        r.get("dp") for r in rows if r.get("dp"))),
+        "pincode_hits": hits, "missing_pincode": miss,
+        "dps": len(dps), "tcs": len(tcs)}
+
+
+def auto_assign_dp(ids, by="advance-auto"):
+    """Pincode-wise DP assignment for the given tracking IDs.
+
+    Already assigned rows skip hote hain (jab DP set hai to chhod do).
+    """
+    store.load()
+    a = leads.assignments()
+    pm = pincode_dp_map()
+    dps = []
+    try:
+        dps = [m["mobile"] for m in leads.team_stats().get("dps") or []]
+    except Exception:
+        pass
+    if not dps:
+        return {"ok": False, "assigned": 0,
+                "error": "no delivery boy in the team list"}
+    rows = []
+    dp_i = 0
+    for sid in ids or []:
+        sid = str(sid or "").strip()
+        if not sid:
+            continue
+        rec = a.get(sid) or {}
+        if rec.get("dp"):
+            continue
+        pin = _pin_for(sid)
+        dp = pm.get(pin) or ""
+        if not dp:
+            dp = dps[dp_i % len(dps)]
+            dp_i += 1
+        rows.append({"shipment_id": sid, "pincode": pin, "dp": dp})
+    if not rows:
+        return {"ok": True, "assigned": 0, "skipped": len(ids or [])}
+    out = assign_rows(rows, by=by, dp_by_pincode=False)
+    return {"ok": True, "assigned": out["assigned"],
+            "pincode_hits": out["pincode_hits"]}
+
+
+# ── WORKING ROWS (the main working data) ─────────────────────────────────
+def working_rows(run_id, pincode=None, q=None, limit=500, offset=0):
+    """Pincode-wise working rows (asset + store + PII + assignments + bridge)."""
+    run = run_info(run_id)
+    asset = load_asset(run_id) or {}
+    ids = asset.get("tracking_ids") or []
+    cfg = config()
+    pins = working_pincodes(cfg)
+    a = leads.assignments()
+    mem = {m["mobile"]: m for m in leads.team()}
+    bside = bridge_sides()
+    sm = ops.status_map()
+    store.load()
+
+    rows = []
+    recs = asset.get("records") or {}
+    for sid in ids:
+        if store.is_excluded(sid):
+            continue
+        row = store.get(sid) or {}
+        det = {}
+        try:
+            det = store.detail(sid) or {}
+        except Exception:
+            det = {}
+        pin = _pin_for(sid, recs.get(sid) or {})
+        if cfg.get("use_pincode_filter") and pins and pin not in pins:
+            continue
+        if pincode and pin != str(pincode):
+            continue
+        rec = a.get(sid) or {}
+        dp = rec.get("dp") or ""
+        tc = rec.get("tc") or ""
+        if q:
+            hay = " ".join([sid, pin, str(row.get("item_names") or ""),
+                            str(row.get("delivery_hub") or ""),
+                            str(det.get("customer_name") or "")]).lower()
+            if str(q).lower() not in hay:
+                continue
+        rows.append({
+            "shipment_id": sid,
+            "pincode": pin,
+            "customer_name": det.get("customer_name") or "",
+            "customer_mobile": det.get("customer_mobile") or "",
+            "item": row.get("item_names") or "",
+            "cod": row.get("total_price") or 0,
+            "hub": row.get("delivery_hub") or "",
+            "current_hub": row.get("current_hub") or "",
+            "status": row.get("status") or "",
+            "status_group": row.get("status_group") or "",
+            "bag_id": row.get("bag_id") or "",
+            "dp": dp,
+            "dp_name": (mem.get(dp) or {}).get("name", dp),
+            "tc": tc,
+            "tc_name": (mem.get(tc) or {}).get("name", tc),
+            "bridge_tc": (bside.get("tc") or {}).get(tc, {}).get("bridge", ""),
+            "bridge_dp": (bside.get("dp") or {}).get(dp, {}).get("bridge", ""),
+            "lead_status": (sm.get(sid) or {}).get("status") or "",
+        })
+    total = len(rows)
+    rows = rows[offset:offset + limit]
+    return {"total": total, "rows": rows, "run_id": run_id,
+            "run": run, "pincodes": sorted(pins)}
+
+
+def pincode_summary(run_id):
+    """Pincode-wise counts of the working data."""
+    run = run_info(run_id)
+    asset = load_asset(run_id) or {}
+    ids = asset.get("tracking_ids") or []
+    cfg = config()
+    pins = working_pincodes(cfg)
+    store.load()
+    counts = {}
+    dp_of_pin = {}
+    pm = pincode_dp_map()
+    recs = asset.get("records") or {}
+    for sid in ids:
+        if store.is_excluded(sid):
+            continue
+        pin = _pin_for(sid, recs.get(sid) or {})
+        if cfg.get("use_pincode_filter") and pins and pin not in pins:
+            continue
+        counts[pin] = counts.get(pin, 0) + 1
+        if pin in pm:
+            dp_of_pin[pin] = pm[pin]
+    out = [{"pincode": p, "count": c, "dp": dp_of_pin.get(p, "")}
+           for p, c in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+    return {"run_id": run_id, "total": sum(counts.values()),
+            "pincodes": out, "run": run}
+
+
+# ── PIPELINE ─────────────────────────────────────────────────────────────
+def start(bag_ids, cfg=None, run_id=None):
+    """Advance Filter run start (background job)."""
+    if not tms.secret():
+        return {"ok": False,
+                "error": "EKART_RELAY_SECRET is not configured"}
+    bags = [str(b).strip() for b in (bag_ids or []) if str(b).strip()]
+    if not bags:
+        return {"ok": False, "error": "Enter at least one bag ID"}
+    if _run_lock.locked():
+        return {"ok": False, "error": "An advance run is already in progress"}
+    cfg = cfg or config()
+    rid = run_id or ("adv_" + time.strftime("%Y%m%d_%H%M%S") +
+                     "_" + os.urandom(2).hex())
+    rec = {
+        "id": rid, "created": _stamp(), "created_ts": time.time(),
+        "status": "running", "phase": "starting", "step": "",
+        "bags": bags, "bags_total": len(bags),
+        "tracking_ids": 0, "excluded": 0, "found": 0,
+        "working_count": 0, "assigned": 0,
+        "bridge_tc": 0, "bridge_dp": 0, "error": "", "log": [],
+    }
+    rs = runs()
+    rs[rid] = rec
+    save_runs(rs)
+
+    def work(progress):
+        return _pipeline(rid, bags, cfg, progress)
+
+    job_id = jobs.start(work, kind="advance", meta={"run_id": rid,
+                                                    "bags": len(bags)})
+    update_run(rid, job_id=job_id)
+    return {"ok": True, "job_id": job_id, "run_id": rid,
+            "bags": len(bags)}
+
+
+def _pipeline(run_id, bags, cfg, progress):
+    with _run_lock:
+        # progress optional hai (background job deta hai, test nahi)
+        if progress is None:
+            def progress(done=0, total=0, message=""):
+                return None
+        try:
+            # ── 1. bag IDs -> tracking IDs ──────────────────────────
+            update_run(run_id, phase="extracting", step="Reading bag IDs")
+            _log(run_id, "extracting tracking IDs from %d bag(s)" % len(bags))
+            ids, missing = tracking_ids_from_bags(
+                bags, progress=lambda d, t, m: progress(d, 0, m))
+            _log(run_id, "%d tracking IDs found (%d bag(s) not in the store)"
+                 % (len(ids), len(missing)))
+            update_run(run_id, tracking_ids=len(ids), missing_bags=missing)
+
+            # ── 2. prefix exclusion ─────────────────────────────────
+            update_run(run_id, phase="filtering", step="Applying prefix filter")
+            kept, hidden = filter_tracking_ids(ids, cfg)
+            _log(run_id, "prefix filter: %d kept, %d hidden" % (len(kept), hidden))
+            update_run(run_id, excluded=hidden, phase="bulk-search",
+                       step="Bulk search")
+
+            # ── 3. bulk search -> permanent asset ───────────────────
+            if not kept:
+                raise RuntimeError("every tracking ID was filtered out")
+            chunk = int(cfg.get("chunk") or 1000)
+            recs = {}
+            chunks = [kept[i:i + chunk] for i in range(0, len(kept), chunk)]
+            for i, ch in enumerate(chunks):
+                progress(i, len(chunks), "bulk search chunk %d/%d"
+                         % (i + 1, len(chunks)))
+                got = tms.multi_track(ch, chunk=chunk, timeout=280)
+                recs.update(got or {})
+                _log(run_id, "bulk search chunk %d/%d -> %d record(s)"
+                     % (i + 1, len(chunks), len(got or {})))
+            _log(run_id, "bulk search done - %d record(s)" % len(recs))
+
+            # permanent data asset
+            save_asset(run_id, {
+                "run_id": run_id, "created": _stamp(),
+                "bags": bags, "tracking_ids": kept,
+                "records": recs, "count": len(recs),
+                "excluded": hidden,
+            })
+            _log(run_id, "data asset saved (%d record(s))" % len(recs))
+            update_run(run_id, found=len(recs), asset=asset_path(run_id))
+
+            try:
+                if recs:
+                    ingest.merge_shipments(recs, store.DATA_DIR)
+                    store.reload()
+            except Exception as e:
+                _log(run_id, "store merge skipped: %s" % e)
+
+            # ── 4. pincode-wise filter = working data ───────────────
+            update_run(run_id, phase="pincode", step="Pincode-wise filter")
+            pins = working_pincodes(cfg)
+            rows = []
+            for sid in kept:
+                pin = _pin_for(sid, recs.get(sid) or {})
+                if cfg.get("use_pincode_filter") and pins and pin not in pins:
+                    continue
+                rows.append({"shipment_id": sid, "pincode": pin})
+            _log(run_id, "pincode filter -> %d working row(s) (%d serve pincode(s))"
+                 % (len(rows), len(pins)))
+            update_run(run_id, working_count=len(rows))
+
+            if not rows:
+                _log(run_id, "no rows left after the pincode filter")
+                update_run(run_id, status="done", phase="done", step="done")
+                return {"run_id": run_id, "working": 0}
+
+            # ── 5. single search (full customer record) ─────────────
+            recs2 = {}
+            if cfg.get("single_search"):
+                update_run(run_id, phase="single-search", step="Single search")
+                limit = int(cfg.get("single_limit") or 2000)
+                sel = [r["shipment_id"] for r in rows][:limit]
+                _log(run_id, "single search for %d tracking ID(s)" % len(sel))
+                workers = int(cfg.get("workers") or 6)
+
+                def prog(done, total, msg):
+                    progress(done, total, "single search %s" % msg)
+
+                recs2 = tms.track_many(sel, workers=workers, progress=prog)
+                if recs2:
+                    try:
+                        ingest.merge_shipments(recs2, store.DATA_DIR)
+                        store.reload()
+                    except Exception as e:
+                        _log(run_id, "single search merge skipped: %s" % e)
+                _log(run_id, "single search done - %d record(s)" % len(recs2))
+                # customer pincode se working rows dobara filter
+                refined = []
+                for r in rows:
+                    pin = _pin_for(r["shipment_id"], recs.get(r["shipment_id"])
+                                   or {})
+                    if cfg.get("use_pincode_filter") and pins and pin not in pins:
+                        continue
+                    refined.append({"shipment_id": r["shipment_id"],
+                                    "pincode": pin})
+                if refined:
+                    rows = refined
+                    update_run(run_id, working_count=len(rows))
+                    _log(run_id, "working rows refined with customer pincode -> %d"
+                         % len(rows))
+
+            # ── 6. automatic pincode-wise DP assignment ──────────────
+            update_run(run_id, phase="assigning", step="Assigning delivery boys")
+            if cfg.get("auto_dp"):
+                ar = assign_rows(rows, by="advance")
+                _log(run_id, "assigned %d row(s) - pincode hits %d, fallback %d"
+                     % (ar["assigned"], ar["pincode_hits"],
+                        ar["missing_pincode"]))
+                update_run(run_id, assigned=ar["assigned"])
+            else:
+                _log(run_id, "auto delivery-boy assignment is off")
+
+            # ── 7. bridge numbers (both sides) ──────────────────────
+            if cfg.get("bridge_tc") or cfg.get("bridge_dp"):
+                update_run(run_id, phase="bridge", step="Bridge numbers")
+                bc = _run_bridges(run_id, rows, cfg)
+                update_run(run_id, bridge_tc=bc.get("tc", 0),
+                           bridge_dp=bc.get("dp", 0))
+
+            update_run(run_id, status="done", phase="done", step="done")
+            _log(run_id, "run finished")
+            try:
+                paths.trim_memory()
+            except Exception:
+                pass
+            return {"run_id": run_id, "working": len(rows),
+                    "found": len(recs), "asset": asset_path(run_id)}
+        except Exception as e:
+            msg = "%s: %s" % (type(e).__name__, e)
+            _log(run_id, "FAILED - " + msg)
+            update_run(run_id, status="error", phase="error", error=msg)
+            raise
+
+
+def _run_bridges(run_id, rows, cfg):
+    """Telecaller + delivery-boy bridge numbers (per side, per mobile)."""
+    out = {"tc": 0, "dp": 0}
+    a = leads.assignments()
+    # ── telecaller side ──
+    if cfg.get("bridge_tc"):
+        tc_mobile = _norm_mobile(cfg.get("tc_mobile")) or \
+            _norm_mobile(_settings_phone())
+        tc_ids = [r["shipment_id"] for r in rows
+                  if (a.get(r["shipment_id"]) or {}).get("tc")]
+        if tc_mobile and tc_ids:
+            update_run(run_id, step="Telecaller bridge number")
+            _log(run_id, "telecaller bridge number for %d tracking ID(s)"
+                 % len(tc_ids))
+            bm = tms.bridge_many(tc_ids, phone=tc_mobile, timeout=120,
+                                 workers=6)
+            good = sum(1 for rec in (bm or {}).values()
+                       if rec.get("bridge"))
+            if good:
+                set_bridges("tc", tc_mobile, bm)
+            try:
+                ingest.merge_bridge(bm, store.DATA_DIR)
+            except Exception:
+                pass
+            out["tc"] = good
+            _log(run_id, "telecaller bridge numbers done - %d" % good)
+    # ── delivery boy side (per DP) ──
+    if cfg.get("bridge_dp"):
+        by_dp = {}
+        for r in rows:
+            rec = a.get(r["shipment_id"]) or {}
+            dp = _norm_mobile(rec.get("dp"))
+            if dp:
+                by_dp.setdefault(dp, []).append(r["shipment_id"])
+        for dp, ids in by_dp.items():
+            update_run(run_id, step="Delivery boy bridge number")
+            _log(run_id, "delivery-boy bridge number for %s (%d IDs)"
+                 % (dp, len(ids)))
+            bm = tms.bridge_many(ids, phone=dp, timeout=120, workers=6)
+            good = sum(1 for rec in (bm or {}).values()
+                       if rec.get("bridge"))
+            if good:
+                set_bridges("dp", dp, bm)
+            try:
+                ingest.merge_bridge(bm, store.DATA_DIR)
+            except Exception:
+                pass
+            out["dp"] += good
+        _log(run_id, "delivery-boy bridge numbers done - %d" % out["dp"])
+    return out
+
+
+def _settings_phone():
+    """Settings se bridge phone (telecaller mobile)."""
+    try:
+        s = _read(os.path.join(PRIVATE_DIR, "settings.json"), {}) or {}
+        return s.get("bridge_phone") or ""
+    except Exception:
+        return ""
+
+
+# ── DELIVERY HOOK (auto DP assign + bridges) ────────────────────────────
+DELIVERED_STATES = ("delivered", "confirmed", "succeeded", "delivery_confirmed")
+
+
+def on_status_changed(ids, status, by="system"):
+    """Status change ke baad: pincode-wise DP assign + both-side bridges.
+
+    Background thread me chalta hai - user ka request turant return hota hai.
+    """
+    st = str(status or "").strip().lower()
+    if st not in DELIVERED_STATES:
+        return {"ok": True, "skipped": "not a delivered status"}
+    ids = [str(i).strip() for i in (ids or []) if str(i).strip()]
+    if not ids:
+        return {"ok": True, "skipped": "no tracking IDs"}
+
+    def work():
+        try:
+            ar = auto_assign_dp(ids, by=by)
+            cfg = config()
+            if not (cfg.get("bridge_tc") or cfg.get("bridge_dp")):
+                return
+            a = leads.assignments()
+            rows = []
+            for sid in ids:
+                rec = a.get(sid) or {}
+                rows.append({"shipment_id": sid,
+                             "pincode": _pin_for(sid),
+                             "dp": rec.get("dp") or "",
+                             "tc": rec.get("tc") or ""})
+            _run_bridges("", rows, cfg)
+        except Exception as e:
+            print("[ADVANCE] delivery hook failed: %s" % e, flush=True)
+
+    threading.Thread(target=work, daemon=True).start()
+    return {"ok": True, "queued": len(ids)}
+
+
+# ── SUMMARY (admin view) ─────────────────────────────────────────────────
+def summary():
+    rs = runs()
+    cfg = config()
+    latest = ""
+    if rs:
+        latest = sorted(rs.items(),
+                        key=lambda kv: -(kv[1].get("created_ts") or 0))[0][0]
+    return {
+        "config": cfg,
+        "runs": run_list(30),
+        "latest": latest,
+        "latest_run": run_info(latest) if latest else {},
+        "bridges": bridge_table(),
+        "assets": len([f for f in os.listdir(ASSET_DIR)
+                       if f.endswith(".json")]) if os.path.isdir(ASSET_DIR) else 0,
+        "pincodes": sorted(working_pincodes(cfg)),
+    }

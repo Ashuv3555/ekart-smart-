@@ -283,4 +283,51 @@ The pull fetches **all of them** in one background run:
 * Raw data is never deleted by the pull; the exclusion rules keep working on
   top of it (hidden IDs are counted, not fetched again).
 
+## 17. Automatic Advance Filter (the 5-minute routine)
+
+One screen (`Advance Filter` in the left nav) replaces the daily
+1-2 hour manual routine. Paste bag IDs, press **Run**, and the whole chain
+runs in the background:
+
+| Step | What happens | Where |
+|---|---|---|
+| 1 | bag IDs -> tracking IDs (local store first, TMS only for unknown bags) | `core/advance.py` |
+| 2 | prefix exclusion - global 4th-char rule **+** module prefixes | `store.filter_ids` + config |
+| 3 | bulk search (`multi-track`, chunk 1000) | TMS via relay |
+| 4 | **permanent data asset** saved | `private/advance/assets/<run>.json` |
+| 5 | pincode-wise filter = **the main working data** | config pincodes + pincode map |
+| 6 | single search (full customer record) for the working rows | `tms.track_many` |
+| 7 | automatic **pincode-wise delivery-boy assignment** (one file write) | `core/leads.py` |
+| 8 | bridge numbers - telecaller side **and** delivery-boy side | `private/bridge_sides.json` |
+
+### API
+
+| Route | Method | Purpose |
+|---|---|---|
+| `/api/advance` | GET | config + run history + bridge table |
+| `/api/advance/config` | POST | save settings (pincodes, prefixes, toggles) |
+| `/api/advance/run` | POST | start a run (background job - never hits the 60 s limit) |
+| `/api/advance/rows` | GET | working data (pincode-wise rows) |
+| `/api/advance/pincodes` | GET | pincode-wise counts + the delivery boy of each pincode |
+| `/api/advance/asset/<run_id>` | GET | download the permanent data asset (JSON) |
+| `/api/advance/export.csv` | GET | working data as CSV |
+| `/api/advance/bridge` | POST | bridge number for a side (`tc` / `dp`) |
+
+### Automatic delivery hook
+
+The moment a lead is marked **delivered / confirmed / succeeded**
+(`/api/app/status`, `/api/app/submit`, `/api/lead-status`):
+
+1. a delivery boy is assigned **by pincode** (fallback: round robin),
+2. bridge numbers are generated in the background for **both** sides.
+
+### Rules
+
+* The **global prefix exclusion applies everywhere** - the Advance Filter
+  never works on a hidden tracking ID.
+* The data asset is **permanent** - it stays on disk and can be downloaded
+  again any time.
+* All customer data stays in the **private** folder (gitignored) - the public
+  repo never sees a name, address or payment transaction ID.
+
 
