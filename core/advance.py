@@ -387,14 +387,15 @@ def _pin_for(sid, raw=None):
 
 
 def working_pincodes(cfg=None):
-    """Serve pincodes - config + pincode map (jo DP hai)."""
+    """Serve pincodes - sirf admin ne configure kiye hue.
+
+    ⚠️ Pincode MAP (jiska DP hai) filter me nahi aata - wo sirf
+    ASSIGNMENT ke liye hai. Warna sheet me 2-3 pincodes hone par pura
+    working data sirf un 2-3 pincodes tak chota ho jata.
+    """
     cfg = cfg or config()
-    out = set(cfg.get("pincodes") or [])
-    try:
-        out.update(str(k).strip() for k in (leads.pincode_map() or {}).keys())
-    except Exception:
-        pass
-    return out
+    return set(str(p).strip() for p in (cfg.get("pincodes") or [])
+               if str(p).strip())
 
 
 # ── BAG -> TRACKING IDs ──────────────────────────────────────────────────
@@ -946,4 +947,5 @@ def summary():
         "assets": len([f for f in os.listdir(ASSET_DIR)
                        if f.endswith(".json")]) if os.path.isdir(ASSET_DIR) else 0,
         "pincodes": sorted(working_pincodes(cfg)),
+        "dp_pincodes": sorted(pincode_dp_map().keys()),
     }

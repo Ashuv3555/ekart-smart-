@@ -1419,6 +1419,17 @@ async function loadAdvance() {
     const ba = $('#badgeAdv');
     if (ba) ba.textContent = run.working_count || 0;
 
+    // pincode hint - kitne pincodes par delivery boy mapped hai
+    const dpPins = a.dp_pincodes || [];
+    const pinHint = $('#advPinHint');
+    if (pinHint) {
+      pinHint.textContent = dpPins.length
+        ? `${dpPins.length} pincode(s) have a delivery boy mapped: ` +
+          dpPins.slice(0, 12).join(', ') + (dpPins.length > 12 ? '…' : '')
+        : 'No pincode-to-delivery-boy mapping yet (import the team or the ' +
+          'sheet first)';
+    }
+
     $('#advSub').textContent = run.status
       ? `Run ${ADV_RUN} · ${run.status} · ${run.step || ''} ` +
         `(${run.created || ''})`
