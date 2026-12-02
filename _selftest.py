@@ -823,6 +823,24 @@ if 0 < float(_relay2.CONNECT_TIMEOUT) <= 30:
 else:
     bad("CONNECT_TIMEOUT -> %s" % _relay2.CONNECT_TIMEOUT)
 
+# 3b. connect error detection (retry waste na ho)
+class _CT(Exception):
+    pass
+
+
+_CT.__name__ = "ConnectTimeout"
+if _relay2._is_connect_error(_CT("timed out")):
+    ok("_is_connect_error -> connect timeout detect hota hai")
+else:
+    bad("_is_connect_error -> connect timeout miss ho gaya")
+try:
+    raise TimeoutError("read timed out")
+except Exception as _e:
+    if not _relay2._is_connect_error(_e):
+        ok("_is_connect_error -> read timeout ko dead nahi mark karte")
+    else:
+        bad("_is_connect_error -> read timeout galat se dead mark hua")
+
 # 4. relay secret UTF-8 BOM safe ho (Windows upload par BAD_KEY hota tha)
 _tmp5 = tempfile.mkdtemp(prefix="ekart_secret_")
 try:

@@ -313,6 +313,13 @@ def post(url, payload, timeout=120, retries=3):
             txt = _post_once(url, payload, timeout, ck or "")
         except Exception as e:
             last_err = "%s: %s" % (type(e).__name__, e)
+            # ⚠️ Connect timeout (dead host / blocked datacenter IP) ka
+            # turant retry bekaar hai - wahi host phir se 5s jhelega.
+            # Circuit breaker ko chance do: mark karke turant return.
+            if _is_connect_error(e):
+                _mark_dead(url)
+                raise RuntimeError("relay %s unreachable (%s)"
+                                   % (host, last_err))
             if attempt < retries - 1:
                 time.sleep(2 + attempt * 2)
                 continue
@@ -331,6 +338,25 @@ def post(url, payload, timeout=120, retries=3):
         last_err = "non-json answer: %s" % (txt or "")[:120]
         time.sleep(2)
     raise RuntimeError("relay %s failed (%s)" % (_host(url), last_err))
+
+
+def _is_connect_error(e):
+    """Ye error CONNECT ka hai (host reachable hi nahi)?
+
+    Sirf connect-level failures - read timeout (slow response) ko count
+    NAHI karte, warna slow-but-alive relay galti se dead mark ho jayegi.
+    """
+    name = type(e).__name__.lower()
+    if "connecttimeout" in name or "newconnectionerror" in name:
+        return True
+    txt = str(e).lower()
+    for marker in ("connecttimeout", "connection refused",
+                   "failed to establish", "max retries exceeded",
+                   "name or service not known",
+                   "temporary failure in name resolution"):
+        if marker in txt:
+            return True
+    return False
 
 
 def post_any(payload, timeout=120, retries=3):
