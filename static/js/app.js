@@ -1610,8 +1610,16 @@ async function loadAreas() {
   }
 }
 
-async function saveAreas() {
-  const items = $$('#advAreaList .dpa-item');
+function sortAreas(dir) {
+  ADV_AREAS.sort((a, b) => {
+    const x = String(a.name || a.mobile || '').toLowerCase();
+    const y = String(b.name || b.mobile || '').toLowerCase();
+    return dir > 0 ? x.localeCompare(y) : y.localeCompare(x);
+  });
+  renderAreas();
+}
+
+async function saveAreas() {  const items = $$('#advAreaList .dpa-item');
   if (!items.length) { toast('Nothing to save', 'bad'); return; }
   const msg = $('#advAreaMsg');
   try {
@@ -2068,6 +2076,10 @@ function init() {
   if (advAreaReload) advAreaReload.onclick = loadAreas;
   const advAreaAdd = $('#advAreaAddBtn');
   if (advAreaAdd) advAreaAdd.onclick = addArea;
+  const advAreaAsc = $('#advAreaAsc');
+  if (advAreaAsc) advAreaAsc.onclick = () => sortAreas(1);
+  const advAreaDesc = $('#advAreaDesc');
+  if (advAreaDesc) advAreaDesc.onclick = () => sortAreas(-1);
   const advSrch = $('#advSearch');
   if (advSrch) {
     let aT = null;
