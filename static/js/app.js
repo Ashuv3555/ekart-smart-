@@ -1717,7 +1717,8 @@ function pollAdvanceJob() {
   ADV_TIMER = setTimeout(async () => {
     if (!ADV_JOB) return;
     try {
-      const j = await api('/api/jobs/' + ADV_JOB);
+      const rr = await api('/api/jobs/' + ADV_JOB);
+      const j = rr.job || rr;
       const msg = j.message || j.state;
       $('#advProgress').textContent = `${j.state} · ${j.done}/${j.total} · ${msg}`;
       if (j.state === 'running') { pollAdvanceJob(); return; }
