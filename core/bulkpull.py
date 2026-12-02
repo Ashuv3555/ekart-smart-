@@ -110,6 +110,9 @@ def status():
     st = _read_state()
     st["pending_multi"] = len(st.get("multi_pending") or [])
     st["pending_detail"] = len(st.get("detail_pending") or [])
+    # full list nahi bhejo (18k IDs = 400KB response)
+    st.pop("multi_pending", None)
+    st.pop("detail_pending", None)
     st["running"] = _run_lock.locked()
     st["state_file"] = STATE_FILE
     st.setdefault("status", "idle")
@@ -161,9 +164,19 @@ def _run(progress):
         try:
             _phase_multi(st, progress)
             _phase_detail(st, progress)
-            st["status"] = "done"
-            st["phase"] = "done"
-            st["finished"] = _stamp()
+            left = len(st.get("detail_pending") or []) \
+                + len(st.get("multi_pending") or [])
+            if left:
+                # kuch IDs abhi pending hain (relay/TMS down tha) - DONE mat
+                # mark karo, warna auto-resume ruk jayega
+                st["status"] = "paused"
+                st["phase"] = "paused"
+                st["error"] = "relay/TMS unavailable - %d IDs pending" % left
+                print("[PULL] paused - %d IDs still pending" % left, flush=True)
+            else:
+                st["status"] = "done"
+                st["phase"] = "done"
+                st["finished"] = _stamp()
             st["updated"] = _stamp()
             _write_state(st)
             try:
@@ -172,7 +185,8 @@ def _run(progress):
                 pass
             return {"total": st.get("total"), "multi_done": st.get("multi_done"),
                     "detail_done": st.get("detail_done"),
-                    "errors": st.get("errors")}
+                    "errors": st.get("errors"),
+                    "pending": left}
         except Exception as e:
             st["status"] = "paused"
             st["error"] = "%s: %s" % (type(e).__name__, e)
@@ -343,6 +357,15 @@ def _phase_detail(st, progress):
     _write_state(st)
 
 
+def relay_ok(timeout=25):
+    """Relay reachable hai? (pull resume karne se pehle check)"""
+    try:
+        r = tms.relay("ping", timeout=timeout)
+        return bool((r or {}).get("ok"))
+    except Exception:
+        return False
+
+
 def resume_if_needed():
     """App boot par pending pull ko resume karo (app restart = normal)."""
     st = _read_state()
@@ -350,4 +373,9 @@ def resume_if_needed():
         return {"ok": True, "skipped": True, "pull": status()}
     if _run_lock.locked():
         return {"ok": True, "already": True}
+    if st.get("status") == "paused":
+        # relay abhi down hai? - phir mat chalao (wapas try karenge)
+        if not relay_ok():
+            print("[PULL] relay down - resume nahi kiya", flush=True)
+            return {"ok": True, "skipped": True, "relay": "down"}
     return start()

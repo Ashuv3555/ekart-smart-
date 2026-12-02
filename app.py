@@ -1932,12 +1932,15 @@ def _auto_resume_pull():
     if os.environ.get("EKART_AUTOPULL", "1") == "0":
         return
     time.sleep(25)
-    try:
-        r = bulkpull.resume_if_needed()
-        print("[PULL] auto-resume -> %s" % r, flush=True)
-    except Exception as e:
-        print("[PULL] auto-resume failed: %s: %s" % (type(e).__name__, e),
-              flush=True)
+    while True:
+        try:
+            r = bulkpull.resume_if_needed()
+            print("[PULL] auto-resume -> %s" % r, flush=True)
+        except Exception as e:
+            print("[PULL] auto-resume failed: %s: %s" % (type(e).__name__, e),
+                  flush=True)
+        # 5 min baad phir try (relay wapas aaye to pull chal padega)
+        time.sleep(300)
 
 
 threading.Thread(target=_auto_resume_pull, daemon=True).start()

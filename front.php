@@ -239,6 +239,8 @@ function ekart_start_app(
         'EKART_UNIX_SOCKET' => $socket,
         'EKART_DATA_DIR'    => $appDir . '/data',
         'EKART_PRIVATE_DIR' => $domainDir . '/private',
+        // standby relay (byethost down ho to ye chalta hai)
+        'EKART_RELAY_FALLBACKS' => 'https://humanrightswing.in/api/relay.php',
     ));
 }
 

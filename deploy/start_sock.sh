@@ -134,6 +134,10 @@ fi
 export EKART_UNIX_SOCKET="$SOCK"
 export EKART_DATA_DIR="$APP/data"
 export EKART_PRIVATE_DIR="$DOM/private"
+# Relay fallback: byethost ka relay kabhi kabhi down / throttle ho jata hai.
+# Tab apna hi standby relay (is hi server par /api/relay.php) use karo -
+# wahi URL VPN laptop ke worker me bhi fallback hai.
+export EKART_RELAY_FALLBACKS="${EKART_RELAY_FALLBACKS:-https://humanrightswing.in/api/relay.php}"
 export PYTHONUNBUFFERED=1
 
 setsid "$PY" "$APP/serve.py" >> "$LOG" 2>&1 < /dev/null &
