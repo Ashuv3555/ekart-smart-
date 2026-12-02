@@ -2140,8 +2140,21 @@ async function loadAppAccess() {
         data-aa="${esc(t.mobile || '')}"
         data-name="${esc(t.name || '')}"
         data-role="${esc(t.role || 'tc')}">
-        ${t.has_account ? 'Reset password' : 'Connect'}</button></td>
+        ${t.has_account ? 'Reset password' : 'Connect'}</button>
+        ${t.has_account ? `<button class="btn sm ghost" data-aa-del="${
+          esc(t.mobile || '')}">Remove</button>` : ''}</td>
     </tr>`).join('') || '<tr><td colspan="6" class="dim pad">Nobody here</td></tr>';
+    $$('#aaTbl button[data-aa-del]').forEach(b => b.onclick = async () => {
+      if (!confirm('Remove the app account of ' + b.dataset.aaDel +
+        '? The person will not be able to sign in any more.')) return;
+      try {
+        await api('/api/app/users/' + encodeURIComponent(b.dataset.aaDel),
+          { method: 'DELETE' });
+        toast('App account removed', 'ok');
+        loadAppAccess();
+        loadHR();
+      } catch (e) { toast('Fail: ' + e.message, 'bad'); }
+    });
     $$('#aaTbl button[data-aa]').forEach(b => b.onclick = () => {
       $('#aaTitle').textContent = b.dataset.name
         ? `App access — ${b.dataset.name}` : 'Connect app account';

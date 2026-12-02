@@ -422,6 +422,31 @@ def set_active(mobile, active=True):
     return {"ok": hit}
 
 
+def remove_app_user(mobile):
+    """App account hatao (user + uske tokens)."""
+    mob = norm_mobile(mobile)
+    with _lock:
+        users = app_users()
+        before = len(users)
+        users = [u for u in users if u.get("mobile") != mob]
+        if len(users) == before:
+            return {"ok": False, "error": "no app account for this mobile"}
+        _write(USERS_FILE, {"updated": _stamp(), "users": users})
+        # tokens bhi hatao
+        try:
+            data = _read(TOKENS_FILE, {})
+            m = data.get("tokens") or {}
+            for tok in list(m.keys()):
+                if str((m[tok] or {}).get("mobile")) == mob:
+                    m.pop(tok, None)
+            data["tokens"] = m
+            data["updated"] = _stamp()
+            _write(TOKENS_FILE, data)
+        except Exception:
+            pass
+    return {"ok": True, "deleted": mob}
+
+
 def set_password(mobile, old_password, new_password):
     mob = norm_mobile(mobile)
     u = get_user(mob)

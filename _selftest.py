@@ -1621,6 +1621,16 @@ try:
             ok("POST /api/app/users + login -> app account se login chala")
         else:
             bad("app login -> %s %s" % (r.status_code, _body))
+        # 5) account remove (user + tokens dono)
+        r = c.delete("/api/app/users/3333333333")
+        _body = r.get_json() or {}
+        _left = [u.get("mobile") for u in _ops.app_users()]
+        if (r.status_code == 200 and _body.get("ok")
+                and "3333333333" not in _left):
+            ok("DELETE /api/app/users/<mobile> -> account + token remove")
+        else:
+            bad("DELETE /api/app/users -> %s %s %s" % (r.status_code, _body,
+                                                      _left))
 finally:
     for _k, _v in _ac_saved.items():
         setattr(leads, _k, _v)

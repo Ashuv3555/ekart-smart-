@@ -1908,7 +1908,8 @@ def api_app_users():
     for u in ops.app_users():
         rows.append(ops._public_user(u))
     # team members ka app-account status (connect karne ke liye)
-    accounts = {u.get("mobile"): u for u in ops.app_users()}
+    accounts = {u.get("mobile"): u for u in ops.app_users()
+                if u.get("active", True) is not False}
     team = []
     for m in leads.team():
         mob = m.get("mobile")
@@ -1967,8 +1968,8 @@ def api_app_user_create():
 
 @app.route("/api/app/users/<path:mobile>", methods=["DELETE"])
 def api_app_user_delete(mobile):
-    """Admin: app user deactivate."""
-    return jsonify(ops.set_active(mobile, False))
+    """Admin: app account hatao (user + tokens)."""
+    return jsonify(ops.remove_app_user(mobile))
 
 
 @app.route("/api/assignments")
