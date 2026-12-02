@@ -556,24 +556,28 @@ def _attrs_of(v):
     return out
 
 
-def _detail_raw(sid, timeout=300):
+def _detail_raw(sid, timeout=300, circuit=True):
     """Per-ID full detail (events, customer, hubs) - raw.
 
     Ye endpoint aksar 500 deta hai (multi-track chalta hai). Do fail ke baad
     use 5 min ke liye skip kar dete hain - warna har single search me 2 extra
     slow calls (30-45s each) lagte hain.
+
+    `circuit=False` -> wo 5-min ka global skip nahi lagta (bulk pull me
+    chahiye - wahan har ID apni retry paas me rakhti hai).
     """
     now = time.time()
-    if now < (_DETAIL_STATE.get("broken_until") or 0):
+    if circuit and now < (_DETAIL_STATE.get("broken_until") or 0):
         return {"_error": "detail endpoint temporarily unavailable"}
     _DETAIL_STATE["last_try"] = now
     r = _api("GET", "/hub-ops-routes-api/sal-proxy/v1/shipment/%s/track" % sid,
              timeout=timeout, allow_refresh=False, retries=1)
     if r.get("status_code") != 200:
-        _DETAIL_STATE["fail"] = (_DETAIL_STATE.get("fail") or 0) + 1
-        if _DETAIL_STATE["fail"] >= 2:
-            _DETAIL_STATE["broken_until"] = now + DETAIL_BROKEN_TTL
-            _DETAIL_STATE["fail"] = 0
+        if circuit:
+            _DETAIL_STATE["fail"] = (_DETAIL_STATE.get("fail") or 0) + 1
+            if _DETAIL_STATE["fail"] >= 2:
+                _DETAIL_STATE["broken_until"] = now + DETAIL_BROKEN_TTL
+                _DETAIL_STATE["fail"] = 0
         return {"_error": "HTTP %s %s" % (r.get("status_code"),
                                           (r.get("text") or "")[:160])}
     _DETAIL_STATE["fail"] = 0

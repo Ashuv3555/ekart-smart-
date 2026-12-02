@@ -21,6 +21,7 @@ API:
 import io
 import os
 import sys
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -28,7 +29,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from flask import (Flask, Response, jsonify, redirect, render_template, request,
                    send_file, session, url_for)
 
-from core import auth, exporter, ingest, jobs, leads, ops, settings, store, tms
+from core import (auth, bulkpull, exporter, ingest, jobs, leads, ops, settings,
+                   store, tms)
 
 # Hostinger ke nginx front proxy ka hard timeout 60 second hai (uske
 # baad 504/307 milta hai). Isliye har search ko usse pehle complete karna
@@ -936,6 +938,21 @@ def api_job(job_id):
 @app.route("/api/jobs")
 def api_jobs_list():
     return jsonify({"jobs": jobs.list_jobs()})
+
+
+# ── BULK PULL (bag-linked missing tracking IDs) ───────────────────────────
+@app.route("/api/pull", methods=["GET", "POST"])
+def api_pull():
+    """Bag se linked missing tracking IDs ka poora data laao.
+
+    GET  -> current progress
+    POST -> start (background job, app restart par apne aap resume)
+    """
+    if request.method == "GET":
+        return jsonify({"ok": True, "pull": bulkpull.status()})
+    p = request.get_json(silent=True) or {}
+    r = bulkpull.start(reset=bool(p.get("reset")))
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
 
 
 # ── LEADS (delivery boy + telecaller assignment) ────────────────────────
@@ -1904,6 +1921,26 @@ def api_refresh():
     return jsonify({"ok": True, "mode": "shipments", "requested": len(ids),
                     "found": len(recs), "saved": n,
                     "file": os.path.basename(p)})
+
+
+# ── AUTO RESUME (bulk pull) ───────────────────────────────────────────────
+# App ka process har ~45 min restart hota hai (host 60-min limit) - uske
+# baad pending bulk pull ko apne aap chalana hai, warna 3 ghante ka kaam
+# beech me ruk jayega. State file (private/pull_state.json) se pata chalta
+# hai ki pull chal raha hai ya nahi.
+def _auto_resume_pull():
+    if os.environ.get("EKART_AUTOPULL", "1") == "0":
+        return
+    time.sleep(25)
+    try:
+        r = bulkpull.resume_if_needed()
+        print("[PULL] auto-resume -> %s" % r, flush=True)
+    except Exception as e:
+        print("[PULL] auto-resume failed: %s: %s" % (type(e).__name__, e),
+              flush=True)
+
+
+threading.Thread(target=_auto_resume_pull, daemon=True).start()
 
 
 if __name__ == "__main__":

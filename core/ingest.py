@@ -182,15 +182,23 @@ def merge_shipments(records, data_dir):
     # ke liye khaali customer_info bhej deta hai - usse purana (asli) naam,
     # address aur pincode gayab ho jaata tha. Ab sirf khaali fields bhare
     # jaate hain, bharne wale fields naye data se update hote hain.
+    # ⚠️ Memory: 19k+ rows me har None field RAM jata hai - sirf filled
+    # fields rakhte hain (khaali key ka matlab "data nahi mila").
     for sid, rec in det_new.items():
-        cur = det_old.get(sid) or {}
-        for k, v in rec.items():
-            if v in (None, "", [], {}):
-                if cur.get(k) not in (None, "", [], {}):
-                    rec[k] = cur[k]
-            elif k in ("events", "attributes"):
-                rec[k] = v or cur.get(k) or []
-        det_old[sid] = rec
+        clean = {k: v for k, v in rec.items() if v not in (None, "", [], {})}
+        clean.pop("shipment_id", None)
+        if not clean:
+            # bilkul khaali record - entry banao hi nahi (multi-track me
+            # customer_info nahi aata, to 19k khali rows bante)
+            continue
+        cur = dict(det_old.get(sid) or {})
+        for k, v in clean.items():
+            if k in ("events", "attributes"):
+                cur[k] = v or cur.get(k) or []
+            else:
+                cur[k] = v
+        cur.setdefault("shipment_id", sid)
+        det_old[sid] = cur
     if det_old:
         _write_json(det_path, {"generated": time.strftime("%Y-%m-%d %H:%M:%S"),
                                "count": len(det_old), "detail": det_old},
@@ -198,6 +206,45 @@ def merge_shipments(records, data_dir):
     return {"shipments": len(rows), "items": len(old_items),
             "new": added, "updated": updated,
             "pii": len(det_new)}
+
+
+def merge_details(records, data_dir=None, compact=False):
+    """Per-ID detail records -> PRIVATE PII file (public rows nahi chhunte).
+
+    `compact=True` se events/attributes chhute hain (bulk pull me ~19k IDs
+    ke liye memory bachane ke liye) - customer contact block poora rehta hai.
+
+    Purana data kabhi overwrite nahi hota: khaali field ka purana value
+    (naam / address / pincode) bacha rehta hai.
+    """
+    from tools.build_data import build_detail
+    records = records or {}
+    if not records:
+        return {"pii": 0, "total": 0}
+    det_path = os.path.join(paths.PRIVATE_DIR, "detail_pii.json")
+    det_old = (_read(det_path, {}) or {}).get("detail") or {}
+    det_new = build_detail({"results": records})
+    for sid, rec in det_new.items():
+        if compact:
+            rec.pop("events", None)
+            rec.pop("attributes", None)
+        # sirf filled fields rakho (memory + file size dono bache)
+        clean = {k: v for k, v in rec.items() if v not in (None, "", [], {})}
+        clean.pop("shipment_id", None)
+        cur = dict(det_old.get(sid) or {})
+        if not clean:
+            if cur:
+                continue                  # naya khaali data purana mat mare
+            continue                      # khaali entry mat banao
+        for k, v in clean.items():
+            cur[k] = v
+        cur.setdefault("shipment_id", sid)
+        det_old[sid] = cur
+    if det_old:
+        _write_json(det_path, {"generated": time.strftime("%Y-%m-%d %H:%M:%S"),
+                               "count": len(det_old), "detail": det_old},
+                    indent=1)
+    return {"pii": len(det_new), "total": len(det_old)}
 
 
 def merge_bags(records, data_dir):

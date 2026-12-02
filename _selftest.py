@@ -222,6 +222,8 @@ if not _admin_id:
         _admin_pwd = _a.get("pass") or ""
     except Exception:
         _admin_id = _admin_pwd = ""
+# bulk pull ka auto-resume selftest me na chale (koi network call nahi)
+os.environ["EKART_AUTOPULL"] = "0"
 from app import app as flask_app
 flask_app.config["TESTING"] = True
 c = flask_app.test_client()
@@ -709,6 +711,68 @@ finally:
     for k, v in _saved_set.items():
         setattr(_set, k, v)
     shutil.rmtree(_tmp3, ignore_errors=True)
+
+# ── BULK PULL (offline - koi network call nahi) ────────────────────────────
+section("10. BULK PULL (offline)")
+from core import bulkpull as _bp
+_bags = _bp.bag_ids()
+if _bags:
+    ok("bag_ids -> %d unique bag-linked tracking IDs" % len(_bags))
+else:
+    bad("bag_ids -> empty")
+_miss = _bp.missing_ids()
+if len(_miss) <= len(_bags):
+    ok("missing_ids -> %d (store me nahi hain)" % len(_miss))
+else:
+    bad("missing_ids -> %d > %d" % (len(_miss), len(_bags)))
+_st = _bp.status()
+if isinstance(_st, dict) and "status" in _st:
+    ok("bulkpull.status -> %s (phase=%s)" % (_st.get("status"),
+                                             _st.get("phase")))
+else:
+    bad("bulkpull.status -> %s" % _st)
+r = c.get("/api/pull")
+if r.status_code == 200 and (r.get_json() or {}).get("pull") is not None:
+    ok("GET /api/pull -> 200 (progress)")
+else:
+    bad("GET /api/pull -> %s" % r.status_code)
+# merge_details - compact PII merge (temp private dir)
+_tmp4 = tempfile.mkdtemp(prefix="ekart_pull_")
+try:
+    from core import ingest as _ing2
+    _old_priv2 = _ing2.paths.PRIVATE_DIR
+    _ing2.paths.PRIVATE_DIR = _tmp4
+    _recs = {"TESTPULL001": {
+        "shipment_id": "TESTPULL001",
+        "customer_info": {"name": "Test Pull", "address1": "Test Street",
+                          "city": "Test City", "pincode": "700002"},
+        "hub_info": {"hub_name": "Test Hub"}, "bag_info": {},
+        "events": [{"event_date_time": "2026-01-01 00:00:00"}],
+        "attributes": [{"name": "tier_type", "value": "X"}]}}
+    _out = _ing2.merge_details(_recs, compact=True)
+    with open(os.path.join(_tmp4, "detail_pii.json"), encoding="utf-8") as _f:
+        _dd3 = json.load(_f).get("detail") or {}
+    _rec3 = _dd3.get("TESTPULL001") or {}
+    if _out.get("pii") == 1 and _rec3.get("customer_name") == "Test Pull" \
+            and "events" not in _rec3:
+        ok("merge_details (compact) -> contact saved, events dropped")
+    else:
+        bad("merge_details (compact) -> %s / %s" % (_out, _rec3))
+    # purana data wipe nahi hona chahiye
+    _ing2.merge_details({"TESTPULL001": {
+        "shipment_id": "TESTPULL001",
+        "customer_info": {"name": None, "address1": None},
+        "hub_info": {}, "bag_info": {}, "events": [], "attributes": []}},
+        compact=True)
+    with open(os.path.join(_tmp4, "detail_pii.json"), encoding="utf-8") as _f:
+        _dd4 = json.load(_f).get("detail") or {}
+    if (_dd4.get("TESTPULL001") or {}).get("customer_name") == "Test Pull":
+        ok("merge_details -> purana customer data bacha")
+    else:
+        bad("merge_details -> purana customer data wipe ho gaya")
+finally:
+    _ing2.paths.PRIVATE_DIR = _old_priv2
+    shutil.rmtree(_tmp4, ignore_errors=True)
 
 section("8. SECRET SCAN")
 import re as _re

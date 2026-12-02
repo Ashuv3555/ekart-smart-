@@ -1,0 +1,312 @@
+"""BULK PULL - bag se linked saare missing tracking IDs ka poora data.
+
+Do phase:
+
+  1. multi  : bulk multi-track (status / items / COD / hub) - chunk 1000.
+               Poore ~19k IDs ka operational data ~3-5 min me.
+  2. detail : per-ID track call (customer name / address / pincode) -
+               20 workers parallel (~1.7 IDs/s -> ~3 ghante).
+
+App ka process har 45 min restart hota hai (host 60-min limit), isliye
+progress PRIVATE state file (pull_state.json) me checkpoint hota hai aur
+app boot par pull apne aap resume ho jaata hai.
+
+Data files:
+  data/shipments.json          public rows (PII-free)
+  data/items.json              public item rows
+  private/detail_pii.json      customer contact (compact form)
+  private/pull_state.json      progress checkpoint
+"""
+import json
+import os
+import threading
+import time
+
+try:
+    from core import ingest, jobs, paths, store, tms
+except ImportError:                     # direct module import
+    from . import ingest, jobs, paths, store, tms  # type: ignore
+
+PRIVATE_DIR = paths.PRIVATE_DIR
+STATE_FILE = os.path.join(PRIVATE_DIR, "pull_state.json")
+
+MULTI_CHUNK = int(os.environ.get("EKART_PULL_CHUNK", "1000"))
+DETAIL_WORKERS = int(os.environ.get("EKART_PULL_WORKERS", "20"))
+DETAIL_BATCH = int(os.environ.get("EKART_PULL_BATCH", "200"))
+RELOAD_EVERY = int(os.environ.get("EKART_PULL_RELOAD_EVERY", "1000"))
+
+_lock = threading.Lock()
+_run_lock = threading.Lock()
+
+
+def _stamp():
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _read_state():
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_state(d):
+    try:
+        os.makedirs(PRIVATE_DIR, exist_ok=True)
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, STATE_FILE)
+        return True
+    except Exception:
+        return False
+
+
+# ── ID lists ──────────────────────────────────────────────────────────────
+def bag_ids():
+    """Saare bag-linked tracking IDs (unique, order me)."""
+    bags, index = store.bag_dataset()
+    out = []
+    seen = set()
+    for b in bags:
+        for sid in (b.get("shipment_ids") or []):
+            if sid and sid not in seen:
+                seen.add(sid)
+                out.append(sid)
+    for sid in (index or {}):
+        if sid not in seen:
+            seen.add(sid)
+            out.append(sid)
+    return out
+
+
+def missing_ids():
+    """Jo bag-linked IDs store me nahi hain."""
+    have = set(store.load()["by_id"].keys())
+    return [i for i in bag_ids() if i not in have]
+
+
+def _fresh_state():
+    store.load()
+    miss = missing_ids()
+    return {"status": "running", "phase": "multi",
+            "started": _stamp(), "updated": _stamp(),
+            "total": len(miss),
+            "multi_pending": miss,
+            "detail_pending": list(miss),
+            "multi_done": 0, "detail_done": 0, "errors": 0,
+            "finished": ""}
+
+
+def status():
+    """Pull ka current state (counts + pending)."""
+    st = _read_state()
+    st["pending_multi"] = len(st.get("multi_pending") or [])
+    st["pending_detail"] = len(st.get("detail_pending") or [])
+    st["running"] = _run_lock.locked()
+    st["state_file"] = STATE_FILE
+    st.setdefault("status", "idle")
+    st.setdefault("phase", "idle")
+    st.setdefault("total", 0)
+    st.setdefault("multi_done", 0)
+    st.setdefault("detail_done", 0)
+    st.setdefault("errors", 0)
+    return st
+
+
+# ── job ───────────────────────────────────────────────────────────────────
+def start(reset=False):
+    """Pull shuru karo (already chal raha ho to wahi job chalega)."""
+    if not tms.secret():
+        return {"ok": False,
+                "error": "EKART_RELAY_SECRET is not configured"}
+    st = _read_state()
+    if reset:
+        st = {}
+    if st.get("status") == "done" and not st.get("multi_pending") \
+            and not st.get("detail_pending"):
+        return {"ok": False, "error": "Pull already finished",
+                "pull": status()}
+    if _run_lock.locked():
+        return {"ok": True, "already": True, "pull": status()}
+    job_id = jobs.start(_run, kind="bulk-pull", meta={})
+    return {"ok": True, "job_id": job_id, "pull": status()}
+
+
+def _detail_one(sid):
+    """Per-ID detail - circuit breaker off (bulk me har ID retry karti hai)."""
+    try:
+        dt = tms._detail_raw(sid, timeout=240, circuit=False)
+    except Exception as e:
+        dt = {"_error": "%s: %s" % (type(e).__name__, e)}
+    return sid, (dt or {})
+
+
+def _run(progress):
+    """Background job body - dono phase, checkpoint ke saath."""
+    with _run_lock:
+        st = _read_state()
+        if not st or st.get("status") in (None, "idle"):
+            st = _fresh_state()
+            _write_state(st)
+        try:
+            _phase_multi(st, progress)
+            _phase_detail(st, progress)
+            st["status"] = "done"
+            st["phase"] = "done"
+            st["finished"] = _stamp()
+            st["updated"] = _stamp()
+            _write_state(st)
+            try:
+                store.reload()
+            except Exception:
+                pass
+            return {"total": st.get("total"), "multi_done": st.get("multi_done"),
+                    "detail_done": st.get("detail_done"),
+                    "errors": st.get("errors")}
+        except Exception as e:
+            st["status"] = "paused"
+            st["error"] = "%s: %s" % (type(e).__name__, e)
+            st["updated"] = _stamp()
+            _write_state(st)
+            raise
+
+
+def _phase_multi(st, progress):
+    """Phase 1 - bulk multi-track (status / items / COD / hub)."""
+    pending = st.get("multi_pending") or []
+    if not pending:
+        st["phase"] = "detail"
+        _write_state(st)
+        return
+    st["phase"] = "multi"
+    _write_state(st)
+    while pending:
+        chunk = pending[:MULTI_CHUNK]
+        recs = tms.multi_track(chunk, chunk=MULTI_CHUNK, timeout=280)
+        if recs:
+            ingest.merge_shipments(recs, store.DATA_DIR)
+        pending = pending[MULTI_CHUNK:]
+        st["multi_pending"] = pending
+        st["multi_done"] = st.get("multi_done", 0) + len(chunk)
+        st["updated"] = _stamp()
+        _write_state(st)
+        try:
+            store.reload()
+        except Exception:
+            pass
+        if progress:
+            progress(st["multi_done"], st.get("total") or 0, "bulk status")
+
+
+def _phase_detail(st, progress):
+    """Phase 2 - per-ID customer detail (PII)."""
+    pending = st.get("detail_pending") or []
+    if not pending:
+        return
+    st["phase"] = "detail"
+    # non-delivered pehle - telecaller ke leads jaldi ready ho
+    by_id = store.load()["by_id"]
+    pending = sorted(pending,
+                     key=lambda s: 0 if (by_id.get(s) or {}).get(
+                         "is_delivered") != "YES" else 1)
+    st["detail_pending"] = pending
+    _write_state(st)
+
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    done_set = set()
+    retry = []
+    batch = []
+    errors = 0
+    empty = 0
+    since_reload = 0
+    last_fail = 0            # consecutive failures (endpoint down detector)
+
+    def flush(force=False):
+        nonlocal batch, since_reload
+        if batch and (force or len(batch) >= DETAIL_BATCH):
+            ingest.merge_details(batch, compact=True)
+            batch = []
+            st["detail_pending"] = [x for x in pending if x not in done_set]
+            st["updated"] = _stamp()
+            _write_state(st)
+            # in-memory store refresh (dashboard live dikhe) - har 1000 record
+            if force or since_reload >= RELOAD_EVERY:
+                since_reload = 0
+                try:
+                    store.reload()
+                except Exception:
+                    pass
+
+    def _pass(ids):
+        """Ek wave - list of ids -> (ok_ids, retry_ids, error_count)."""
+        nonlocal batch, errors, empty, last_fail, since_reload
+        retry_ids = []
+        err_count = 0
+        with ThreadPoolExecutor(max_workers=DETAIL_WORKERS) as ex:
+            futs = {ex.submit(_detail_one, sid): sid for sid in ids}
+            for f in as_completed(futs):
+                sid = futs[f]
+                try:
+                    _, dt = f.result()
+                except Exception as e:
+                    dt = {"_error": "%s" % e}
+                err = str(dt.get("_error") or "")
+                if dt and not err:
+                    batch.append({sid: dt})
+                    done_set.add(sid)
+                    st["detail_done"] = st.get("detail_done", 0) + 1
+                    last_fail = 0
+                elif err:
+                    err_count += 1
+                    last_fail += 1
+                    retry_ids.append(sid)
+                else:
+                    # 200 par koi result nahi - shipment hi nahi hai
+                    empty += 1
+                    done_set.add(sid)
+                since_reload += 1
+                if progress:
+                    progress(st.get("detail_done", 0), len(pending),
+                             "customer detail")
+                flush()
+        return retry_ids, err_count
+
+    # ── main pass ────────────────────────────────────────────────────────
+    retry, _ = _pass(pending)
+    flush(force=True)
+
+    # ── retry pass (transient errors / endpoint busy) ────────────────────
+    for rnd in range(3):
+        if not retry:
+            break
+        if last_fail > 20:
+            # endpoint lag raha hai - thoda ruko, phir try karo
+            time.sleep(60)
+        st["detail_pending"] = list(retry)
+        st["updated"] = _stamp()
+        _write_state(st)
+        retry, err_count = _pass(retry)
+        flush(force=True)
+        if err_count:
+            errors += err_count
+
+    if retry:
+        errors += len(retry)
+    st["errors"] = st.get("errors", 0) + errors
+    st["empty"] = st.get("empty", 0) + empty
+    st["detail_pending"] = list(retry)
+    st["updated"] = _stamp()
+    _write_state(st)
+
+
+def resume_if_needed():
+    """App boot par pending pull ko resume karo (app restart = normal)."""
+    st = _read_state()
+    if st.get("status") not in ("running", "paused"):
+        return {"ok": True, "skipped": True, "pull": status()}
+    if _run_lock.locked():
+        return {"ok": True, "already": True}
+    return start()

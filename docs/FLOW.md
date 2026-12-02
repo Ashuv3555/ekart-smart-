@@ -260,4 +260,27 @@ POST /api/prefix-filter {exclude_pos4_p:true}          -> shorthand
 UI: Dashboard -> **Tracking ID Prefix Exclusion** (prefix input + Apply +
 Clear all, and a checkbox for the 4th-character rule).
 
+## 16. Bulk pull (all bag-linked tracking IDs)
+
+The bag search gives bag IDs; every shipment inside a bag is a tracking ID.
+The pull fetches **all of them** in one background run:
+
+| Phase | Call | What it fills | Speed |
+|---|---|---|---|
+| 1 | `multi-track` (chunk 1000) | status, items, COD, hubs, bag | ~1000 IDs / 8 s |
+| 2 | per-ID `track` (20 workers) | customer name / address / pincode, events | ~1.7 IDs / s |
+
+* `GET  /api/pull`  -> progress (`phase`, `multi_done`, `detail_done`,
+  `pending_detail`, `errors`).
+* `POST /api/pull`  -> start the pull (background job, returns immediately).
+* Progress is checkpointed in the **private** file
+  `private/pull_state.json`. The web app restarts every ~45 min (host limit),
+  so the pull **resumes itself** after every restart - nothing is lost.
+* Non-delivered shipments are detailed first, so telecaller leads are ready
+  before the delivered ones are fetched.
+* Customer data is merged **field by field** and stored compact (no event
+  history) in `private/detail_pii.json` - the public repo stays PII-free.
+* Raw data is never deleted by the pull; the exclusion rules keep working on
+  top of it (hidden IDs are counted, not fetched again).
+
 
