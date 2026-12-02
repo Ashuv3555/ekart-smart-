@@ -33,6 +33,9 @@ STATE_FILE = os.path.join(PRIVATE_DIR, "pull_state.json")
 MULTI_CHUNK = int(os.environ.get("EKART_PULL_CHUNK", "1000"))
 DETAIL_WORKERS = int(os.environ.get("EKART_PULL_WORKERS", "10"))
 DETAIL_BATCH = int(os.environ.get("EKART_PULL_BATCH", "100"))
+# State checkpoint har N record par (app 45 min me restart hota hai -
+# checkpoint nahi hua to woh kaam dobara hoga).
+CKPT_EVERY = int(os.environ.get("EKART_PULL_CKPT", "25"))
 RELOAD_EVERY = int(os.environ.get("EKART_PULL_RELOAD_EVERY", "2000"))
 # Relay (free PHP hosting) har poll request me bottleneck hota hai - 0.7s
 # poll se relay saturate ho jata tha aur fetch fail hote the. 1.5s safe hai
@@ -252,16 +255,14 @@ def _phase_detail(st, progress):
     errors = 0
     empty = 0
     since_reload = 0
+    since_ckpt = 0
     last_fail = 0            # consecutive failures (endpoint down detector)
 
     def flush(force=False):
-        nonlocal batch, since_reload
+        nonlocal batch, since_reload, since_ckpt
         if batch and (force or len(batch) >= DETAIL_BATCH):
             ingest.merge_details(batch, compact=True)
             batch = []
-            st["detail_pending"] = [x for x in pending if x not in done_set]
-            st["updated"] = _stamp()
-            _write_state(st)
             # in-memory store refresh (dashboard live dikhe) - har 1000 record
             if force or since_reload >= RELOAD_EVERY:
                 since_reload = 0
@@ -269,10 +270,20 @@ def _phase_detail(st, progress):
                     store.reload()
                 except Exception:
                     pass
+        # ── checkpoint ──
+        # App har 45 min restart hota hai - state file nahi likha to woh
+        # 45 min ka kaam dobara hoga. Isliye har 25 record par state likho
+        # (370 KB ka write, 1-2 sec me ho jaata hai).
+        since_ckpt += 1
+        if force or since_ckpt >= CKPT_EVERY:
+            since_ckpt = 0
+            st["detail_pending"] = [x for x in pending if x not in done_set]
+            st["updated"] = _stamp()
+            _write_state(st)
 
     def _pass(ids):
         """Ek wave - list of ids -> (retry_ids, error_count)."""
-        nonlocal batch, errors, empty, last_fail, since_reload
+        nonlocal batch, errors, empty, last_fail, since_reload, since_ckpt
         retry_ids = []
         err_count = 0
         t_start = time.time()
