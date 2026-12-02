@@ -38,8 +38,8 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 # ⚠️ CONNECT timeout alag rakha hai. Dead relay (byethost) TCP connect hi
 # blackhole karta hai - pehle har call 45s x 3 = 135s lagti thi aur nginx
 # 60s par request maar deta tha (browser me "Loading..." atak jaata tha).
-# Ab connect 8s me fail hota hai, read timeout pura chalta hai.
-CONNECT_TIMEOUT = float(os.environ.get("EKART_RELAY_CONNECT_TIMEOUT", "8"))
+# Ab connect 5s me fail hota hai, read timeout pura chalta hai.
+CONNECT_TIMEOUT = float(os.environ.get("EKART_RELAY_CONNECT_TIMEOUT", "5"))
 
 # Circuit breaker - mar gaya relay 120s ke liye skip (uske baad 1 probe).
 DEAD_TTL = float(os.environ.get("EKART_RELAY_DEAD_TTL", "120"))
@@ -428,6 +428,23 @@ def dead_hosts():
     now = time.time()
     return {h: round(now - t, 1) for h, t in _DEAD.items()
             if now - t < DEAD_TTL}
+
+
+def relay_states():
+    """Har relay URL ka current circuit state (health screen ke liye)."""
+    now = time.time()
+    out = []
+    for i, u in enumerate(RELAY_URLS):
+        h = _host(u)
+        t = _DEAD.get(h)
+        dead_for = 0.0
+        if t and now - t < DEAD_TTL:
+            dead_for = now - t
+        out.append({"url": u, "host": h,
+                    "role": "primary" if i == 0 else "standby",
+                    "dead": bool(dead_for),
+                    "dead_for": round(dead_for, 1)})
+    return out
 
 
 def _alive_urls(urls=None):

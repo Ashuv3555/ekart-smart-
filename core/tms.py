@@ -876,17 +876,17 @@ def client_status(timeout=25):
 
 
 def relay_health(timeout=12):
-    """Relay health - SAARI relay URLs parallel probe (kabhi hang nahi).
+    """Relay health - SAARI relay URLs ka status (kabhi hang nahi).
 
-    Har URL ka apna result deta hai (up / down + error + devices + queue),
-    taaki Relay Health screen par pata chale kaunsa relay mar gaya hai.
-    Circuit breaker bypass hota hai (probe=True) - mar gaye relay ko bhi
-    dikhana hai.
+    Circuit breaker respect hota hai: jo relay abhi mar gaya hai use
+    dobara probe nahi karte (warna har page load 5-12s lagta). Uska
+    status cache se report hota hai - 120s baad wapas probe hota hai.
     """
     t0 = time.time()
+    states = {s["url"]: s for s in relay_client.relay_states()}
     try:
         res = relay_client.post_all({"key": secret(), "action": "client_status"},
-                                     timeout=timeout, retries=2, probe=True)
+                                     timeout=timeout, retries=2, probe=False)
     except Exception as e:
         return {"ok": False, "error": "%s: %s" % (type(e).__name__, e),
                 "relays": [], "secs": round(time.time() - t0, 1)}
@@ -894,12 +894,17 @@ def relay_health(timeout=12):
     for i, (u, r) in enumerate(res):
         r = r or {}
         devs = r.get("devices") or []
+        st = states.get(u) or {}
+        err = r.get("_error") or r.get("error") or ""
+        if st.get("dead") and not err:
+            err = ("unreachable (last checked %.0fs ago)"
+                   % (st.get("dead_for") or 0))
         out.append({
             "url": u,
-            "host": relay_client._host(u),
-            "role": "primary" if i == 0 else "standby",
+            "host": st.get("host") or relay_client._host(u),
+            "role": st.get("role") or ("primary" if i == 0 else "standby"),
             "ok": bool(r.get("ok")) and not r.get("_error"),
-            "error": r.get("_error") or r.get("error") or "",
+            "error": err,
             "devices": [{"host": v.get("host"), "vpn": v.get("vpn"),
                          "last_seen": v.get("last_seen"),
                          "version": v.get("version")}
