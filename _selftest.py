@@ -1101,6 +1101,12 @@ try:
         ok("advance delivery hook -> non-delivered status skipped")
     else:
         bad("advance delivery hook -> %s" % _hook)
+    # khali run id se koi run record nahi banna chahiye
+    _adv.update_run("", status="done")
+    if "" not in _adv.runs():
+        ok("advance run -> blank run id se koi record nahi banta")
+    else:
+        bad("advance run -> blank run id se record ban gaya")
 
     # 10. FULL PIPELINE (offline - TMS calls mocked, koi real network nahi)
     _bag_rows, _bag_idx = _adv.store.bag_dataset()

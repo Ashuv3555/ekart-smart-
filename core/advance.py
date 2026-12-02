@@ -164,6 +164,10 @@ def save_runs(runs_map):
 
 
 def update_run(run_id, **fields):
+    # run_id blank hai (delivery hook background me chalta hai) to koi
+    # run record nahi banega - warna history me ek khali entry aa jayegi.
+    if not run_id:
+        return {}
     with _lock:
         rs = runs()
         rec = rs.get(run_id) or {}
@@ -203,6 +207,9 @@ def run_list(limit=25):
 
 
 def _log(run_id, msg):
+    if not run_id:
+        print("[ADVANCE] %s" % msg, flush=True)
+        return
     with _lock:
         rec = update_run(run_id)
         log = list(rec.get("log") or [])
