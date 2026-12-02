@@ -233,6 +233,66 @@ def set_order(mobiles):
     return {"ok": True, "order": order}
 
 
+# ── DELIVERY BOY (team + area ek saath) ──────────────────────────────────
+def add_dp(name, mobile, pincodes=None, active=True):
+    """Naya delivery boy add karo (team list + uska area).
+
+    Team me add hote hi wo app ke 'Delivery Boy' signup list me aa jaata
+    hai aur area me uske route ke pincodes assign ho jaate hain.
+    """
+    mob = _norm_mobile(mobile)
+    if not mob:
+        return {"ok": False, "error": "a mobile number is required"}
+    mem = leads.add_member(name or mob, mob, role="dp", active=active)
+    area = save_area(mob, name=name or mob, pincodes=pincodes or [],
+                     active=active)
+    return {"ok": True, "member": mem.get("member") or {},
+            "area": area.get("area") or {}}
+
+
+def remove_dp(mobile, reassign_to=None):
+    """Delivery boy hatao - team se, area se aur uske leads se.
+
+    Uske leads kisi aur delivery boy ko de diye jaate hain (taaki koi
+    parcel orphan na ho). Koi delivery boy nahi bacha to sirf DP hat
+    jaata hai (lead TC ke paas hi rehta hai).
+    """
+    mob = _norm_mobile(mobile)
+    if not mob:
+        return {"ok": False, "error": "a mobile number is required"}
+    with _lock:
+        d = load()
+        raw = d.get("areas") or {}
+        raw.pop(mob, None)
+        d["areas"] = raw
+        d["order"] = [x for x in (d.get("order") or []) if str(x) != mob]
+        save(d)
+        # team se hatao
+        mem = [m for m in leads.team() if m.get("mobile") != mob]
+        leads.save_team(mem)
+        # uske leads kisi aur DP ko do
+        others = [m for m in dp_order()]
+        target = _norm_mobile(reassign_to) if reassign_to else ""
+        if target not in others:
+            target = others[0] if others else ""
+        a = leads.assignments()
+        moved = 0
+        for rec in a.values():
+            if rec.get("dp") != mob:
+                continue
+            if target:
+                rec["dp"] = target
+            else:
+                rec.pop("dp", None)
+            rec["at"] = _stamp()
+            rec["by"] = "routes"
+            moved += 1
+        if moved:
+            leads.save_assignments(a)
+    return {"ok": True, "deleted": mob, "reassigned": moved,
+            "new_dp": target}
+
+
 # ── derived data ─────────────────────────────────────────────────────────
 def pincode_map():
     """pincode -> delivery boy mobile (active areas, route order wins)."""

@@ -1081,25 +1081,6 @@ def api_hubs():
                                 "unassigned_hubs": len(unassigned)}})
 
 
-@app.route("/api/hubs", methods=["POST"])
-def api_hub_set():
-    """Delivery partner + bridge number set karo (hub-wise, instant)."""
-    p = request.get_json(silent=True) or {}
-    hub = (p.get("hub") or "").strip()
-    if not hub:
-        return jsonify({"ok": False, "error": "Hub is required"}), 400
-    r = ops.set_hub(hub, dp=p.get("dp") or "", dp_name=p.get("dp_name") or "",
-                    bridge=p.get("bridge") or "", pin=p.get("pin") or "",
-                    by=session.get("admin_id") or "admin")
-    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
-
-
-@app.route("/api/hubs/<path:hub>", methods=["DELETE"])
-def api_hub_delete(hub):
-    ops.remove_hub(hub)
-    return jsonify({"ok": True})
-
-
 # ── ADMIN REPORTING: calls, delivered, cancelled ────────────────────────
 @app.route("/api/calls")
 def api_calls():
@@ -1331,16 +1312,80 @@ def api_advance_config():
                     "pincodes": sorted(advance.working_pincodes(cfg))})
 
 
-# ══ DELIVERY BOY AREAS & ROUTES (serve pincodes + drag order) ═══════════
-@app.route("/api/advance/areas", methods=["GET"])
-def api_advance_areas():
-    """Delivery boy areas (routes) - order + pincodes."""
-    return jsonify({"ok": True, "areas": dpareas.summary(),
+# ══ DELIVERY ROUTES (areas + pincodes + hubs + delivery boys) ═══════════
+# Ye alag section hai - isme pincode / hub add-remove karne ke liye
+# Advance Filter dobara chalane ki zaroorat NAHI padti.
+@app.route("/api/routes")
+def api_routes():
+    """Routes & areas ka poora data (ek hi call me)."""
+    store.load()
+    hm = ops.hubs_map()
+    mem = {m["mobile"]: m for m in leads.team()}
+    counts = {}
+    for s in store.all_shipments():
+        h = s.get("delivery_hub") or ""
+        if h:
+            counts[h] = counts.get(h, 0) + 1
+    hubs = []
+    for h, rec in hm.items():
+        hubs.append({
+            "hub": h, "dp": rec.get("dp") or "",
+            "dp_name": rec.get("dp_name") or (mem.get(rec.get("dp")) or {}).get("name", ""),
+            "bridge": rec.get("bridge") or "", "pin": rec.get("pin") or "",
+            "active": rec.get("active", True), "at": rec.get("at") or "",
+            "shipments": counts.get(h, 0),
+        })
+    hubs.sort(key=lambda r: (-r["shipments"], r["hub"].lower()))
+    unassigned = [{"hub": h, "shipments": n}
+                  for h, n in counts.items() if h not in hm]
+    unassigned.sort(key=lambda r: -r["shipments"])
+    areas = dpareas.summary()
+    return jsonify({
+        "ok": True,
+        "areas": areas,
+        "team": leads.team_stats(),
+        "hubs": hubs,
+        "unassigned_hubs": unassigned,
+        "summary": {
+            "delivery_boys": areas.get("count", 0),
+            "active_routes": areas.get("active_count", 0),
+            "serve_pincodes": areas.get("serve_count", 0),
+            "assigned_hubs": len(hubs),
+            "total_hubs": len(counts),
+            "unassigned_hubs": len(unassigned),
+        },
+    })
+
+
+@app.route("/api/routes/dp", methods=["POST"])
+def api_routes_dp_add():
+    """Naya delivery boy add (team list + uska route)."""
+    p = request.get_json(silent=True) or {}
+    mobile = (p.get("mobile") or "").strip()
+    name = (p.get("name") or "").strip()
+    if not mobile:
+        return jsonify({"ok": False, "error": "Delivery boy mobile is required"}), 400
+    r = dpareas.add_dp(name, mobile, pincodes=p.get("pincodes"),
+                        active=p.get("active", True))
+    if not r.get("ok"):
+        return jsonify(r), 400
+    return jsonify({"ok": True, "member": r.get("member"),
+                    "area": r.get("area"),
+                    "areas": dpareas.summary(),
                     "team": leads.team_stats()})
 
 
+@app.route("/api/routes/dp/<path:mobile>", methods=["DELETE"])
+def api_routes_dp_delete(mobile):
+    """Delivery boy hatao (team + area + uske leads reassign)."""
+    r = dpareas.remove_dp(mobile)
+    return jsonify({"ok": True, "areas": dpareas.summary(),
+                    "team": leads.team_stats(), "reassigned": r.get("reassigned", 0)})
+
+
+@app.route("/api/routes/area", methods=["POST"])
 @app.route("/api/advance/areas", methods=["POST"])
-def api_advance_area_save():
+def api_routes_area_save():
     """Ek delivery boy ka area save (name + pincodes + active)."""
     p = request.get_json(silent=True) or {}
     mobile = (p.get("mobile") or "").strip()
@@ -1361,8 +1406,9 @@ def api_advance_area_save():
                     "areas": dpareas.summary()})
 
 
+@app.route("/api/routes/area/order", methods=["POST"])
 @app.route("/api/advance/areas/order", methods=["POST"])
-def api_advance_area_order():
+def api_routes_area_order():
     """Drag & drop order save (route / calling order)."""
     p = request.get_json(silent=True) or {}
     order = p.get("order") or []
@@ -1373,11 +1419,57 @@ def api_advance_area_order():
                     "areas": dpareas.summary()})
 
 
-@app.route("/api/advance/areas/<mobile>", methods=["DELETE"])
-def api_advance_area_delete(mobile):
+@app.route("/api/routes/area/<path:mobile>", methods=["DELETE"])
+@app.route("/api/advance/areas/<path:mobile>", methods=["DELETE"])
+def api_routes_area_delete(mobile):
     """Area hatao (delivery boy team me se nahi hata)."""
     r = dpareas.delete_area(mobile)
     return jsonify({"ok": True, "areas": dpareas.summary()})
+
+
+@app.route("/api/routes/hub", methods=["POST"])
+@app.route("/api/hubs", methods=["POST"])
+def api_hub_set():
+    """Delivery partner + bridge number set karo (hub-wise, instant)."""
+    p = request.get_json(silent=True) or {}
+    hub = (p.get("hub") or "").strip()
+    if not hub:
+        return jsonify({"ok": False, "error": "Hub is required"}), 400
+    r = ops.set_hub(hub, dp=p.get("dp") or "", dp_name=p.get("dp_name") or "",
+                    bridge=p.get("bridge") or "", pin=p.get("pin") or "",
+                    by=session.get("admin_id") or "admin")
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+@app.route("/api/routes/hub/<path:hub>", methods=["DELETE"])
+@app.route("/api/hubs/<path:hub>", methods=["DELETE"])
+def api_hub_delete(hub):
+    ops.remove_hub(hub)
+    return jsonify({"ok": True})
+
+
+@app.route("/api/routes/apply", methods=["POST"])
+def api_routes_apply():
+    """Routes change ke baad working data + assignment refresh.
+
+    Koi TMS call nahi - permanent asset use hota hai. Naye pincode / hub
+    turant apply ho jaate hain, Advance Filter dobara chalane ki
+    zaroorat nahi.
+    """
+    p = request.get_json(silent=True) or {}
+    run_id = (p.get("run_id") or "").strip() or None
+    r = advance.reapply(run_id)
+    if not r.get("ok"):
+        return jsonify(r), 400
+    return jsonify({"ok": True, "result": r,
+                    "areas": dpareas.summary()})
+
+
+@app.route("/api/advance/areas", methods=["GET"])
+def api_advance_areas():
+    """Delivery boy areas (routes) - order + pincodes."""
+    return jsonify({"ok": True, "areas": dpareas.summary(),
+                    "team": leads.team_stats()})
 
 
 @app.route("/api/advance/run", methods=["POST"])

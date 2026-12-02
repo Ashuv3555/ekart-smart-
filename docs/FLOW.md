@@ -317,7 +317,7 @@ runs in the background:
 | 2 | prefix exclusion - global 4th-char rule **+** module prefixes | `store.filter_ids` + config |
 | 3 | bulk search (`multi-track`, chunk 1000) | TMS via relay |
 | 4 | **permanent data asset** saved | `private/advance/assets/<run>.json` |
-| 5 | pincode-wise filter = **the main working data** | config pincodes + pincode map |
+| 5 | pincode-wise filter = **the main working data** | serve pincodes from `core/dpareas.py` (Routes & Areas) |
 | 6 | single search (full customer record) for the working rows | `tms.track_many` |
 | 7 | automatic **pincode-wise delivery-boy assignment** (one file write) + **equal call distribution** among telecallers | `core/leads.py` |
 | 8 | bridge numbers - telecaller side **and** delivery-boy side | `private/bridge_sides.json` |
@@ -352,29 +352,45 @@ The moment a lead is marked **delivered / confirmed / succeeded**
 * All customer data stays in the **private** folder (gitignored) - the public
   repo never sees a name, address or payment transaction ID.
 
-## 18. Delivery boy areas & routes (serve pincodes)
+## 18. Delivery Routes (areas · pincodes · hubs) — its own section
 
 There is **no separate "serve pincode" list**. A delivery boy's **area** is
 the set of pincodes he serves, and the union of all active areas **is** the
 serve-pincode list - so the pincode-wise filter and the assignment always
 agree.
 
+The whole thing lives in its **own screen** (`Routes & Areas` in the left
+nav, right before `Advance Filter`), so it is set up **once** and the
+Advance Filter never has to be touched again. Adding or removing a pincode
+or a hub later is a two-click job in that section.
+
+| Card | What it does |
+|---|---|
+| **1 · Delivery boys** | add a new delivery boy (name + mobile + route pincodes) or remove one - the app signup list and the team list update immediately; a removed delivery boy's leads go to the next delivery boy in the route order |
+| **2 · Areas & routes** | the pincodes of every delivery boy + drag to set the route (calling) order; **Apply to current leads** refreshes the working data and the assignment without any TMS call |
+| **3 · Hubs** | hub -> delivery boy + bridge number; add a new hub or remove one (the old `Hubs` tab was merged here) |
+
 | Item | Where | Notes |
 |---|---|---|
 | area list + drag order | `private/dp_areas.json` | private, gitignored |
-| module | `core/dpareas.py` | save / delete / order / pincode map |
-| API | `/api/advance/areas` (GET, POST), `/api/advance/areas/order` (POST), `/api/advance/areas/<mobile>` (DELETE) | |
-| UI | Advance Filter, card **2 · Delivery boy areas & routes** | drag the grip to reorder |
+| module | `core/dpareas.py` | save / delete / order / pincode map / add+remove delivery boy |
+| API | `/api/routes` (GET), `/api/routes/dp` (POST, DELETE), `/api/routes/area` (POST), `/api/routes/area/order` (POST), `/api/routes/area/<mobile>` (DELETE), `/api/routes/hub` (POST, DELETE), `/api/routes/apply` (POST) | `/api/advance/areas*` still works as an alias |
+| UI | `Routes & Areas` in the left nav | drag the grip to reorder |
 
 Rules:
 
 * **Drag order = route order = calling order.** The first area in the list is
   called first, the second area second, and so on. The working-data table is
-  sorted in the same order.
+  sorted in the same order, and the telecaller app lists the leads in that
+  order too.
 * An **inactive** area is not served at all - its pincodes leave the filter.
 * A delivery boy added from this screen is added to the team list as well, so
   assignment and the apps see him immediately.
 * The pincode -> delivery-boy map from the areas wins over the old sheet map.
+* **Apply to current leads** re-runs only the working-data + assignment step
+  on the permanent asset (no TMS search): new pincodes get their delivery
+  boy and telecaller at once, and calls already in progress keep their
+  telecaller.
 * Calls are **always split equally** among all telecallers (round robin);
   the bridge number is then made for each telecaller and each delivery boy -
   there is no "telecaller mobile" setting anywhere.

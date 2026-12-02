@@ -1418,7 +1418,7 @@ async function loadAdvance() {
       serveInfo.textContent = serve.length
         ? ` Serving ${serve.length} pincode(s): ` + serve.slice(0, 14).join(', ') +
           (serve.length > 14 ? '…' : '')
-        : ' No area has pincodes yet — add them below.';
+        : ' No route has pincodes yet — add them in “Routes & Areas”.';
     }
 
     $('#advSub').textContent = run.status
@@ -1460,7 +1460,6 @@ async function loadAdvance() {
       loadAdvanceRows();
     });
 
-    await loadAreas();
     await loadAdvanceRows();
   } catch (e) {
     tb.innerHTML = `<tr><td colspan="11" class="dim pad">${esc(e.message)}</td></tr>`;
@@ -1520,17 +1519,17 @@ async function loadAdvanceRows() {
   }
 }
 
-/* ── DELIVERY BOY AREAS & ROUTES (serve pincodes + drag order) ── */
-let ADV_AREAS = [];
+/* ── DELIVERY ROUTES (areas · pincodes · hubs · delivery boys) ── */
+let ROUTE_AREAS = [];
 
 function renderAreas() {
-  const list = $('#advAreaList');
+  const list = $('#rtAreaList');
   if (!list) return;
-  if (!ADV_AREAS.length) {
-    list.innerHTML = '<li class="dim pad">No delivery boy yet — add one below</li>';
+  if (!ROUTE_AREAS.length) {
+    list.innerHTML = '<li class="dim pad">No delivery boy yet — add one above</li>';
     return;
   }
-  list.innerHTML = ADV_AREAS.map((a, i) => `<li class="dpa-item" draggable="true"
+  list.innerHTML = ROUTE_AREAS.map((a, i) => `<li class="dpa-item" draggable="true"
       data-mobile="${esc(a.mobile || '')}">
     <div class="dpa-head">
       <span class="dpa-grip" title="Drag to reorder">&#8942;&#8942;</span>
@@ -1550,10 +1549,10 @@ function renderAreas() {
 }
 
 function wireAreaEvents() {
-  const list = $('#advAreaList');
+  const list = $('#rtAreaList');
   if (!list) return;
   let dragFrom = -1;
-  $$('#advAreaList .dpa-item').forEach((it, idx) => {
+  $$('#rtAreaList .dpa-item').forEach((it, idx) => {
     it.ondragstart = ev => {
       dragFrom = idx;
       it.classList.add('dragging');
@@ -1561,7 +1560,7 @@ function wireAreaEvents() {
     };
     it.ondragend = () => {
       it.classList.remove('dragging');
-      $$('#advAreaList .dpa-item').forEach(x => x.classList.remove('over'));
+      $$('#rtAreaList .dpa-item').forEach(x => x.classList.remove('over'));
     };
     it.ondragover = ev => {
       ev.preventDefault();
@@ -1573,8 +1572,8 @@ function wireAreaEvents() {
       it.classList.remove('over');
       const to = idx;
       if (dragFrom < 0 || dragFrom === to) return;
-      const moved = ADV_AREAS.splice(dragFrom, 1)[0];
-      ADV_AREAS.splice(to, 0, moved);
+      const moved = ROUTE_AREAS.splice(dragFrom, 1)[0];
+      ROUTE_AREAS.splice(to, 0, moved);
       dragFrom = -1;
       renderAreas();
     };
@@ -1588,12 +1587,13 @@ function wireAreaEvents() {
     }
     const del = it.querySelector('.dpa-del');
     if (del) del.onclick = async () => {
-      if (!confirm('Remove this delivery boy area?')) return;
+      if (!confirm('Remove this delivery boy route? His leads go to the ' +
+        'next delivery boy in the route order.')) return;
       try {
-        await api('/api/advance/areas/' + encodeURIComponent(it.dataset.mobile),
+        await api('/api/routes/dp/' + encodeURIComponent(it.dataset.mobile),
           { method: 'DELETE' });
-        toast('Area removed', 'ok');
-        loadAdvance();
+        toast('Delivery boy removed', 'ok');
+        loadRoutes();
       } catch (e) { toast('Fail: ' + e.message, 'bad'); }
     };
   });
@@ -1601,17 +1601,44 @@ function wireAreaEvents() {
 
 async function loadAreas() {
   try {
-    const r = await api('/api/advance/areas');
-    ADV_AREAS = (r.areas && r.areas.areas) || [];
+    const r = await api('/api/routes');
+    ROUTE_AREAS = (r.areas && r.areas.areas) || [];
     renderAreas();
+    renderRouteDps(r);
   } catch (e) {
-    const list = $('#advAreaList');
+    const list = $('#rtAreaList');
     if (list) list.innerHTML = `<li class="dim pad">${esc(e.message)}</li>`;
   }
 }
 
+function renderRouteDps(data) {
+  const tb = $('#rtDpTbl tbody');
+  if (!tb) return;
+  const areas = (data.areas && data.areas.areas) || [];
+  tb.innerHTML = areas.map((a, i) => `<tr>
+    <td class="num">${i + 1}</td>
+    <td>${esc(a.name || '—')}</td>
+    <td class="mono dim">${esc(a.mobile || '—')}</td>
+    <td class="num">${a.pincode_count || 0}</td>
+    <td>${a.active ? '<span class="chip green">active</span>'
+                   : '<span class="chip gray">inactive</span>'}</td>
+    <td><button class="btn sm ghost" data-rt-del="${esc(a.mobile || '')}">
+      Remove</button></td>
+  </tr>`).join('') || '<tr><td colspan="6" class="dim pad">No delivery boy yet</td></tr>';
+  $$('#rtDpTbl button[data-rt-del]').forEach(b => b.onclick = async () => {
+    if (!confirm('Remove this delivery boy? His leads go to the next ' +
+      'delivery boy in the route order.')) return;
+    try {
+      await api('/api/routes/dp/' + encodeURIComponent(b.dataset.rtDel),
+        { method: 'DELETE' });
+      toast('Delivery boy removed', 'ok');
+      loadRoutes();
+    } catch (e) { toast('Fail: ' + e.message, 'bad'); }
+  });
+}
+
 function sortAreas(dir) {
-  ADV_AREAS.sort((a, b) => {
+  ROUTE_AREAS.sort((a, b) => {
     const x = String(a.name || a.mobile || '').toLowerCase();
     const y = String(b.name || b.mobile || '').toLowerCase();
     return dir > 0 ? x.localeCompare(y) : y.localeCompare(x);
@@ -1619,9 +1646,10 @@ function sortAreas(dir) {
   renderAreas();
 }
 
-async function saveAreas() {  const items = $$('#advAreaList .dpa-item');
+async function saveAreas() {
+  const items = $$('#rtAreaList .dpa-item');
   if (!items.length) { toast('Nothing to save', 'bad'); return; }
-  const msg = $('#advAreaMsg');
+  const msg = $('#rtAreaMsg');
   try {
     for (const it of items) {
       const body = {
@@ -1630,36 +1658,103 @@ async function saveAreas() {  const items = $$('#advAreaList .dpa-item');
         pincodes: (it.querySelector('.dpa-pins') || {}).value || '',
         active: !!(it.querySelector('.dpa-active') || {}).checked,
       };
-      await api('/api/advance/areas', {
+      await api('/api/routes/area', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body)
       });
     }
-    await api('/api/advance/areas/order', {
+    await api('/api/routes/area/order', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ order: items.map(it => it.dataset.mobile) })
     });
     if (msg) msg.textContent = 'Saved just now';
-    toast('Delivery boy areas saved', 'ok');
-    loadAdvance();
+    toast('Routes saved', 'ok');
+    loadRoutes();
   } catch (e) { toast('Fail: ' + e.message, 'bad'); }
 }
 
-async function addArea() {
-  const name = (($('#advAreaName') || {}).value || '').trim();
-  const mobile = (($('#advAreaMobile') || {}).value || '').trim();
-  const pins = (($('#advAreaPins') || {}).value || '').trim();
+async function addDeliveryBoy() {
+  const name = (($('#rtDpName') || {}).value || '').trim();
+  const mobile = (($('#rtDpMobile') || {}).value || '').trim();
+  const pins = (($('#rtDpPins') || {}).value || '').trim();
   if (!mobile) { toast('Delivery boy mobile is required', 'bad'); return; }
   try {
-    await api('/api/advance/areas', {
+    await api('/api/routes/dp', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mobile, name, pincodes: pins, active: true })
+      body: JSON.stringify({ name, mobile, pincodes: pins, active: true })
     });
-    const n = $('#advAreaName'), m = $('#advAreaMobile'), p = $('#advAreaPins');
+    const n = $('#rtDpName'), m = $('#rtDpMobile'), p = $('#rtDpPins');
     if (n) n.value = ''; if (m) m.value = ''; if (p) p.value = '';
     toast('Delivery boy added', 'ok');
-    loadAdvance();
+    loadRoutes();
   } catch (e) { toast('Fail: ' + e.message, 'bad'); }
+}
+
+async function applyRoutes() {
+  const msg = $('#rtAreaMsg');
+  if (msg) msg.textContent = 'Applying…';
+  try {
+    const r = await api('/api/routes/apply', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({})
+    });
+    const res = r.result || {};
+    if (msg) {
+      msg.textContent = `Applied — ${res.working || 0} working row(s), ` +
+        `${res.assigned || 0} assigned`;
+    }
+    toast('Routes applied to the current leads', 'ok');
+    loadRoutes();
+  } catch (e) {
+    if (msg) msg.textContent = '';
+    toast('Fail: ' + e.message, 'bad');
+  }
+}
+
+async function loadRoutes() {
+  try {
+    const r = await api('/api/routes');
+    const sum = r.summary || {};
+    const kp = [
+      ['Delivery Boys', sum.delivery_boys || 0, 'routes in the order', 'info'],
+      ['Active Routes', sum.active_routes || 0, 'serving parcels', 'ok'],
+      ['Serve Pincodes', sum.serve_pincodes || 0, 'from the route areas', 'purple'],
+      ['Hubs', sum.assigned_hubs || 0, `of ${sum.total_hubs || 0} assigned`,
+        sum.unassigned_hubs ? 'warn' : ''],
+    ];
+    const k = $('#routeKpis');
+    if (k) {
+      k.innerHTML = kp.map(c => `
+        <div class="kpi ${c[3]}">
+          <div class="kpi-label">${esc(c[0])}</div>
+          <div class="kpi-val">${esc(c[1])}</div>
+          <div class="kpi-sub">${esc(c[2])}</div>
+        </div>`).join('');
+    }
+    const badge = $('#badgeRoute');
+    if (badge) badge.textContent = sum.serve_pincodes || 0;
+    const sub = $('#routeSub');
+    if (sub) {
+      sub.textContent = `${sum.delivery_boys || 0} delivery boy route(s), ` +
+        `${sum.serve_pincodes || 0} serve pincode(s), ` +
+        `${sum.assigned_hubs || 0} hub(s) assigned — the Advance Filter reads ` +
+        `this section automatically.`;
+    }
+    ROUTE_AREAS = (r.areas && r.areas.areas) || [];
+    renderAreas();
+    renderRouteDps(r);
+    const serve = (r.areas && r.areas.serve_pincodes) || [];
+    const info = $('#rtServeInfo');
+    if (info) {
+      info.textContent = serve.length
+        ? ` Serving ${serve.length} pincode(s): ` + serve.slice(0, 14).join(', ') +
+          (serve.length > 14 ? '…' : '')
+        : ' No route has pincodes yet — add them below.';
+    }
+  } catch (e) {
+    toast('Fail: ' + e.message, 'bad');
+  }
+  loadHubs();
 }
 
 async function saveAdvanceConfig() {
@@ -1754,25 +1849,6 @@ async function loadHubs() {
     HUB_ROWS = r.hubs || [];
     HUB_UNASSIGNED = r.unassigned_hubs || [];
     const s = r.summary || {};
-    $('#hubSub').textContent =
-      `${s.assigned_hubs || 0} of ${s.total_hubs || 0} hubs assigned to a ` +
-      `delivery partner · ${s.unassigned_hubs || 0} hubs pending`;
-    const kp = [
-      ['Hubs', s.total_hubs || 0, 'delivery hubs', 'info'],
-      ['Assigned', s.assigned_hubs || 0, 'partner + bridge set', 'ok'],
-      ['Pending', s.unassigned_hubs || 0, 'partner not set',
-        s.unassigned_hubs ? 'warn' : ''],
-      ['Bridge Numbers', HUB_ROWS.filter(h => h.bridge).length,
-        'instant on every tracking ID', 'purple'],
-    ];
-    $('#hubKpis').innerHTML = kp.map(c => `
-      <div class="kpi ${c[3]}">
-        <div class="kpi-label">${esc(c[0])}</div>
-        <div class="kpi-val">${esc(c[1])}</div>
-        <div class="kpi-sub">${esc(c[2])}</div>
-      </div>`).join('');
-    const bh = $('#badgeHub');
-    if (bh) bh.textContent = s.total_hubs || 0;
 
     // hub dropdown - assigned + unassigned hubs
     const pick = $('#hubPick');
@@ -2007,7 +2083,7 @@ function showView(v) {
   if (v === 'itemlist') loadItemList();
   if (v === 'itemmatch') loadItemMatch();
   if (v === 'leads') loadLeads();
-  if (v === 'hubs') loadHubs();
+  if (v === 'routes') loadRoutes();
   if (v === 'advance') loadAdvance();
   if (v === 'reports') loadReports(REP_TAB);
   if (v === 'hr') loadHR();
@@ -2071,16 +2147,20 @@ function init() {
   if (advCfg) advCfg.onclick = saveAdvanceConfig;
   const advPre = $('#advSavePrefixBtn');
   if (advPre) advPre.onclick = saveAdvancePrefixes;
-  const advAreaSave = $('#advAreaSaveBtn');
+  const advAreaSave = $('#rtAreaSaveBtn');
   if (advAreaSave) advAreaSave.onclick = saveAreas;
-  const advAreaReload = $('#advAreaReloadBtn');
-  if (advAreaReload) advAreaReload.onclick = loadAreas;
-  const advAreaAdd = $('#advAreaAddBtn');
-  if (advAreaAdd) advAreaAdd.onclick = addArea;
-  const advAreaAsc = $('#advAreaAsc');
+  const advAreaReload = $('#rtAreaReloadBtn');
+  if (advAreaReload) advAreaReload.onclick = loadRoutes;
+  const advAreaAdd = $('#rtDpAddBtn');
+  if (advAreaAdd) advAreaAdd.onclick = addDeliveryBoy;
+  const advAreaAsc = $('#rtAreaAsc');
   if (advAreaAsc) advAreaAsc.onclick = () => sortAreas(1);
-  const advAreaDesc = $('#advAreaDesc');
+  const advAreaDesc = $('#rtAreaDesc');
   if (advAreaDesc) advAreaDesc.onclick = () => sortAreas(-1);
+  const rtApply = $('#rtApplyBtn');
+  if (rtApply) rtApply.onclick = applyRoutes;
+  const goRoutes = $('#advGoRoutes');
+  if (goRoutes) goRoutes.onclick = () => showView('routes');
   const advSrch = $('#advSearch');
   if (advSrch) {
     let aT = null;

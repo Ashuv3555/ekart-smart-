@@ -528,10 +528,14 @@ def _tc_list():
 
 
 def assign_rows(rows, by="advance", tc=None, dp_by_pincode=True,
-                pin_map=None, dps=None):
+                pin_map=None, dps=None, keep_tc=False):
     """Pincode-wise DP assignment + EQUAL call distribution (ek file write).
 
     rows: [{shipment_id, pincode}]
+    keep_tc=True  -> jis lead par telecaller pehle se hai usko wahi
+                     telecaller milega (calls chal rahi hain to disturb
+                     nahi hoti); sirf nayi leads ko sabse kam load wale
+                     telecaller ke paas bheja jata hai.
     Returns {assigned, dp_used, pincode_hits, missing_pincode, tc_split}
     """
     if pin_map is None:
@@ -549,6 +553,14 @@ def assign_rows(rows, by="advance", tc=None, dp_by_pincode=True,
     miss = 0
     tc_split = {}
     dp_split = {}
+    # telecaller load (kitni calls already hain) - equal sharing ke liye
+    load = {}
+    for _rec in a.values():
+        _t = _rec.get("tc") or ""
+        if _t:
+            load[_t] = load.get(_t, 0) + 1
+    dp_changed = 0
+    tc_order = {m: i for i, m in enumerate(tcs)}
     for row in rows:
         sid = str(row.get("shipment_id") or "").strip()
         if not sid:
@@ -562,13 +574,19 @@ def assign_rows(rows, by="advance", tc=None, dp_by_pincode=True,
             dp = dps[dp_i % len(dps)]
             dp_i += 1
             miss += 1
+        rec = a.get(sid) or {}
         t = tc
         if not t and tcs:
-            # calls EQUALLY distribute (round robin)
-            t = tcs[tc_i % len(tcs)]
-            tc_i += 1
-        rec = a.get(sid) or {}
+            if keep_tc and rec.get("tc") in tcs:
+                # purana telecaller chal raha hai - use mat badlo
+                t = rec.get("tc")
+            else:
+                # calls EQUALLY distribute (sabse kam load wala)
+                t = min(tcs, key=lambda x: (load.get(x, 0), tc_order[x]))
+                load[t] = load.get(t, 0) + 1
         if dp:
+            if rec.get("dp") and rec.get("dp") != dp:
+                dp_changed += 1
             rec["dp"] = dp
             dp_split[dp] = dp_split.get(dp, 0) + 1
         if t:
@@ -584,7 +602,7 @@ def assign_rows(rows, by="advance", tc=None, dp_by_pincode=True,
     return {"assigned": n, "dp_used": len(set(
         r.get("dp") for r in rows if r.get("dp"))),
         "pincode_hits": hits, "missing_pincode": miss,
-        "dps": len(dps), "tcs": len(tcs),
+        "dps": len(dps), "tcs": len(tcs), "dp_changed": dp_changed,
         "tc_split": tc_split, "dp_split": dp_split}
 
 
@@ -620,6 +638,71 @@ def auto_assign_dp(ids, by="advance-auto"):
     out = assign_rows(rows, by=by, dp_by_pincode=False)
     return {"ok": True, "assigned": out["assigned"],
             "pincode_hits": out["pincode_hits"]}
+
+
+# ── RE-APPLY (routes change ke baad, bina TMS run ke) ─────────────────────
+def latest_asset_run():
+    """Latest run jisme permanent data asset hai."""
+    rs = runs()
+    best = ""
+    for rid, rec in rs.items():
+        if not asset_exists(rid):
+            continue
+        if not best:
+            best = rid
+            continue
+        cur = rs.get(best) or {}
+        if (rec.get("created_ts") or 0) >= (cur.get("created_ts") or 0):
+            best = rid
+    return best
+
+
+def reapply(run_id=None, by="routes"):
+    """Routes/areas change ke baad working data + assignment refresh.
+
+    * Koi TMS call NAHI chalti - sirf permanent asset (jo pehle se
+      download ho chuka hai) use hota hai.
+    * Naye pincode serve list me aaye to uske rows working data me aa
+      jaate hain aur delivery boy / telecaller dobara assign hota hai.
+    * Chal rahi calls disturb nahi hoti (purana telecaller wahi rehta hai).
+    """
+    run_id = run_id or latest_asset_run()
+    if not run_id:
+        return {"ok": False, "assigned": 0,
+                "error": "no Advance Filter run with a data asset yet"}
+    asset = load_asset(run_id) or {}
+    ids = asset.get("tracking_ids") or []
+    if not ids:
+        return {"ok": False, "assigned": 0, "run_id": run_id,
+                "error": "this run has no tracking IDs"}
+    cfg = config()
+    pins = working_pincodes(cfg)
+    recs = asset.get("records") or {}
+    rows = []
+    for sid in ids:
+        pin = _pin_for(sid, recs.get(sid) or {})
+        if cfg.get("use_pincode_filter") and pins and pin not in pins:
+            continue
+        rows.append({"shipment_id": sid, "pincode": pin})
+    if not rows:
+        update_run(run_id, working_count=0, assigned=0)
+        return {"ok": True, "run_id": run_id, "working": 0, "assigned": 0,
+                "serve_pincodes": len(pins)}
+    ar = assign_rows(rows, by=by, keep_tc=True)
+    update_run(run_id, working_count=len(rows), assigned=ar["assigned"],
+               tc_split=ar.get("tc_split") or {},
+               dp_split=ar.get("dp_split") or {},
+               reapplied=_stamp())
+    _log(run_id, "routes re-applied - %d working row(s), %d assigned "
+                 "(%d delivery boy changed)" % (len(rows), ar["assigned"],
+                                               ar.get("dp_changed") or 0))
+    return {"ok": True, "run_id": run_id, "working": len(rows),
+            "assigned": ar["assigned"],
+            "dp_changed": ar.get("dp_changed") or 0,
+            "pincode_hits": ar.get("pincode_hits") or 0,
+            "serve_pincodes": len(pins),
+            "tc_split": ar.get("tc_split") or {},
+            "dp_split": ar.get("dp_split") or {}}
 
 
 # ── WORKING ROWS (the main working data) ─────────────────────────────────

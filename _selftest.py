@@ -1397,6 +1397,125 @@ finally:
     _dpa2.STATE_FILE = _dpa_state_saved
     shutil.rmtree(_dpa_dir, ignore_errors=True)
 
+section("14. DELIVERY ROUTES SECTION (areas + hubs + delivery boys)")
+
+_mem = {"members": [
+    {"mobile": "1111111111", "name": "DP One", "role": "dp", "active": True},
+    {"mobile": "2222222222", "name": "DP Two", "role": "dp", "active": True},
+    {"mobile": "3333333333", "name": "TC One", "role": "tc", "active": True}],
+    "assign": {}}
+_leads_saved2 = {k: getattr(leads, k) for k in
+                 ("team", "save_team", "assignments", "save_assignments")}
+_dpa_file_saved2 = _dpa2.STATE_FILE
+_routes_dir2 = tempfile.mkdtemp(prefix="ekart_routes_")
+try:
+    leads.team = lambda: [dict(m) for m in _mem["members"]]
+    leads.save_team = lambda members: (_mem.__setitem__(
+        "members", [dict(m) for m in members]), leads.team())[1]
+    leads.assignments = lambda: dict(_mem["assign"])
+    leads.save_assignments = lambda a: (_mem.__setitem__(
+        "assign", dict(a)), a)[1]
+    _dpa2.STATE_FILE = os.path.join(_routes_dir2, "dp_areas.json")
+
+    # 1. GET /api/routes - poora data ek call me
+    r = c.get("/api/routes")
+    _body = r.get_json() or {}
+    if (r.status_code == 200 and _body.get("ok")
+            and "areas" in _body and "team" in _body and "hubs" in _body
+            and "summary" in _body):
+        ok("GET /api/routes -> 200 + areas/team/hubs/summary")
+    else:
+        bad("GET /api/routes -> %s %s" % (r.status_code, list(_body)))
+
+    # 2. naya delivery boy add (team + area + serve pincode)
+    r = c.post("/api/routes/dp", json={"name": "DP Three",
+                                       "mobile": "4444444444",
+                                       "pincodes": "777777"})
+    _body = r.get_json() or {}
+    _mobiles = [m["mobile"] for m in leads.team()]
+    if (r.status_code == 200 and "4444444444" in _mobiles
+            and "777777" in (_dpa2.serve_pincodes() or [])):
+        ok("POST /api/routes/dp -> team + area + serve pincode add")
+    else:
+        bad("POST /api/routes/dp -> %s %s" % (r.status_code, _mobiles))
+
+    # 3. route order (drag & drop)
+    r = c.post("/api/routes/area/order",
+               json={"order": ["4444444444", "1111111111", "2222222222"]})
+    _body = r.get_json() or {}
+    if (r.status_code == 200 and (_body.get("order") or [])[0] == "4444444444"):
+        ok("POST /api/routes/area/order -> route order saved")
+    else:
+        bad("POST /api/routes/area/order -> %s %s" % (r.status_code, _body))
+
+    # 4. hub add + remove
+    r = c.post("/api/routes/hub", json={"hub": "HUB TEST",
+                                        "dp": "1111111111",
+                                        "bridge": "01112223333"})
+    _body = r.get_json() or {}
+    _hub_ok = r.status_code == 200 and _body.get("ok")
+    r2 = c.get("/api/routes")
+    _hubs = [h["hub"] for h in ((r2.get_json() or {}).get("hubs") or [])]
+    if _hub_ok and "HUB TEST" in _hubs:
+        ok("POST /api/routes/hub -> hub add (delivery boy + bridge)")
+    else:
+        bad("POST /api/routes/hub -> %s %s" % (r.status_code, _hubs))
+    r = c.delete("/api/routes/hub/HUB TEST")
+    _hubs2 = [h["hub"] for h in ((c.get("/api/routes").get_json() or {})
+                                 .get("hubs") or [])]
+    if r.status_code == 200 and "HUB TEST" not in _hubs2:
+        ok("DELETE /api/routes/hub/<hub> -> hub remove")
+    else:
+        bad("DELETE /api/routes/hub -> %s %s" % (r.status_code, _hubs2))
+
+    # 5. delivery boy remove + uske leads ka reassign
+    _mem["assign"] = {"AA0000000001": {"dp": "4444444444",
+                                       "tc": "3333333333"}}
+    r = c.delete("/api/routes/dp/4444444444")
+    _body = r.get_json() or {}
+    _mobiles2 = [m["mobile"] for m in leads.team()]
+    _a = leads.assignments()
+    if (r.status_code == 200 and "4444444444" not in _mobiles2
+            and "777777" not in (_dpa2.serve_pincodes() or [])
+            and _a.get("AA0000000001", {}).get("dp") in
+            ("1111111111", "2222222222")):
+        ok("DELETE /api/routes/dp/<mobile> -> team + area hata, lead reassign")
+    else:
+        bad("DELETE /api/routes/dp -> %s %s %s" % (r.status_code, _mobiles2,
+                                                  _a))
+
+    # 6. Apply to current leads (no TMS call - sirf asset)
+    _ap_saved = {k: getattr(_adv, k) for k in
+                 ("latest_asset_run", "load_asset", "working_pincodes")}
+    try:
+        _adv.latest_asset_run = lambda: "run_test"
+        _adv.load_asset = lambda rid: {
+            "tracking_ids": ["AA0000000001", "AA0000000002"],
+            "records": {"AA0000000001": {"delivery_pincode": "777777"},
+                        "AA0000000002": {"delivery_pincode": "888888"}}}
+        _adv.working_pincodes = lambda cfg=None: {"777777"}
+        r = c.post("/api/routes/apply", json={})
+        _body = r.get_json() or {}
+        _res = _body.get("result") or {}
+        _a2 = leads.assignments()
+        if (r.status_code == 200 and _body.get("ok")
+                and _res.get("assigned", 0) >= 1
+                and _a2.get("AA0000000001", {}).get("dp")
+                and _a2.get("AA0000000002") is None):
+            ok("POST /api/routes/apply -> naye pincode ke rows assign "
+               "(bina TMS run ke)")
+        else:
+            bad("POST /api/routes/apply -> %s %s %s" % (r.status_code, _res,
+                                                       _a2))
+    finally:
+        for _k, _v in _ap_saved.items():
+            setattr(_adv, _k, _v)
+finally:
+    for _k, _v in _leads_saved2.items():
+        setattr(leads, _k, _v)
+    _dpa2.STATE_FILE = _dpa_file_saved2
+    shutil.rmtree(_routes_dir2, ignore_errors=True)
+
 section("8. SECRET SCAN")
 import re as _re
 SECRET_PAT = ["Ekart@" + "Lavaka", "Lavaka" + "#2026"]

@@ -52,9 +52,9 @@
         <span class="nav-ico">⚑</span> Leads
         <span class="nav-badge" id="badgeLead">0</span>
       </button>
-      <button class="nav-item" data-view="hubs">
-        <span class="nav-ico">⌂</span> Hubs
-        <span class="nav-badge" id="badgeHub">0</span>
+      <button class="nav-item" data-view="routes">
+        <span class="nav-ico">⇉</span> Routes & Areas
+        <span class="nav-badge" id="badgeRoute">0</span>
       </button>
       <button class="nav-item" data-view="advance">
         <span class="nav-ico">⚡</span> Advance Filter
@@ -408,28 +408,84 @@
       </section>
 
       <!-- ─── HUBS (hub-wise delivery boy + bridge number) ─── -->
-      <section class="view hidden" id="view-hubs">
+      <!-- ─── DELIVERY ROUTES (areas · pincodes · hubs) ─── -->
+      <section class="view hidden" id="view-routes">
         <div class="page-head">
-          <h1>Hubs — Delivery Partner & Bridge Numbers</h1>
-          <p id="hubSub">—</p>
+          <h1>Delivery Routes — Areas, Pincodes & Hubs</h1>
+          <p id="routeSub">Set it up once here. The Advance Filter reads this
+             section automatically — a new pincode or hub added here applies
+             right away, without running the Advance Filter again.</p>
         </div>
-        <div class="kpi-row" id="hubKpis"></div>
-        <div class="card" style="padding:13px 16px;margin-bottom:14px;
-             display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-          <input id="hubSearch" class="sel" style="max-width:320px"
-                 placeholder="Hub name search…">
-          <select id="hubPick" class="sel" style="max-width:320px"></select>
-          <input id="hubDp" class="sel" style="max-width:190px"
-                 placeholder="Delivery boy mobile">
-          <input id="hubDpName" class="sel" style="max-width:190px"
-                 placeholder="Delivery boy name">
-          <input id="hubBridge" class="sel" style="max-width:190px"
-                 placeholder="Bridge number">
-          <input id="hubPin" class="sel" style="max-width:140px"
-                 placeholder="PIN">
-          <button class="btn primary" id="hubSaveBtn">Save assignment</button>
+        <div class="kpi-row" id="routeKpis"></div>
+
+        <!-- 1 · delivery boys -->
+        <div class="card" style="padding:14px 16px;margin-bottom:14px">
+          <div class="card-head"><h2>1 · Delivery boys</h2>
+            <span class="hint">Add a new delivery boy or remove one — the
+              app signup list updates too</span></div>
+          <div class="dpa-add">
+            <input id="rtDpName" class="sel" style="max-width:200px"
+                   placeholder="Delivery boy name">
+            <input id="rtDpMobile" class="sel" style="max-width:170px"
+                   placeholder="Mobile number">
+            <input id="rtDpPins" class="sel" style="flex:1;min-width:200px"
+                   placeholder="Route pincodes (comma separated, optional)">
+            <button class="btn primary" id="rtDpAddBtn">Add delivery boy</button>
+          </div>
+          <div class="table-wrap" style="margin-top:12px">
+            <table class="tbl hover" id="rtDpTbl">
+              <thead><tr><th class="num">Route</th><th>Name</th><th>Mobile</th>
+                <th class="num">Pincodes</th><th>Status</th><th></th></tr></thead>
+              <tbody></tbody></table></div>
         </div>
-        <div class="card tight">
+
+        <!-- 2 · areas & routes -->
+        <div class="card" style="padding:14px 16px;margin-bottom:14px">
+          <div class="card-head"><h2>2 · Areas & routes</h2>
+            <span class="hint">Drag to set the route order — the first area is
+              called first</span></div>
+          <p class="hint" style="margin:0 0 10px">
+            Assign pincodes to every delivery boy. <b>These assigned pincodes
+            are the serve pincodes</b> — the pincode-wise filter uses exactly
+            this list, so there is no separate serve-pincode setting.
+            <span id="rtServeInfo"></span>
+          </p>
+          <ol class="dpa-list" id="rtAreaList"></ol>
+          <div style="display:flex;gap:9px;margin-top:11px;align-items:center;
+               flex-wrap:wrap">
+            <button class="btn primary" id="rtAreaSaveBtn">Save areas</button>
+            <button class="btn ghost" id="rtAreaReloadBtn">Reload</button>
+            <button class="btn ghost sm" id="rtAreaAsc">Sort A → Z</button>
+            <button class="btn ghost sm" id="rtAreaDesc">Sort Z → A</button>
+            <button class="btn ghost" id="rtApplyBtn">Apply to current leads</button>
+            <span class="hint" id="rtAreaMsg"></span>
+          </div>
+          <p class="hint" style="margin:9px 0 0">
+            <b>Apply to current leads</b> re-checks the working data with the
+            new pincodes and re-assigns the delivery boy and telecaller — no
+            TMS search, no new Advance Filter run.
+          </p>
+        </div>
+
+        <!-- 3 · hubs -->
+        <div class="card" style="padding:14px 16px">
+          <div class="card-head"><h2>3 · Hubs</h2>
+            <span class="hint">Hub → delivery boy + bridge number</span></div>
+          <div style="padding:13px 16px;margin-bottom:14px;
+               display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+            <input id="hubSearch" class="sel" style="max-width:280px"
+                   placeholder="Hub name search…">
+            <select id="hubPick" class="sel" style="max-width:300px"></select>
+            <input id="hubDp" class="sel" style="max-width:190px"
+                   placeholder="Delivery boy mobile">
+            <input id="hubDpName" class="sel" style="max-width:190px"
+                   placeholder="Delivery boy name">
+            <input id="hubBridge" class="sel" style="max-width:190px"
+                   placeholder="Bridge number">
+            <input id="hubPin" class="sel" style="max-width:140px"
+                   placeholder="PIN">
+            <button class="btn primary" id="hubSaveBtn">Save assignment</button>
+          </div>
           <div class="table-wrap tall"><table class="tbl hover" id="hubTbl">
             <thead><tr><th>Hub</th><th class="num">Shipments</th>
               <th>Delivery Boy</th><th>Mobile</th><th>Bridge</th>
@@ -462,32 +518,14 @@
 
         <div class="card" style="padding:14px 16px;margin-bottom:14px">
           <div class="card-head"><h2>2 · Delivery boy areas & routes</h2>
-            <span class="hint">Drag to set the route order — the first area is
-              called first</span></div>
+            <span class="hint">Managed in the “Routes & Areas” section</span></div>
           <p class="hint" style="margin:0 0 10px">
-            Assign pincodes to every delivery boy. <b>These assigned pincodes
-            are the serve pincodes</b> — the pincode-wise filter uses exactly
-            this list, so there is no separate serve-pincode setting.
+            The serve pincodes, the delivery-boy routes and the hub
+            assignments live in their own section, so they can be changed
+            any time without touching this filter.
             <span id="advServeInfo"></span>
           </p>
-          <ol class="dpa-list" id="advAreaList"></ol>
-          <div class="dpa-add">
-            <input id="advAreaName" class="sel" style="max-width:180px"
-                   placeholder="Route name">
-            <input id="advAreaMobile" class="sel" style="max-width:170px"
-                   placeholder="Delivery boy mobile">
-            <input id="advAreaPins" class="sel" style="flex:1;min-width:220px"
-                   placeholder="Pincodes, comma separated">
-            <button class="btn ghost" id="advAreaAddBtn">Add delivery boy</button>
-          </div>
-          <div style="display:flex;gap:9px;margin-top:11px;align-items:center;
-               flex-wrap:wrap">
-            <button class="btn ghost" id="advAreaSaveBtn">Save areas</button>
-            <button class="btn ghost" id="advAreaReloadBtn">Reload</button>
-            <button class="btn ghost sm" id="advAreaAsc">Sort A → Z</button>
-            <button class="btn ghost sm" id="advAreaDesc">Sort Z → A</button>
-            <span class="hint" id="advAreaMsg"></span>
-          </div>
+          <button class="btn ghost" id="advGoRoutes">Open Routes & Areas</button>
         </div>
 
         <div class="card" style="padding:14px 16px;margin-bottom:14px">
