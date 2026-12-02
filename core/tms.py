@@ -918,11 +918,40 @@ def relay_health(timeout=12):
             "secs": round(time.time() - t0, 1)}
 
 
+def vpn_canary(timeout=10):
+    """Chhota LIVE test - kya VPN tunnel sach me UP hai?
+
+    Heartbeat note ("VPN OFF ...") kabhi kabhi stale ya galat hota hai -
+    Accops ka track endpoint slow hone par monitor bhi "VPN OFF" bol
+    deta tha jabki tunnel UP tha. Isliye relay se ek chhota request
+    push karke dekhte hain: koi bhi HTTP response (200/401/404/500)
+    matlab tunnel UP hai, 502/timeout matlab tunnel DOWN.
+    """
+    url = TMS_BASE + "/favicon.ico"
+    t0 = time.time()
+    try:
+        r = _proxy("GET", url, headers={"User-Agent": "Mozilla/5.0"},
+                   timeout=timeout, poll_sleep=1.0)
+    except Exception as e:
+        return {"ok": False, "code": 0,
+                "error": "%s: %s" % (type(e).__name__, e),
+                "secs": round(time.time() - t0, 1)}
+    code = int(r.get("status_code") or 0)
+    if code > 0:
+        return {"ok": True, "code": code,
+                "secs": round(time.time() - t0, 1)}
+    return {"ok": False, "code": 0, "error": r.get("error") or "",
+            "secs": round(time.time() - t0, 1)}
+
+
 def vpn_ready(target=None, stale_minutes=12):
     """VPN laptop ka live status - search se pehle check (2-3 second).
 
     VPN OFF hua to TMS tak request pahunchegi hi nahi (relay pe job
     pending reh jata hai) - isliye pehle hi rok dete hain.
+
+    ⚠️ Heartbeat note akela bharosa nahi - note "VPN OFF" bole to ek
+    live canary chalti hai (8-10s). Canary pass = tunnel UP.
     """
     tgt = (target or PREFER_HOST).lower()
     st = client_status()
@@ -949,14 +978,22 @@ def vpn_ready(target=None, stale_minutes=12):
         degraded = ("vpn on" in low and "http 5" in low) or \
                    ("vpn on" in low and "error" in low)
         ok = (not off)
-        if age_min is not None and age_min > stale_minutes:
-            ok = False
         reason = ""
         if off:
+            # NOTE stale ho sakta hai - asli test karo (canary)
+            cn = vpn_canary(timeout=9)
+            if cn.get("ok"):
+                return {"ok": True, "host": d.get("host"), "vpn": vpn,
+                        "last_seen": d.get("last_seen"), "age_min": age_min,
+                        "degraded": True,
+                        "reason": "VPN note was stale - live check passed "
+                                  "(HTTP %s)" % cn.get("code"),
+                        "canary": cn}
             reason = vpn or "VPN OFF"
         elif degraded:
             reason = vpn or "worker degraded"
         elif age_min is not None and age_min > stale_minutes:
+            ok = False
             reason = "worker %s min se stale" % age_min
         return {"ok": ok, "host": d.get("host"), "vpn": vpn,
                 "last_seen": d.get("last_seen"), "age_min": age_min,

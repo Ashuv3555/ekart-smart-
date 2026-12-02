@@ -11,6 +11,7 @@ Checks:
 import json
 import os
 import sys
+import time
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
@@ -886,6 +887,45 @@ try:
         bad("GET /api/status -> %s %s" % (r.status_code, _body))
 finally:
     _tms_offline.secret = lambda: ""
+
+# 7. VPN gate - stale "VPN OFF" note par live canary chalti hai
+_cs_saved = _tms_offline.client_status
+_can_saved = _tms_offline.vpn_canary
+try:
+    _tms_offline.client_status = lambda timeout=25: {
+        "ok": True, "devices": [{
+            "host": "DESKTOP-3631OUD", "vpn": "VPN OFF (connection timeout)",
+            "last_seen": time.strftime("%Y-%m-%d %H:%M:%S",
+                                       time.gmtime())}]}
+    _tms_offline.vpn_canary = lambda timeout=9: {"ok": True, "code": 200}
+    _vr = _tms_offline.vpn_ready()
+    if _vr.get("ok"):
+        ok("vpn_ready -> stale VPN OFF note par canary pass = search allowed")
+    else:
+        bad("vpn_ready -> stale note par bhi block hua: %s" % _vr)
+    _tms_offline.vpn_canary = lambda timeout=9: {"ok": False, "code": 0,
+                                                  "error": "VPN_OFF"}
+    _vr2 = _tms_offline.vpn_ready()
+    if not _vr2.get("ok") and _vr2.get("reason"):
+        ok("vpn_ready -> canary fail = search blocked with a reason")
+    else:
+        bad("vpn_ready -> canary fail par bhi allow hua: %s" % _vr2)
+    # VPN ON note -> canary ki zaroorat hi nahi
+    _tms_offline.client_status = lambda timeout=25: {
+        "ok": True, "devices": [{
+            "host": "DESKTOP-3631OUD", "vpn": "VPN ON (server HTTP 500)",
+            "last_seen": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())}]}
+    _called = []
+    _tms_offline.vpn_canary = lambda timeout=9: _called.append(1) or \
+        {"ok": True, "code": 200}
+    _vr3 = _tms_offline.vpn_ready()
+    if _vr3.get("ok") and not _called:
+        ok("vpn_ready -> VPN ON note par canary skip hoti hai (fast)")
+    else:
+        bad("vpn_ready -> VPN ON note par canary chali: %s" % _vr3)
+finally:
+    _tms_offline.client_status = _cs_saved
+    _tms_offline.vpn_canary = _can_saved
 
 section("8. SECRET SCAN")
 import re as _re
