@@ -212,6 +212,28 @@ as a fallback (second tab on the login screen) for the older flow.
 
 The base URL lives in `src/config.js` as `API_BASE`.
 
+### APK build
+
+```powershell
+cd Apps\TeleCallerApp\android
+$env:JAVA_HOME="C:\Program Files\Eclipse Adoptium\jdk-21.0.12.101-hotspot"
+$env:ANDROID_HOME="C:\Users\DELL\AppData\Local\Android\Sdk"
+.\gradlew.bat assembleRelease
+```
+
+* Output: `android\app\build\outputs\apk\release\app-release.apk`
+  (copied to `APK\TC_App_v1.49.apk` and `APK\DeliveryBoyApp-v2.9.apk`).
+* `arm64-v8a` only, ~25 MB.
+* The release build signs with `android/app/debug.keystore` **on purpose** -
+  the old installed app has the same signature, so the new APK installs over
+  it as an update. For a Play Store build use `-PuseReleaseKeystore=true`
+  (the production keystore + `android/keystore.properties` are ready; that
+  variant needs one uninstall first).
+* `android/app/build.gradle` holds the version - keep `versionCode` higher
+  than the APK already installed on the phones.
+* The app folders contain a Google service-account key: **never push them to
+  a public remote** (they have no remote on purpose).
+
 ## 14. PII protection (customer detail)
 
 Customer names / addresses live **only** in the private store
