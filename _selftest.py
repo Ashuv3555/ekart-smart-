@@ -1332,10 +1332,12 @@ try:
     _saved_cur = _ops.current_user
     _saved_all = store.all_shipments
     _saved_pinmap = _dpa2.pincode_map
+    _saved_order = _dpa2.dp_order
     try:
         _ops.current_user = lambda: {"mobile": "1111111111", "name": "DP One",
                                      "role": "dp", "active": True}
         _dpa2.pincode_map = lambda: {"110001": "1111111111"}
+        _dpa2.dp_order = lambda: ["1111111111", "2222222222"]
         store.all_shipments = lambda: [
             {"shipment_id": "AA0000000001", "delivery_pincode": "110001",
              "delivery_hub": "HUB X", "status": "OUT_FOR_DELIVERY"},
@@ -1351,10 +1353,30 @@ try:
                "parcels dikhte hain")
         else:
             bad("GET /api/app/leads dp -> %s %s" % (r.status_code, _ids))
+
+        # 9. telecaller ki calling order = delivery boy route order
+        _saved_assign2 = leads.assignments
+        try:
+            leads.assignments = lambda: {
+                "AA0000000001": {"dp": "2222222222", "tc": "3333333333"},
+                "AA0000000002": {"dp": "1111111111", "tc": "3333333333"}}
+            _ops.current_user = lambda: {"mobile": "3333333333", "name": "TC One",
+                                         "role": "tc", "active": True}
+            r = c.get("/api/app/leads?limit=50")
+            _body = r.get_json() or {}
+            _ids = [x.get("tracking_id") for x in (_body.get("rows") or [])]
+            if (_ids and _ids[0] == "AA0000000002"):
+                ok("GET /api/app/leads -> telecaller ki calling order "
+                   "delivery-boy route order follow karti hai")
+            else:
+                bad("GET /api/app/leads tc order -> %s" % _ids)
+        finally:
+            leads.assignments = _saved_assign2
     finally:
         _ops.current_user = _saved_cur
         store.all_shipments = _saved_all
         _dpa2.pincode_map = _saved_pinmap
+        _dpa2.dp_order = _saved_order
 finally:
     _dpa2.leads.team = _team_saved
     _dpa2.STATE_FILE = _dpa_state_saved

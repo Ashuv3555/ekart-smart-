@@ -1622,7 +1622,11 @@ def api_app_leads():
                 if store.is_excluded(sid):
                     continue
                 rows.append(_lead_row(sid, s, a.get(sid), mem, sm, cm, bm))
-            rows.sort(key=lambda r: str(r["tracking_id"]))
+            # delivery boy ke area ke pincodes ke order me parcels
+            pin_order = {p: i for i, p in enumerate(sorted(my_pins))}
+            rows.sort(key=lambda r: (pin_order.get(str(r.get("pincode") or ""),
+                                                   9999),
+                                     str(r["tracking_id"])))
             return jsonify({"ok": True, "role": "dp", "hubs": my_hubs,
                             "pincodes": sorted(my_pins),
                             "total": len(rows), "rows": rows[:limit]})
@@ -1638,8 +1642,13 @@ def api_app_leads():
             if stt in (ops.STATUS_DELIVERED, ops.STATUS_CANCELLED):
                 continue
             rows.append(_lead_row(sid, None, rec, mem, sm, cm, bm))
-        # jis lead par abhi tak call nahi hui usse pehle
-        rows.sort(key=lambda r: (r["calls"], str(r["tracking_id"])))
+        # calling order: jis delivery boy ka route drag & drop me pehle hai,
+        # uske leads pehle call karne hain (phir doosre ka, phir teesra)
+        route = {m: i for i, m in enumerate(dpareas.dp_order())}
+        rows.sort(key=lambda r: (r["calls"],
+                                 route.get(r.get("dp") or "", 9999),
+                                 str(r.get("pincode") or ""),
+                                 str(r["tracking_id"])))
         return jsonify({"ok": True, "role": "tc", "total": len(rows),
                         "rows": rows[:limit]})
 
