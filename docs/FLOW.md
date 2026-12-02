@@ -108,6 +108,26 @@ Delivery boy app: hub-wise parcels -> delivered / cancelled
 * The apps talk to the **same API** as the web app, so all reporting is
   visible in the web app.
 
+### 9.1 Connecting a team member to the apps
+
+The apps are **team-linked**: a person's mobile number decides what he sees.
+
+| Step | Where | What happens |
+|---|---|---|
+| 1 | Web app -> **HR** -> card "App access" | the team list with a `connected / not connected` chip per person |
+| 2 | Same card -> **Connect** | admin sets the name, role and a password -> app account is created (or the password is reset) |
+| 3 | The app -> **EKART SMART** tab | the person signs in with that mobile number + password |
+| 4 | Or the app -> **Sign up** | sign-up works too: if the mobile is already in the team list, the role and name are taken from the team list automatically; if it is new, the person is added to the team list so leads can be assigned |
+
+* `POST /api/app/signup` (team role + name auto-filled, new members join the
+  team list).
+* `POST /api/app/users` (admin creates an account / resets a password).
+* `GET  /api/app/users` (team list + connected state).
+* `DELETE /api/app/users/<mobile>` (admin removes the account **and** all its
+  tokens - the person can no longer sign in).
+* Each app shows a warning when the **wrong app** is used for a role
+  (a telecaller number in the delivery app, or the other way round).
+
 ## 10. HR section (telecallers only)
 
 * Who is **working**, who is **idle**, who is **live**, who is **offline**.
@@ -159,6 +179,9 @@ GET  /api/app/hubs                                            -> DP hubs
 Admin side: `/api/hubs` (GET/POST), `/api/calls`, `/api/calls/summary`,
 `/api/delivered`, `/api/cancelled`, `/api/hr`, `/api/lead-status`,
 `/api/item-list`, `/api/jobs/single-search`, `/api/jobs/bag-shipments`.
+
+App account admin API: `GET/POST /api/app/users`,
+`DELETE /api/app/users/<mobile>`.
 
 ### 12.2 New private files (gitignored, never public)
 
@@ -222,7 +245,7 @@ $env:ANDROID_HOME="C:\Users\DELL\AppData\Local\Android\Sdk"
 ```
 
 * Output: `android\app\build\outputs\apk\release\app-release.apk`
-  (copied to `APK\TC_App_v1.49.apk` and `APK\DeliveryBoyApp-v2.9.apk`).
+  (copied to `APK\TC_App_v1.50.apk` and `APK\DeliveryBoyApp-v3.0.apk`).
 * `arm64-v8a` only, ~25 MB.
 * The release build signs with `android/app/debug.keystore` **on purpose** -
   the old installed app has the same signature, so the new APK installs over
