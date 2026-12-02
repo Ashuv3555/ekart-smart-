@@ -657,24 +657,17 @@ def latest_asset_run():
     return best
 
 
-def reapply(run_id=None, by="routes"):
-    """Routes/areas change ke baad working data + assignment refresh.
+def run_rows(run_id=None):
+    """Current working rows (shipment_id + pincode) for a run.
 
-    * Koi TMS call NAHI chalti - sirf permanent asset (jo pehle se
-      download ho chuka hai) use hota hai.
-    * Naye pincode serve list me aaye to uske rows working data me aa
-      jaate hain aur delivery boy / telecaller dobara assign hota hai.
-    * Chal rahi calls disturb nahi hoti (purana telecaller wahi rehta hai).
+    Serve pincodes ke hisaab se filter - asset ka permanent data use hota
+    hai, koi TMS call nahi.
     """
     run_id = run_id or latest_asset_run()
     if not run_id:
-        return {"ok": False, "assigned": 0,
-                "error": "no Advance Filter run with a data asset yet"}
+        return "", []
     asset = load_asset(run_id) or {}
     ids = asset.get("tracking_ids") or []
-    if not ids:
-        return {"ok": False, "assigned": 0, "run_id": run_id,
-                "error": "this run has no tracking IDs"}
     cfg = config()
     pins = working_pincodes(cfg)
     recs = asset.get("records") or {}
@@ -684,10 +677,70 @@ def reapply(run_id=None, by="routes"):
         if cfg.get("use_pincode_filter") and pins and pin not in pins:
             continue
         rows.append({"shipment_id": sid, "pincode": pin})
+    return run_id, rows
+
+
+def bridges_missing(rows, sides=("tc", "dp")):
+    """Jin telecaller / delivery boy ke paas bridge number nahi hai, unke
+    liye TMS se bridge number banao.
+
+    Naye delivery boy ko uske route ka bridge chahiye - bina poora
+    Advance Filter dobara chalaye. Sirf wahi bante hain jinke bridge
+    number pehle se nahi hain.
+    """
+    a = leads.assignments()
+    sides_data = bridge_sides()
+    by = {"tc": {}, "dp": {}}
+    for r in rows or []:
+        sid = str(r.get("shipment_id") or "").strip()
+        if not sid:
+            continue
+        rec = a.get(sid) or {}
+        for side in sides:
+            mob = _norm_mobile(rec.get(side))
+            if mob:
+                by[side].setdefault(mob, []).append(sid)
+    out = {"tc": 0, "dp": 0, "made": []}
+    for side in sides:
+        order = dp_route_order() if side == "dp" else []
+        mobiles = sorted(by[side].keys(),
+                         key=lambda m: (order.index(m) if m in order else 9999,
+                                        m))
+        for mob in mobiles:
+            cur = (sides_data.get(side) or {}).get(mob) or {}
+            if cur.get("bridge"):
+                continue          # bridge pehle se hai - chhod do
+            ids = by[side][mob]
+            bm = tms.bridge_many(ids, phone=mob, timeout=120, workers=6)
+            good = sum(1 for rec in (bm or {}).values() if rec.get("bridge"))
+            if good:
+                set_bridges(side, mob, bm)
+                try:
+                    ingest.merge_bridge(bm, store.DATA_DIR)
+                except Exception:
+                    pass
+            out[side] += good
+            out["made"].append({"side": side, "mobile": mob, "count": good})
+    return out
+
+
+def reapply(run_id=None, by="routes"):
+    """Routes/areas change ke baad working data + assignment refresh.
+
+    * Koi TMS call NAHI chalti - sirf permanent asset (jo pehle se
+      download ho chuka hai) use hota hai.
+    * Naye pincode serve list me aaye to uske rows working data me aa
+      jaate hain aur delivery boy / telecaller dobara assign hota hai.
+    * Chal rahi calls disturb nahi hoti (purana telecaller wahi rehta hai).
+    """
+    run_id, rows = run_rows(run_id)
+    if not run_id:
+        return {"ok": False, "assigned": 0,
+                "error": "no Advance Filter run with a data asset yet"}
     if not rows:
         update_run(run_id, working_count=0, assigned=0)
         return {"ok": True, "run_id": run_id, "working": 0, "assigned": 0,
-                "serve_pincodes": len(pins)}
+                "serve_pincodes": len(working_pincodes())}
     ar = assign_rows(rows, by=by, keep_tc=True)
     update_run(run_id, working_count=len(rows), assigned=ar["assigned"],
                tc_split=ar.get("tc_split") or {},
@@ -700,7 +753,7 @@ def reapply(run_id=None, by="routes"):
             "assigned": ar["assigned"],
             "dp_changed": ar.get("dp_changed") or 0,
             "pincode_hits": ar.get("pincode_hits") or 0,
-            "serve_pincodes": len(pins),
+            "serve_pincodes": len(working_pincodes()),
             "tc_split": ar.get("tc_split") or {},
             "dp_split": ar.get("dp_split") or {}}
 

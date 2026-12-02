@@ -390,7 +390,8 @@ Rules:
 * **Apply to current leads** re-runs only the working-data + assignment step
   on the permanent asset (no TMS search): new pincodes get their delivery
   boy and telecaller at once, and calls already in progress keep their
-  telecaller.
+  telecaller. A delivery boy / telecaller who has **no bridge number yet**
+  gets one made in the background (TMS) by the same button.
 * Calls are **always split equally** among all telecallers (round robin);
   the bridge number is then made for each telecaller and each delivery boy -
   there is no "telecaller mobile" setting anywhere.

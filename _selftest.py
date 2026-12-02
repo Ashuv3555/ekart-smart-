@@ -1507,6 +1507,45 @@ try:
         else:
             bad("POST /api/routes/apply -> %s %s %s" % (r.status_code, _res,
                                                        _a2))
+
+        # 7. bridge number nahi hai to background me banta hai (offline mock)
+        _bm_saved2 = _adv.tms.bridge_many
+        _bs_saved2 = _adv.bridge_sides
+        _set_saved2 = _adv.set_bridges
+        try:
+            _calls_b = {"n": 0}
+
+            def _fake_bridge(ids, phone=None, timeout=None, workers=None):
+                _calls_b["n"] += 1
+                return {i: {"bridge": "0111222333", "pin": "1"}
+                        for i in (ids or [])}
+
+            _adv.tms.bridge_many = _fake_bridge
+            _adv.bridge_sides = lambda: {}
+            _adv.set_bridges = lambda side, mob, recs: {"ok": True}
+            r = c.post("/api/routes/apply", json={"bridge": True})
+            _body = r.get_json() or {}
+            _jid = _body.get("job_id")
+            _state = ""
+            for _i in range(40):
+                if not _jid:
+                    break
+                _state = ((c.get("/api/jobs/" + _jid).get_json() or {})
+                          .get("job") or {}).get("state") or ""
+                if _state in ("done", "error"):
+                    break
+                time.sleep(0.25)
+            if (r.status_code == 200 and _jid and _state == "done"
+                    and _calls_b["n"] >= 1):
+                ok("POST /api/routes/apply (bridge) -> missing bridge number "
+                   "background me banta hai")
+            else:
+                bad("POST /api/routes/apply bridge -> %s job=%s state=%s "
+                    "calls=%s" % (r.status_code, _jid, _state, _calls_b["n"]))
+        finally:
+            _adv.tms.bridge_many = _bm_saved2
+            _adv.bridge_sides = _bs_saved2
+            _adv.set_bridges = _set_saved2
     finally:
         for _k, _v in _ap_saved.items():
             setattr(_adv, _k, _v)

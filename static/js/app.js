@@ -1696,7 +1696,7 @@ async function applyRoutes() {
   try {
     const r = await api('/api/routes/apply', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({})
+      body: JSON.stringify({ bridge: true })
     });
     const res = r.result || {};
     if (msg) {
@@ -1705,10 +1705,39 @@ async function applyRoutes() {
     }
     toast('Routes applied to the current leads', 'ok');
     loadRoutes();
+    if (r.job_id) pollBridgeJob(r.job_id, msg);
   } catch (e) {
     if (msg) msg.textContent = '';
     toast('Fail: ' + e.message, 'bad');
   }
+}
+
+function pollBridgeJob(jobId, msg) {
+  let tries = 0;
+  const tick = async () => {
+    tries += 1;
+    try {
+      const rr = await api('/api/jobs/' + jobId);
+      const j = rr.job || rr;
+      if (j.state === 'running') {
+        if (msg) msg.textContent = 'Bridge numbers are being made…';
+        if (tries < 600) setTimeout(tick, 3000);
+        return;
+      }
+      if (j.state === 'error') {
+        if (msg) msg.textContent = 'Applied, but the bridge number failed: ' +
+          (j.error || '');
+        return;
+      }
+      const made = ((j.result || {}).made) || [];
+      if (msg) {
+        msg.textContent = made.length
+          ? `Applied — ${made.length} new bridge number(s) made`
+          : 'Applied — every delivery boy already has a bridge number';
+      }
+    } catch (e) { /* poll khatam */ }
+  };
+  setTimeout(tick, 2500);
 }
 
 async function loadRoutes() {

@@ -1452,17 +1452,26 @@ def api_hub_delete(hub):
 def api_routes_apply():
     """Routes change ke baad working data + assignment refresh.
 
-    Koi TMS call nahi - permanent asset use hota hai. Naye pincode / hub
-    turant apply ho jaate hain, Advance Filter dobara chalane ki
-    zaroorat nahi.
+    * Assignment turant (koi TMS call nahi - permanent asset use hota hai).
+    * Body {"bridge": true} -> jis telecaller / delivery boy ke paas bridge
+      number nahi hai, uska bridge number background me banta hai (TMS).
     """
     p = request.get_json(silent=True) or {}
     run_id = (p.get("run_id") or "").strip() or None
     r = advance.reapply(run_id)
     if not r.get("ok"):
         return jsonify(r), 400
-    return jsonify({"ok": True, "result": r,
-                    "areas": dpareas.summary()})
+    out = {"ok": True, "result": r, "areas": dpareas.summary()}
+    if p.get("bridge"):
+        _rid, _rows = advance.run_rows(r.get("run_id"))
+
+        def _work(progress):
+            progress(0, len(_rows), "bridge numbers")
+            return advance.bridges_missing(_rows)
+
+        out["job_id"] = jobs.start(_work, kind="routes-bridge",
+                                   meta={"run_id": r.get("run_id")})
+    return jsonify(out)
 
 
 @app.route("/api/advance/areas", methods=["GET"])
