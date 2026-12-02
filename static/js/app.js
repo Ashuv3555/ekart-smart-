@@ -1751,10 +1751,13 @@ async function loadRoutes() {
           (serve.length > 14 ? '…' : '')
         : ' No route has pincodes yet — add them below.';
     }
+    await loadHubs({ hubs: r.hubs || [], unassigned_hubs: r.unassigned_hubs || [],
+      summary: { assigned_hubs: sum.assigned_hubs || 0,
+                 total_hubs: sum.total_hubs || 0,
+                 unassigned_hubs: sum.unassigned_hubs || 0 } });
   } catch (e) {
     toast('Fail: ' + e.message, 'bad');
   }
-  loadHubs();
 }
 
 async function saveAdvanceConfig() {
@@ -1840,12 +1843,12 @@ function hubStateChip(active) {
     : '<span class="chip gray">inactive</span>';
 }
 
-async function loadHubs() {
+async function loadHubs(data) {
   const tb = $('#hubTbl tbody');
   tb.innerHTML = '<tr><td colspan="8" class="dim pad">Loading…</td></tr>';
   try {
     const q = (($('#hubSearch') || {}).value || '').trim().toLowerCase();
-    const r = await api('/api/hubs');
+    const r = data || await api('/api/hubs');
     HUB_ROWS = r.hubs || [];
     HUB_UNASSIGNED = r.unassigned_hubs || [];
     const s = r.summary || {};
@@ -1910,7 +1913,7 @@ async function saveHubAssignment() {
     });
     if (!r.ok) { toast(r.error || 'Save failed', 'bad'); return; }
     toast(`Saved — ${hub} · bridge applied to all its tracking IDs`, 'ok');
-    loadHubs();
+    loadRoutes();
   } catch (e) {
     toast(e.message, 'bad');
   }
