@@ -251,7 +251,10 @@ def _phase_detail(st, progress):
     from concurrent.futures import ThreadPoolExecutor, as_completed
     done_set = set()
     retry = []
-    batch = []
+    # ⚠️ batch ek DICT hona chahiye ({tracking_id: detail}) - merge_details
+    # list nahi, dict lega. List bhejne se "AttributeError: 'list' object has
+    # no attribute 'items'" aata tha aur poora detail phase crash ho jata tha.
+    batch = {}
     errors = 0
     empty = 0
     since_reload = 0
@@ -262,7 +265,7 @@ def _phase_detail(st, progress):
         nonlocal batch, since_reload, since_ckpt
         if batch and (force or len(batch) >= DETAIL_BATCH):
             ingest.merge_details(batch, compact=True)
-            batch = []
+            batch = {}
             # in-memory store refresh (dashboard live dikhe) - har 1000 record
             if force or since_reload >= RELOAD_EVERY:
                 since_reload = 0
@@ -300,7 +303,7 @@ def _phase_detail(st, progress):
                     dt = {"_error": "%s" % e}
                 err = str(dt.get("_error") or "")
                 if dt and not err:
-                    batch.append({sid: dt})
+                    batch[sid] = dt
                     done_set.add(sid)
                     st["detail_done"] = st.get("detail_done", 0) + 1
                     last_fail = 0

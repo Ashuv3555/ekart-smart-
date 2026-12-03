@@ -3178,6 +3178,63 @@ finally:
     _shutil2.rmtree(_t30, ignore_errors=True)
 
 
+section("31. BULK PULL DETAIL PHASE (batch shape)")
+# Live par bulk pull ka detail phase har flush par crash ho raha tha:
+# "AttributeError: 'list' object has no attribute 'items'" (merge_details ko
+# list di ja rahi thi, dict chahiye). Isliye poora customer-detail pull
+# 2,044 par hi atak gaya tha.
+from core import bulkpull as _bp2
+from core import ingest as _ing3
+
+_t31 = _tempfile2.mkdtemp(prefix="ekart_pulldetail_")
+_t31_priv = os.path.join(_t31, "private")
+os.makedirs(_t31_priv, exist_ok=True)
+_saved31 = (_bp2.STATE_FILE, _bp2.tms._detail_raw, _bp2._import_running,
+            _ing3.paths.PRIVATE_DIR)
+_bp2.STATE_FILE = os.path.join(_t31_priv, "pull_state.json")
+_ing3.paths.PRIVATE_DIR = _t31_priv
+_bp2._import_running = lambda: False
+
+
+def _fake_detail(sid, **kw):
+    return {"shipment_id": sid,
+            "customer_info": {"name": "Pull %s" % sid,
+                              "city": "Test City",
+                              "pincode": "700003"},
+            "hub_info": {"hub_name": "Test Hub"}, "bag_info": {},
+            "events": [], "attributes": []}
+
+
+_bp2.tms._detail_raw = _fake_detail
+try:
+    _st31 = {"status": "running", "phase": "detail", "total": 2,
+             "detail_pending": ["ZZPULL001", "ZZPULL002"], "detail_done": 0,
+             "errors": 0, "empty": 0}
+    _bp2._phase_detail(_st31, None)
+    with open(os.path.join(_t31_priv, "detail_pii.json"),
+              encoding="utf-8") as _f:
+        _det31 = json.load(_f).get("detail") or {}
+    if ("ZZPULL001" in _det31 and "ZZPULL002" in _det31
+            and (_det31.get("ZZPULL001") or {}).get("customer_name")
+            == "Pull ZZPULL001"):
+        ok("bulk pull detail phase -> dono details PII file me land hui")
+    else:
+        bad("bulk pull detail phase -> details nahi mili: %s"
+            % list(_det31.keys()))
+    if (_st31.get("detail_done") or 0) >= 2:
+        ok("bulk pull detail phase -> detail_done count badha (%s)"
+           % _st31.get("detail_done"))
+    else:
+        bad("bulk pull detail_done update nahi hua: %s" % _st31.get("detail_done"))
+except Exception as _e31:
+    bad("bulk pull detail phase crash: %s: %s"
+        % (type(_e31).__name__, _e31))
+finally:
+    (_bp2.STATE_FILE, _bp2.tms._detail_raw, _bp2._import_running,
+     _ing3.paths.PRIVATE_DIR) = _saved31
+    _shutil2.rmtree(_t31, ignore_errors=True)
+
+
 section("8. SECRET SCAN")
 import re as _re
 SECRET_PAT = ["Ekart@" + "Lavaka", "Lavaka" + "#2026"]

@@ -586,4 +586,82 @@ The same delete works on selected tracking IDs
   assignments, their app account and their tokens.
 
 
+## 25. TOP 15 advanced features - Admin & Tools
+
+All 15 features live in one new web section: left nav **Admin & Tools**
+(`#view-admin`, badge `#badgeAdmin`). Every list inside it has pagination,
+bulk filtering and delete, like every other list in the app.
+
+| # | Feature | Backend | Endpoint | UI card |
+|---|---------|---------|----------|---------|
+| 1 | Bulk customer contact fill | `core/contact_bulk.py` | `GET /api/contact-missing`, `POST /api/contact-bulk` (+`/resume`, `/cancel`) | 1 |
+| 2 | Contact-missing queue | `core/contact_bulk.py` | `GET /api/contact-missing` | 1 |
+| 3 | Bulk assign telecaller + delivery boy | `core/bulkassign.py` | `POST /api/bulk-assign`, `POST /api/bulk-assign/preview` | 2 |
+| 4 | Callback queue | `core/callbacks.py` | `GET/POST /api/callbacks`, `POST /api/callbacks/<id>/done`, `POST /api/app/callbacks/<sid>/done` | 3 |
+| 5 | Daily summary (text file + optional webhook) | `core/dailysummary.py` | `GET /api/summary/daily`, `POST /api/summary/send`, `GET /api/summary/list` | 7 |
+| 6 | Export selected rows to Excel | `core/exporter.py` | `POST /api/export/rows` (15 list kinds) | every list (Export button) |
+| 7 | Delivery proof-of-delivery photo | `core/delivery.py` | `POST /api/app/delivery`, `GET /api/app/delivery/<id>`, `GET /api/delivery/pod/<sid>/<name>` | 6 + Delivery Boy app |
+| 8 | COD collection entry | `core/delivery.py` | `POST /api/app/delivery` (`cod_amount`), `GET /api/delivery/settlement` | 6 + Delivery Boy app |
+| 9 | Pincode to team mapping tool | `core/pincodes.py` | `GET/POST /api/pincode-team`, `POST /api/pincode-team/apply`, `DELETE /api/pincode-team/<pincode>` | 4 |
+| 10 | Relay auto-retry queue (backoff 60s-2h, 6 tries) | `core/retryq.py` | `GET /api/retry-queue`, `POST /api/retry-queue/pump`, `POST /api/retry-queue/clear` | 10 |
+| 11 | Nightly backup (tar.gz, 7 day rotation) | `core/backup.py` | `GET /api/backup`, `POST /api/backup` | 8 |
+| 12 | Nightly Google Sheets snapshot | `core/sheets_mirror.py` | `GET/POST /api/sheets-mirror` | 9 |
+| 13 | Failed-delivery reason + re-attempt date | `core/delivery.py` (11 reasons) | `POST /api/app/delivery` (`status=failed`, `reason`, `reattempt_at`) | 6 + Delivery Boy app |
+| 14 | Delivery-boy capacity limit + overflow | `core/capacity.py` | `GET/POST /api/dp-capacity` | 5 |
+| 15 | Admin password change + TOTP 2FA | `core/adminsec.py` | `GET /api/admin/security`, `POST /api/admin/password`, `POST /api/admin/totp/setup|enable|disable` | 11 |
+
+How the pieces fit together:
+
+* **Card 1** shows every shipment whose customer contact is still missing.
+  "Fetch all" runs the bulk fill in the background (6 workers, 5,000 IDs per
+  run, checkpointed in `private/contact_bulk_state.json`), "Fetch selected" runs
+  it for the checked rows only.
+* **Card 2** assigns a telecaller and/or a delivery boy to many rows at once.
+  The preview shows the exact diff before anything is written.
+* **Card 3** is the callback queue. A callback is added from the web app or
+  from a call, the telecaller app shows a red **CALL BACK** badge and a
+  **CALL BACK DUE** banner, and the telecaller closes it with
+  **CALLBACK DONE** (which does not change the lead status).
+* **Card 4** maps a delivery pincode to a delivery boy and can apply the map to
+  the current leads without re-running the filter.
+* **Card 5** sets the daily parcel limit per delivery boy. When the limit is
+  reached the overflow parcels go to the next delivery boy in the route order.
+* **Card 6** is the delivery record list (COD, failed reason, re-attempt date,
+  proof photos) and exports to Excel.
+* **Cards 7-10** are the daily summary, the backup list, the Google Sheets
+  mirror and the relay retry queue. The schedulers run them automatically at
+  08:30 (summary), 03:00 (backup), 04:00 (sheet mirror) and every 60 s (retry
+  queue). Set `EKART_SCHEDULERS=0` to switch them off.
+* **Card 11** changes the admin password (stored hashed in
+  `private/admin_sec.json`) and can switch on TOTP two-factor authentication.
+  When 2FA is on, `/api/login` asks for the 6-digit code first.
+
+### Mobile app changes for the TOP 15
+
+* **Delivery Boy app** (`Apps/DeliveryBoyApp`, `com.deliveryboyapp`):
+  proof-of-delivery photo from the camera, COD amount entry, failed-delivery
+  reason chips and a re-attempt date/time picker. Everything is sent to
+  `POST /api/app/delivery` and shown again in the app from
+  `GET /api/app/delivery/<tracking_id>`.
+* **Telecaller app** (`Apps/TeleCallerApp`, `com.telecallerapp`): callback
+  badge, a **Callbacks** filter chip, the **CALL BACK DUE** banner and the
+  **CALLBACK DONE** button (`POST /api/app/callbacks/<tracking_id>/done`).
+
+### Data safety (added after the production incident)
+
+The shipment data file used to be written by several background workers
+(bulk import, bag follow-up, bulk pull) through one fixed `.tmp` file. Two
+writers at the same time corrupted the file and the next read failed, which
+emptied the dataset. Now:
+
+* every writer uses its own tmp file (`<file>.<pid>.<thread>.tmp`),
+* `core/ingest.py` takes a file lock while it merges,
+* a shipment file that cannot be read is **never** overwritten,
+* a merge can never reduce the number of rows.
+
+`python _selftest.py` proves it (sections 29 and 30): 8 parallel merges keep
+all 45 rows, a corrupt file is refused, and the Resume button works again
+after an app restart.
+
+
 
