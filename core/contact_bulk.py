@@ -198,7 +198,8 @@ def start(ids=None, with_missing=False):
         return {"ok": True, "already": True, "follow": status()}
     st = {"status": "running", "phase": "detail", "started": _stamp(),
           "total": len(todo), "pending": list(todo), "done": 0, "found": 0,
-          "errors": 0, "finished": "", "error": ""}
+          "errors": 0, "finished": "", "error": "",
+          "all_missing": bool(with_missing)}
     _save_state(st)
     _cancel.clear()
     job_id = jobs.start(_run, kind="contact-bulk",
@@ -252,34 +253,53 @@ def _run(progress):
     with _run_lock:
         st = _state()
         try:
-            pending = list(st.get("pending") or [])
             done = 0
             found = 0
             errors = 0
-            done_set = set()
-            with ThreadPoolExecutor(max_workers=WORKERS) as ex:
-                futs = {ex.submit(_fetch_one, sid): sid for sid in pending}
-                for f in as_completed(futs):
-                    if _cancel.is_set():
-                        break
-                    sid = futs[f]
-                    try:
-                        _, det, err = f.result()
-                    except Exception:
-                        det, err = None, "failed"
-                    done_set.add(sid)
-                    if det:
-                        found += 1
+            done_all = set()
+            # "Fetch all" ek hi run me poori missing queue khatam karta hai -
+            # batch khatam hone par agle 5,000 missing IDs apne aap pick ho
+            # jate hain (user ko baar baar click nahi karna padta).
+            while True:
+                pending = list(st.get("pending") or [])
+                if not pending:
+                    if st.get("all_missing") and not _cancel.is_set():
+                        nxt = [s for s in missing_ids(limit=MAX_IDS)
+                               if s not in done_all]
+                        if nxt:
+                            pending = nxt
+                            st["pending"] = pending
+                            st["total"] = (st.get("total") or 0) + len(nxt)
+                            _save_state(st)
+                            print("[CONTACT] next batch: %d ID(s)"
+                                  % len(nxt), flush=True)
+                        else:
+                            break
                     else:
-                        errors += 1
-                    done += 1
-                    st["pending"] = [x for x in pending if x not in done_set]
-                    st["done"] = done
-                    st["found"] = found
-                    st["errors"] = errors
-                    _save_state(st)
-                    if progress:
-                        progress(done, len(pending), "customer contact")
+                        break
+                with ThreadPoolExecutor(max_workers=WORKERS) as ex:
+                    futs = {ex.submit(_fetch_one, sid): sid for sid in pending}
+                    for f in as_completed(futs):
+                        if _cancel.is_set():
+                            break
+                        sid = futs[f]
+                        try:
+                            _, det, err = f.result()
+                        except Exception:
+                            det, err = None, "failed"
+                        done_all.add(sid)
+                        if det:
+                            found += 1
+                        else:
+                            errors += 1
+                        done += 1
+                        st["pending"] = [x for x in pending if x not in done_all]
+                        st["done"] = done
+                        st["found"] = found
+                        st["errors"] = errors
+                        _save_state(st)
+                        if progress:
+                            progress(done, len(pending), "customer contact")
             try:
                 store.reload()
             except Exception:

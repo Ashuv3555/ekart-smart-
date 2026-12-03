@@ -3235,6 +3235,57 @@ finally:
     _shutil2.rmtree(_t31, ignore_errors=True)
 
 
+section("32. CONTACT BULK: fetch all (auto refill)")
+# "Fetch all" button poori missing queue ek hi run me khatam kare - batch
+# khatam hone par agle 5,000 missing IDs apne aap pick ho jate hain.
+from core import contact_bulk as _cmb2
+
+_t32 = _tempfile2.mkdtemp(prefix="ekart_cmbulk_")
+_t32_priv = os.path.join(_t32, "private")
+os.makedirs(_t32_priv, exist_ok=True)
+_saved32 = (_cmb2.PRIVATE_DIR, _cmb2.STATE_FILE, _cmb2.tms.secret,
+            _cmb2._fetch_one, _cmb2.missing_ids, _cmb2.jobs.start)
+_cmb2.PRIVATE_DIR = _t32_priv
+_cmb2.STATE_FILE = os.path.join(_t32_priv, "contact_bulk_state.json")
+_cmb2.tms.secret = lambda: "test-secret"
+_cmb2._fetch_one = lambda sid: (sid, {"customer_name": "Test %s" % sid}, "")
+_batch = {"n": 0}
+
+
+def _fake_missing(limit=0):
+    _batch["n"] += 1
+    if _batch["n"] == 1:
+        return ["ZZFILL001", "ZZFILL002"]
+    return []
+
+
+_cmb2.missing_ids = _fake_missing
+_cmb2.jobs.start = lambda fn, kind=None, meta=None: (
+    fn(lambda *a, **k: None), "job-test")[1]
+try:
+    _r32 = _cmb2.start(ids=["ZZFILL000"], with_missing=True)
+    _st32 = _cmb2.status()
+    if _r32.get("ok") and (_st32.get("done") or 0) >= 3:
+        ok("contact bulk 'fetch all' -> dono batches ek hi run me hat gaye "
+           "(done=%s)" % _st32.get("done"))
+    else:
+        bad("contact bulk auto-refill nahi hua: %s / %s" % (_r32, _st32))
+    if (_st32.get("status") == "done"
+            and (_st32.get("found") or 0) >= 3):
+        ok("contact bulk 'fetch all' -> status done, found=%s"
+           % _st32.get("found"))
+    else:
+        bad("contact bulk 'fetch all' -> status=%s found=%s"
+            % (_st32.get("status"), _st32.get("found")))
+except Exception as _e32:
+    bad("contact bulk 'fetch all' crash: %s: %s"
+        % (type(_e32).__name__, _e32))
+finally:
+    (_cmb2.PRIVATE_DIR, _cmb2.STATE_FILE, _cmb2.tms.secret,
+     _cmb2._fetch_one, _cmb2.missing_ids, _cmb2.jobs.start) = _saved32
+    _shutil2.rmtree(_t32, ignore_errors=True)
+
+
 section("8. SECRET SCAN")
 import re as _re
 SECRET_PAT = ["Ekart@" + "Lavaka", "Lavaka" + "#2026"]
