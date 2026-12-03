@@ -59,7 +59,7 @@ def _read_state():
 def _write_state(d):
     try:
         os.makedirs(PRIVATE_DIR, exist_ok=True)
-        tmp = STATE_FILE + ".tmp"
+        tmp = STATE_FILE + ".%d.%d.tmp" % (os.getpid(), threading.get_ident())
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(d, f, ensure_ascii=False, indent=1)
         os.replace(tmp, STATE_FILE)

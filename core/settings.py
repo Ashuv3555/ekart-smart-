@@ -8,6 +8,7 @@ Keys:
   exclude_prefixes : tracking-ID prefixes jo dashboard se hide karne hain
                      (list, jaise ["FMPP"])
 """
+import threading
 import json
 import os
 import time
@@ -34,7 +35,7 @@ def _read():
 def _write(d):
     try:
         os.makedirs(PRIVATE_DIR, exist_ok=True)
-        tmp = SETTINGS_FILE + ".tmp"
+        tmp = SETTINGS_FILE + ".%d.%d.tmp" % (os.getpid(), threading.get_ident())
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(d, f, ensure_ascii=False, indent=1)
         os.replace(tmp, SETTINGS_FILE)

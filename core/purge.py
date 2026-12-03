@@ -54,13 +54,21 @@ def _read(path, default):
 def _write_json(path, data, compact=False):
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            if compact:
-                json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
-            else:
-                json.dump(data, f, ensure_ascii=False, indent=1)
-        os.replace(tmp, path)
+        # unique tmp file (do writers ek hi ".tmp" par likhte to corrupt hota)
+        tmp = "%s.%d.%d.tmp" % (path, os.getpid(), threading.get_ident())
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                if compact:
+                    json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+                else:
+                    json.dump(data, f, ensure_ascii=False, indent=1)
+            os.replace(tmp, path)
+        finally:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except Exception:
+                pass
         return True
     except Exception:
         return False

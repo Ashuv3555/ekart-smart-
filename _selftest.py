@@ -3060,6 +3060,93 @@ _cbq.PRIVATE_DIR, _cbq.FILE = _saved28["cbq"]
 _shutil2.rmtree(_t28, ignore_errors=True)
 
 
+section("29. CONCURRENT WRITES (data-loss guard)")
+# Live server par 12,781 shipments 8,222 par gir gaye the - wajah: bulk import
+# + bag-follow + bulk-pull ek saath "shipments.json.tmp" par likh rahe the,
+# tmp corrupt hota, os.replace partial file deta, next read fail hota aur
+# dataset wipe ho jata tha. Ab: unique tmp + file lock + strict read.
+from concurrent.futures import ThreadPoolExecutor as _TPE
+
+_t29 = _tempfile2.mkdtemp(prefix="ekart_concurrent_")
+_t29_data = os.path.join(_t29, "data")
+os.makedirs(_t29_data, exist_ok=True)
+_t29_priv = os.path.join(_t29, "private")
+os.makedirs(_t29_priv, exist_ok=True)
+from core import ingest as _ing2
+_saved29_priv = _ing2.paths.PRIVATE_DIR
+_ing2.paths.PRIVATE_DIR = _t29_priv
+try:
+    # base data (5 shipments)
+    _base = {}
+    for _i in range(5):
+        _sid = "ZZBASE%03d" % _i
+        _base[_sid] = {"shipment_id": _sid,
+                       "customer_info": {"name": "Base %d" % _i},
+                       "hub_info": {}, "bag_info": {}, "events": [],
+                       "attributes": [], "number_of_attempts": 1}
+    _ing2.merge_shipments(_base, _t29_data)
+
+    # 8 threads, har ek apna chunk merge kare (asli concurrency)
+    def _merge_chunk(_n):
+        _recs = {}
+        for _j in range(5):
+            _sid = "ZZTHR%02d%02d" % (_n, _j)
+            _recs[_sid] = {"shipment_id": _sid,
+                           "customer_info": {"name": "T%d-%d" % (_n, _j)},
+                           "hub_info": {}, "bag_info": {}, "events": [],
+                           "attributes": [], "number_of_attempts": 1}
+        try:
+            _ing2.merge_shipments(_recs, _t29_data)
+            return None
+        except Exception as _e:
+            return "%s: %s" % (type(_e).__name__, _e)
+
+    with _TPE(max_workers=8) as _pool:
+        _errs = [e for e in _pool.map(_merge_chunk, range(8)) if e]
+
+    with open(os.path.join(_t29_data, "shipments.json"), encoding="utf-8") as _f:
+        _rows29 = (json.load(_f).get("shipments") or [])
+    _ids29 = set(r.get("shipment_id") for r in _rows29)
+    _want29 = 5 + (8 * 5)
+    if not _errs and len(_rows29) == _want29:
+        ok("8 threads parallel merge -> %d/%d shipments, koi data loss nahi"
+           % (len(_rows29), _want29))
+    else:
+        bad("parallel merge me data loss: %d/%d rows (errors: %s)"
+            % (len(_rows29), _want29, _errs[:3]))
+
+    # corrupt file ho to overwrite NAHI hona chahiye (data bacha rahe)
+    _sp29 = os.path.join(_t29_data, "shipments.json")
+    with open(_sp29, "w", encoding="utf-8") as _f:
+        _f.write("{this is not json")
+    _refused = False
+    try:
+        _ing2.merge_shipments({"ZZSAFE001": {"shipment_id": "ZZSAFE001",
+                                             "customer_info": {"name": "x"},
+                                             "hub_info": {}, "bag_info": {},
+                                             "events": [], "attributes": [],
+                                             "number_of_attempts": 1}},
+                               _t29_data)
+    except Exception:
+        _refused = True
+    with open(_sp29, encoding="utf-8") as _f:
+        _still = _f.read()
+    if _refused and "this is not json" in _still:
+        ok("corrupt shipments.json -> overwrite refuse (purana file safe)")
+    else:
+        bad("corrupt file overwrite ho gaya! (refused=%s)" % _refused)
+
+    # tmp files nahi chhodni chahiye
+    _leftovers = [f for f in os.listdir(_t29_data) if f.endswith(".tmp")]
+    if not _leftovers:
+        ok("data folder me koi leftover .tmp file nahi")
+    else:
+        bad("leftover tmp files: %s" % _leftovers[:4])
+finally:
+    _ing2.paths.PRIVATE_DIR = _saved29_priv
+    _shutil2.rmtree(_t29, ignore_errors=True)
+
+
 section("8. SECRET SCAN")
 import re as _re
 SECRET_PAT = ["Ekart@" + "Lavaka", "Lavaka" + "#2026"]

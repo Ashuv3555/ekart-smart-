@@ -50,7 +50,7 @@ def _read(path, default):
 def _write(path, data):
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + ".tmp"
+        tmp = path + ".%d.%d.tmp" % (os.getpid(), threading.get_ident())
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=1)
         os.replace(tmp, path)
@@ -70,15 +70,29 @@ def _save_state(d):
 
 
 # ── MISSING QUEUE ────────────────────────────────────────────────────────
+# 38,000+ shipments scan karne me kuch second lagte hain - isliye list
+# 60 second ke liye cache rehti hai (har list view me turant dikhe).
+_MISS_TTL = int(os.environ.get("EKART_CONTACT_CACHE", "60"))
+_missing_cache = {"at": 0.0, "rows": []}
+
+
+def _invalidate():
+    _missing_cache["at"] = 0.0
+    _missing_cache["rows"] = []
+
+
 def _detail_map():
     store.load()
     return store.load().get("detail") or {}
 
 
-def missing_ids(limit=0):
-    """Jin shipments ka customer contact abhi nahi mila."""
+def _missing_rows_all():
+    """Har shipment ka contact-missing status (cached)."""
+    now = time.time()
+    if _missing_cache["rows"] and (now - _missing_cache["at"]) < _MISS_TTL:
+        return _missing_cache["rows"]
     det = _detail_map()
-    out = []
+    rows = []
     for s in store.all_shipments():
         sid = s.get("shipment_id")
         if not sid:
@@ -86,39 +100,7 @@ def missing_ids(limit=0):
         if store.is_excluded(sid):
             continue
         d = det.get(sid) or {}
-        if not contact.has_contact(d):
-            out.append(sid)
-        if limit and len(out) >= limit:
-            break
-    return out
-
-
-def missing_count():
-    det = _detail_map()
-    n = 0
-    for s in store.all_shipments():
-        sid = s.get("shipment_id")
-        if not sid or store.is_excluded(sid):
-            continue
-        if not contact.has_contact(det.get(sid) or {}):
-            n += 1
-    return n
-
-
-def missing_rows(limit=100, page=1, q=None):
-    """'Contact missing' queue - list view ke liye."""
-    det = _detail_map()
-    rows = []
-    ql = (q or "").strip().lower()
-    for s in store.all_shipments():
-        sid = s.get("shipment_id")
-        if not sid or store.is_excluded(sid):
-            continue
-        d = det.get(sid) or {}
         if contact.has_contact(d):
-            continue
-        if ql and ql not in ("%s %s %s" % (sid, s.get("item_names") or "",
-                                            s.get("delivery_pincode") or "")).lower():
             continue
         rows.append({"shipment_id": sid,
                      "item": s.get("item_names") or "",
@@ -127,6 +109,32 @@ def missing_rows(limit=100, page=1, q=None):
                      "status": s.get("status") or "",
                      "status_group": s.get("status_group") or "",
                      "cod": s.get("total_price") or 0})
+    _missing_cache["rows"] = rows
+    _missing_cache["at"] = now
+    return rows
+
+
+def missing_ids(limit=0):
+    """Jin shipments ka customer contact abhi nahi mila."""
+    rows = _missing_rows_all()
+    out = [r["shipment_id"] for r in rows]
+    if limit:
+        out = out[:limit]
+    return out
+
+
+def missing_count():
+    return len(_missing_rows_all())
+
+
+def missing_rows(limit=100, page=1, q=None):
+    """'Contact missing' queue - list view ke liye."""
+    rows = _missing_rows_all()
+    ql = (q or "").strip().lower()
+    if ql:
+        rows = [r for r in rows
+                if ql in ("%s %s %s" % (r["shipment_id"], r["item"],
+                                        r["pincode"])).lower()]
     total = len(rows)
     per = max(1, min(int(limit or 100), 500))
     p = max(1, int(page or 1))
@@ -234,6 +242,7 @@ def _fetch_one(sid):
         ingest.merge_details({sid: rec})
     except Exception:
         pass
+    _invalidate()
     d = (store.detail(sid) or {})
     return sid, (contact.contact_of(d) or None), ""
 
@@ -275,6 +284,7 @@ def _run(progress):
                 store.reload()
             except Exception:
                 pass
+            _invalidate()
             if st.get("pending"):
                 st["status"] = "paused"
                 st["phase"] = "paused"

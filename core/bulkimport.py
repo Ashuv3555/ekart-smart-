@@ -70,7 +70,7 @@ def _read(path, default):
 def _write_json(path, data):
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + ".tmp"
+        tmp = path + ".%d.%d.tmp" % (os.getpid(), threading.get_ident())
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=1)
         os.replace(tmp, path)
@@ -92,7 +92,7 @@ def _write_state(d):
 def _write_lines(path, ids):
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + ".tmp"
+        tmp = path + ".%d.%d.tmp" % (os.getpid(), threading.get_ident())
         with open(tmp, "w", encoding="utf-8") as f:
             f.write("\n".join(ids))
         os.replace(tmp, path)

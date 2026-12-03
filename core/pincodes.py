@@ -39,7 +39,7 @@ def _read():
 def _write(d):
     try:
         os.makedirs(PRIVATE_DIR, exist_ok=True)
-        tmp = FILE + ".tmp"
+        tmp = FILE + ".%d.%d.tmp" % (os.getpid(), threading.get_ident())
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(d, f, ensure_ascii=False, indent=1)
         os.replace(tmp, FILE)

@@ -80,7 +80,7 @@ def _read(path, default):
 
 def _write(path, data, compact=False):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
+    tmp = path + ".%d.%d.tmp" % (os.getpid(), threading.get_ident())
     with open(tmp, "w", encoding="utf-8") as f:
         if compact:
             json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
