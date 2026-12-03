@@ -26,7 +26,7 @@ PRIVATE_DIR = os.environ.get("EKART_PRIVATE_DIR") or os.path.join(
     "data", "private")
 STATE_FILE = os.path.join(PRIVATE_DIR, "contact_bulk_state.json")
 
-WORKERS = int(os.environ.get("EKART_CONTACT_WORKERS", "6"))
+WORKERS = int(os.environ.get("EKART_CONTACT_WORKERS", "10"))
 BATCH = int(os.environ.get("EKART_CONTACT_BATCH", "25"))
 MAX_IDS = int(os.environ.get("EKART_CONTACT_MAX", "5000"))
 # Per-ID detail call ~60-90 s lagti hai - isliye timeout 90 s aur poll sleep
@@ -235,6 +235,39 @@ def resume():
     return {"ok": True, "job_id": job_id, "follow": status()}
 
 
+def resume_if_needed():
+    """App boot par chal raha contact-fill job resume karo.
+
+    App har 45 min restart hota hai - state file me "running" pada rahta to
+    user ko har baar Resume dabana padta. Auto-resume se kaap chalta rehta hai.
+    """
+    st = _state()
+    if st.get("status") not in ("running", "paused"):
+        return {"ok": True, "skipped": True, "follow": status()}
+    if _run_lock.locked():
+        return {"ok": True, "already": True}
+    if st.get("error") == "cancelled by admin":
+        return {"ok": True, "skipped": True, "reason": "cancelled"}
+    if not (st.get("pending") or []):
+        return {"ok": True, "skipped": True, "reason": "nothing pending"}
+    return resume()
+
+
+def _import_running():
+    """Naya bulk import chal raha hai? (usko relay priority chahiye)"""
+    try:
+        from core import bulkimport
+    except ImportError:
+        try:
+            from . import bulkimport      # type: ignore
+        except Exception:
+            return False
+    try:
+        return bool(bulkimport.status().get("running"))
+    except Exception:
+        return False
+
+
 # ── WORKER ───────────────────────────────────────────────────────────────
 def _fetch_one(sid):
     """Ek tracking ID ka customer detail (sirf 1 relay call).
@@ -275,6 +308,17 @@ def _run(progress):
             # batch khatam hone par agle 5,000 missing IDs apne aap pick ho
             # jate hain (user ko baar baar click nahi karna padta).
             while True:
+                # Bulk import (50k+ IDs) chal raha hai to usko relay do -
+                # contact fill baad me, warna dono ek saath slow ho jate hain.
+                if _import_running():
+                    st["status"] = "paused"
+                    st["phase"] = "paused"
+                    st["error"] = ("a bulk import is running - the customer "
+                                   "contact fill will continue after it")
+                    _save_state(st)
+                    print("[CONTACT] paused - a bulk import is running",
+                          flush=True)
+                    break
                 pending = list(st.get("pending") or [])
                 if not pending:
                     if st.get("all_missing") and not _cancel.is_set():

@@ -325,9 +325,13 @@ def _phase_detail(st, progress):
                 # ── naya bulk import chal raha hai to usko priority do ────
                 # 50k-1 lakh tracking ID ka import relay ke liye bada kaam
                 # hai - purana pull (customer detail) peeche ruk jaata hai.
-                if n_done % 10 == 0 and _import_running():
-                    print("[PULL] paused - a bulk import is running "
-                          "(import has the relay priority)", flush=True)
+                # (Bulk customer-contact fill bhi per-ID detail karta hai -
+                #  dono ek saath chale to calls time out hoti hain.)
+                if n_done % 10 == 0 and (_import_running() or
+                                         _contact_running()):
+                    print("[PULL] paused - a bulk import or the customer "
+                          "contact fill is running (it has the relay priority)",
+                          flush=True)
                     ex.shutdown(wait=False, cancel_futures=True)
                     break
                 if n_done % 25 == 0:
@@ -393,6 +397,26 @@ def _import_running():
             return False
     try:
         return bool(bulkimport.status().get("running"))
+    except Exception:
+        return False
+
+
+def _contact_running():
+    """Kya bulk customer-contact fill chal raha hai?
+
+    Woh bhi per-ID detail calls karta hai - dono ek saath chale to TMS
+    overload ho jata hai aur calls time out hoti hain. Isliye contact fill
+    ko priority dete hain (wo naya missing queue cover karta hai).
+    """
+    try:
+        from core import contact_bulk
+    except ImportError:
+        try:
+            from . import contact_bulk     # type: ignore
+        except Exception:
+            return False
+    try:
+        return bool(contact_bulk.status().get("running"))
     except Exception:
         return False
 

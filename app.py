@@ -3391,6 +3391,12 @@ def _auto_resume_pull():
         except Exception as e:
             print("[BAGFOLLOW] auto-resume failed: %s: %s"
                   % (type(e).__name__, e), flush=True)
+        try:
+            rc = contact_bulk.resume_if_needed()
+            print("[CONTACT] auto-resume -> %s" % rc, flush=True)
+        except Exception as e:
+            print("[CONTACT] auto-resume failed: %s: %s"
+                  % (type(e).__name__, e), flush=True)
         # 5 min baad phir try (relay wapas aaye to pull chal padega)
         time.sleep(300)
 
