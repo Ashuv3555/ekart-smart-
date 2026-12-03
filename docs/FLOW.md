@@ -448,15 +448,17 @@ or a hub later is a two-click job in that section.
 
 | Card | What it does |
 |---|---|
-| **1 · Delivery boys** | add a new delivery boy (name + mobile + route pincodes) or remove one - the app signup list and the team list update immediately; a removed delivery boy's leads go to the next delivery boy in the route order |
+| **1 · Delivery boys** | add a new delivery boy (name + mobile + route pincodes) or remove one - the app signup list and the team list update immediately; a removed delivery boy's leads go to the next delivery boy in the route order; the **App login** column shows whether the person has an app profile and gives a one-click **Create login** |
 | **2 · Areas & routes** | the pincodes of every delivery boy + drag to set the route (calling) order; **Apply to current leads** refreshes the working data and the assignment without any TMS call |
 | **3 · Hubs** | hub -> delivery boy + bridge number; add a new hub or remove one (the old `Hubs` tab was merged here) |
+| **4 · Create user** | the app profile (login) of every person: name + mobile number + password + role (Telecaller / Delivery boy / Both). The table lists the whole team with the app each one must use and a `connected / not created` chip; **Reset password** and **Remove** are one click |
 
 | Item | Where | Notes |
 |---|---|---|
 | area list + drag order | `private/dp_areas.json` | private, gitignored |
 | module | `core/dpareas.py` | save / delete / order / pincode map / add+remove delivery boy |
 | API | `/api/routes` (GET), `/api/routes/dp` (POST, DELETE), `/api/routes/area` (POST), `/api/routes/area/order` (POST), `/api/routes/area/<mobile>` (DELETE), `/api/routes/hub` (POST, DELETE), `/api/routes/apply` (POST) | `/api/advance/areas*` still works as an alias |
+| app profiles | `POST /api/app/users` (admin), `GET /api/app/users` (admin), `DELETE /api/app/users/<mobile>` (admin) | **admin session only** - the app-token auth of `/api/app/*` does not open these three |
 | UI | `Routes & Areas` in the left nav | drag the grip to reorder |
 
 Rules:
@@ -477,6 +479,25 @@ Rules:
 * Calls are **always split equally** among all telecallers (round robin);
   the bridge number is then made for each telecaller and each delivery boy -
   there is no "telecaller mobile" setting anywhere.
+* **Hub-wise hand-off:** a **confirmed** order goes to the delivery boy of its
+  hub (card 3) even if the pincode map had picked somebody else. The
+  telecaller **keeps** the lead (the call is not moved to another
+  telecaller). If the hub has no delivery boy yet, the pincode map decides,
+  and the route order is the last fallback.
+
+
+## 19. Reports
+
+| Tab | Endpoint | What it shows |
+|---|---|---|
+| Call log | `/api/calls` | every call attempt |
+| Call count per lead | `/api/calls/summary` | calls + the lead status per tracking ID |
+| **Confirmed orders** | `/api/confirmed` | the confirmed hand-off list - hub, pincode, delivery boy, confirmed by |
+| Delivered list | `/api/delivered` | delivered (app + TMS) |
+| Cancelled orders | `/api/cancelled` | cancelled orders with the reason |
+
+Every report also returns `status_counts` (the KPI cards on top), which now
+includes **Confirmed** - the number of orders waiting with a delivery boy.
 
 
 
