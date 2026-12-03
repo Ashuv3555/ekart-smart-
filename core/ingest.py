@@ -249,6 +249,11 @@ def merge_shipments(records, data_dir):
         paths.trim_memory()
     except Exception:
         pass
+    try:
+        from core import store as _store
+        _store.clear_cache()
+    except Exception:
+        pass
     return {"shipments": meta["total"], "items": sq.item_count(),
             "new": res.get("new", 0), "updated": res.get("updated", 0),
             "pii": pii}

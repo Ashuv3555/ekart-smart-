@@ -2711,19 +2711,32 @@ def api_assignments_csv():
 
 
 
+_export_lock = threading.Lock()
+
+
+def _export_rows_from_request():
+    """Export filters -> (row iterator, total count).
+
+    Rows SQL se stream hote hain - poora dataset RAM me aata hi nahi.
+    """
+    a = request.args
+    kw = dict(q=a.get("q"), status=a.getlist("status"),
+              group=a.getlist("group"), hub=a.getlist("hub"),
+              tier=a.getlist("tier"), stype=a.getlist("type"),
+              delivered=a.get("delivered"), promise=a.get("promise"),
+              bag=a.getlist("bag"), attempts=a.get("attempts"),
+              days=a.get("days"), from_date=a.get("from"),
+              to_date=a.get("to"))
+    rows = store.query_iter(sort=a.get("sort", "shipment_id"),
+                            order=a.get("order", "asc"), **kw)
+    total = store.query_count(**kw)
+    return rows, total
+
+
 @app.route("/api/export.csv")
 def api_export_csv():
     store.load()
-    a = request.args
-    rows = store.query(
-        q=a.get("q"), status=a.getlist("status"), group=a.getlist("group"),
-        hub=a.getlist("hub"), tier=a.getlist("tier"),
-        stype=a.getlist("type"), delivered=a.get("delivered"),
-        promise=a.get("promise"), bag=a.getlist("bag"),
-        attempts=a.get("attempts"), days=a.get("days"),
-        from_date=a.get("from"), to_date=a.get("to"),
-        sort=a.get("sort", "shipment_id"), order=a.get("order", "asc"),
-        page=1, per_page=0)["rows"]
+    rows, _total = _export_rows_from_request()
     data = exporter.to_csv(rows)
     return send_file(io.BytesIO(data), mimetype="text/csv",
                      as_attachment=True,
@@ -2733,16 +2746,7 @@ def api_export_csv():
 @app.route("/api/export.txt")
 def api_export_txt():
     store.load()
-    a = request.args
-    rows = store.query(
-        q=a.get("q"), status=a.getlist("status"), group=a.getlist("group"),
-        hub=a.getlist("hub"), tier=a.getlist("tier"),
-        stype=a.getlist("type"), delivered=a.get("delivered"),
-        promise=a.get("promise"), bag=a.getlist("bag"),
-        attempts=a.get("attempts"), days=a.get("days"),
-        from_date=a.get("from"), to_date=a.get("to"),
-        sort=a.get("sort", "shipment_id"), order=a.get("order", "asc"),
-        page=1, per_page=0)["rows"]
+    rows, _total = _export_rows_from_request()
     data = exporter.to_txt(rows)
     return send_file(io.BytesIO(data), mimetype="text/plain; charset=utf-8",
                      as_attachment=True,
@@ -2752,17 +2756,8 @@ def api_export_txt():
 @app.route("/api/export.json")
 def api_export_json():
     store.load()
-    a = request.args
-    rows = store.query(
-        q=a.get("q"), status=a.getlist("status"), group=a.getlist("group"),
-        hub=a.getlist("hub"), tier=a.getlist("tier"),
-        stype=a.getlist("type"), delivered=a.get("delivered"),
-        promise=a.get("promise"), bag=a.getlist("bag"),
-        attempts=a.get("attempts"), days=a.get("days"),
-        from_date=a.get("from"), to_date=a.get("to"),
-        sort=a.get("sort", "shipment_id"), order=a.get("order", "asc"),
-        page=1, per_page=0)["rows"]
-    data = exporter.to_json(rows)
+    rows, total = _export_rows_from_request()
+    data = exporter.to_json(rows, total=total)
     return send_file(io.BytesIO(data), mimetype="application/json",
                      as_attachment=True,
                      download_name="ekart-smart-shipments.json")
@@ -2771,20 +2766,23 @@ def api_export_json():
 @app.route("/api/export.xlsx")
 def api_export_xlsx():
     store.load()
-    a = request.args
-    rows = store.query(
-        q=a.get("q"), status=a.getlist("status"), group=a.getlist("group"),
-        hub=a.getlist("hub"), tier=a.getlist("tier"),
-        stype=a.getlist("type"), delivered=a.get("delivered"),
-        promise=a.get("promise"), bag=a.getlist("bag"),
-        attempts=a.get("attempts"), days=a.get("days"),
-        from_date=a.get("from"), to_date=a.get("to"),
-        sort=a.get("sort", "shipment_id"), order=a.get("order", "asc"),
-        page=1, per_page=0)["rows"]
+    rows, _total = _export_rows_from_request()
+    # Excel export bhaari hai (68k rows) - ek waqt me ek hi export chale,
+    # warna app slow ho jayegi. Busy ho to user ko message milta hai.
+    if not _export_lock.acquire(timeout=8):
+        return jsonify({"ok": False,
+                        "error": "Another export is still running. "
+                                 "Please try again in a minute."}), 429
     try:
         data, name = exporter.to_xlsx(rows)
     except ImportError:
         return jsonify({"error": "openpyxl not installed"}), 500
+    except Exception as e:
+        app.logger.exception("xlsx export failed")
+        return jsonify({"ok": False, "error": "Export failed: %s"
+                        % (type(e).__name__)}), 500
+    finally:
+        _export_lock.release()
     return send_file(io.BytesIO(data),
                      mimetype="application/vnd.openxmlformats-officedocument"
                               ".spreadsheetml.sheet",

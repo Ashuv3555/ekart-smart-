@@ -3594,6 +3594,117 @@ finally:
     _shutil2.rmtree(_t34, ignore_errors=True)
 
 
+section("35. STREAMING EXPORTS (CSV / TXT / JSON / EXCEL)")
+# Reports pehle poora dataset RAM me laate the (68k rows) aur Excel export
+# 60 second ka timeout maar deta tha. Ab rows SQL se stream hote hain aur
+# Excel openpyxl ke write_only mode me banta hai (seconds me).
+from core import exporter as _exp35
+from core import store as _store35
+
+_saved35 = (_sq34.DB_FILE, _sq34.PII_FILE, _store35.DATA_DIR,
+            _set34.PRIVATE_DIR, _set34.SETTINGS_FILE)
+_t35 = _tempfile2.mkdtemp(prefix="ekart_export_")
+_t35_data = os.path.join(_t35, "data")
+_t35_priv = os.path.join(_t35, "private")
+os.makedirs(_t35_data, exist_ok=True)
+os.makedirs(_t35_priv, exist_ok=True)
+_sq34.DB_FILE = os.path.join(_t35_data, "ekart.db")
+_sq34.PII_FILE = os.path.join(_t35_priv, "ekart_pii.db")
+_store35.DATA_DIR = _t35_data
+_set34.PRIVATE_DIR = _t35_priv
+_set34.SETTINGS_FILE = os.path.join(_t35_priv, "settings.json")
+_sq34.close_all()
+try:
+    from core import ingest as _ing35
+    _ing35.merge_shipments({
+        "ZZEXP0001": {"shipment_id": "ZZEXP0001", "status": "Expected",
+                      "delivery_hub": "NormalHub_DEL",
+                      "current_hub": "NormalHub_DEL", "total_price": 111,
+                      "shipment_items": [{"item_id": "E1", "order_id": "EO1",
+                                          "item_type": "Export Item",
+                                          "item_price": 111}]},
+        "ZZEXP0002": {"shipment_id": "ZZEXP0002", "status": "Delivered",
+                      "delivery_hub": "NormalHub_DEL",
+                      "current_hub": "NormalHub_DEL", "total_price": 222,
+                      "shipment_items": [{"item_id": "E2", "order_id": "EO2",
+                                          "item_type": "Export Item 2",
+                                          "item_price": 222}]},
+    }, _t35_data)
+    _store35.reload()
+
+    # query_iter - rows stream (generator, list nahi)
+    _it35 = _store35.query_iter()
+    if hasattr(_it35, "__next__"):
+        ok("store.query_iter -> generator (streaming, RAM low)")
+    else:
+        bad("store.query_iter -> generator nahi mila")
+    _ids35 = [s.get("shipment_id") for s in _store35.query_iter()]
+    if "ZZEXP0001" in _ids35 and "ZZEXP0002" in _ids35:
+        ok("store.query_iter -> %d shipment(s) stream hui" % len(_ids35))
+    else:
+        bad("store.query_iter -> rows galat: %r" % _ids35)
+    if _store35.query_count() == len(_ids35):
+        ok("store.query_count -> total match (%s)" % _store35.query_count())
+    else:
+        bad("store.query_count -> %s vs %s"
+            % (_store35.query_count(), len(_ids35)))
+
+    # CSV (iterator se)
+    _csv35 = _exp35.to_csv(_store35.query_iter())
+    if b"ZZEXP0001" in _csv35 and b"shipment_id" in _csv35:
+        ok("export CSV -> iterator se bana (%d bytes)" % len(_csv35))
+    else:
+        bad("export CSV -> content missing")
+    # TXT
+    _txt35 = _exp35.to_txt(_store35.query_iter())
+    if b"ZZEXP0002" in _txt35 and b"\t" in _txt35:
+        ok("export TXT -> iterator se bana (%d bytes)" % len(_txt35))
+    else:
+        bad("export TXT -> content missing")
+    # JSON
+    import json as _json35
+    _js35 = _json35.loads(_exp35.to_json(_store35.query_iter(),
+                                          total=2).decode("utf-8"))
+    if (_js35.get("count") == 2 and len(_js35.get("shipments") or []) == 2
+            and (_js35.get("shipments") or [{}])[0].get("shipment_id")):
+        ok("export JSON -> valid JSON, %d shipment(s)"
+           % len(_js35.get("shipments") or []))
+    else:
+        bad("export JSON -> invalid: %r" % (_js35.get("count"),))
+    # Excel
+    _xl35, _name35 = _exp35.to_xlsx(_store35.query_iter())
+    if _xl35[:2] == b"PK" and len(_xl35) > 2000:
+        ok("export Excel -> valid xlsx (%d bytes)" % len(_xl35))
+    else:
+        bad("export Excel -> invalid file (%d bytes)" % len(_xl35))
+    try:
+        import zipfile
+        import io as _io35
+        _zf35 = zipfile.ZipFile(_io35.BytesIO(_xl35))
+        _names35 = _zf35.namelist()
+        if any("worksheets/sheet1.xml" in n for n in _names35):
+            ok("export Excel -> sheet XML present (%d parts)" % len(_names35))
+        else:
+            bad("export Excel -> sheet XML missing")
+    except Exception as _e35:
+        bad("export Excel zip check crash: %s" % _e35)
+    # generic xlsx (selected rows)
+    _g35, _gn35 = _exp35.generic_xlsx(
+        [{"a": 1, "b": "x"}, {"a": 2, "b": "y"}], columns=["a", "b"])
+    if _g35[:2] == b"PK":
+        ok("export selected rows Excel -> valid xlsx (%d bytes)" % len(_g35))
+    else:
+        bad("export selected rows Excel -> invalid")
+except Exception as _e35b:
+    bad("streaming export test crash: %s: %s"
+        % (type(_e35b).__name__, _e35b))
+finally:
+    (_sq34.DB_FILE, _sq34.PII_FILE, _store35.DATA_DIR,
+     _set34.PRIVATE_DIR, _set34.SETTINGS_FILE) = _saved35
+    _sq34.close_all()
+    _shutil2.rmtree(_t35, ignore_errors=True)
+
+
 section("8. SECRET SCAN")
 import re as _re
 SECRET_PAT = ["Ekart@" + "Lavaka", "Lavaka" + "#2026"]

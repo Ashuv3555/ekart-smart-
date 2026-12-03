@@ -299,6 +299,7 @@ def load(force=False):
 
 
 def reload():
+    clear_cache()
     return load(force=True)
 
 
@@ -447,12 +448,11 @@ def _num(v):
         return None
 
 
-def query(q=None, status=None, group=None, hub=None, tier=None,
-          stype=None, delivered=None, promise=None, bag=None,
-          attempts=None, days=None, from_date=None, to_date=None,
-          sort="shipment_id", order="asc", page=1, per_page=50):
-    """Filter + sort + paginate shipments (SQL - fast + low RAM)."""
-    load()
+def _shipment_filter(q=None, status=None, group=None, hub=None, tier=None,
+                     stype=None, delivered=None, promise=None, bag=None,
+                     attempts=None, days=None, from_date=None, to_date=None,
+                     sort="shipment_id", order="asc"):
+    """Shipment filters -> (where_sql, params, order_sql)."""
     status = status or []
     group = group or []
     hub = hub or []
@@ -537,7 +537,19 @@ def query(q=None, status=None, group=None, hub=None, tier=None,
     }
     col = sort_cols.get(str(sort or "shipment_id"), "shipment_id")
     direction = "DESC" if str(order or "asc").lower() == "desc" else "ASC"
-    order_sql = "%s %s" % (col, direction)
+    return wsql, args, "%s %s" % (col, direction)
+
+
+def query(q=None, status=None, group=None, hub=None, tier=None,
+          stype=None, delivered=None, promise=None, bag=None,
+          attempts=None, days=None, from_date=None, to_date=None,
+          sort="shipment_id", order="asc", page=1, per_page=50):
+    """Filter + sort + paginate shipments (SQL - fast + low RAM)."""
+    load()
+    wsql, args, order_sql = _shipment_filter(
+        q=q, status=status, group=group, hub=hub, tier=tier, stype=stype,
+        delivered=delivered, promise=promise, bag=bag, attempts=attempts,
+        days=days, from_date=from_date, to_date=to_date, sort=sort, order=order)
 
     total = sq.shipment_count(wsql, args)
     if int(per_page or 0) == 0:
@@ -553,6 +565,35 @@ def query(q=None, status=None, group=None, hub=None, tier=None,
             "pages": (total + per_page - 1) // per_page, "rows": rows}
 
 
+def query_iter(q=None, status=None, group=None, hub=None, tier=None,
+               stype=None, delivered=None, promise=None, bag=None,
+               attempts=None, days=None, from_date=None, to_date=None,
+               sort="shipment_id", order="asc"):
+    """Same filters as query(), but rows STREAM from SQL (RAM low).
+
+    Exports (CSV / TXT / JSON / Excel) isse use karte hain - poora dataset
+    RAM me aane ki zaroorat nahi.
+    """
+    load()
+    wsql, args, order_sql = _shipment_filter(
+        q=q, status=status, group=group, hub=hub, tier=tier, stype=stype,
+        delivered=delivered, promise=promise, bag=bag, attempts=attempts,
+        days=days, from_date=from_date, to_date=to_date, sort=sort, order=order)
+    return sq.iter_shipments(wsql, args, order=order_sql)
+
+
+def query_count(q=None, status=None, group=None, hub=None, tier=None,
+                stype=None, delivered=None, promise=None, bag=None,
+                attempts=None, days=None, from_date=None, to_date=None):
+    """Matching rows ka count (export header me dikhane ke liye)."""
+    load()
+    wsql, args, _ = _shipment_filter(
+        q=q, status=status, group=group, hub=hub, tier=tier, stype=stype,
+        delivered=delivered, promise=promise, bag=bag, attempts=attempts,
+        days=days, from_date=from_date, to_date=to_date)
+    return sq.shipment_count(wsql, args)
+
+
 def hub_counts():
     """{delivery_hub: shipment count} (SQL se - RAM low)."""
     load()
@@ -560,11 +601,55 @@ def hub_counts():
     return sq.hub_counts(w, p)
 
 
+# ── short cache (dashboard aggregates) ────────────────────────────────────
+# Overview + facets + item-groups me 8-9 full SQL scans hote hain (68k rows)
+# - har page load pe 5-8 second lag dete the. Ab 30 second ke liye cache
+# hota hai (exclusion rules ya data change hone par turant invalid).
+_CACHE_TTL = 30
+_cache = {"sig": None, "entries": {}}
+
+
+def _rules_sig():
+    return (tuple(excluded_prefixes()), tuple(excluded_pos4()),
+            tuple(excluded_statuses()), bool(exclude_rto()))
+
+
+def _cache_get(key):
+    sig = _rules_sig()
+    if _cache["sig"] != sig:
+        _cache["entries"] = {}
+        _cache["sig"] = sig
+        return None
+    ent = _cache["entries"].get(key)
+    if not ent:
+        return None
+    ts, val = ent
+    if (time.time() - ts) > _CACHE_TTL:
+        _cache["entries"].pop(key, None)
+        return None
+    return val
+
+
+def _cache_set(key, value):
+    _cache["sig"] = _rules_sig()
+    _cache["entries"][key] = (time.time(), value)
+    return value
+
+
+def clear_cache():
+    """Data change ke baad cache khaali karo."""
+    _cache["sig"] = None
+    _cache["entries"] = {}
+
+
 def facets():
     """Distinct values + counts for filter dropdowns."""
     load()
+    hit = _cache_get("facets")
+    if hit is not None:
+        return hit
     w, p = _exclusion_sql("shipments")
-    return sq.facets_sql(w, p)
+    return _cache_set("facets", sq.facets_sql(w, p))
 
 
 def query_items(q=None, status=None, group=None, hub=None, stype=None,
@@ -668,6 +753,9 @@ def all_item_ids():
 def overview():
     """Dashboard aggregates."""
     load()
+    hit = _cache_get("overview")
+    if hit is not None:
+        return hit
     w, p = _exclusion_sql("shipments")
     total = sq.shipment_count(w, p)
     m = dict(load()["meta"])
@@ -714,7 +802,7 @@ def overview():
         unique_bags = 0
     nd = max(0, total - deliv - miss)
     bs = bag_summary()
-    return {
+    return _cache_set("overview", {
         "total": total,
         "found": total - miss,
         "delivered": deliv,
@@ -739,7 +827,7 @@ def overview():
         "hidden_shipments": hidden_shipment_count(),
         "hidden_tracking_ids": hidden_count(),
         "status_counts": stc,
-    }
+    })
 
 
 def bag_rows():
@@ -778,11 +866,11 @@ def bag_rows():
 
 
 # ── ITEM MATCHING (same item, size/quantity ignore) ────────────────────
-def item_groups(q=None, min_count=1):
-    """Items ko 'same product' groups me jodo (size/qty ignore).
-
-    Return: [{key, title, count, variants[], shipments[], cod, hubs[], groups[]}]
-    """
+def _all_item_groups():
+    """Item groups (full) - 30 second cache (110k items scan bhaari hai)."""
+    hit = _cache_get("item_groups")
+    if hit is not None:
+        return hit
     load()
     # sirf zaruri fields ka light map (poori rows RAM me nahi)
     by_ship = {}
@@ -826,7 +914,16 @@ def item_groups(q=None, min_count=1):
         g["hubs"] = sorted(g["hubs"].items(), key=lambda kv: -kv[1])[:8]
         g["groups"] = sorted(g["groups"].items(), key=lambda kv: -kv[1])
         out.append(g)
+    out.sort(key=lambda g: (-g["count"], g["title"].lower()))
+    return _cache_set("item_groups", out)
 
+
+def item_groups(q=None, min_count=1):
+    """Items ko 'same product' groups me jodo (size/qty ignore).
+
+    Return: [{key, title, count, variants[], shipments[], cod, hubs[], groups[]}]
+    """
+    out = list(_all_item_groups())
     if q:
         ql = q.strip().lower()
         out = [g for g in out

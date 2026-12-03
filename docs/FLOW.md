@@ -731,5 +731,43 @@ POST /api/status-filter {exclude_rto:false}
 UI: Dashboard -> **Status Exclusion** (checkbox for RTO / Marked RTO, a
 status text field and a clickable status list with counts).
 
+## 28. Reports (CSV / TXT / JSON / Excel) - streaming
+
+The four report downloads (Dashboard -> *Download* menu) always contain the
+**whole matching dataset** - never only the visible page.
+
+| Format | Endpoint | Notes |
+|---|---|---|
+| CSV | `GET /api/export.csv` | UTF-8 + BOM (Excel me seedha khulta hai) |
+| Plain text | `GET /api/export.txt` | tab separated, one shipment per line |
+| Raw JSON | `GET /api/export.json` | every field of every shipment, nothing dropped |
+| Excel | `GET /api/export.xlsx` | 4 sheets: Shipments, Items, Bags, Summary |
+
+All four accept the current dashboard filters (`q`, `status`, `group`, `hub`,
+`tier`, `type`, `delivered`, `promise`, `bag`, `attempts`, `days`, `from`,
+`to`, `sort`, `order`).
+
+* Rows **stream from SQLite** (`store.query_iter()`), so the export never
+  holds the whole dataset in RAM.
+* The Excel file is written with openpyxl in **`write_only`** mode - the old
+  code styled every single cell (1.7 million cells) and hit the 60 second
+  nginx timeout. Colours are now file-level conditional formatting rules
+  (green = delivered, yellow = not delivered, red = not found).
+* Only one Excel export runs at a time (`_export_lock`); a second request
+  gets a clear "another export is running" message instead of piling up.
+
+## 29. Dashboard speed (30-second cache)
+
+`/api/meta` used to run 8-9 full SQL scans (overview + facets + item-match
+groups) - about 7 seconds on 68k shipments. Now:
+
+* `store.overview()`, `store.facets()` and the item-match groups are cached
+  for **30 seconds** (`store._cache`).
+* The cache is dropped immediately when the data changes (a TMS import or a
+  purge) or when an exclusion rule changes - so the numbers are never wrong,
+  only at most 30 seconds old.
+* Every list view (Shipments, Items, Leads, Hubs, Bags) is a SQL
+  `LIMIT/OFFSET` query and answers in ~0.2 seconds.
+
 
 

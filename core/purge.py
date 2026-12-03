@@ -236,6 +236,11 @@ def purge(prefix=None, pos4=None, confirm="", backup=True):
             r = sq.delete_shipment_ids(rows)
             gone_ship = r.get("shipments", 0)
             gone_items = r.get("items", 0)
+        try:
+            from core import store as _store
+            _store.clear_cache()
+        except Exception:
+            pass
 
         # 2) bags - shipment IDs hatao, khaali bag hatao
         bp = os.path.join(DATA_DIR, "bags.json")
@@ -517,6 +522,11 @@ def purge_ids(ids, confirm=False, backup=True):
             r = sq.delete_shipment_ids(rows)
             gone_ship = r.get("shipments", 0)
             gone_items = r.get("items", 0)
+        try:
+            from core import store as _store
+            _store.clear_cache()
+        except Exception:
+            pass
 
         bp = os.path.join(DATA_DIR, "bags.json")
         bag_doc = _read(bp, {}) or {}

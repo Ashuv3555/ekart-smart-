@@ -630,12 +630,14 @@ def query_shipments(where="", params=(), order="shipment_id ASC",
     return out, total
 
 
-def iter_shipments(where="", params=()):
+def iter_shipments(where="", params=(), order=""):
     """Streaming iterator (RAM me sab rows nahi aate)."""
     conn = connect(DB_FILE)
     sql = "SELECT row_json FROM shipments"
     if where:
         sql += " WHERE " + where
+    if order:
+        sql += " ORDER BY " + order
     try:
         cur = conn.execute(sql, list(params))
     except Exception:
@@ -647,11 +649,13 @@ def iter_shipments(where="", params=()):
             continue
 
 
-def iter_items(where="", params=()):
+def iter_items(where="", params=(), order=""):
     conn = connect(DB_FILE)
     sql = "SELECT row_json FROM items"
     if where:
         sql += " WHERE " + where
+    if order:
+        sql += " ORDER BY " + order
     try:
         cur = conn.execute(sql, list(params))
     except Exception:
