@@ -493,6 +493,37 @@ def pincode_dp_map():
     return out
 
 
+def hub_dp_map():
+    """hub -> DP mobile (Routes & Areas card 3 ka hub assignment)."""
+    out = {}
+    try:
+        for hub, rec in (ops.hubs_map() or {}).items():
+            if not hub:
+                continue
+            mob = _norm_mobile((rec or {}).get("dp"))
+            if mob:
+                out[str(hub).strip()] = mob
+    except Exception:
+        pass
+    return out
+
+
+def _hub_for(sid):
+    """Shipment ka delivery hub (store se)."""
+    try:
+        s = store.get(sid) or {}
+    except Exception:
+        s = {}
+    hub = str(s.get("delivery_hub") or "").strip()
+    if not hub:
+        try:
+            det = store.detail(sid) or {}
+            hub = str(det.get("hub_display_name") or "").strip()
+        except Exception:
+            hub = ""
+    return hub
+
+
 def _dp_list():
     """Delivery boy mobiles - route order me (area order pehle)."""
     out = []
@@ -606,38 +637,61 @@ def assign_rows(rows, by="advance", tc=None, dp_by_pincode=True,
         "tc_split": tc_split, "dp_split": dp_split}
 
 
-def auto_assign_dp(ids, by="advance-auto"):
-    """Pincode-wise DP assignment for the given tracking IDs.
+def auto_assign_dp(ids, by="advance-auto", hub_first=False):
+    """Delivery-boy assignment for the given tracking IDs.
 
-    Already assigned rows skip hote hain (jab DP set hai to chhod do).
+    Order (pehle wala pehle):
+      1. HUB-wise  - Routes & Areas card 3 me jis hub ka DP set hai
+      2. PINCODE-wise - delivery-boy area ka pincode map
+      3. Route order me round-robin (last fallback)
+
+    hub_first=True  -> confirm hone wale order me HUB wala DP pehle:
+                       hub DP set hai to wahi lagta hai (purana
+                       pincode-wise DP replace ho jaata hai), warna
+                       pincode map, warna purana DP rehne deta hai.
+
+    Already assigned rows skip hote hain (jab DP set hai to chhod do) -
+    sirf hub_first mode me override hota hai.
     """
     store.load()
     a = leads.assignments()
     pm = pincode_dp_map()
+    hm = hub_dp_map()
     dps = _dp_list()
     if not dps:
         return {"ok": False, "assigned": 0,
                 "error": "no delivery boy in the team list"}
     rows = []
     dp_i = 0
+    hub_hits = 0
     for sid in ids or []:
         sid = str(sid or "").strip()
         if not sid:
             continue
         rec = a.get(sid) or {}
-        if rec.get("dp"):
-            continue
         pin = _pin_for(sid)
-        dp = pm.get(pin) or ""
+        hub = _hub_for(sid)
+        dp = hm.get(hub) or ""
+        if dp:
+            hub_hits += 1
         if not dp:
+            dp = pm.get(pin) or ""
+        if not dp:
+            if hub_first:
+                # koi map nahi mila - purana DP (agar hai) rehne do
+                if rec.get("dp"):
+                    continue
             dp = dps[dp_i % len(dps)]
             dp_i += 1
-        rows.append({"shipment_id": sid, "pincode": pin, "dp": dp})
+        elif not hub_first and rec.get("dp"):
+            # normal mode: already assigned hai to chhod do
+            continue
+        rows.append({"shipment_id": sid, "pincode": pin, "hub": hub, "dp": dp})
     if not rows:
         return {"ok": True, "assigned": 0, "skipped": len(ids or [])}
     out = assign_rows(rows, by=by, dp_by_pincode=False)
     return {"ok": True, "assigned": out["assigned"],
-            "pincode_hits": out["pincode_hits"]}
+            "pincode_hits": out["pincode_hits"], "hub_hits": hub_hits}
 
 
 # ── RE-APPLY (routes change ke baad, bina TMS run ke) ─────────────────────
@@ -1138,9 +1192,13 @@ DELIVERED_STATES = ("delivered", "confirmed", "succeeded", "delivery_confirmed")
 
 
 def on_status_changed(ids, status, by="system"):
-    """Status change ke baad: pincode-wise DP assign + both-side bridges.
+    """Status change ke baad: hub-wise DP assign + both-side bridges.
 
     Background thread me chalta hai - user ka request turant return hota hai.
+
+    "confirmed"  -> telecaller ne call confirm ki: order HUB ke delivery boy
+                    ko jaata hai (hub-wise assignment).
+    "delivered"  -> DP ne deliver mark kiya.
     """
     st = str(status or "").strip().lower()
     if st not in DELIVERED_STATES:
@@ -1151,7 +1209,7 @@ def on_status_changed(ids, status, by="system"):
 
     def work():
         try:
-            ar = auto_assign_dp(ids, by=by)
+            ar = auto_assign_dp(ids, by=by, hub_first=(st == "confirmed"))
             cfg = config()
             if not (cfg.get("bridge_tc") or cfg.get("bridge_dp")):
                 return
@@ -1168,7 +1226,7 @@ def on_status_changed(ids, status, by="system"):
             print("[ADVANCE] delivery hook failed: %s" % e, flush=True)
 
     threading.Thread(target=work, daemon=True).start()
-    return {"ok": True, "queued": len(ids)}
+    return {"ok": True, "queued": len(ids), "status": st}
 
 
 # ── SUMMARY (admin view) ─────────────────────────────────────────────────

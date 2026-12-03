@@ -1369,6 +1369,117 @@ function advChip(on, label) {
   return `<span class="chip ${on ? 'ok' : 'gray'}">${esc(label)}</span>`;
 }
 
+/* ── CREATE USER (Routes & Areas card 4) ──────────────────────────────── */
+/* Do alag apps hain: TeleCaller App (calls + call confirmation) aur
+   Delivery Boy App (delivery). Profile ka role decide karta hai kaunsa
+   app use hoga. Mobile number hi login ID hai. */
+const APP_FOR_ROLE = {
+  tc: 'TeleCaller App',
+  dp: 'Delivery Boy App',
+  both: 'Both apps',
+};
+
+function roleLabel(role) {
+  if (role === 'tc') return 'Telecaller';
+  if (role === 'dp') return 'Delivery boy';
+  if (role === 'both') return 'Both';
+  return role || '—';
+}
+
+async function loadCreateUsers() {
+  const tb = $('#cuTbl tbody');
+  if (!tb) return;
+  tb.innerHTML = '<tr><td colspan="7" class="dim pad">Loading…</td></tr>';
+  try {
+    const r = await api('/api/app/users');
+    const team = r.team || [];
+    const sum = r.summary || {};
+    tb.innerHTML = team.map(t => {
+      const app = APP_FOR_ROLE[t.role] || '—';
+      return `<tr>
+        <td>${esc(t.name || '—')}</td>
+        <td class="mono dim">${esc(t.mobile || '—')}</td>
+        <td>${esc(roleLabel(t.role))}</td>
+        <td><span class="chip purple">${esc(app)}</span></td>
+        <td>${t.has_account
+          ? '<span class="chip green">connected</span>'
+          : '<span class="chip gray">not created</span>'}</td>
+        <td class="dim">${esc(t.last_seen || '—')}</td>
+        <td><button class="btn sm ${t.has_account ? 'ghost' : 'primary'}"
+          data-cu="${esc(t.mobile || '')}"
+          data-name="${esc(t.name || '')}"
+          data-role="${esc(t.role || 'tc')}">
+          ${t.has_account ? 'Reset password' : 'Create'}</button>
+          ${t.has_account ? `<button class="btn sm ghost" data-cu-del="${
+            esc(t.mobile || '')}">Remove</button>` : ''}</td>
+      </tr>`;
+    }).join('') ||
+      '<tr><td colspan="7" class="dim pad">Nobody in the team list yet</td></tr>';
+    const info = $('#cuMsg');
+    if (info && info.dataset.counted !== '1') {
+      info.className = 'msg';
+      info.textContent = `${sum.accounts || 0} profile(s) created · ` +
+        `${sum.without_account || 0} team member(s) still without a profile`;
+      info.dataset.counted = '1';
+    }
+    $$('#cuTbl button[data-cu]').forEach(b => b.onclick = () => {
+      $('#cuName').value = b.dataset.name || '';
+      $('#cuMobile').value = b.dataset.mobile || '';
+      $('#cuRole').value = b.dataset.role || 'tc';
+      $('#cuPass').value = '';
+      const msg = $('#cuMsg');
+      msg.className = 'msg';
+      msg.textContent = b.dataset.mobile
+        ? 'Enter a new password and press Create user.'
+        : '';
+      $('#cuPass').focus();
+    });
+    $$('#cuTbl button[data-cu-del]').forEach(b => b.onclick = async () => {
+      if (!confirm('Remove the app profile of ' + b.dataset.cuDel +
+        '? The person will not be able to sign in any more.')) return;
+      try {
+        await api('/api/app/users/' + encodeURIComponent(b.dataset.cuDel),
+          { method: 'DELETE' });
+        toast('Profile removed', 'ok');
+        loadCreateUsers();
+      } catch (e) { toast('Fail: ' + e.message, 'bad'); }
+    });  } catch (e) {
+    tb.innerHTML = `<tr><td colspan="7" class="dim pad">${esc(e.message)}</td></tr>`;
+  }
+}
+
+async function createUserProfile() {
+  const msg = $('#cuMsg');
+  const name = ($('#cuName') || {}).value || '';
+  const mobile = (($('#cuMobile') || {}).value || '').trim();
+  const pass = (($('#cuPass') || {}).value || '').trim();
+  const role = ($('#cuRole') || {}).value || 'tc';
+  if (!name.trim()) { msg.className = 'msg bad show';
+    msg.textContent = 'Enter the full name'; return; }
+  if (!/^\d{10}$/.test(mobile)) { msg.className = 'msg bad show';
+    msg.textContent = 'Enter a valid 10-digit mobile number'; return; }
+  if (pass.length < 4) { msg.className = 'msg bad show';
+    msg.textContent = 'Password must be at least 4 characters'; return; }
+  try {
+    const r = await api('/api/app/users', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: name.trim(), mobile, password: pass, role }),
+    });
+    if (!r.ok) { msg.className = 'msg bad show';
+      msg.textContent = r.error || 'Could not create the profile'; return; }
+    msg.className = 'msg ok show';
+    msg.textContent = (r.created ? 'Profile created. ' : 'Password updated. ') +
+      `Share the mobile number and password — the person signs in to the ` +
+      `${APP_FOR_ROLE[role] || 'app'}.`;
+    $('#cuName').value = '';
+    $('#cuPass').value = '';
+    loadCreateUsers();
+  } catch (e) {
+    msg.className = 'msg bad show';
+    msg.textContent = e.message;
+  }
+}
+
 async function loadAdvance() {
   const tb = $('#advTbl tbody');
   tb.innerHTML = '<tr><td colspan="11" class="dim pad">Loading…</td></tr>';
@@ -2185,7 +2296,7 @@ function showView(v) {
   if (v === 'itemlist') loadItemList();
   if (v === 'itemmatch') loadItemMatch();
   if (v === 'leads') loadLeads();
-  if (v === 'routes') loadRoutes();
+  if (v === 'routes') { loadRoutes(); loadCreateUsers(); }
   if (v === 'advance') loadAdvance();
   if (v === 'reports') loadReports(REP_TAB);
   if (v === 'hr') { loadHR(); loadAppAccess(); }
@@ -2261,6 +2372,8 @@ function init() {
   if (advAreaDesc) advAreaDesc.onclick = () => sortAreas(-1);
   const rtApply = $('#rtApplyBtn');
   if (rtApply) rtApply.onclick = applyRoutes;
+  const cuCreate = $('#cuCreateBtn');
+  if (cuCreate) cuCreate.onclick = createUserProfile;
   const goRoutes = $('#advGoRoutes');
   if (goRoutes) goRoutes.onclick = () => showView('routes');
   const advSrch = $('#advSearch');

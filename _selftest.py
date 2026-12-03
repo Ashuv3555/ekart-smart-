@@ -1638,6 +1638,107 @@ finally:
         setattr(_ops, _k, _v)
     shutil.rmtree(_ac_tmp, ignore_errors=True)
 
+section("16. CONFIRMED ORDER -> HUB-WISE DELIVERY BOY")
+_cf_saved = {k: getattr(_ops, k) for k in ("STATUS_FILE", "CALLS_FILE",
+                                            "HUBS_FILE")}
+_cf_tmp = tempfile.mkdtemp(prefix="ekart_confirmed_")
+try:
+    _ops.STATUS_FILE = os.path.join(_cf_tmp, "lead_status.json")
+    _ops.CALLS_FILE = os.path.join(_cf_tmp, "calls.json")
+    _ops.HUBS_FILE = os.path.join(_cf_tmp, "hubs.json")
+    _ops._write(_ops.HUBS_FILE, {"hubs": {
+        "TestHubDP": {"hub": "TestHubDP", "dp": "1111111111",
+                      "dp_name": "DP One", "bridge": "18004560000",
+                      "pin": "722150", "active": True}},
+        "updated": "", "count": 1})
+
+    # 1) 'confirmed' status + outcome maoje hue hain
+    if (_ops.STATUS_CONFIRMED == "confirmed"
+            and "confirmed" in _ops.OUTCOMES
+            and "confirmed" in _ops.ALL_STATUSES):
+        ok("ops -> confirmed status + outcome define hai")
+    else:
+        bad("ops confirmed missing")
+
+    # 2) submit se confirmed status set ho (app token se - admin session nahi)
+    _cf_leads = {k: getattr(leads, k) for k in ("team", "assignments",
+                                                 "save_assignments")}
+    try:
+        leads.team = lambda: [
+            {"mobile": "1111111111", "name": "DP One", "role": "dp"},
+            {"mobile": "3333333333", "name": "TC One", "role": "tc"}]
+        leads.save_team = lambda m: None
+        leads.assignments = lambda: {"CF0000000001": {"tc": "3333333333"},
+                                     "CF0000000002": {"tc": "3333333333"}}
+        leads.save_assignments = lambda a: None
+        # app user banaye + token lo
+        _ops.USERS_FILE = os.path.join(_cf_tmp, "app_users.json")
+        _ops.TOKENS_FILE = os.path.join(_cf_tmp, "app_tokens.json")
+        _ops.create_app_user("TC One", "3333333333", "Test@1234", "tc")
+        _tok = _ops.issue_token("3333333333")
+        _ch = {"Authorization": "Bearer " + _tok}
+        r = c.post("/api/app/submit",
+                   json={"tracking_id": "CF0000000001", "outcome": "confirmed",
+                         "feedback": "confirmed by customer"}, headers=_ch)
+        _body = r.get_json() or {}
+        if (r.status_code == 200 and _body.get("status") == "confirmed"):
+            ok("POST /api/app/submit -> outcome confirmed => status confirmed")
+        else:
+            bad("submit confirmed -> %s %s" % (r.status_code, _body))
+        _st = _ops.get_status("CF0000000001")
+        if _st.get("status") == "confirmed":
+            ok("lead_status.json -> confirmed likha gaya")
+        else:
+            bad("lead status confirmed -> %s" % _st)
+        # next lead bhi milega (auto-load)
+        if _body.get("next") is not None:
+            ok("submit -> next lead auto-load mila")
+        else:
+            warn("submit -> next lead None (koi aur lead assign nahi thi)")
+    finally:
+        for _k, _v in _cf_leads.items():
+            setattr(leads, _k, _v)
+
+    # 3) hub-wise DP map ban raha hai
+    _hm = _adv.hub_dp_map()
+    if _hm.get("TestHubDP") == "1111111111":
+        ok("hub_dp_map -> hub se DP mobile mil raha hai")
+    else:
+        bad("hub_dp_map -> %s" % _hm)
+
+    # 4) auto_assign_dp hub-wise: hub wala DP hi lagta hai
+    _rows = [{"shipment_id": "CF0000000002", "pincode": "722150",
+              "hub": "TestHubDP", "dp": "1111111111"}]
+    _out = _adv.assign_rows(_rows, by="test", dp_by_pincode=False)
+    if _out.get("assigned") == 1:
+        ok("assign_rows -> hub-wise row assign hui")
+    else:
+        bad("assign_rows hub-wise -> %s" % _out)
+finally:
+    for _k, _v in _cf_saved.items():
+        setattr(_ops, _k, _v)
+    shutil.rmtree(_cf_tmp, ignore_errors=True)
+
+section("17. ADMIN-ONLY APP USER ENDPOINTS")
+# naya client - koi admin session nahi (c pe login hai already)
+_c2 = flask_app.test_client()
+_r = _c2.get("/api/app/users")
+if _r.status_code in (401, 403):
+    ok("GET /api/app/users -> admin login ke bina block (%s)" % _r.status_code)
+else:
+    bad("GET /api/app/users open hai! (%s)" % _r.status_code)
+_r = _c2.post("/api/app/users", json={"mobile": "9999999999", "name": "Hacker",
+                                      "role": "admin", "password": "Test@1234"})
+if _r.status_code in (401, 403):
+    ok("POST /api/app/users -> admin login ke bina block (%s)" % _r.status_code)
+else:
+    bad("POST /api/app/users open hai! (%s)" % _r.status_code)
+_r = _c2.delete("/api/app/users/1111111111")
+if _r.status_code in (401, 403):
+    ok("DELETE /api/app/users -> admin login ke bina block (%s)" % _r.status_code)
+else:
+    bad("DELETE /api/app/users open hai! (%s)" % _r.status_code)
+
 section("8. SECRET SCAN")
 import re as _re
 SECRET_PAT = ["Ekart@" + "Lavaka", "Lavaka" + "#2026"]

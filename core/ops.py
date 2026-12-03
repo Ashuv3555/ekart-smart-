@@ -44,17 +44,21 @@ _lock = threading.RLock()
 # ── lead / delivery statuses ─────────────────────────────────────────────
 STATUS_PENDING = "pending"
 STATUS_CALLED = "called"
+STATUS_CONFIRMED = "confirmed"
 STATUS_DELIVERED = "delivered"
 STATUS_NOT_DELIVERED = "not_delivered"
 STATUS_CANCELLED = "cancelled"
 STATUS_RTO = "rto"
 
-ALL_STATUSES = (STATUS_PENDING, STATUS_CALLED, STATUS_DELIVERED,
-                 STATUS_NOT_DELIVERED, STATUS_CANCELLED, STATUS_RTO)
+ALL_STATUSES = (STATUS_PENDING, STATUS_CALLED, STATUS_CONFIRMED,
+                 STATUS_DELIVERED, STATUS_NOT_DELIVERED, STATUS_CANCELLED,
+                 STATUS_RTO)
 
 # telecaller feedback ke options (app + web dono)
-OUTCOMES = ("delivered", "not_delivered", "cancelled", "rto", "callback",
-             "wrong_number", "not_interested")
+# "confirmed" = customer ne call confirm kar liya -> order delivery boy ko
+# jaata hai (hub-wise).
+OUTCOMES = ("delivered", "confirmed", "not_delivered", "cancelled", "rto",
+             "callback", "wrong_number", "not_interested")
 
 ROLES = ("tc", "dp", "both")
 

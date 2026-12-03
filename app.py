@@ -1814,6 +1814,7 @@ def api_app_submit():
     if not outcome:
         outcome = ops.STATUS_CALLED
     status = {"delivered": ops.STATUS_DELIVERED,
+              "confirmed": ops.STATUS_CONFIRMED,
               "not_delivered": ops.STATUS_NOT_DELIVERED,
               "cancelled": ops.STATUS_CANCELLED,
               "rto": ops.STATUS_RTO}.get(outcome, ops.STATUS_CALLED)
@@ -1901,9 +1902,23 @@ def api_app_hubs():
     return jsonify({"ok": True, "total": len(mine), "hubs": mine})
 
 
+def _admin_only():
+    """Admin-only endpoints ke liye - admin session ke bina 403.
+
+    /api/app/* app-token auth se chalti hai (mobile apps ke liye), isliye
+    in endpoints pe alag se admin session check zaroori hai.
+    """
+    if auth.is_admin():
+        return None
+    return jsonify({"ok": False, "error": "admin login required"}), 403
+
+
 @app.route("/api/app/users", methods=["GET"])
 def api_app_users():
     """Admin: app users (telecaller / delivery boy accounts) + team status."""
+    err = _admin_only()
+    if err:
+        return err
     rows = []
     for u in ops.app_users():
         rows.append(ops._public_user(u))
@@ -1940,6 +1955,9 @@ def api_app_user_create():
 
     Body: {"mobile","name","role","password"}
     """
+    err = _admin_only()
+    if err:
+        return err
     p = request.get_json(silent=True) or {}
     mobile = (p.get("mobile") or "").strip()
     if not mobile:
@@ -1969,6 +1987,9 @@ def api_app_user_create():
 @app.route("/api/app/users/<path:mobile>", methods=["DELETE"])
 def api_app_user_delete(mobile):
     """Admin: app account hatao (user + tokens)."""
+    err = _admin_only()
+    if err:
+        return err
     return jsonify(ops.remove_app_user(mobile))
 
 

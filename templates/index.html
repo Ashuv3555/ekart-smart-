@@ -494,6 +494,42 @@
               <th>PIN</th><th>Assigned</th><th></th></tr></thead>
             <tbody></tbody></table></div>
         </div>
+        <!-- 4 · create user -->
+        <div class="card" style="padding:14px 16px;margin-top:14px">
+          <div class="card-head"><h2>4 · Create user</h2>
+            <span class="hint">One profile per person — the mobile number is
+              the login ID</span></div>
+          <p class="hint" style="margin:0 0 11px">
+            There are <b>two separate apps</b>. Create the profile here, then
+            the person signs in to the app that matches the role:
+            <span class="mono">TeleCaller App</span> (calls + call
+            confirmation) or <span class="mono">Delivery Boy App</span>
+            (delivery). Orders assigned in the Leads section go to their
+            telecaller; a <b>confirmed</b> order is sent to the delivery boy of
+            its hub automatically.
+          </p>
+          <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+            <input id="cuName" class="sel" style="max-width:200px"
+                   placeholder="Full name">
+            <input id="cuMobile" class="sel" style="max-width:170px"
+                   inputmode="numeric" placeholder="Mobile number">
+            <input id="cuPass" class="sel" style="max-width:170px"
+                   placeholder="Password (min 4)">
+            <select id="cuRole" class="sel" style="max-width:230px">
+              <option value="tc">Telecaller — TeleCaller App</option>
+              <option value="dp">Delivery boy — Delivery Boy App</option>
+              <option value="both">Both — both apps</option>
+            </select>
+            <button class="btn primary" id="cuCreateBtn">Create user</button>
+          </div>
+          <div class="msg" id="cuMsg"></div>
+          <div class="table-wrap tall" style="margin-top:12px">
+            <table class="tbl hover" id="cuTbl">
+              <thead><tr><th>Name</th><th>Mobile</th><th>Role</th>
+                <th>App</th><th>Account</th><th>Last seen</th>
+                <th></th></tr></thead>
+              <tbody></tbody></table></div>
+        </div>
       </section>
 
       <!-- ─── AUTOMATIC ADVANCE FILTER ─── -->

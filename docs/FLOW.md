@@ -108,25 +108,41 @@ Delivery boy app: hub-wise parcels -> delivered / cancelled
 * The apps talk to the **same API** as the web app, so all reporting is
   visible in the web app.
 
+### 9.0 Two separate apps
+
+| App | Folder | Package | What it does |
+|---|---|---|---|
+| **TeleCaller App** | `Apps/TeleCallerApp` | `com.telecallerapp` | calls the customer, confirms the order, call feedback |
+| **Delivery Boy App** | `Apps/DeliveryBoyApp` | `com.deliveryboyapp` | sees his parcels, marks delivered / cancelled |
+
+The mobile number decides which app a person must use:
+
+| Profile role | App to install | Leads seen |
+|---|---|---|
+| Telecaller | TeleCaller App | his calls (route order) |
+| Delivery boy | Delivery Boy App | his parcels (hub + area pincode + assignment) |
+| Both | both apps | both |
+
+Each app warns you when the wrong app is used for the account.
+
 ### 9.1 Connecting a team member to the apps
 
 The apps are **team-linked**: a person's mobile number decides what he sees.
 
 | Step | Where | What happens |
 |---|---|---|
-| 1 | Web app -> **HR** -> card "App access" | the team list with a `connected / not connected` chip per person |
-| 2 | Same card -> **Connect** | admin sets the name, role and a password -> app account is created (or the password is reset) |
+| 1 | Web app -> **Routes & Areas** -> card **4 · Create user** | name + mobile + password + role (telecaller / delivery boy) -> profile is created |
+| 2 | Same card | the table shows every team member, the app each one must use, and a `connected / not created` chip |
 | 3 | The app -> **EKART SMART** tab | the person signs in with that mobile number + password |
 | 4 | Or the app -> **Sign up** | sign-up works too: if the mobile is already in the team list, the role and name are taken from the team list automatically; if it is new, the person is added to the team list so leads can be assigned |
 
 * `POST /api/app/signup` (team role + name auto-filled, new members join the
   team list).
-* `POST /api/app/users` (admin creates an account / resets a password).
-* `GET  /api/app/users` (team list + connected state).
+* `POST /api/app/users` (admin creates an account / resets a password) —
+  **admin session only**.
+* `GET  /api/app/users` (team list + connected state) — **admin session only**.
 * `DELETE /api/app/users/<mobile>` (admin removes the account **and** all its
-  tokens - the person can no longer sign in).
-* Each app shows a warning when the **wrong app** is used for a role
-  (a telecaller number in the delivery app, or the other way round).
+  tokens - the person can no longer sign in) — **admin session only**.
 
 ## 10. HR section (telecallers only)
 
@@ -197,7 +213,8 @@ data/private/settings.json     bridge phone + excluded tracking-ID rules
 
 ### 12.3 Status values
 
-`pending` · `called` · `delivered` · `not_delivered` · `cancelled` · `rto`
+`pending` · `called` · `confirmed` · `delivered` · `not_delivered` ·
+`cancelled` · `rto`
 
 ### 12.4 Known limits
 
@@ -360,11 +377,26 @@ runs in the background:
 
 ### Automatic delivery hook
 
-The moment a lead is marked **delivered / confirmed / succeeded**
+The moment a lead is marked **confirmed / delivered / succeeded**
 (`/api/app/status`, `/api/app/submit`, `/api/lead-status`):
 
-1. a delivery boy is assigned **by pincode** (fallback: round robin),
+1. a delivery boy is assigned:
+   * **hub-wise first** (Routes & Areas card 3 - the hub's delivery boy),
+   * then **pincode-wise** (the delivery-boy area map),
+   * then **round robin** in route order (last fallback);
 2. bridge numbers are generated in the background for **both** sides.
+
+A **confirmed** order (the telecaller confirmed the call) is the hand-off
+point: it goes to the delivery boy of its hub automatically, so the parcel
+appears in the Delivery Boy App without anyone touching the web app.
+
+| Outcome (app) | Lead status | What happens next |
+|---|---|---|
+| `confirmed` | `confirmed` | hub-wise delivery boy gets it + bridge numbers |
+| `delivered` | `delivered` | order closed |
+| `not_delivered` | `not_delivered` | stays with the telecaller for the next call |
+| `cancelled` / `rto` | same | order closed |
+| `callback` | `called` | call again later |
 
 ### Rules
 
