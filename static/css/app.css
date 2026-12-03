@@ -173,6 +173,26 @@ kbd{position:absolute;right:11px;top:50%;transform:translateY(-50%);
   transition:width .5s cubic-bezier(.4,0,.2,1)}
 .bar-val{text-align:right;font-weight:700;color:var(--fg)}
 
+/* ── LIST TOOLS (search · page size · delete) ── */
+.list-tools{display:flex;gap:8px;align-items:center;flex-wrap:wrap;
+  padding:11px 14px;border-bottom:1px solid var(--line);background:var(--card2)}
+.list-tools .ls-q{flex:1;min-width:190px;max-width:340px}
+.list-tools .ls-count{margin-left:auto}
+.list-tools .ls-del{background:var(--bad);color:#fff;border-color:var(--bad)}
+.list-tools .ls-del:disabled{opacity:.45;cursor:not-allowed}
+.list-tools .ls-prefix{border-color:var(--line2)}
+.tbl th.sel,.tbl td.sel{width:34px;text-align:center}
+.tbl td.sel input{width:auto}
+
+/* ── BULK IMPORT PROGRESS ── */
+.bi-bar{background:var(--bg2);height:12px;border-radius:20px;overflow:hidden;
+  border:1px solid var(--line2)}
+.bi-bar>i{display:block;height:100%;width:0;border-radius:20px;
+  background:linear-gradient(90deg,var(--acc),var(--purple));
+  transition:width .6s cubic-bezier(.4,0,.2,1)}
+.bi-bar.done>i{background:linear-gradient(90deg,var(--ok),#22c55e)}
+.bi-bar.paused>i{background:linear-gradient(90deg,var(--warn),#fbbf24)}
+
 /* ── MIX ── */
 .mix{padding:16px;display:flex;flex-direction:column;gap:13px}
 .mix-row{display:flex;align-items:center;gap:12px}

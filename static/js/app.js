@@ -370,31 +370,226 @@ function fillFacets(f) {
 /* ── SHIPMENTS ── */
 function queryString() {
   const p = new URLSearchParams();
-  if (S.q) p.set('q', S.q);
+  const st = ls('shipments');
+  const q = st.q || S.q;
+  if (q) p.set('q', q);
   Object.entries(S.filters).forEach(([k, v]) => { if (v) p.set(k, v); });
   p.set('sort', S.sort);
   p.set('order', S.order);
-  p.set('page', S.page);
-  p.set('per_page', S.perPage);
+  p.set('page', st.page || S.page);
+  p.set('per_page', st.perPage || S.perPage);
   return p.toString();
+}
+
+/* ══ GENERIC LIST — pagination + bulk filter + delete selected ══════════
+   Har list view me same 3 cheezein:
+     · search box  (server side filter - fast)
+     · page size + page buttons (sirf ek page data bhejti hai)
+     · Delete selected  (per row checkbox) + Delete by prefix
+   ---------------------------------------------------------------------- */
+const LS = {};
+
+function ls(key) {
+  if (!LS[key]) {
+    LS[key] = {page: 1, perPage: 50, q: '', ids: [], sel: new Set(), loader: null};
+  }
+  return LS[key];
+}
+
+function lsParams(key, extra) {
+  const st = ls(key);
+  const p = new URLSearchParams();
+  if (st.q) p.set('q', st.q);
+  if (st.perPage) p.set('per_page', st.perPage);
+  if (st.page) p.set('page', st.page);
+  if (extra) {
+    Object.keys(extra).forEach(k => {
+      const v = extra[k];
+      if (v !== undefined && v !== null && v !== '') p.set(k, v);
+    });
+  }
+  return p.toString();
+}
+
+function lsSetIds(key, ids) {
+  const st = ls(key);
+  st.ids = (ids || []).filter(x => x !== null && x !== undefined && x !== '');
+  Array.from(st.sel).forEach(id => { if (!st.ids.includes(id)) st.sel.delete(id); });
+  lsSelInfo(key);
+}
+
+function lsSelInfo(key) {
+  const st = ls(key);
+  const tools = document.querySelector(`[data-lstools="${key}"]`);
+  if (!tools) return;
+  const cnt = tools.querySelector('.ls-count');
+  if (cnt) {
+    cnt.textContent = st.sel.size
+      ? `${st.sel.size.toLocaleString('en-IN')} selected of ` +
+        `${st.ids.length.toLocaleString('en-IN')} on this page`
+      : '';
+  }
+  const del = tools.querySelector('.ls-del');
+  if (del) del.disabled = !st.sel.size;
+}
+
+function lsWireChecks(key) {
+  const st = ls(key);
+  document.querySelectorAll(`input.ls-row[data-lskey="${key}"]`).forEach(cb => {
+    cb.checked = st.sel.has(cb.dataset.sid);
+    cb.onclick = ev => {
+      ev.stopPropagation();
+      if (cb.checked) st.sel.add(cb.dataset.sid); else st.sel.delete(cb.dataset.sid);
+      lsSelInfo(key);
+    };
+  });
+  const all = document.querySelector(`input.ls-all[data-lskey="${key}"]`);
+  if (all) {
+    all.checked = st.ids.length > 0 && st.ids.every(id => st.sel.has(id));
+    all.indeterminate = !all.checked && st.sel.size > 0;
+    all.onchange = () => {
+      st.ids.forEach(id => {
+        if (all.checked) st.sel.add(id); else st.sel.delete(id);
+      });
+      lsWireChecks(key);
+      lsSelInfo(key);
+    };
+  }
+}
+
+function lsPager(key, r) {
+  const el = document.querySelector(`[data-lspager="${key}"]`);
+  if (!el) return;
+  const pages = r.pages || 1;
+  const cur = r.page || 1;
+  let h = `<button class="pg" data-go="${cur - 1}" ${cur <= 1 ? 'disabled' : ''}>‹</button>`;
+  const win = [];
+  for (let i = 1; i <= pages; i++) {
+    if (i === 1 || i === pages || Math.abs(i - cur) <= 2) win.push(i);
+    else if (win[win.length - 1] !== '…') win.push('…');
+  }
+  win.forEach(i => {
+    h += i === '…' ? '<span class="pg" style="border:0;background:none">…</span>'
+      : `<button class="pg ${i === cur ? 'on' : ''}" data-go="${i}">${i}</button>`;
+  });
+  h += `<button class="pg" data-go="${cur + 1}" ${cur >= pages ? 'disabled' : ''}>›</button>`;
+  h += `<span class="pg-info">${(r.total || 0).toLocaleString('en-IN')} rows · ` +
+    `${r.per_page || 0}/page · page ${cur}/${pages}</span>`;
+  el.innerHTML = h;
+  el.querySelectorAll('.pg[data-go]').forEach(b => b.onclick = () => {
+    const n = parseInt(b.dataset.go, 10);
+    if (n >= 1 && n <= pages) {
+      const st = ls(key);
+      st.page = n;
+      st.sel.clear();
+      if (st.loader) st.loader();
+    }
+  });
+}
+
+function lsInit(key, loader) {
+  const st = ls(key);
+  st.loader = loader;
+  const tools = document.querySelector(`[data-lstools="${key}"]`);
+  const q = tools ? tools.querySelector('.ls-q') : null;
+  const per = tools ? tools.querySelector('.ls-per')
+    : document.querySelector(`.ls-per[data-lsper="${key}"]`);
+  if (q) {
+    let t = null;
+    q.oninput = () => {
+      clearTimeout(t);
+      t = setTimeout(() => {
+        st.q = q.value.trim();
+        st.page = 1;
+        st.sel.clear();
+        loader();
+      }, 320);
+    };
+  }
+  if (per) {
+    per.onchange = () => {
+      st.perPage = parseInt(per.value, 10) || 50;
+      st.page = 1;
+      st.sel.clear();
+      loader();
+    };
+  }
+  if (tools) {
+    const clr = tools.querySelector('.ls-clear');
+    if (clr) {
+      clr.onclick = () => {
+        if (q) q.value = '';
+        st.q = '';
+        st.page = 1;
+        st.sel.clear();
+        loader();
+      };
+    }
+    const del = tools.querySelector('.ls-del');
+    if (del) del.onclick = () => lsDelete(key, del.dataset.kind || 'shipments');
+    const pfx = tools.querySelector('.ls-prefix');
+    if (pfx) pfx.onclick = openPurge;
+  }
+}
+
+async function lsDelete(key, kind) {
+  const st = ls(key);
+  const ids = Array.from(st.sel);
+  if (!ids.length) { toast('Select rows first', 'bad'); return; }
+  const what = kind === 'bags' ? 'bag' : 'shipment';
+  if (!confirm(
+    `Delete ${ids.length} ${what}(s) from the app data?\n\n` +
+    `This removes the data, customer details, assignments, statuses and the ` +
+    `call log. Deleted tracking IDs are kept in a private backup file.`)) return;
+  try {
+    const url = kind === 'bags' ? '/api/data/delete-bags' : '/api/data/delete-ids';
+    const r = await api(url, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ids: ids, confirm: 'DELETE'})
+    });
+    if (!r.ok) { toast(r.error || 'Delete failed', 'bad'); return; }
+    const d = r.deleted || {};
+    const n = kind === 'bags' ? (d.bags || 0) : (d.shipments || 0);
+    toast(`Deleted ${n} ${what}(s)`, 'ok');
+    st.sel.clear();
+    st.page = 1;
+    if (typeof boot === 'function') boot();
+    st.loader();
+  } catch (e) { toast('Delete failed: ' + e.message, 'bad'); }
+}
+
+/* Chhoti list (client side) ke liye - page size + pager */
+function lsClientPager(key, rows, render) {
+  const st = ls(key);
+  const total = rows.length;
+  const pages = Math.max(1, Math.ceil(total / st.perPage));
+  if (st.page > pages) st.page = pages;
+  const start = (st.page - 1) * st.perPage;
+  render(rows.slice(start, start + st.perPage));
+  lsPager(key, {total: total, page: st.page, per_page: st.perPage, pages: pages});
 }
 
 async function loadShipments() {
   const tb = $('#shipTbl tbody');
-  tb.innerHTML = '<tr><td colspan="13" class="dim pad">Loading…</td></tr>';
+  tb.innerHTML = '<tr><td colspan="14" class="dim pad">Loading…</td></tr>';
   try {
     const r = await api('/api/shipments?' + queryString());
     $('#shipSub').textContent =
-      `${r.total} matching · page ${r.page}/${r.pages || 1}`;
-    $('#shipHead').innerHTML = S.shipCols.map(c => {
-      const on = S.sort === c[0];
-      return `<th class="sortable ${c[2]}" data-sort="${c[0]}">${c[1]}
+      `${Number(r.total || 0).toLocaleString('en-IN')} matching · ` +
+      `page ${r.page}/${r.pages || 1}`;
+    $('#shipHead').innerHTML =
+      '<th class="sel"><input type="checkbox" class="ls-all" data-lskey="shipments"></th>' +
+      S.shipCols.map(c => {
+        const on = S.sort === c[0];
+        return `<th class="sortable ${c[2]}" data-sort="${c[0]}">${c[1]}
         <span class="arrow">${on ? (S.order === 'asc' ? '▲' : '▼') : '↕'}</span></th>`;
-    }).join('');
+      }).join('');
     tb.innerHTML = r.rows.length
       ? r.rows.map(fullRowHtml).join('')
-      : '<tr><td colspan="13" class="dim pad">No matching shipments</td></tr>';
-    renderPager(r);
+      : '<tr><td colspan="14" class="dim pad">No matching shipments</td></tr>';
+    lsSetIds('shipments', r.rows.map(s => s.shipment_id));
+    lsWireChecks('shipments');
+    lsPager('shipments', r);
     $$('#shipTbl tbody tr[data-sid]').forEach(tr =>
       tr.onclick = () => openShipment(tr.dataset.sid));
     $$('#shipHead th.sortable').forEach(th => th.onclick = () => {
@@ -404,12 +599,14 @@ async function loadShipments() {
       loadShipments();
     });
   } catch (e) {
-    tb.innerHTML = `<tr><td colspan="13" class="dim pad">${esc(e.message)}</td></tr>`;
+    tb.innerHTML = `<tr><td colspan="14" class="dim pad">${esc(e.message)}</td></tr>`;
   }
 }
 
 function fullRowHtml(s) {
   return `<tr class="${rowClass(s)}" data-sid="${esc(s.shipment_id)}">
+    <td class="sel"><input type="checkbox" class="ls-row" data-lskey="shipments"
+      data-sid="${esc(s.shipment_id)}"></td>
     <td class="mono">${esc(s.shipment_id)}</td>
     <td><span class="wrap" title="${esc(s.status)}">${esc(s.status || '—')}</span></td>
     <td class="wrap" title="${esc(s.delivery_hub)}">${esc(s.delivery_hub || '—')}</td>
@@ -499,12 +696,15 @@ async function openBag(bid) {
         </tbody></table></div>`;
     const miss = rows.filter(r => r.error).length;
     if (miss) {
-      h += `<div class="pad"><div class="msg bad show">
+      h += `<div class="pad"><div class="msg warn show">
         ${miss} shipment${miss === 1 ? '' : 's'} is/are not in the local data yet.
-        Fetch them from TMS to fill item, COD and dispatch time.</div>
-        <button class="btn primary" id="bagFetchBtn">
-          Fetch ${miss} missing shipment${miss === 1 ? '' : 's'}</button>
-        <span class="hint" id="bagFetchInfo" style="margin-left:10px"></span></div>`;
+        They are being fetched from the TMS right now — this list updates by
+        itself.</div>
+        <div class="row-end" style="justify-content:flex-start;margin-top:9px">
+          <button class="btn primary" id="bagFetchBtn">
+            Fetch ${miss} missing shipment${miss === 1 ? '' : 's'} now</button>
+          <span class="hint" id="bagFetchInfo" style="margin-left:10px"></span>
+        </div></div>`;
     }
     $('#mBody').innerHTML = h;
     $$('#mBody tr[data-sid]').forEach(tr => tr.onclick = () => {
@@ -513,9 +713,49 @@ async function openBag(bid) {
     });
     const fb = $('#bagFetchBtn');
     if (fb) fb.onclick = () => fetchBagShipments(bid);
+    // ── AUTO: missing shipments apne aap background me fetch karo ────────
+    if (miss) autoBagFollow(bid);
   } catch (e) {
     $('#mBody').innerHTML = `<div class="pad"><div class="msg bad show">${esc(e.message)}</div></div>`;
   }
+}
+
+/* Bag ke missing shipments background me fetch + list apne aap refresh */
+let BAGPOLL_TIMER = null;
+
+function stopBagPoll() {
+  if (BAGPOLL_TIMER) { clearTimeout(BAGPOLL_TIMER); BAGPOLL_TIMER = null; }
+}
+
+async function autoBagFollow(bid) {
+  try {
+    await api('/api/bag-follow', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({bag_ids: [bid]}),
+    });
+  } catch (e) { /* bagfollow khud retry karega */ }
+  stopBagPoll();
+  let tries = 0;
+  const tick = async () => {
+    tries += 1;
+    if (tries > 50) { stopBagPoll(); return; }
+    try {
+      const d = await api('/api/bags/' + encodeURIComponent(bid));
+      const miss = (d.shipments || []).filter(r => r.error).length;
+      const info = $('#bagFetchInfo');
+      if (info) {
+        info.textContent = miss
+          ? `${miss} shipment(s) still fetching…`
+          : 'All shipments are now in All Shipments.';
+      }
+      if (!miss) {
+        openBag(bid);                    // list refresh
+        return;
+      }
+    } catch (e) { /* retry */ }
+    BAGPOLL_TIMER = setTimeout(tick, 4000);
+  };
+  BAGPOLL_TIMER = setTimeout(tick, 2500);
 }
 
 /* Bag ke missing shipments background me fetch karo (60s limit safe) */
@@ -584,7 +824,7 @@ async function openShipment(sid) {
     $('#mStatus').innerHTML = groupChip(s.status_group);
     let h = '';
     // ── CONTACT FIRST (name / address / mobile on top) ──
-    if (d.detail) {
+    if (d.detail && d.detail.customer_name) {
       const dt = d.detail;
       const contact = [dt.address1, dt.address2, dt.city, dt.state, dt.pincode]
         .filter(Boolean).join(', ');
@@ -615,6 +855,19 @@ async function openShipment(sid) {
               <div class="d-val">${esc(d.call.count)}</div></div>
           </div>`;
       }
+    } else {
+      // ── AUTO CUSTOMER CONTACT: detail nahi hai to apne aap fetch ho raha hai
+      h += `<div class="sec-title">Customer Contact</div>
+        <div class="msg ${d.contact_pending ? 'show' : 'warn show'}"
+             style="margin-bottom:0">
+          ${d.contact_pending
+            ? 'Fetching customer contact from the TMS… this takes 30-45 seconds. ' +
+              'The window updates by itself — nothing else to do.'
+            : (d.contact_error
+              ? esc(d.contact_error) +
+                ' — customer contact is not available for this shipment yet.'
+              : 'Customer contact is not available for this shipment.')}
+        </div>`;
     }
     if (d.bridge && d.bridge.bridge) {
       h += `<div class="sec-title">Bridge Number</div><div class="d-grid">
@@ -685,17 +938,59 @@ async function openShipment(sid) {
           </div>`).join('') + '</div>';
     }
     $('#mBody').innerHTML = h;
+    // ── AUTO CUSTOMER CONTACT: background job chal raha hai to poll karo ──
+    if (d.contact_pending) pollContact(sid, 0);
+    else stopContactPoll();
   } catch (e) {
     $('#mBody').innerHTML = `<div class="muted">${esc(e.message)}</div>`;
   }
 }
 
+/* ── AUTO CUSTOMER CONTACT (poll till the TMS detail arrives) ───────────── */
+let CONTACT_TIMER = null;
+
+function stopContactPoll() {
+  if (CONTACT_TIMER) { clearTimeout(CONTACT_TIMER); CONTACT_TIMER = null; }
+}
+
+async function pollContact(sid, tries) {
+  stopContactPoll();
+  tries = tries || 0;
+  if (tries > 50) return;                 // ~2.5 min max
+  const wait = Math.min(4000, 1500 + tries * 250);
+  CONTACT_TIMER = setTimeout(async () => {
+    try {
+      const d = await api('/api/shipments/' + encodeURIComponent(sid) + '/contact');
+      if (d && d.has_contact) {
+        openShipment(sid);                 // modal apne aap refresh
+        return;
+      }
+      if (d && d.pending === false && d.retry_after) {
+        const box = $('#mBody');
+        if (box) {
+          const n = box.querySelector('.msg');
+          if (n && !n.dataset.done) {
+            n.dataset.done = '1';
+            n.className = 'msg warn show';
+            n.textContent = 'Customer detail could not be fetched from the ' +
+              'TMS right now (' + (d.retry_after || 0) +
+              's cooldown). Please try again in a moment.';
+          }
+        }
+        stopContactPoll();
+        return;
+      }
+    } catch (e) { /* agli baar try hogi */ }
+    pollContact(sid, tries + 1);
+  }, wait);
+}
+
 /* ── BAGS / ITEMS ── */
 async function loadBags() {
   const tb = $('#bagTbl tbody');
-  tb.innerHTML = '<tr><td colspan="8" class="dim pad">Loading…</td></tr>';
+  tb.innerHTML = '<tr><td colspan="9" class="dim pad">Loading…</td></tr>';
   try {
-    const r = await api('/api/bags' + (S.q ? '?q=' + encodeURIComponent(S.q) : ''));
+    const r = await api('/api/bags?' + lsParams('bags'));
     const s = r.summary || {};
     $('#bagSub').textContent =
       `${s.bags || 0} bags · ${s.links || 0} shipment links · ` +
@@ -717,7 +1012,10 @@ async function loadBags() {
       </div>`).join('');
     barBlock($('#bagStatusBars'), s.status || []);
     barBlock($('#bagDestBars'), (s.dest_hubs || []).slice(0, 16));
-    tb.innerHTML = r.bags.map(b => `<tr>
+    const bags = r.bags || r.rows || [];
+    tb.innerHTML = bags.map(b => `<tr>
+      <td class="sel"><input type="checkbox" class="ls-row" data-lskey="bags"
+        data-sid="${esc(b.bag_tracking_id)}"></td>
       <td class="mono"><a href="#" class="lnk" data-bag="${esc(b.bag_tracking_id)}"
         >${esc(b.bag_tracking_id)}</a></td>
       <td><span class="chip ${b.bag_status === 'IN_TRANSIT' ? 'info'
@@ -729,44 +1027,55 @@ async function loadBags() {
       <td class="num dim">${esc(b.consignment_id ?? '—')}</td>
       <td class="mono dim wrap" title="${esc((b.shipment_ids || []).join(', '))}"
         >${esc((b.shipment_ids || []).join(', '))}</td>
-    </tr>`).join('') || '<tr><td colspan="8" class="dim pad">No bags</td></tr>';
+    </tr>`).join('') || '<tr><td colspan="9" class="dim pad">No bags</td></tr>';
+    lsSetIds('bags', bags.map(b => b.bag_tracking_id));
+    lsWireChecks('bags');
+    lsPager('bags', r);
     $$('#bagTbl tbody a[data-bag]').forEach(a => a.onclick = ev => {
       ev.preventDefault(); ev.stopPropagation();
       openBag(a.dataset.bag);
     });
   } catch (e) {
-    tb.innerHTML = `<tr><td colspan="8" class="dim pad">${esc(e.message)}</td></tr>`;
+    tb.innerHTML = `<tr><td colspan="9" class="dim pad">${esc(e.message)}</td></tr>`;
   }
 }
 
 async function loadItems() {
   const tb = $('#itemTbl tbody');
-  tb.innerHTML = '<tr><td colspan="6" class="dim pad">Loading…</td></tr>';
+  tb.innerHTML = '<tr><td colspan="7" class="dim pad">Loading…</td></tr>';
   try {
-    const r = await api('/api/items' + (S.q ? '?q=' + encodeURIComponent(S.q) : ''));
-    $('#itemSub').textContent = r.total + ' items';
-    tb.innerHTML = r.items.map(i => `<tr>
+    const r = await api('/api/items?' + lsParams('items'));
+    const rows = r.rows || r.items || [];
+    $('#itemSub').textContent =
+      `${Number(r.total || 0).toLocaleString('en-IN')} items`;
+    tb.innerHTML = rows.map(i => `<tr>
+      <td class="sel"><input type="checkbox" class="ls-row" data-lskey="items"
+        data-sid="${esc(i.shipment_id)}"></td>
       <td class="mono">${esc(i.shipment_id)}</td>
       <td class="wrap" title="${esc(i.item_type)}">${esc(i.item_type || '—')}</td>
       <td class="wrap" title="${esc(i.item_description)}">${esc(i.item_description || '—')}</td>
       <td class="mono dim">${esc(i.order_id || '—')}</td>
       <td class="dim">${esc(i.delivery_hub || '—')}</td>
       <td class="num">${esc(i.item_price ?? '—')}</td>
-    </tr>`).join('') || '<tr><td colspan="6" class="dim pad">No items</td></tr>';
+    </tr>`).join('') || '<tr><td colspan="7" class="dim pad">No items</td></tr>';
+    lsSetIds('items', rows.map(i => i.shipment_id));
+    lsWireChecks('items');
+    lsPager('items', r);
   } catch (e) {
-    tb.innerHTML = `<tr><td colspan="6" class="dim pad">${esc(e.message)}</td></tr>`;
+    tb.innerHTML = `<tr><td colspan="7" class="dim pad">${esc(e.message)}</td></tr>`;
   }
 }
 
 /* ── ITEM LIST (product selection -> single search) ── */
 let IL_ROWS = [];
+let IL_MAP = {};
 const IL_SEL = new Set();
 
 function ilSelectedShipments() {
   const ids = [];
   const seen = new Set();
-  IL_ROWS.filter(r => IL_SEL.has(r.key)).forEach(r => {
-    (r.shipments || []).forEach(sid => {
+  Array.from(IL_SEL).forEach(key => {
+    (IL_MAP[key] || []).forEach(sid => {
       if (!seen.has(sid)) { seen.add(sid); ids.push(sid); }
     });
   });
@@ -818,10 +1127,12 @@ async function loadItemList() {
   const q = (($('#ilSearch') || {}).value || '').trim();
   if (!tb.innerHTML) tb.innerHTML = '<tr><td colspan="6" class="dim pad">Loading…</td></tr>';
   try {
-    const r = await api('/api/item-list' + (q ? '?q=' + encodeURIComponent(q) : ''));
-    IL_ROWS = r.items || [];
+    const r = await api('/api/item-list?' + lsParams('itemlist', {q: q}));
+    IL_ROWS = r.items || r.rows || [];
+    IL_ROWS.forEach(x => { IL_MAP[x.key] = x.shipments || []; });
     $('#ilSub').textContent =
-      `${r.total} products · ${r.shipments} shipments · ` +
+      `${Number(r.total || 0).toLocaleString('en-IN')} products · ` +
+      `${Number(r.shipments || 0).toLocaleString('en-IN')} shipments · ` +
       `₹${Number(r.cod || 0).toLocaleString('en-IN')} COD · size/quantity ignore`;
     const kp = [
       ['Products', r.total || 0, 'unique items', 'info'],
@@ -836,9 +1147,36 @@ async function loadItemList() {
         <div class="kpi-sub">${esc(c[2])}</div>
       </div>`).join('');
     renderItemList();
+    lsPager('itemlist', r);
   } catch (e) {
     tb.innerHTML = `<tr><td colspan="6" class="dim pad">${esc(e.message)}</td></tr>`;
   }
+}
+
+/* Selected products ke shipments delete karo */
+async function deleteSelectedItems() {
+  const ids = ilSelectedShipments();
+  if (!ids.length) { toast('Select at least one product first', 'bad'); return; }
+  if (!confirm(`Delete the data of ${ids.length} shipment(s) behind the ` +
+    `selected products?\n\nThis removes the shipment data, customer details, ` +
+    `assignments and the call log.`)) return;
+  try {
+    let done = 0;
+    for (let i = 0; i < ids.length; i += 2000) {
+      const part = ids.slice(i, i + 2000);
+      const r = await api('/api/data/delete-ids', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ids: part, confirm: 'DELETE'})
+      });
+      if (!r.ok) { toast(r.error || 'Delete failed', 'bad'); return; }
+      done += (r.deleted && r.deleted.shipments) || 0;
+    }
+    toast(`Deleted ${done} shipment(s)`, 'ok');
+    IL_SEL.clear();
+    IL_MAP = {};
+    boot();
+    loadItemList();
+  } catch (e) { toast('Delete failed: ' + e.message, 'bad'); }
 }
 
 /* Single search for the selected products - background job (60s limit safe) */
@@ -923,8 +1261,8 @@ async function loadItemMatch() {
   const q = (($('#imSearch') || {}).value || '').trim();
   if (!list.innerHTML) list.innerHTML = '<div class="muted pad">Loading…</div>';
   try {
-    const r = await api('/api/item-match' + (q ? '?q=' + encodeURIComponent(q) : ''));
-    IM_CACHE = r.groups;
+    const r = await api('/api/item-match?' + lsParams('itemmatch', {q: q}));
+    IM_CACHE = r.groups || r.rows || [];
     const s = r.summary || {};
     $('#imSub').textContent =
       `${s.groups} item groups · ${s.multi_groups} groups with the same item ` +
@@ -941,11 +1279,12 @@ async function loadItemMatch() {
         <div class="kpi-val">${esc(c[1])}</div>
         <div class="kpi-sub">${esc(c[2])}</div>
       </div>`).join('');
-    if (!r.groups.length) {
+    if (!IM_CACHE.length) {
       list.innerHTML = '<div class="muted pad">No item match found</div>';
+      lsPager('itemmatch', r);
       return;
     }
-    list.innerHTML = r.groups.map((g, i) => `
+    list.innerHTML = IM_CACHE.map((g, i) => `
       <div class="im-group ${i < 3 ? 'open' : ''}" data-key="${esc(g.key)}">
         <div class="im-head">
           <span class="im-caret">▶</span>
@@ -957,6 +1296,8 @@ async function loadItemMatch() {
           <span class="im-count ${g.count > 1 ? 'multi' : ''}">
             ${g.count} shipment${g.count > 1 ? 's' : ''}</span>
           <span class="im-count">₹${Number(g.cod || 0).toLocaleString('en-IN')}</span>
+          <button class="btn sm ghost im-del" data-key="${esc(g.key)}"
+            data-sids="${esc((g.shipments || []).join(','))}">Delete</button>
         </div>
         <div class="im-body">
           <div style="margin-bottom:6px;font-size:11.5px;color:var(--fg3)">
@@ -970,38 +1311,73 @@ async function loadItemMatch() {
             ${g.variants.map(v => esc(v.name) + ' ×' + v.count).join(' · ')}</div>` : ''}
         </div>
       </div>`).join('');
-    $$('#imList .im-head').forEach(h => h.onclick = () =>
-      h.parentElement.classList.toggle('open'));
+    $$('#imList .im-head').forEach(h => h.onclick = ev => {
+      if (ev.target.closest('.im-del')) return;
+      h.parentElement.classList.toggle('open');
+    });
     $$('#imList .im-ship').forEach(el => el.onclick = () =>
       openShipment(el.dataset.sid));
+    $$('#imList button.im-del').forEach(b => b.onclick = ev => {
+      ev.stopPropagation();
+      deleteShipmentList((b.dataset.sids || '').split(',').filter(Boolean));
+    });
+    lsPager('itemmatch', r);
   } catch (e) {
     list.innerHTML = `<div class="muted pad">${esc(e.message)}</div>`;
   }
 }
 
+/* Ek list ke shipment IDs delete karo */
+async function deleteShipmentList(ids) {
+  ids = (ids || []).filter(Boolean);
+  if (!ids.length) { toast('Nothing to delete', 'bad'); return; }
+  if (!confirm(`Delete ${ids.length} shipment(s) from the app data?\n\n` +
+    `Customer details, assignments, statuses and the call log also go.`)) return;
+  try {
+    let done = 0;
+    for (let i = 0; i < ids.length; i += 2000) {
+      const part = ids.slice(i, i + 2000);
+      const r = await api('/api/data/delete-ids', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ids: part, confirm: 'DELETE'})
+      });
+      if (!r.ok) { toast(r.error || 'Delete failed', 'bad'); return; }
+      done += (r.deleted && r.deleted.shipments) || 0;
+    }
+    toast(`Deleted ${done} shipment(s)`, 'ok');
+    boot();
+    loadItemMatch();
+  } catch (e) { toast('Delete failed: ' + e.message, 'bad'); }
+}
+
 /* ── LEADS (delivery boy + telecaller) ── */
 let LEAD_ROWS = [];
-let LEAD_SEL = new Set();
+const LEAD_SEL = ls('leads').sel;
 let TEAM = { dps: [], tcs: [], members: [] };
 
 async function loadLeads() {
   const tb = $('#leadTbl tbody');
   tb.innerHTML = '<tr><td colspan="9" class="dim pad">Loading…</td></tr>';
   try {
-    const [lr, tr] = await Promise.all([api('/api/leads'), api('/api/team')]);
+    const q = (($('#leadSearch') || {}).value || '').trim();
+    const [lr, tr] = await Promise.all([
+      api('/api/leads?' + lsParams('leads', {q: q})),
+      api('/api/team')]);
     LEAD_ROWS = lr.rows || [];
     TEAM = tr;
     const withDp = LEAD_ROWS.filter(r => r.dp).length;
     const withTc = LEAD_ROWS.filter(r => r.tc).length;
     $('#leadSub').textContent =
-      `${LEAD_ROWS.length} shipments · ${withDp} delivery boy assigned · ` +
+      `${Number(lr.total || 0).toLocaleString('en-IN')} shipments · ` +
+      `${withDp} delivery boy assigned · ` +
       `${withTc} telecaller assigned · team ${tr.total || 0} members`;
     const kp = [
-      ['Shipments', LEAD_ROWS.length, 'lead board', 'info'],
+      ['Shipments', lr.total || 0, 'lead board', 'info'],
       ['DP Assigned', withDp, 'delivery boy', withDp ? 'ok' : 'warn'],
       ['TC Assigned', withTc, 'telecaller', withTc ? 'ok' : 'warn'],
-      ['Unassigned', LEAD_ROWS.length - withDp, 'no delivery boy yet',
-       (LEAD_ROWS.length - withDp) ? 'bad' : 'ok'],
+      ['Unassigned', (lr.stats && lr.stats.unassigned) || 0,
+       'no delivery boy yet',
+       (lr.stats && lr.stats.unassigned) ? 'bad' : 'ok'],
       ['Team', tr.total || 0, `${tr.dp || 0} DP · ${tr.tc || 0} TC`, 'purple'],
     ];
     $('#leadKpis').innerHTML = kp.map(c => `
@@ -1017,6 +1393,7 @@ async function loadLeads() {
     $('#leadTc').innerHTML = opt(TEAM.tcs || [], '— Telecaller —');
     renderTeam();
     renderLeadRows();
+    lsPager('leads', lr);
   } catch (e) {
     tb.innerHTML = `<tr><td colspan="9" class="dim pad">${esc(e.message)}</td></tr>`;
   }
@@ -1024,6 +1401,11 @@ async function loadLeads() {
 
 function renderTeam() {
   const g = $('#teamGrid');
+  const q = (($('#teamSearch') || {}).value || '').trim().toLowerCase();
+  const match = m => !q || ((m.name || '') + ' ' + (m.mobile || '') +
+    ' ' + (m.role || '')).toLowerCase().includes(q);
+  const dps = (TEAM.dps || []).filter(match);
+  const tcs = (TEAM.tcs || []).filter(match);
   const card = (title, list, cls) => `
     <div class="team-card">
       <h3>${title} <span class="count">${list.length}</span></h3>
@@ -1035,19 +1417,13 @@ function renderTeam() {
             ${esc(m.role)}</span>
         </div>`).join('') : '<div class="muted">No members</div>'}</div>
     </div>`;
-  g.innerHTML = card('Delivery Boys', TEAM.dps || [], 'dp') +
-    card('Telecallers', TEAM.tcs || [], 'tc');
+  g.innerHTML = card('Delivery Boys (active)', dps, 'dp') +
+    card('Telecallers (active)', tcs, 'tc');
 }
 
 function leadFiltered() {
-  const q = (($('#leadSearch') || {}).value || '').trim().toLowerCase();
   const f = ($('#leadFilter') || {}).value || '';
   return LEAD_ROWS.filter(r => {
-    if (q) {
-      const hay = (`${r.shipment_id} ${r.item || ''} ${r.hub || ''} ` +
-        `${r.pincode || ''} ${r.dp_name || ''} ${r.tc_name || ''}`).toLowerCase();
-      if (!hay.includes(q)) return false;
-    }
     if (f === 'unassigned' && r.assigned) return false;
     if (f === 'dp' && !r.dp) return false;
     if (f === 'tc' && !r.tc) return false;
@@ -1063,7 +1439,8 @@ function renderLeadRows() {
     ? `<span class="assign-badge ${cls}"><span class="dot"></span>
        ${esc(n || v)}</span>` : '<span class="assign-badge none">—</span>';
   tb.innerHTML = rows.map(r => `<tr data-sid="${esc(r.shipment_id)}">
-    <td class="sel"><input type="checkbox" data-sid="${esc(r.shipment_id)}"
+    <td class="sel"><input type="checkbox" class="ls-row" data-lskey="leads"
+      data-sid="${esc(r.shipment_id)}"
       ${LEAD_SEL.has(r.shipment_id) ? 'checked' : ''}></td>
     <td class="mono">${esc(r.shipment_id)}</td>
     <td class="wrap" title="${esc(r.item)}">${esc(r.item || '—')}</td>
@@ -1075,14 +1452,15 @@ function renderLeadRows() {
     <td>${badge(r.tc, r.tc_name, 'tc')}</td>
     <td>${groupChip(r.status_group)}</td>
   </tr>`).join('') || '<tr><td colspan="9" class="dim pad">No shipments</td></tr>';
-  $$('#leadTbl tbody input[type=checkbox]').forEach(cb => cb.onclick = ev => {
-    ev.stopPropagation();
-    if (cb.checked) LEAD_SEL.add(cb.dataset.sid); else LEAD_SEL.delete(cb.dataset.sid);
-    $('#leadSelInfo').textContent = LEAD_SEL.size + ' selected';
-  });
+  lsSetIds('leads', rows.map(r => r.shipment_id));
+  lsWireChecks('leads');
   $$('#leadTbl tbody tr[data-sid]').forEach(tr => tr.onclick = () =>
     openShipment(tr.dataset.sid));
-  $('#leadSelInfo').textContent = LEAD_SEL.size + ' selected';
+  const info = $('#leadSelInfo');
+  if (info) {
+    info.textContent = LEAD_SEL.size
+      ? `${LEAD_SEL.size} selected` : '0 selected';
+  }
 }
 
 async function leadAction(url, body, okMsg) {
@@ -1168,11 +1546,17 @@ async function runSmartSearch() {
     const savedTxt = d.saved && (d.saved.new || d.saved.updated)
       ? ` · ${d.saved.new || 0} new / ${d.saved.updated || 0} updated saved` : '';
     const noteTxt = d.note ? ` · ${d.note}` : '';
+    // ── bag search ke baad us bag ke shipments All Shipments me ja rahe hain
+    const sf = d.shipment_fetch || null;
+    const sfTxt = sf && sf.ok
+      ? ` · ${sf.total || 0} shipment(s) of the bag(s) are being added to ` +
+        `All Shipments in the background` : '';
     msg.className = 'msg ok show';
     msg.textContent = `Done — ${d.found}/${d.requested} found` +
       (d.bridge_count ? ` · ${d.bridge_count} bridge numbers` : '') + savedTxt +
-      noteTxt;
+      noteTxt + sfTxt;
     renderSearchResults(d);
+    if (sf && sf.ok && (sf.total || 0) > 0) startBfPoll();
     toast('Search complete', 'ok');
     boot();
   } catch (e) {
@@ -1186,10 +1570,20 @@ function renderSearchResults(d) {
   const out = $('#searchResults');
   if (d.mode && d.mode.startsWith('bag')) {
     const rows = d.bags || [];
+    const sf = d.shipment_fetch || null;
+    const sfBox = sf && sf.ok
+      ? `<div class="msg ${sf.total ? 'show' : 'ok show'}" style="margin:0 16px 12px">
+          ${sf.total
+            ? `All Shipments me <b>${sf.total}</b> shipment(s) of these bag(s) ` +
+              `are being added right now (background job). The progress is ` +
+              `in the "Bag → Shipments" card above.`
+            : `All shipments of these bag(s) are already in the app.`}
+        </div>` : '';
     out.innerHTML = `
       <div class="card tight">
         <div class="card-head"><h2>Bags (${rows.length})</h2>
           <span class="hint">${d.shipment_links || 0} shipment links</span></div>
+        ${sfBox}
         <div class="table-wrap"><table class="tbl">
           <thead><tr><th>Bag ID</th><th>Status</th><th class="num">Shipments</th>
             <th>Source Hub</th><th>Dest Hub</th><th>Current Hub</th>
@@ -1381,6 +1775,7 @@ const APP_FOR_ROLE = {
 
 /* Team map - mobile -> {has_account, role, name} (Routes card 1 + card 4) */
 let CU_TEAM = {};
+let CU_LAST = null;
 
 function roleLabel(role) {
   if (role === 'tc') return 'Telecaller';
@@ -1395,64 +1790,94 @@ async function loadCreateUsers() {
   tb.innerHTML = '<tr><td colspan="7" class="dim pad">Loading…</td></tr>';
   try {
     const r = await api('/api/app/users');
-    const team = r.team || [];
-    const sum = r.summary || {};
-    CU_TEAM = {};
-    team.forEach(t => { CU_TEAM[t.mobile] = t; });
-    // Routes card 1 ki table me bhi "app login" chip update karo
-    if (ROUTES_LAST) renderRouteDps(ROUTES_LAST);
-    tb.innerHTML = team.map(t => {
-      const app = APP_FOR_ROLE[t.role] || '—';
-      return `<tr>
-        <td>${esc(t.name || '—')}</td>
-        <td class="mono dim">${esc(t.mobile || '—')}</td>
-        <td>${esc(roleLabel(t.role))}</td>
-        <td><span class="chip purple">${esc(app)}</span></td>
-        <td>${t.has_account
-          ? '<span class="chip green">connected</span>'
-          : '<span class="chip gray">not created</span>'}</td>
-        <td class="dim">${esc(t.last_seen || '—')}</td>
-        <td><button class="btn sm ${t.has_account ? 'ghost' : 'primary'}"
-          data-cu="${esc(t.mobile || '')}"
-          data-name="${esc(t.name || '')}"
-          data-role="${esc(t.role || 'tc')}">
-          ${t.has_account ? 'Reset password' : 'Create'}</button>
-          ${t.has_account ? `<button class="btn sm ghost" data-cu-del="${
-            esc(t.mobile || '')}">Remove</button>` : ''}</td>
-      </tr>`;
-    }).join('') ||
-      '<tr><td colspan="7" class="dim pad">Nobody in the team list yet</td></tr>';
-    const info = $('#cuMsg');
-    if (info && info.dataset.counted !== '1') {
-      info.className = 'msg';
-      info.textContent = `${sum.accounts || 0} profile(s) created · ` +
-        `${sum.without_account || 0} team member(s) still without a profile`;
-      info.dataset.counted = '1';
-    }
-    $$('#cuTbl button[data-cu]').forEach(b => b.onclick = () => {
-      $('#cuName').value = b.dataset.name || '';
-      $('#cuMobile').value = b.dataset.mobile || '';
-      $('#cuRole').value = b.dataset.role || 'tc';
-      $('#cuPass').value = '';
-      const msg = $('#cuMsg');
-      msg.className = 'msg';
-      msg.textContent = b.dataset.mobile
-        ? 'Enter a new password and press Create user.'
-        : '';
-      $('#cuPass').focus();
-    });
-    $$('#cuTbl button[data-cu-del]').forEach(b => b.onclick = async () => {
-      if (!confirm('Remove the app profile of ' + b.dataset.cuDel +
-        '? The person will not be able to sign in any more.')) return;
-      try {
-        await api('/api/app/users/' + encodeURIComponent(b.dataset.cuDel),
-          { method: 'DELETE' });
-        toast('Profile removed', 'ok');
-        loadCreateUsers();
-      } catch (e) { toast('Fail: ' + e.message, 'bad'); }
-    });  } catch (e) {
+    renderCreateUsers(r);
+  } catch (e) {
     tb.innerHTML = `<tr><td colspan="7" class="dim pad">${esc(e.message)}</td></tr>`;
   }
+}
+
+function renderCreateUsers(r) {
+  const tb = $('#cuTbl tbody');
+  if (!tb) return;
+  const team = r.team || [];
+  const sum = r.summary || {};
+  CU_LAST = r;
+  CU_TEAM = {};
+  team.forEach(t => { CU_TEAM[t.mobile] = t; });
+  // Routes card 1 ki table me bhi "app login" chip update karo
+  if (ROUTES_LAST) renderTeamMembers(ROUTES_LAST);
+  lsClientPager('createusers', team, (page) => {
+  tb.innerHTML = page.map(t => {
+    const app = APP_FOR_ROLE[t.role] || '—';
+    const on = t.member_active !== false;
+    return `<tr>
+      <td>${esc(t.name || '—')}</td>
+      <td class="mono dim">${esc(t.mobile || '—')}</td>
+      <td>${esc(roleLabel(t.role))}</td>
+      <td><span class="chip purple">${esc(app)}</span></td>
+      <td>${t.has_account
+        ? (t.account_active === false
+          ? '<span class="chip gray">inactive</span>'
+          : '<span class="chip green">connected</span>')
+        : '<span class="chip gray">not created</span>'}</td>
+      <td>${on ? '<span class="chip ok">active</span>'
+               : '<span class="chip gray">inactive</span>'}</td>
+      <td class="dim">${esc(t.last_seen || '—')}</td>
+      <td><button class="btn sm ${t.has_account ? 'ghost' : 'primary'}"
+        data-cu="${esc(t.mobile || '')}"
+        data-name="${esc(t.name || '')}"
+        data-role="${esc(t.role || 'tc')}">
+        ${t.has_account ? 'Reset password' : 'Create'}</button>
+        <button class="btn sm ghost" data-cu-active="${esc(t.mobile || '')}"
+          data-on="${on ? '1' : '0'}">${on ? 'Make inactive' : 'Make active'}</button>
+        ${t.has_account ? `<button class="btn sm ghost" data-cu-del="${
+          esc(t.mobile || '')}">Remove</button>` : ''}</td>
+    </tr>`;
+  }).join('') ||
+    '<tr><td colspan="8" class="dim pad">Nobody in the team list yet</td></tr>';
+  });
+  const info = $('#cuMsg');
+  if (info && info.dataset.counted !== '1') {
+    info.className = 'msg';
+    info.textContent = `${sum.accounts || 0} profile(s) created · ` +
+      `${sum.without_account || 0} team member(s) still without a profile`;
+    info.dataset.counted = '1';
+  }
+  $$('#cuTbl button[data-cu]').forEach(b => b.onclick = () => {
+    $('#cuName').value = b.dataset.name || '';
+    $('#cuMobile').value = b.dataset.mobile || '';
+    $('#cuRole').value = b.dataset.role || 'tc';
+    $('#cuPass').value = '';
+    const msg = $('#cuMsg');
+    msg.className = 'msg';
+    msg.textContent = b.dataset.mobile
+      ? 'Enter a new password and press Create user.'
+      : '';
+    $('#cuPass').focus();
+  });
+  $$('#cuTbl button[data-cu-active]').forEach(b => b.onclick = async () => {
+    const on = b.dataset.on === '1';
+    try {
+      const rr = await api('/api/team/active', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({mobile: b.dataset.cuActive, active: !on})
+      });
+      if (!rr.ok) { toast(rr.error || 'Fail', 'bad'); return; }
+      toast(on ? 'Person made inactive' : 'Person made active', 'ok');
+      loadCreateUsers();
+      loadRoutes();
+    } catch (e) { toast('Fail: ' + e.message, 'bad'); }
+  });
+  $$('#cuTbl button[data-cu-del]').forEach(b => b.onclick = async () => {
+    if (!confirm('Remove the app profile of ' + b.dataset.cuDel +
+      '? The person will not be able to sign in any more.')) return;
+    try {
+      await api('/api/app/users/' + encodeURIComponent(b.dataset.cuDel),
+        { method: 'DELETE' });
+      toast('Profile removed', 'ok');
+      loadCreateUsers();
+    } catch (e) { toast('Fail: ' + e.message, 'bad'); }
+  });
 }
 
 async function createUserProfile() {
@@ -1587,19 +2012,20 @@ async function loadAdvance() {
 async function loadAdvanceRows() {
   const tb = $('#advTbl tbody');
   if (!ADV_RUN) {
-    tb.innerHTML = '<tr><td colspan="11" class="dim pad">No run yet — ' +
+    tb.innerHTML = '<tr><td colspan="12" class="dim pad">No run yet — ' +
       'paste bag IDs and press Run</td></tr>';
     return;
   }
   try {
     const q = (($('#advSearch') || {}).value || '').trim();
     const pin = (($('#advPinPick') || {}).value || '').trim();
-    const url = '/api/advance/rows?run_id=' + encodeURIComponent(ADV_RUN) +
-      '&limit=2000' + (q ? '&q=' + encodeURIComponent(q) : '') +
-      (pin ? '&pincode=' + encodeURIComponent(pin) : '');
+    const url = '/api/advance/rows-page?run_id=' + encodeURIComponent(ADV_RUN) +
+      '&' + lsParams('advrows', {q: q, pincode: pin});
     const r = await api(url);
     const rows = r.rows || [];
     tb.innerHTML = rows.map(x => `<tr>
+      <td class="sel"><input type="checkbox" class="ls-row" data-lskey="advrows"
+        data-sid="${esc(x.shipment_id)}"></td>
       <td class="mono">${esc(x.shipment_id)}</td>
       <td>${esc(x.pincode || '—')}</td>
       <td>${esc(x.customer_name || '—')}</td>
@@ -1612,8 +2038,13 @@ async function loadAdvanceRows() {
       <td class="mono">${esc(x.bridge_dp || '—')}</td>
       <td>${esc(x.status || '—')}</td>
     </tr>`).join('') ||
-      '<tr><td colspan="11" class="dim pad">No rows for this run</td></tr>';
-    $('#advSub').textContent = `Run ${ADV_RUN} · ${r.total || 0} working row(s)`;
+      '<tr><td colspan="12" class="dim pad">No rows for this run</td></tr>';
+    lsSetIds('advrows', rows.map(x => x.shipment_id));
+    lsWireChecks('advrows');
+    lsPager('advrows', r);
+    $('#advSub').textContent =
+      `Run ${ADV_RUN} · ${Number(r.working_count || r.total || 0)
+        .toLocaleString('en-IN')} working row(s)`;
 
     // pincode dropdown
     const pc = await api('/api/advance/pincodes?run_id=' +
@@ -1633,7 +2064,7 @@ async function loadAdvanceRows() {
     const asset = $('#advAsset');
     if (asset) asset.href = '/api/advance/asset/' + encodeURIComponent(ADV_RUN);
   } catch (e) {
-    tb.innerHTML = `<tr><td colspan="11" class="dim pad">${esc(e.message)}</td></tr>`;
+    tb.innerHTML = `<tr><td colspan="12" class="dim pad">${esc(e.message)}</td></tr>`;
   }
 }
 
@@ -1731,40 +2162,96 @@ async function loadAreas() {
   }
 }
 
-function renderRouteDps(data) {
+/* ── TEAM MEMBERS (delivery boys + telecallers) ─────────────────────────
+   Card 1 me poori team: delivery boy (route order + pincodes) aur
+   telecaller dono. Har member ke liye:
+     · app login banao (connected to the app)
+     · active / inactive
+     · delete (assignments + app account + route sab hata jata hai)
+   -------------------------------------------------------------------- */
+function renderTeamMembers(data) {
   const tb = $('#rtDpTbl tbody');
   if (!tb) return;
+  data = data || {areas: {areas: []}};
   const areas = (data.areas && data.areas.areas) || [];
-  tb.innerHTML = areas.map((a, i) => {
-    const acc = CU_TEAM[a.mobile] || null;
-    const hasAcc = !!(acc && acc.has_account);
+  const areaMap = {};
+  areas.forEach(a => { areaMap[a.mobile] = a; });
+  const team = Object.values(CU_TEAM || {});
+  // area me hai par team list me nahi -> bhi dikhao
+  areas.forEach(a => {
+    if (!CU_TEAM[a.mobile]) {
+      team.push({mobile: a.mobile, name: a.name, role: 'dp',
+                 has_account: false, member_active: a.active !== false,
+                 account_active: false});
+    }
+  });
+  const dps = team.filter(t => t.role === 'dp' || t.role === 'both')
+    .sort((a, b) => {
+      const ra = areaMap[a.mobile] ? areaMap[a.mobile].route : 9999;
+      const rb = areaMap[b.mobile] ? areaMap[b.mobile].route : 9999;
+      if (ra !== rb) return ra - rb;
+      return String(a.name || '').localeCompare(String(b.name || ''));
+    });
+  const tcs = team.filter(t => t.role === 'tc')
+    .sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+  const rows = dps.concat(tcs);
+
+  lsClientPager('team', rows, (page) => {
+  tb.innerHTML = page.map((t, i) => {
+    const a = areaMap[t.mobile];
+    const hasAcc = !!t.has_account;
+    const on = t.member_active !== false;
+    const app = APP_FOR_ROLE[t.role] || '—';
     return `<tr>
-    <td class="num">${i + 1}</td>
-    <td>${esc(a.name || '—')}</td>
-    <td class="mono dim">${esc(a.mobile || '—')}</td>
-    <td class="num">${a.pincode_count || 0}</td>
-    <td>${a.active ? '<span class="chip green">active</span>'
-                   : '<span class="chip gray">inactive</span>'}</td>
+    <td class="num">${t.role === 'tc' ? '—' : (a ? a.route : '—')}</td>
+    <td>${esc(t.name || '—')}</td>
+    <td class="mono dim">${esc(t.mobile || '—')}</td>
+    <td><span class="chip ${t.role === 'tc' ? 'purple' : 'info'}">
+      ${esc(roleLabel(t.role))}</span>
+      <span class="chip gray" style="margin-left:4px">${esc(app)}</span></td>
+    <td class="num">${a ? (a.pincode_count || 0) : '—'}</td>
+    <td>${on ? '<span class="chip green">active</span>'
+               : '<span class="chip gray">inactive</span>'}</td>
     <td>${hasAcc
-      ? '<span class="chip green">login created</span>'
+      ? (t.account_active === false
+        ? '<span class="chip gray">login inactive</span>'
+        : '<span class="chip green">login created</span>')
       : '<span class="chip gray">no login</span>'}</td>
     <td><button class="btn sm ${hasAcc ? 'ghost' : 'primary'}"
-      data-rt-login="${esc(a.mobile || '')}"
-      data-rt-name="${esc(a.name || '')}">
+      data-rt-login="${esc(t.mobile || '')}"
+      data-rt-name="${esc(t.name || '')}">
       ${hasAcc ? 'Reset password' : 'Create login'}</button>
-      <button class="btn sm ghost" data-rt-del="${esc(a.mobile || '')}">
-      Remove</button></td>
+      <button class="btn sm ghost" data-rt-active="${esc(t.mobile || '')}"
+        data-on="${on ? '1' : '0'}">${on ? 'Make inactive' : 'Make active'}</button>
+      <button class="btn sm ghost" data-rt-del="${esc(t.mobile || '')}">
+      Delete</button></td>
   </tr>`;
-  }).join('') || '<tr><td colspan="7" class="dim pad">No delivery boy yet</td></tr>';
-  $$('#rtDpTbl button[data-rt-del]').forEach(b => b.onclick = async () => {
-    if (!confirm('Remove this delivery boy? His leads go to the next ' +
-      'delivery boy in the route order.')) return;
+  }).join('') || '<tr><td colspan="8" class="dim pad">No team member yet</td></tr>';
+
+  $$('#rtDpTbl button[data-rt-del]').forEach(b => b.onclick = async () => {    if (!confirm('Delete this person from the team?\n\n' +
+      'His assignments, app account (app login) and route are removed too. ' +
+      'The shipment data stays.')) return;
     try {
-      await api('/api/routes/dp/' + encodeURIComponent(b.dataset.rtDel),
-        { method: 'DELETE' });
-      toast('Delivery boy removed', 'ok');
+      const r = await api('/api/team/' + encodeURIComponent(b.dataset.rtDel),
+        {method: 'DELETE'});
+      if (!r.ok) { toast(r.error || 'Delete failed', 'bad'); return; }
+      toast('Person deleted', 'ok');
       loadRoutes();
       loadCreateUsers();
+    } catch (e) { toast('Fail: ' + e.message, 'bad'); }
+  });
+  $$('#rtDpTbl button[data-rt-active]').forEach(b => b.onclick = async () => {
+    const on = b.dataset.on === '1';
+    try {
+      const r = await api('/api/team/active', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({mobile: b.dataset.rtActive, active: !on})
+      });
+      if (!r.ok) { toast(r.error || 'Fail', 'bad'); return; }
+      toast(on ? 'Person made inactive' : 'Person made active', 'ok');
+      loadRoutes();
+      loadCreateUsers();
+      loadAppAccess();
     } catch (e) { toast('Fail: ' + e.message, 'bad'); }
   });
   // "Create login" -> Create user card ka form pre-fill kar do
@@ -1788,6 +2275,7 @@ function renderRouteDps(data) {
     if (card) card.scrollIntoView({ behavior: 'smooth', block: 'center' });
     if (p) setTimeout(() => p.focus(), 350);
   });
+  });   // lsClientPager('team') end
 }
 
 function sortAreas(dir) {
@@ -1826,21 +2314,60 @@ async function saveAreas() {
   } catch (e) { toast('Fail: ' + e.message, 'bad'); }
 }
 
+/* Naya team member add karo - delivery boy ya telecaller (app login ke saath) */
 async function addDeliveryBoy() {
   const name = (($('#rtDpName') || {}).value || '').trim();
   const mobile = (($('#rtDpMobile') || {}).value || '').trim();
+  const role = (($('#rtDpRole') || {}).value || 'dp');
+  const pass = (($('#rtDpPass') || {}).value || '').trim();
   const pins = (($('#rtDpPins') || {}).value || '').trim();
-  if (!mobile) { toast('Delivery boy mobile is required', 'bad'); return; }
+  const msg = $('#rtMemberMsg');
+  if (!name) {
+    if (msg) { msg.className = 'msg bad show'; msg.textContent = 'Enter the full name'; }
+    return;
+  }
+  if (!/^\d{10}$/.test(mobile)) {
+    if (msg) {
+      msg.className = 'msg bad show';
+      msg.textContent = 'Enter a valid 10-digit mobile number';
+    }
+    return;
+  }
+  if (pass && pass.length < 4) {
+    if (msg) {
+      msg.className = 'msg bad show';
+      msg.textContent = 'Password must be at least 4 characters';
+    }
+    return;
+  }
   try {
-    await api('/api/routes/dp', {
+    const r = await api('/api/team/connect', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name, mobile, pincodes: pins, active: true })
+      body: JSON.stringify({name: name, mobile: mobile, password: pass,
+                            role: role, pincodes: pins})
     });
-    const n = $('#rtDpName'), m = $('#rtDpMobile'), p = $('#rtDpPins');
+    if (!r.ok) {
+      if (msg) { msg.className = 'msg bad show'; msg.textContent = r.error || 'Could not add'; }
+      return;
+    }
+    const app = APP_FOR_ROLE[role] || 'app';
+    if (msg) {
+      msg.className = 'msg ok show';
+      msg.textContent = `${name} added to the team` +
+        (pass ? ` · app login created for the ${app}.` :
+          ` · create an app login below (or send him to sign up).`) +
+        (r.warning ? ` (${r.warning})` : '');
+    }
+    const n = $('#rtDpName'), m = $('#rtDpMobile'), p = $('#rtDpPass'),
+          pc = $('#rtDpPins');
     if (n) n.value = ''; if (m) m.value = ''; if (p) p.value = '';
-    toast('Delivery boy added', 'ok');
+    if (pc) pc.value = '';
+    toast('Team member added', 'ok');
     loadRoutes();
-  } catch (e) { toast('Fail: ' + e.message, 'bad'); }
+    loadCreateUsers();
+  } catch (e) {
+    if (msg) { msg.className = 'msg bad show'; msg.textContent = e.message; }
+  }
 }
 
 async function applyRoutes() {
@@ -1895,7 +2422,7 @@ function pollBridgeJob(jobId, msg) {
 
 async function loadRoutes() {
   try {
-    const r = await api('/api/routes');
+    const [r, au] = await Promise.all([api('/api/routes'), api('/api/app/users')]);
     const sum = r.summary || {};
     const kp = [
       ['Delivery Boys', sum.delivery_boys || 0, 'routes in the order', 'info'],
@@ -1924,7 +2451,11 @@ async function loadRoutes() {
     }
     ROUTE_AREAS = (r.areas && r.areas.areas) || [];
     renderAreas();
-    renderRouteDps(r);
+    ROUTES_LAST = r;
+    CU_TEAM = {};
+    (au.team || []).forEach(t => { CU_TEAM[t.mobile] = t; });
+    renderTeamMembers(r);
+    renderCreateUsers(au);
     const serve = (r.areas && r.areas.serve_pincodes) || [];
     const info = $('#rtServeInfo');
     if (info) {
@@ -2025,21 +2556,23 @@ function hubStateChip(active) {
     : '<span class="chip gray">inactive</span>';
 }
 
-async function loadHubs(data) {
+async function loadHubs(dropdownData) {
   const tb = $('#hubTbl tbody');
   tb.innerHTML = '<tr><td colspan="8" class="dim pad">Loading…</td></tr>';
   try {
-    const q = (($('#hubSearch') || {}).value || '').trim().toLowerCase();
-    const r = data || await api('/api/hubs');
+    const q = (($('#hubSearch') || {}).value || '').trim();
+    const r = await api('/api/hubs?' + lsParams('hubs', {q: q}));
     HUB_ROWS = r.hubs || [];
-    HUB_UNASSIGNED = r.unassigned_hubs || [];
+    HUB_UNASSIGNED = (dropdownData && dropdownData.unassigned_hubs) ||
+      r.unassigned_hubs || [];
+    const allAssigned = (dropdownData && dropdownData.hubs) || HUB_ROWS;
     const s = r.summary || {};
 
     // hub dropdown - assigned + unassigned hubs
     const pick = $('#hubPick');
     if (pick) {
       const all = [
-        ...HUB_ROWS.map(h => ({ hub: h.hub, n: h.shipments })),
+        ...allAssigned.map(h => ({ hub: h.hub, n: h.shipments })),
         ...HUB_UNASSIGNED.map(h => ({ hub: h.hub, n: h.shipments })),
       ].sort((a, b) => (b.n || 0) - (a.n || 0));
       const cur = pick.value;
@@ -2049,11 +2582,7 @@ async function loadHubs(data) {
       if (cur) pick.value = cur;
     }
 
-    const rows = HUB_ROWS.filter(h => !q ||
-      (h.hub || '').toLowerCase().includes(q) ||
-      (h.dp_name || '').toLowerCase().includes(q) ||
-      (h.dp || '').includes(q));
-    tb.innerHTML = rows.map(h => `<tr data-hub="${esc(h.hub)}">
+    tb.innerHTML = HUB_ROWS.map(h => `<tr data-hub="${esc(h.hub)}">
       <td class="wrap">${esc(h.hub)}</td>
       <td class="num">${h.shipments || 0}</td>
       <td>${esc(h.dp_name || '—')}</td>
@@ -2062,9 +2591,12 @@ async function loadHubs(data) {
       <td class="mono dim">${esc(h.pin || '—')}</td>
       <td class="dim">${esc(h.at || '—')}</td>
       <td>${hubStateChip(h.active)}
-        <button class="btn sm ghost" data-hub-edit="${esc(h.hub)}">Edit</button></td>
+        <button class="btn sm ghost" data-hub-edit="${esc(h.hub)}">Edit</button>
+        <button class="btn sm ghost" data-hub-del="${esc(h.hub)}">Remove</button></td>
     </tr>`).join('') || '<tr><td colspan="8" class="dim pad">No hubs assigned yet</td></tr>';
-    $$('#hubTbl tbody tr[data-hub]').forEach(tr => tr.onclick = () => {
+    lsPager('hubs', r);
+    $$('#hubTbl tbody tr[data-hub]').forEach(tr => tr.onclick = ev => {
+      if (ev.target.closest('button')) return;
       const h = HUB_ROWS.find(x => x.hub === tr.dataset.hub);
       if (!h) return;
       const pick = $('#hubPick');
@@ -2073,6 +2605,17 @@ async function loadHubs(data) {
       $('#hubDpName').value = h.dp_name || '';
       $('#hubBridge').value = h.bridge || '';
       $('#hubPin').value = h.pin || '';
+    });
+    $$('#hubTbl button[data-hub-del]').forEach(b => b.onclick = async ev => {
+      ev.stopPropagation();
+      if (!confirm('Remove the delivery boy assignment of hub "' +
+        b.dataset.hubDel + '"? The hub stays in the shipment data.')) return;
+      try {
+        await api('/api/routes/hub/' + encodeURIComponent(b.dataset.hubDel),
+          {method: 'DELETE'});
+        toast('Hub assignment removed', 'ok');
+        loadRoutes();
+      } catch (e) { toast('Fail: ' + e.message, 'bad'); }
     });
   } catch (e) {
     tb.innerHTML = `<tr><td colspan="8" class="dim pad">${esc(e.message)}</td></tr>`;
@@ -2178,16 +2721,19 @@ async function loadReports(tab) {
   REP_TAB = tab || REP_TAB;
   const cfg = REP_TABS[REP_TAB];
   const tb = $('#repTbl tbody');
-  $('#repHead').innerHTML = cfg.cols
-    .map(c => `<th class="${c[2] === 'num' ? 'num' : ''}">${esc(c[1])}</th>`).join('');
+  $('#repHead').innerHTML =
+    '<th class="sel"><input type="checkbox" class="ls-all" data-lskey="reports"></th>' +
+    cfg.cols
+      .map(c => `<th class="${c[2] === 'num' ? 'num' : ''}">${esc(c[1])}</th>`).join('');
   tb.innerHTML = '<tr><td colspan="10" class="dim pad">Loading…</td></tr>';
   $$('.view [data-rep]').forEach(b =>
     b.classList.toggle('primary', b.dataset.rep === REP_TAB));
   try {
-    const r = await api(cfg.url);
+    const q = (($('#repSearch') || {}).value || '').trim();
+    const r = await api(cfg.url + '?' + lsParams('reports', {q: q}));
     const rows = r.rows || [];
     $('#repSub').textContent =
-      `${rows.length} rows · ${REP_TAB} report` +
+      `${Number(r.total || 0).toLocaleString('en-IN')} rows · ${REP_TAB} report` +
       (r.stats ? ` · ${r.stats.total_calls || 0} calls by ` +
         `${(r.stats.per_user || []).length} telecallers` : '');
     const sc = r.status_counts || {};
@@ -2209,12 +2755,18 @@ async function loadReports(tab) {
     if (bc) bc.textContent = (r.stats && r.stats.total_calls) || rows.length;
     tb.innerHTML = rows.map(row => `<tr${row.tracking_id
       ? ` data-sid="${esc(row.tracking_id)}"` : ''}>
+      <td class="sel">${row.tracking_id
+        ? `<input type="checkbox" class="ls-row" data-lskey="reports"
+             data-sid="${esc(row.tracking_id)}">` : ''}</td>
       ${cfg.cols.map(c => {
         const v = row[c[0]];
         const cls = c[2] === 'num' ? 'num' : (c[2] || '');
         return `<td class="${cls}">${esc(v == null || v === '' ? '—' : v)}</td>`;
       }).join('')}</tr>`).join('') ||
       '<tr><td colspan="10" class="dim pad">No data</td></tr>';
+    lsSetIds('reports', rows.map(x => x.tracking_id).filter(Boolean));
+    lsWireChecks('reports');
+    lsPager('reports', r);
     $$('#repTbl tbody tr[data-sid]').forEach(tr => tr.onclick = () =>
       openShipment(tr.dataset.sid));
     const ex = $('#repExport');
@@ -2229,7 +2781,8 @@ async function loadHR() {
   const tb = $('#hrTbl tbody');
   tb.innerHTML = '<tr><td colspan="9" class="dim pad">Loading…</td></tr>';
   try {
-    const r = await api('/api/hr');
+    const q = (($('#hrSearch') || {}).value || '').trim();
+    const r = await api('/api/hr?' + lsParams('hr', {q: q}));
     const s = r.summary || {};
     $('#hrSub').textContent =
       `${s.total || 0} app users · ${s.working || 0} working · ` +
@@ -2254,7 +2807,10 @@ async function loadHR() {
       const map = { working: 'ok', live: 'info', idle: 'warn', offline: 'gray' };
       return `<span class="chip ${map[st] || ''}">${esc(st || 'offline')}</span>`;
     };
-    tb.innerHTML = (r.rows || []).map(u => `<tr>
+    const rows = r.rows || [];
+    tb.innerHTML = rows.map(u => `<tr>
+      <td class="sel"><input type="checkbox" class="ls-row" data-lskey="hr"
+        data-sid="${esc(u.mobile)}"></td>
       <td>${esc(u.name)}</td>
       <td class="mono dim">${esc(u.mobile)}</td>
       <td>${esc(u.role)}</td>
@@ -2264,10 +2820,31 @@ async function loadHR() {
       <td class="num">${u.leads_touched || 0}</td>
       <td class="num">${u.open_leads || 0}</td>
       <td class="mono dim wrap">${esc(u.current_lead || '—')}</td>
-    </tr>`).join('') || '<tr><td colspan="9" class="dim pad">No app users yet</td></tr>';
+    </tr>`).join('') || '<tr><td colspan="10" class="dim pad">No app users yet</td></tr>';
+    lsSetIds('hr', rows.map(u => u.mobile));
+    lsWireChecks('hr');
+    lsPager('hr', r);
   } catch (e) {
-    tb.innerHTML = `<tr><td colspan="9" class="dim pad">${esc(e.message)}</td></tr>`;
+    tb.innerHTML = `<tr><td colspan="10" class="dim pad">${esc(e.message)}</td></tr>`;
   }
+}
+
+/* HR list se app accounts delete karo */
+async function deleteAppAccounts() {
+  const ids = Array.from(ls('hr').sel);
+  if (!ids.length) { toast('Select rows first', 'bad'); return; }
+  if (!confirm(`Remove the app account of ${ids.length} person(s)?\n\n` +
+    `They will not be able to sign in any more. The team list and the ` +
+    `shipment data stay as they are.`)) return;
+  try {
+    for (const m of ids) {
+      await api('/api/app/users/' + encodeURIComponent(m), {method: 'DELETE'});
+    }
+    toast('App accounts removed', 'ok');
+    ls('hr').sel.clear();
+    loadHR();
+    loadAppAccess();
+  } catch (e) { toast('Fail: ' + e.message, 'bad'); }
 }
 
 /* ── APP ACCESS (delivery boy + telecaller app accounts) ── */
@@ -2289,29 +2866,43 @@ async function loadAppAccess() {
       if (f === 'missing') return !t.has_account;
       if (f === 'dp') return t.role === 'dp' || t.role === 'both';
       if (f === 'tc') return t.role === 'tc' || t.role === 'both';
+      if (f === 'inactive') return t.member_active === false;
       return true;
     });
     const info = $('#aaInfo');
     if (info) {
       info.textContent = `${sum.accounts || 0} app account(s) · ` +
-        `${sum.without_account || 0} team member(s) not connected yet`;
+        `${sum.without_account || 0} team member(s) not connected yet · ` +
+        `${sum.inactive || 0} inactive`;
     }
-    tb.innerHTML = rows.map(t => `<tr>
-      <td>${esc(t.name || '—')}</td>
-      <td class="mono dim">${esc(t.mobile || '—')}</td>
-      <td>${esc(t.role || '—')}</td>
-      <td>${t.has_account
-        ? '<span class="chip green">connected</span>'
-        : '<span class="chip gray">not connected</span>'}</td>
-      <td class="dim">${esc(t.last_seen || '—')}</td>
-      <td><button class="btn sm ${t.has_account ? 'ghost' : 'primary'}"
-        data-aa="${esc(t.mobile || '')}"
-        data-name="${esc(t.name || '')}"
-        data-role="${esc(t.role || 'tc')}">
-        ${t.has_account ? 'Reset password' : 'Connect'}</button>
-        ${t.has_account ? `<button class="btn sm ghost" data-aa-del="${
-          esc(t.mobile || '')}">Remove</button>` : ''}</td>
-    </tr>`).join('') || '<tr><td colspan="6" class="dim pad">Nobody here</td></tr>';
+    lsClientPager('appaccess', rows, (page) => {
+      tb.innerHTML = page.map(t => {
+        const app = APP_FOR_ROLE[t.role] || '—';
+        const on = t.member_active !== false;
+        return `<tr>
+        <td>${esc(t.name || '—')}</td>
+        <td class="mono dim">${esc(t.mobile || '—')}</td>
+        <td>${esc(roleLabel(t.role))}</td>
+        <td>${t.has_account
+          ? (t.account_active === false
+            ? '<span class="chip gray">inactive</span>'
+            : '<span class="chip green">connected</span>')
+          : '<span class="chip gray">not created</span>'}</td>
+        <td>${on ? '<span class="chip ok">active</span>'
+                 : '<span class="chip gray">inactive</span>'}</td>
+        <td class="dim">${esc(t.last_seen || '—')}</td>
+        <td><button class="btn sm ${t.has_account ? 'ghost' : 'primary'}"
+          data-aa="${esc(t.mobile || '')}"
+          data-name="${esc(t.name || '')}"
+          data-role="${esc(t.role || 'tc')}">
+          ${t.has_account ? 'Reset password' : 'Connect'}</button>
+          <button class="btn sm ghost" data-aa-active="${esc(t.mobile || '')}"
+            data-on="${on ? '1' : '0'}">${on ? 'Make inactive' : 'Make active'}</button>
+          ${t.has_account ? `<button class="btn sm ghost" data-aa-del="${
+            esc(t.mobile || '')}">Remove</button>` : ''}</td>
+      </tr>`;
+      }).join('') || '<tr><td colspan="7" class="dim pad">Nobody here</td></tr>';
+    });
     $$('#aaTbl button[data-aa-del]').forEach(b => b.onclick = async () => {
       if (!confirm('Remove the app account of ' + b.dataset.aaDel +
         '? The person will not be able to sign in any more.')) return;
@@ -2321,6 +2912,20 @@ async function loadAppAccess() {
         toast('App account removed', 'ok');
         loadAppAccess();
         loadHR();
+      } catch (e) { toast('Fail: ' + e.message, 'bad'); }
+    });
+    $$('#aaTbl button[data-aa-active]').forEach(b => b.onclick = async () => {
+      const on = b.dataset.on === '1';
+      try {
+        const r = await api('/api/team/active', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({mobile: b.dataset.aaActive, active: !on})
+        });
+        if (!r.ok) { toast(r.error || 'Fail', 'bad'); return; }
+        toast(on ? 'Person made inactive' : 'Person made active', 'ok');
+        loadAppAccess();
+        loadHR();
+        loadRoutes();
       } catch (e) { toast('Fail: ' + e.message, 'bad'); }
     });
     $$('#aaTbl button[data-aa]').forEach(b => b.onclick = () => {
@@ -2336,7 +2941,495 @@ async function loadAppAccess() {
       $('#aaModal').classList.remove('hidden');
     });
   } catch (e) {
-    tb.innerHTML = `<tr><td colspan="6" class="dim pad">${esc(e.message)}</td></tr>`;
+    tb.innerHTML = `<tr><td colspan="7" class="dim pad">${esc(e.message)}</td></tr>`;
+  }
+}
+
+/* ══ BULK IMPORT (50k - 1 lakh tracking IDs, background) ══════════════ */
+let BI_TIMER = null;
+
+function biIdsFromText() {
+  const raw = ($('#biIds') || {}).value || '';
+  // TSV (Excel ka paste) me sirf pehla column (ID) lena hai
+  let parts;
+  if (raw.indexOf('\n') === -1 && raw.indexOf('\r') === -1 &&
+      raw.indexOf('\t') !== -1) {
+    parts = raw.split('\t');
+  } else {
+    parts = raw.split(/\r?\n/);
+  }
+  const seen = new Set();
+  const out = [];
+  for (const l of parts) {
+    const t = l.split(',')[0].split('\t')[0].trim().replace(/^["']|["']$/g, '');
+    if (!t || seen.has(t)) continue;
+    seen.add(t);
+    out.push(t);
+  }
+  return out;
+}
+
+function biRender(st) {
+  const wrap = $('#biProgress');
+  if (!wrap) return;
+  const total = st.total || 0;
+  const multi = st.multi_done || 0;
+  const detail = st.detail_done || 0;
+  const phase = st.phase || 'idle';
+  const withDetail = !!st.with_detail;
+  let pct = 0;
+  if (total) {
+    if (phase === 'detail' || (withDetail && multi >= total)) {
+      const dTotal = st.multi_found || st.detail_total || 0;
+      pct = 80 + (dTotal ? 20 * Math.min(1, detail / dTotal) : 0);
+    } else {
+      pct = 80 * Math.min(1, multi / total);
+    }
+  }
+  if (st.status === 'done') pct = 100;
+  wrap.classList.remove('hidden');
+  const bar = $('#biBar');
+  if (bar) bar.style.width = pct.toFixed(1) + '%';
+  const bw = $('#biBarWrap');
+  if (bw) {
+    bw.classList.toggle('done', st.status === 'done');
+    bw.classList.toggle('paused', st.status === 'paused' || st.status === 'error');
+  }
+  const kp = [
+    ['Status', st.status || 'idle', phase === 'multi'
+      ? 'bulk status (multi-track)' : phase === 'detail'
+        ? 'customer detail' : '', st.status === 'done' ? 'ok'
+      : st.status === 'running' ? 'info' : st.status === 'paused' ? 'warn' : ''],
+    ['Tracking IDs', total.toLocaleString('en-IN'), 'in the list', ''],
+    ['Searched', multi.toLocaleString('en-IN'),
+      pct.toFixed(0) + '% complete', 'info'],
+    ['Found', (st.multi_found || 0).toLocaleString('en-IN'),
+      'shipments saved', 'ok'],
+    ['Saved new', (st.saved_new || 0).toLocaleString('en-IN'),
+      (st.saved_updated || 0).toLocaleString('en-IN') + ' updated', 'purple'],
+    ['Errors', (st.errors || 0).toLocaleString('en-IN'),
+      'not found / failed', st.errors ? 'warn' : ''],
+  ];
+  if (withDetail) {
+    kp.push(['Customer details', (detail || 0).toLocaleString('en-IN'),
+      'names / addresses fetched', 'purple']);
+  }
+  const box = $('#biStats');
+  if (box) {
+    box.innerHTML = kp.map(c => `
+      <div class="kpi ${c[3]}">
+        <div class="kpi-label">${esc(c[0])}</div>
+        <div class="kpi-val">${esc(c[1])}</div>
+        <div class="kpi-sub">${esc(c[2])}</div>
+      </div>`).join('');
+  }
+}
+
+async function biPoll() {
+  try {
+    const r = await api('/api/bulk-import');
+    const st = r.import || {};
+    biRender(st);
+    const msg = $('#biMsg');
+    if (msg) {
+      if (st.status === 'running') {
+        msg.className = 'msg show';
+        msg.textContent = 'Import chal raha hai — All Shipments me data ' +
+          'chunk by chunk add ho raha hai. Is page ko band karne se kaam ' +
+          'nahi rukega (background job hai).';
+      } else if (st.status === 'done') {
+        msg.className = 'msg ok show';
+        msg.textContent = 'Import complete — ' +
+          (st.multi_found || 0).toLocaleString('en-IN') +
+          ' shipment(s) All Shipments me add ho gaye.';
+        stopBiPoll();
+      } else if (st.status === 'paused') {
+        msg.className = 'msg warn show';
+        msg.textContent = (st.error || 'Import paused') +
+          ' — Relay/VPN theek hone par Resume dabao.';
+        stopBiPoll();
+      } else if (st.status === 'error') {
+        msg.className = 'msg bad show';
+        msg.textContent = st.error || 'Import failed';
+        stopBiPoll();
+      }
+    }
+  } catch (e) { /* poll fail - agli baar try hogi */ }
+}
+
+function startBiPoll() {
+  stopBiPoll();
+  biPoll();
+  BI_TIMER = setInterval(biPoll, 5000);
+}
+
+function stopBiPoll() {
+  if (BI_TIMER) { clearInterval(BI_TIMER); BI_TIMER = null; }
+}
+
+async function biStart() {
+  const msg = $('#biMsg');
+  const btn = $('#biStart');
+  const ids = biIdsFromText();
+  if (!ids.length) {
+    msg.className = 'msg bad show';
+    msg.textContent = 'Tracking ID list khaali hai — paste karo ya file upload karo.';
+    return;
+  }
+  btn.disabled = true;
+  msg.className = 'msg show';
+  msg.textContent = 'List bhej rahe hain (' + ids.length.toLocaleString('en-IN') +
+    ' IDs)…';
+  try {
+    const r = await api('/api/bulk-import', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids: ids, with_detail: $('#biDetail').checked }),
+    });
+    if (!r.ok) {
+      msg.className = 'msg bad show';
+      msg.textContent = r.error || 'Import start nahi hua';
+      btn.disabled = false;
+      return;
+    }
+    msg.className = 'msg ok show';
+    msg.textContent = 'Import shuru — ' + (r.total || ids.length).toLocaleString('en-IN') +
+      ' IDs background me search honge.';
+    biRender(r.import || {});
+    startBiPoll();
+    setTimeout(() => { btn.disabled = false; }, 2000);
+  } catch (e) {
+    msg.className = 'msg bad show';
+    msg.textContent = e.message;
+    btn.disabled = false;
+  }
+}
+
+async function biCancel() {
+  const msg = $('#biMsg');
+  try {
+    const r = await api('/api/bulk-import/cancel', { method: 'POST' });
+    biRender(r.import || {});
+    msg.className = 'msg warn show';
+    msg.textContent = 'Import rok diya. Jo data save ho chuka hai wahi rahega.';
+  } catch (e) {
+    msg.className = 'msg bad show'; msg.textContent = e.message;
+  }
+}
+
+async function biResume() {
+  const msg = $('#biMsg');
+  try {
+    const r = await api('/api/bulk-import/resume', { method: 'POST' });
+    if (!r.ok) {
+      msg.className = 'msg bad show';
+      msg.textContent = r.error || 'Resume nahi hua';
+      return;
+    }
+    msg.className = 'msg show';
+    msg.textContent = 'Import wapas chal raha hai…';
+    biRender(r.import || {});
+    startBiPoll();
+  } catch (e) {
+    msg.className = 'msg bad show'; msg.textContent = e.message;
+  }
+}
+
+async function biClear() {
+  const msg = $('#biMsg');
+  try {
+    await api('/api/bulk-import/clear', { method: 'POST' });
+    const p = $('#biProgress');
+    if (p) p.classList.add('hidden');
+    const c = $('#biCount');
+    if (c) c.textContent = '';
+    msg.className = 'msg ok show';
+    msg.textContent = 'Import history clear ho gayi.';
+  } catch (e) {
+    msg.className = 'msg bad show'; msg.textContent = e.message;
+  }
+}
+
+async function biFilePicked(ev) {
+  const f = (ev.target.files || [])[0];
+  if (!f) return;
+  const c = $('#biCount');
+  try {
+    const txt = await f.text();
+    const ta = $('#biIds');
+    if (ta) ta.value = txt;
+    const n = biIdsFromText().length;
+    if (c) c.textContent = f.name + ' — ' + n.toLocaleString('en-IN') + ' IDs loaded';
+  } catch (e) {
+    if (c) c.textContent = 'File read nahi hua: ' + e.message;
+  }
+}
+
+/* ══ DELETE DATA BY PREFIX (har list view se open hota hai) ═══════════ */
+function openPurge() {
+  const m = $('#purgeModal');
+  if (!m) return;
+  const box = $('#pgPreviewBox');
+  if (box) { box.classList.add('hidden'); box.innerHTML = ''; }
+  const msg = $('#pgMsg');
+  if (msg) { msg.className = 'msg'; msg.textContent = ''; }
+  m.classList.remove('hidden');
+}
+
+async function pgPreview() {
+  const msg = $('#pgMsg');
+  const prefix = (($('#pgPrefix') || {}).value || '').trim();
+  const pos4 = (($('#pgPos4') || {}).value || '').trim();
+  if (!prefix && !pos4) {
+    msg.className = 'msg bad show';
+    msg.textContent = 'Prefix (ya 4th character rule) likho.';
+    return;
+  }
+  msg.className = 'msg show'; msg.textContent = 'Counting…';
+  try {
+    const q = new URLSearchParams();
+    if (prefix) q.set('prefix', prefix);
+    if (pos4) q.set('pos4', pos4);
+    const r = await api('/api/data/purge-preview?' + q.toString());
+    if (!r.ok) {
+      msg.className = 'msg bad show'; msg.textContent = r.error || 'fail';
+      return;
+    }
+    const box = $('#pgPreviewBox');
+    const rows = [
+      ['Shipments', r.shipments, 'of ' + r.shipments_total + ' — ' +
+        r.shipments_remaining + ' will stay'],
+      ['Items', r.items, 'item rows'],
+      ['Bag links', r.bag_links, r.bags + ' bag(s) affected'],
+      ['Customer details (PII)', r.detail_pii, 'names / addresses'],
+      ['Assignments', r.assignments, 'delivery boy / telecaller'],
+      ['Lead status', r.lead_status, 'status entries'],
+      ['Call log', r.calls, 'call rows'],
+      ['Bridge numbers', r.bridge, 'entries'],
+    ];
+    if (box) {
+      box.classList.remove('hidden');
+      box.innerHTML = `
+        <div class="msg warn show">Ye delete PERMANENT hai. ${esc(
+          r.total_records.toLocaleString('en-IN'))} record(s) delete honge.</div>
+        <div class="table-wrap" style="margin-top:10px"><table class="tbl">
+          <thead><tr><th>Data</th><th class="num">Records</th><th>Note</th></tr></thead>
+          <tbody>${rows.map(x => `<tr><td>${esc(x[0])}</td>
+            <td class="num">${esc((x[1] || 0).toLocaleString('en-IN'))}</td>
+            <td class="dim">${esc(x[2] || '')}</td></tr>`).join('')}</tbody>
+        </table></div>
+        ${(r.sample || []).length ? `<div class="hint" style="margin-top:9px">
+          Example IDs: <span class="mono">${esc((r.sample || []).join(', '))}</span>
+          </div>` : ''}
+        <div style="margin-top:12px;display:flex;gap:9px;align-items:center;
+             flex-wrap:wrap">
+          <input id="pgConfirm" class="sel" style="max-width:220px"
+                 placeholder="Type the prefix to confirm">
+          <button class="btn" id="pgDo"
+                  style="background:var(--bad);color:#fff;border-color:var(--bad)">
+            Yes, delete permanently</button>
+        </div>`;
+      const doBtn = $('#pgDo');
+      if (doBtn) doBtn.onclick = pgDoDelete;
+    }
+    msg.className = 'msg ok show';
+    msg.textContent = r.total_records.toLocaleString('en-IN') +
+      ' record(s) delete honge — neeche confirm karo.';
+  } catch (e) {
+    msg.className = 'msg bad show'; msg.textContent = e.message;
+  }
+}
+
+async function pgDoDelete() {
+  const msg = $('#pgMsg');
+  const prefix = (($('#pgPrefix') || {}).value || '').trim();
+  const pos4 = (($('#pgPos4') || {}).value || '').trim();
+  const confirmVal = (($('#pgConfirm') || {}).value || '').trim();
+  if (!confirmVal) {
+    msg.className = 'msg bad show';
+    msg.textContent = 'Confirm likho (prefix exactly).';
+    return;
+  }
+  if (!confirm('Delete ' + (prefix || ('4th char ' + pos4)) +
+    ' ka saara data? Ye wapas nahi aayega (backup file private folder me hai).')) {
+    return;
+  }
+  msg.className = 'msg show'; msg.textContent = 'Deleting…';
+  try {
+    const r = await api('/api/data/purge', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prefix, pos4, confirm: confirmVal }),
+    });
+    if (!r.ok) {
+      msg.className = 'msg bad show'; msg.textContent = r.error || 'fail';
+      return;
+    }
+    const d = r.deleted || {};
+    const box = $('#pgPreviewBox');
+    if (box) { box.classList.add('hidden'); box.innerHTML = ''; }
+    msg.className = 'msg ok show';
+    msg.textContent = 'Delete complete — ' +
+      (d.shipments || 0).toLocaleString('en-IN') + ' shipment(s), ' +
+      (d.items || 0).toLocaleString('en-IN') + ' item(s), ' +
+      (d.assignments || 0) + ' assignment(s) hata diye. Ab ' +
+      (r.remaining_shipments || 0).toLocaleString('en-IN') +
+      ' shipment bache hain.';
+    boot();
+    showView(S.view);
+  } catch (e) {
+    msg.className = 'msg bad show'; msg.textContent = e.message;
+  }
+}
+
+/* ══ BAG FOLLOW-UP (bag ke shipments -> All Shipments) ═════════════════ */
+let BF_TIMER = null;
+
+function bfRender(st) {
+  const wrap = $('#bfProgress');
+  if (!wrap) return;
+  const total = st.total || 0;
+  const done = st.done || 0;
+  const phase = st.phase || 'idle';
+  const withDetail = !!st.with_detail;
+  let pct = 0;
+  if (total) {
+    if (phase === 'detail' || (withDetail && done >= total)) {
+      const dTotal = st.detail_total || total;
+      pct = 80 + (dTotal ? 20 * Math.min(1, (st.detail_done || 0) / dTotal) : 0);
+    } else {
+      pct = 80 * Math.min(1, done / total);
+    }
+  }
+  if (st.status === 'done') pct = 100;
+  wrap.classList.remove('hidden');
+  const bar = $('#bfBar');
+  if (bar) bar.style.width = pct.toFixed(1) + '%';
+  const bw = $('#bfBarWrap');
+  if (bw) {
+    bw.classList.toggle('done', st.status === 'done');
+    bw.classList.toggle('paused', st.status === 'paused' || st.status === 'error');
+  }
+  const kp = [
+    ['Status', st.status || 'idle', phase === 'multi'
+      ? 'shipment data (multi-track)' : phase === 'detail'
+        ? 'customer contact' : '', st.status === 'done' ? 'ok'
+      : st.status === 'running' ? 'info' : st.status === 'paused' ? 'warn' : ''],
+    ['Shipments', total.toLocaleString('en-IN'), 'in this bag pull', ''],
+    ['Fetched', done.toLocaleString('en-IN'),
+      pct.toFixed(0) + '% complete', 'info'],
+    ['Saved', (st.found || 0).toLocaleString('en-IN'),
+      'added to All Shipments', 'ok'],
+    ['Errors', (st.errors || 0).toLocaleString('en-IN'),
+      'not found / failed', st.errors ? 'warn' : ''],
+  ];
+  const box = $('#bfStats');
+  if (box) {
+    box.innerHTML = kp.map(c => `
+      <div class="kpi ${c[3]}">
+        <div class="kpi-label">${esc(c[0])}</div>
+        <div class="kpi-val">${esc(c[1])}</div>
+        <div class="kpi-sub">${esc(c[2])}</div>
+      </div>`).join('');
+  }
+}
+
+async function bfPoll() {
+  try {
+    const r = await api('/api/bag-follow');
+    const st = r.follow || {};
+    bfRender(st);
+    const info = $('#bfInfo');
+    if (info) {
+      info.textContent = st.status === 'running'
+        ? `Running · ${st.done || 0}/${st.total || 0} shipments`
+        : st.status === 'done'
+          ? `Done · ${st.done || 0} shipment(s) added to All Shipments`
+          : st.status === 'paused'
+            ? `Paused · ${st.pending_count || 0} shipment(s) pending`
+            : 'Idle';
+    }
+    const msg = $('#bfMsg');
+    if (msg) {
+      if (st.status === 'running') {
+        msg.className = 'msg show';
+        msg.textContent = 'Fetching the shipments of these bags into ' +
+          'All Shipments — this runs in the background, the page can be closed.';
+      } else if (st.status === 'done') {
+        msg.className = 'msg ok show';
+        msg.textContent = 'Done — ' + (st.done || 0).toLocaleString('en-IN') +
+          ' shipment(s) added to All Shipments.';
+        stopBfPoll();
+      } else if (st.status === 'paused') {
+        msg.className = 'msg warn show';
+        msg.textContent = (st.error || 'Paused') +
+          ' — press Resume when the relay / VPN is back.';
+        stopBfPoll();
+      }
+    }
+  } catch (e) { /* poll fail - agli baar try hogi */ }
+}
+
+function startBfPoll() {
+  stopBfPoll();
+  bfPoll();
+  BF_TIMER = setInterval(bfPoll, 5000);
+}
+
+function stopBfPoll() {
+  if (BF_TIMER) { clearInterval(BF_TIMER); BF_TIMER = null; }
+}
+
+async function bfStart() {
+  const msg = $('#bfMsg');
+  try {
+    const r = await api('/api/bag-follow', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        with_detail: ($('#bfDetail') || {}).checked || false,
+        refresh: ($('#bfRefresh') || {}).checked || false,
+      }),
+    });
+    if (!r.ok) {
+      msg.className = 'msg bad show';
+      msg.textContent = r.error || 'Could not start';
+      return;
+    }
+    msg.className = 'msg show';
+    msg.textContent = r.note || 'Fetching bag shipments into All Shipments…';
+    bfRender(r.follow || {});
+    startBfPoll();
+  } catch (e) {
+    msg.className = 'msg bad show'; msg.textContent = e.message;
+  }
+}
+
+async function bfResume() {
+  const msg = $('#bfMsg');
+  try {
+    const r = await api('/api/bag-follow/resume', { method: 'POST' });
+    if (!r.ok) {
+      msg.className = 'msg bad show';
+      msg.textContent = r.error || 'Could not resume';
+      return;
+    }
+    msg.className = 'msg show';
+    msg.textContent = 'Resumed…';
+    bfRender(r.follow || {});
+    startBfPoll();
+  } catch (e) {
+    msg.className = 'msg bad show'; msg.textContent = e.message;
+  }
+}
+
+async function bfCancel() {
+  const msg = $('#bfMsg');
+  try {
+    const r = await api('/api/bag-follow/cancel', { method: 'POST' });
+    bfRender(r.follow || {});
+    msg.className = 'msg warn show';
+    msg.textContent = 'Stopped. The data that was already saved stays.';
+    stopBfPoll();
+  } catch (e) {
+    msg.className = 'msg bad show'; msg.textContent = e.message;
   }
 }
 
@@ -2369,13 +3462,60 @@ function init() {
   $('#refreshBtn').onclick = () => showView('search');
   $('#searchRun').onclick = runSmartSearch;
   $('#searchSingle').onkeydown = e => { if (e.key === 'Enter') runSmartSearch(); };
+
+  /* ── GENERIC LISTS: pagination + filter + delete ── */
+  lsInit('shipments', loadShipments);
+  lsInit('bags', loadBags);
+  lsInit('items', loadItems);
+  lsInit('itemlist', loadItemList);
+  lsInit('itemmatch', loadItemMatch);
+  lsInit('leads', loadLeads);
+  lsInit('hubs', () => loadHubs());
+  lsInit('advrows', loadAdvanceRows);
+  lsInit('reports', () => loadReports(REP_TAB));
+  lsInit('hr', loadHR);
+  lsInit('team', () => renderTeamMembers(ROUTES_LAST));
+  lsInit('createusers', () => renderCreateUsers(CU_LAST || {team: [], summary: {}}));
+  lsInit('appaccess', loadAppAccess);
+
+  /* ── BULK IMPORT (50k - 1 lakh IDs) ── */
+  const biStartBtn = $('#biStart');
+  if (biStartBtn) biStartBtn.onclick = biStart;
+  const biCancelBtn = $('#biCancel');
+  if (biCancelBtn) biCancelBtn.onclick = biCancel;
+  const biResumeBtn = $('#biResume');
+  if (biResumeBtn) biResumeBtn.onclick = biResume;
+  const biClearBtn = $('#biClear');
+  if (biClearBtn) biClearBtn.onclick = biClear;
+  const biFile = $('#biFile');
+  if (biFile) biFile.onchange = biFilePicked;
+  biPoll();
+
+  /* ── DELETE BY PREFIX (modal) ── */
+  const pgPrev = $('#pgPreview');
+  if (pgPrev) pgPrev.onclick = pgPreview;
+  const pgOpen = $('#pgOpenBtn');
+  if (pgOpen) pgOpen.onclick = openPurge;
+
+  /* ── BAG FOLLOW-UP (bag ke shipments -> All Shipments) ── */
+  const bfStartBtn = $('#bfStart');
+  if (bfStartBtn) bfStartBtn.onclick = bfStart;
+  const bfResumeBtn = $('#bfResume');
+  if (bfResumeBtn) bfResumeBtn.onclick = bfResume;
+  const bfCancelBtn = $('#bfCancel');
+  if (bfCancelBtn) bfCancelBtn.onclick = bfCancel;
+  bfPoll();
+
   // Item List (product selection -> single search)
   const ilSearch = $('#ilSearch');
   if (ilSearch) {
     let ilT = null;
     ilSearch.oninput = () => {
       clearTimeout(ilT);
-      ilT = setTimeout(loadItemList, 300);
+      ilT = setTimeout(() => {
+        ls('itemlist').page = 1;
+        loadItemList();
+      }, 300);
     };
   }
   const ilAll = $('#ilAllBtn');
@@ -2390,13 +3530,18 @@ function init() {
   };
   const ilRun = $('#ilSearchBtn');
   if (ilRun) ilRun.onclick = runItemSingleSearch;
+  const ilDel = $('#ilDeleteBtn');
+  if (ilDel) ilDel.onclick = deleteSelectedItems;
   // Hubs (hub-wise delivery partner + bridge number)
   const hubSearch = $('#hubSearch');
   if (hubSearch) {
     let hT = null;
     hubSearch.oninput = () => {
       clearTimeout(hT);
-      hT = setTimeout(loadHubs, 250);
+      hT = setTimeout(() => {
+        ls('hubs').page = 1;
+        loadHubs();
+      }, 250);
     };
   }
   const hubSave = $('#hubSaveBtn');
@@ -2506,6 +3651,14 @@ function init() {
     t = setTimeout(() => {
       S.q = e.target.value.trim();
       S.page = 1;
+      ls('shipments').q = S.q;
+      ls('shipments').page = 1;
+      ls('bags').q = S.q;
+      ls('bags').page = 1;
+      ls('items').q = S.q;
+      ls('items').page = 1;
+      // list ke search boxes bhi sync
+      $$('.ls-q').forEach(inp => { inp.value = S.q; });
       if (S.view === 'shipments') loadShipments();
       else if (S.view === 'bags') loadBags();
       else if (S.view === 'items') loadItems();
@@ -2557,18 +3710,33 @@ function init() {
   let it;
   $('#imSearch').oninput = e => {
     clearTimeout(it);
-    it = setTimeout(() => loadItemMatch(), 300);
+    it = setTimeout(() => { ls('itemmatch').page = 1; loadItemMatch(); }, 300);
   };
 
   /* ── LEADS ── */
-  $('#leadSearch').oninput = () => renderLeadRows();
-  $('#leadFilter').onchange = () => renderLeadRows();
-  $('#leadAll').onchange = e => {
-    const rows = leadFiltered();
-    if (e.target.checked) rows.forEach(r => LEAD_SEL.add(r.shipment_id));
-    else rows.forEach(r => LEAD_SEL.delete(r.shipment_id));
-    renderLeadRows();
+  let lT = null;
+  $('#leadSearch').oninput = () => {
+    clearTimeout(lT);
+    lT = setTimeout(() => { ls('leads').page = 1; loadLeads(); }, 320);
   };
+  $('#leadFilter').onchange = () => { ls('leads').page = 1; renderLeadRows(); };
+  const leadAll = $('#leadAll');
+  if (leadAll) {
+    leadAll.classList.add('ls-all');
+    leadAll.dataset.lskey = 'leads';
+    leadAll.onchange = () => {
+      const rows = leadFiltered();
+      if (leadAll.checked) rows.forEach(r => LEAD_SEL.add(r.shipment_id));
+      else rows.forEach(r => LEAD_SEL.delete(r.shipment_id));
+      renderLeadRows();
+    };
+  }
+  const leadDel = $('#leadDeleteBtn');
+  if (leadDel) leadDel.onclick = () => lsDelete('leads', 'shipments');
+  const teamSearch = $('#teamSearch');
+  if (teamSearch) {
+    teamSearch.oninput = () => renderTeam();
+  }
   $('#assignBtn').onclick = async () => {
     const ids = Array.from(LEAD_SEL);
     const dp = $('#leadDp').value;
@@ -2611,11 +3779,29 @@ function init() {
     let aT = null;
     aaSearch.oninput = () => {
       clearTimeout(aT);
-      aT = setTimeout(loadAppAccess, 250);
+      aT = setTimeout(() => { ls('appaccess').page = 1; loadAppAccess(); }, 250);
     };
   }
   const aaFilter = $('#aaFilter');
-  if (aaFilter) aaFilter.onchange = loadAppAccess;
+  if (aaFilter) aaFilter.onchange = () => { ls('appaccess').page = 1; loadAppAccess(); };
+  const hrSearch = $('#hrSearch');
+  if (hrSearch) {
+    let hT2 = null;
+    hrSearch.oninput = () => {
+      clearTimeout(hT2);
+      hT2 = setTimeout(() => { ls('hr').page = 1; loadHR(); }, 300);
+    };
+  }
+  const hrDel = $('#hrDeleteBtn');
+  if (hrDel) hrDel.onclick = deleteAppAccounts;
+  const repSearch = $('#repSearch');
+  if (repSearch) {
+    let rT = null;
+    repSearch.oninput = () => {
+      clearTimeout(rT);
+      rT = setTimeout(() => { ls('reports').page = 1; loadReports(REP_TAB); }, 300);
+    };
+  }
   const aaSave = $('#aaSave');
   if (aaSave) aaSave.onclick = async () => {
     const msg = $('#aaMsg');

@@ -166,6 +166,80 @@
           <div id="searchMsg" class="msg"></div>
         </div>
 
+        <!-- ── BULK IMPORT (50k - 1 lakh tracking IDs, background) ── -->
+        <div class="card" style="padding:16px 18px;margin-top:14px">
+          <div class="card-head"><h2>Bulk import — big tracking ID list</h2>
+            <span class="hint">50,000 se 1,00,000 tracking IDs · background me
+              chalta hai</span></div>
+          <p class="hint" style="margin:0 0 11px">
+            Smart Search ka bulk tab 3,000 IDs tak hai (nginx ka 60&nbsp;s
+            timeout). Badi list ke liye ye card use karo — list background me
+            chunk by chunk search hoti hai aur har chunk ke turant baad
+            <b>All Shipments</b> me dikhne lagti hai. App restart ho jaaye to
+            bhi kaam apne aap wahi se continue hota hai.
+          </p>
+          <div class="field">
+            <label for="biIds">Tracking IDs (one per line, ya .txt / .csv file
+              upload karo)</label>
+            <textarea id="biIds" class="ta" rows="7"
+              placeholder="CMDC0006435087&#10;CMDC0006435088&#10;EAIRDED-546515"></textarea>
+          </div>
+          <div class="row-end" style="justify-content:flex-start;align-items:center;
+               gap:14px;flex-wrap:wrap">
+            <input type="file" id="biFile" accept=".txt,.csv,text/plain,text/csv"
+                   style="max-width:280px;font-size:12px">
+            <label style="display:flex;align-items:center;gap:7px;font-size:13px;
+                   color:var(--fg2)">
+              <input type="checkbox" id="biDetail" style="width:auto">
+              Also fetch customer details (name / address / pincode) — slow
+            </label>
+            <button class="btn primary" id="biStart">Start bulk import</button>
+            <button class="btn ghost" id="biCancel">Stop</button>
+            <button class="btn ghost" id="biResume">Resume</button>
+            <button class="btn ghost" id="biClear">Clear history</button>
+            <span class="hint" id="biCount"></span>
+          </div>
+          <div id="biMsg" class="msg"></div>
+          <div id="biProgress" class="hidden" style="margin-top:12px">
+            <div class="bi-bar" id="biBarWrap"><i id="biBar"></i></div>
+            <div id="biStats" class="kpi-row" style="margin-top:11px"></div>
+          </div>
+        </div>
+
+        <!-- ── BAG FOLLOW-UP (bag ke shipments -> All Shipments) ── -->
+        <div class="card" style="padding:16px 18px;margin-top:14px">
+          <div class="card-head"><h2>Bag → Shipments (All Shipments)</h2>
+            <span class="hint" id="bfInfo">Idle</span></div>
+          <p class="hint" style="margin:0 0 11px">
+            Jab aap koi <b>bag ID</b> search karte ho (single ya bulk), us bag
+            ke <b>saare shipments</b> ka data (status / item / COD / hub /
+            pincode) apne aap background me fetch hota hai aur
+            <b>All Shipments</b> me add ho jaata hai. Customer contact ke liye
+            "Also fetch customer contact" ON karo (thoda slow hai).
+          </p>
+          <div class="row-end" style="justify-content:flex-start;align-items:center;
+               gap:14px;flex-wrap:wrap">
+            <label style="display:flex;align-items:center;gap:7px;font-size:13px;
+                   color:var(--fg2)">
+              <input type="checkbox" id="bfDetail" style="width:auto">
+              Also fetch customer contact (name / address / pincode) — slow
+            </label>
+            <label style="display:flex;align-items:center;gap:7px;font-size:13px;
+                   color:var(--fg2)">
+              <input type="checkbox" id="bfRefresh" style="width:auto">
+              Re-fetch shipments that are already in the app
+            </label>
+            <button class="btn primary" id="bfStart">Fetch all bag shipments</button>
+            <button class="btn ghost" id="bfResume">Resume</button>
+            <button class="btn ghost" id="bfCancel">Stop</button>
+          </div>
+          <div id="bfMsg" class="msg"></div>
+          <div id="bfProgress" class="hidden" style="margin-top:12px">
+            <div class="bi-bar" id="bfBarWrap"><i id="bfBar"></i></div>
+            <div id="bfStats" class="kpi-row" style="margin-top:11px"></div>
+          </div>
+        </div>
+
         <div id="searchResults"></div>
       </section>
 
@@ -267,10 +341,39 @@
         </div>
 
         <div class="card tight">
+          <div class="list-tools" data-lstools="shipments">
+            <input class="sel ls-q" type="search" autocomplete="off"
+                   placeholder="Search all shipments… (tracking ID, hub, item, pincode)">
+            <select class="sel ls-per">
+              <option value="25">25 / page</option>
+              <option value="50" selected>50 / page</option>
+              <option value="100">100 / page</option>
+              <option value="200">200 / page</option>
+              <option value="500">500 / page</option>
+            </select>
+            <button class="btn sm ghost ls-clear">Clear</button>
+            <span class="hint ls-count"></span>
+            <button class="btn sm ghost ls-prefix">Delete by prefix</button>
+            <button class="btn sm ls-del">Delete selected</button>
+          </div>
           <div class="table-wrap tall"><table class="tbl hover" id="shipTbl">
             <thead><tr id="shipHead"></tr></thead>
             <tbody></tbody></table></div>
-          <div class="pager" id="pager"></div>
+          <div class="pager" id="pager" data-lspager="shipments"></div>
+        </div>
+
+        <!-- ── DATA TOOLS (prefix-wise delete) ── -->
+        <div class="card" style="padding:14px 16px;margin-top:14px">
+          <div class="card-head"><h2>Data tools — delete data by prefix</h2>
+            <span class="hint">permanent delete (hide nahi)</span></div>
+          <p class="hint" style="margin:0 0 11px">
+            Prefix exclusion sirf <b>hide</b> karta hai. Ye tool data ko
+            <b>delete</b> karta hai — shipments, items, bag links, customer
+            details, assignments, lead status, call log aur bridge numbers —
+            sab. Pehle <b>Preview</b> chalao, phir confirm karo. Delete hue
+            tracking IDs private backup file me save ho jaate hain.
+          </p>
+          <button class="btn primary" id="pgOpenBtn">Open delete-by-prefix</button>
         </div>
       </section>
 
@@ -292,11 +395,27 @@
           </div>
         </div>
         <div class="card tight">
+          <div class="list-tools" data-lstools="bags">
+            <input class="sel ls-q" type="search" autocomplete="off"
+                   placeholder="Search bags… (bag ID, hub)">
+            <select class="sel ls-per">
+              <option value="25">25 / page</option>
+              <option value="50" selected>50 / page</option>
+              <option value="100">100 / page</option>
+              <option value="200">200 / page</option>
+            </select>
+            <button class="btn sm ghost ls-clear">Clear</button>
+            <span class="hint ls-count"></span>
+            <button class="btn sm ghost ls-prefix">Delete by prefix</button>
+            <button class="btn sm ls-del" data-kind="bags">Delete selected bags</button>
+          </div>
           <div class="table-wrap tall"><table class="tbl hover" id="bagTbl">
-            <thead><tr><th>Bag ID</th><th>Status</th><th class="num">Shipments</th>
+            <thead><tr><th class="sel"><input type="checkbox" class="ls-all" data-lskey="bags"></th>
+              <th>Bag ID</th><th>Status</th><th class="num">Shipments</th>
               <th>Source Hub</th><th>Destination Hub</th><th>Current Hub</th>
               <th class="num">Consignment</th><th>Shipment IDs</th></tr></thead>
             <tbody></tbody></table></div>
+          <div class="pager" data-lspager="bags"></div>
         </div>
       </section>
 
@@ -307,10 +426,26 @@
           <p id="itemSub">—</p>
         </div>
         <div class="card tight">
+          <div class="list-tools" data-lstools="items">
+            <input class="sel ls-q" type="search" autocomplete="off"
+                   placeholder="Search items… (shipment, item, order ID)">
+            <select class="sel ls-per">
+              <option value="25">25 / page</option>
+              <option value="50" selected>50 / page</option>
+              <option value="100">100 / page</option>
+              <option value="200">200 / page</option>
+            </select>
+            <button class="btn sm ghost ls-clear">Clear</button>
+            <span class="hint ls-count"></span>
+            <button class="btn sm ghost ls-prefix">Delete by prefix</button>
+            <button class="btn sm ls-del">Delete selected</button>
+          </div>
           <div class="table-wrap tall"><table class="tbl hover" id="itemTbl">
-            <thead><tr><th>Shipment</th><th>Item</th><th>Description</th>
+            <thead><tr><th class="sel"><input type="checkbox" class="ls-all" data-lskey="items"></th>
+              <th>Shipment</th><th>Item</th><th>Description</th>
               <th>Order</th><th>Hub</th><th class="num">Price</th></tr></thead>
             <tbody></tbody></table></div>
+          <div class="pager" data-lspager="items"></div>
         </div>
       </section>
 
@@ -325,9 +460,18 @@
              display:flex;gap:10px;align-items:center;flex-wrap:wrap">
           <input id="ilSearch" class="sel" style="max-width:360px"
                  placeholder="Item name search… (size / quantity ignored)">
+          <select class="sel ls-per" data-lsper="itemlist">
+            <option value="25">25 / page</option>
+            <option value="50" selected>50 / page</option>
+            <option value="100">100 / page</option>
+            <option value="200">200 / page</option>
+          </select>
           <button class="btn sm ghost" id="ilAllBtn">Select all</button>
           <button class="btn sm ghost" id="ilNoneBtn">Clear</button>
           <span class="hint" id="ilSelInfo">0 products selected · 0 shipments</span>
+          <button class="btn ghost sm" id="ilDeleteBtn"
+                  style="background:var(--bad);color:#fff;border-color:var(--bad)">
+            Delete selected data</button>
           <button class="btn primary" id="ilSearchBtn" style="margin-left:auto">
             🔍 Single search for selected items</button>
         </div>
@@ -337,6 +481,7 @@
               <th class="num">Shipments</th><th class="num">COD</th>
               <th>Hubs</th><th>Status</th></tr></thead>
             <tbody></tbody></table></div>
+          <div class="pager" data-lspager="itemlist"></div>
         </div>
       </section>
 
@@ -347,13 +492,21 @@
           <p id="imSub">—</p>
         </div>
         <div class="kpi-row" id="imKpis"></div>
-        <div class="card" style="padding:13px 16px;margin-bottom:14px">
+        <div class="card" style="padding:13px 16px;margin-bottom:14px;
+             display:flex;gap:10px;align-items:center;flex-wrap:wrap">
           <input id="imSearch" class="sel" style="max-width:420px"
                  placeholder="Item name search… (size / quantity ignored)">
+          <select class="sel ls-per" data-lsper="itemmatch">
+            <option value="25">25 / page</option>
+            <option value="50" selected>50 / page</option>
+            <option value="100">100 / page</option>
+            <option value="200">200 / page</option>
+          </select>
           <span class="hint" style="margin-left:10px">
             Size, pack and quantity are ignored while matching</span>
         </div>
         <div id="imList"></div>
+        <div class="pager" data-lspager="itemmatch"></div>
       </section>
 
       <!-- ─── LEADS ─── -->
@@ -367,6 +520,8 @@
         <div class="card">
           <div class="card-head"><h2>Team</h2>
             <span class="hint" style="display:flex;gap:7px">
+              <input id="teamSearch" class="sel" style="max-width:200px"
+                     placeholder="Search team…">
               <button class="btn sm ghost" id="teamSheetBtn">Import Google Sheet</button>
               <button class="btn sm ghost" id="teamImportBtn">Paste list</button>
               <button class="btn sm ghost" id="teamAddBtn">Add member</button>
@@ -388,8 +543,9 @@
             <a class="btn ghost sm" href="/api/assignments.csv">Export CSV</a>
             <span class="hint" id="leadSelInfo" style="margin-left:auto">0 selected</span>
           </div>
-          <div class="filter-bar" style="padding:11px 14px;margin:0;border-bottom:1px solid var(--line)">
-            <input id="leadSearch" class="sel" placeholder="Shipment / hub / item…">
+          <div class="list-tools" data-lstools="leads">
+            <input id="leadSearch" class="sel ls-q" type="search" autocomplete="off"
+                   placeholder="Search shipments… (tracking ID, hub, item, pincode)">
             <select id="leadFilter" class="sel">
               <option value="">All shipments</option>
               <option value="unassigned">Unassigned only</option>
@@ -397,6 +553,16 @@
               <option value="tc">Telecaller assigned</option>
               <option value="both">Both assigned</option>
             </select>
+            <select class="sel ls-per">
+              <option value="25">25 / page</option>
+              <option value="50" selected>50 / page</option>
+              <option value="100">100 / page</option>
+              <option value="200">200 / page</option>
+            </select>
+            <button class="btn sm ghost ls-clear">Clear</button>
+            <span class="hint ls-count"></span>
+            <button class="btn sm ghost ls-prefix">Delete by prefix</button>
+            <button class="btn sm ls-del" id="leadDeleteBtn">Delete selected</button>
           </div>
           <div class="table-wrap tall"><table class="tbl" id="leadTbl">
             <thead><tr><th class="sel"><input type="checkbox" id="leadAll"></th>
@@ -404,6 +570,7 @@
               <th class="num">COD</th><th>Delivery Boy</th><th>Telecaller</th>
               <th>Status</th></tr></thead>
             <tbody></tbody></table></div>
+          <div class="pager" data-lspager="leads"></div>
         </div>
       </section>
 
@@ -418,26 +585,47 @@
         </div>
         <div class="kpi-row" id="routeKpis"></div>
 
-        <!-- 1 · delivery boys -->
+        <!-- 1 · team members (delivery boys + telecallers) -->
         <div class="card" style="padding:14px 16px;margin-bottom:14px">
-          <div class="card-head"><h2>1 · Delivery boys</h2>
-            <span class="hint">Add a new delivery boy or remove one — the
-              app signup list updates too</span></div>
+          <div class="card-head"><h2>1 · Team members — delivery boys & telecallers</h2>
+            <span class="hint">Add a person, create his app login, make him
+              inactive or delete him</span></div>
           <div class="dpa-add">
-            <input id="rtDpName" class="sel" style="max-width:200px"
-                   placeholder="Delivery boy name">
-            <input id="rtDpMobile" class="sel" style="max-width:170px"
-                   placeholder="Mobile number">
-            <input id="rtDpPins" class="sel" style="flex:1;min-width:200px"
-                   placeholder="Route pincodes (comma separated, optional)">
-            <button class="btn primary" id="rtDpAddBtn">Add delivery boy</button>
+            <input id="rtDpName" class="sel" style="max-width:180px"
+                   placeholder="Full name">
+            <input id="rtDpMobile" class="sel" style="max-width:160px"
+                   inputmode="numeric" placeholder="Mobile number">
+            <select id="rtDpRole" class="sel" style="max-width:230px">
+              <option value="dp">Delivery boy — Delivery Boy App</option>
+              <option value="tc">Telecaller — TeleCaller App</option>
+              <option value="both">Both — both apps</option>
+            </select>
+            <input id="rtDpPass" class="sel" style="max-width:160px"
+                   placeholder="App password (optional)">
+            <input id="rtDpPins" class="sel" style="flex:1;min-width:170px"
+                   placeholder="Route pincodes (delivery boy only)">
+            <button class="btn primary" id="rtDpAddBtn">Add member + app login</button>
+          </div>
+          <div class="msg" id="rtMemberMsg"></div>
+          <div class="list-tools" data-lstools="team">
+            <input class="sel ls-q" type="search" autocomplete="off"
+                   placeholder="Search team members…">
+            <select class="sel ls-per">
+              <option value="25">25 / page</option>
+              <option value="50" selected>50 / page</option>
+              <option value="100">100 / page</option>
+              <option value="200">200 / page</option>
+            </select>
+            <button class="btn sm ghost ls-clear">Clear</button>
+            <span class="hint ls-count"></span>
           </div>
           <div class="table-wrap" style="margin-top:12px">
             <table class="tbl hover" id="rtDpTbl">
               <thead><tr><th class="num">Route</th><th>Name</th><th>Mobile</th>
-                <th class="num">Pincodes</th><th>Status</th>
+                <th>Role</th><th class="num">Pincodes</th><th>Status</th>
                 <th>App login</th><th></th></tr></thead>
               <tbody></tbody></table></div>
+          <div class="pager" data-lspager="team"></div>
         </div>
 
         <!-- 2 · areas & routes -->
@@ -489,11 +677,23 @@
                    placeholder="PIN">
             <button class="btn primary" id="hubSaveBtn">Save assignment</button>
           </div>
+          <div class="list-tools" data-lstools="hubs">
+            <select class="sel ls-per">
+              <option value="25">25 / page</option>
+              <option value="50" selected>50 / page</option>
+              <option value="100">100 / page</option>
+              <option value="200">200 / page</option>
+            </select>
+            <button class="btn sm ghost ls-clear">Clear</button>
+            <span class="hint ls-count"></span>
+            <button class="btn sm ghost ls-prefix">Delete by prefix</button>
+          </div>
           <div class="table-wrap tall"><table class="tbl hover" id="hubTbl">
             <thead><tr><th>Hub</th><th class="num">Shipments</th>
               <th>Delivery Boy</th><th>Mobile</th><th>Bridge</th>
               <th>PIN</th><th>Assigned</th><th></th></tr></thead>
             <tbody></tbody></table></div>
+          <div class="pager" data-lspager="hubs"></div>
         </div>
         <!-- 4 · create user -->
         <div class="card" style="padding:14px 16px;margin-top:14px">
@@ -524,12 +724,23 @@
             <button class="btn primary" id="cuCreateBtn">Create user</button>
           </div>
           <div class="msg" id="cuMsg"></div>
+          <div class="list-tools" data-lstools="createusers">
+            <select class="sel ls-per">
+              <option value="25">25 / page</option>
+              <option value="50" selected>50 / page</option>
+              <option value="100">100 / page</option>
+              <option value="200">200 / page</option>
+            </select>
+            <button class="btn sm ghost ls-clear">Clear</button>
+            <span class="hint ls-count"></span>
+          </div>
           <div class="table-wrap tall" style="margin-top:12px">
             <table class="tbl hover" id="cuTbl">
               <thead><tr><th>Name</th><th>Mobile</th><th>Role</th>
-                <th>App</th><th>Account</th><th>Last seen</th>
+                <th>App</th><th>Account</th><th>Status</th><th>Last seen</th>
                 <th></th></tr></thead>
               <tbody></tbody></table></div>
+          <div class="pager" data-lspager="createusers"></div>
         </div>
       </section>
 
@@ -611,12 +822,26 @@
               <a class="btn ghost sm" id="advCsv" href="#">CSV</a>
               <a class="btn ghost sm" id="advAsset" href="#">Data asset</a>
             </span></div>
+          <div class="list-tools" data-lstools="advrows">
+            <select class="sel ls-per">
+              <option value="25">25 / page</option>
+              <option value="50" selected>50 / page</option>
+              <option value="100">100 / page</option>
+              <option value="200">200 / page</option>
+            </select>
+            <button class="btn sm ghost ls-clear">Clear</button>
+            <span class="hint ls-count"></span>
+            <button class="btn sm ghost ls-prefix">Delete by prefix</button>
+            <button class="btn sm ls-del">Delete selected</button>
+          </div>
           <div class="table-wrap"><table class="tbl hover" id="advTbl">
-            <thead><tr><th>Shipment</th><th>Pin</th><th>Customer</th><th>Item</th>
+            <thead><tr><th class="sel"><input type="checkbox" class="ls-all" data-lskey="advrows"></th>
+              <th>Shipment</th><th>Pin</th><th>Customer</th><th>Item</th>
               <th class="num">COD</th><th>Hub</th><th>Delivery Boy</th>
               <th>Telecaller</th><th>Bridge (TC)</th><th>Bridge (DP)</th>
               <th>Status</th></tr></thead>
             <tbody></tbody></table></div>
+          <div class="pager" data-lspager="advrows"></div>
         </div>
 
         <div class="card" style="padding:14px 16px;margin-bottom:14px">
@@ -653,12 +878,26 @@
           <button class="btn ghost sm" data-rep="confirmed">Confirmed orders</button>
           <button class="btn ghost sm" data-rep="delivered">Delivered list</button>
           <button class="btn ghost sm" data-rep="cancelled">Cancelled orders</button>
+          <input id="repSearch" class="sel" style="max-width:240px"
+                 placeholder="Search report…">
+          <select class="sel ls-per" data-lsper="reports">
+            <option value="25">25 / page</option>
+            <option value="50" selected>50 / page</option>
+            <option value="100">100 / page</option>
+            <option value="200">200 / page</option>
+          </select>
           <a class="btn ghost sm" id="repExport" href="/api/calls">Export JSON ↓</a>
         </div>
         <div class="card tight">
+          <div class="list-tools" data-lstools="reports">
+            <span class="hint ls-count"></span>
+            <button class="btn sm ghost ls-prefix">Delete by prefix</button>
+            <button class="btn sm ls-del">Delete selected</button>
+          </div>
           <div class="table-wrap tall"><table class="tbl hover" id="repTbl">
             <thead><tr id="repHead"></tr></thead>
             <tbody></tbody></table></div>
+          <div class="pager" data-lspager="reports"></div>
         </div>
       </section>
 
@@ -670,12 +909,27 @@
         </div>
         <div class="kpi-row" id="hrKpis"></div>
         <div class="card tight">
+          <div class="list-tools" data-lstools="hr">
+            <input id="hrSearch" class="sel ls-q" type="search" autocomplete="off"
+                   placeholder="Search app users… (name, mobile)">
+            <select class="sel ls-per">
+              <option value="25">25 / page</option>
+              <option value="50" selected>50 / page</option>
+              <option value="100">100 / page</option>
+              <option value="200">200 / page</option>
+            </select>
+            <button class="btn sm ghost ls-clear">Clear</button>
+            <span class="hint ls-count"></span>
+            <button class="btn sm ls-del" id="hrDeleteBtn">Remove accounts</button>
+          </div>
           <div class="table-wrap tall"><table class="tbl hover" id="hrTbl">
-            <thead><tr><th>Name</th><th>Mobile</th><th>Role</th>
+            <thead><tr><th class="sel"><input type="checkbox" class="ls-all" data-lskey="hr"></th>
+              <th>Name</th><th>Mobile</th><th>Role</th>
               <th>State</th><th>Last seen</th><th class="num">Calls</th>
               <th class="num">Leads touched</th><th class="num">Open leads</th>
               <th>Working on</th></tr></thead>
             <tbody></tbody></table></div>
+          <div class="pager" data-lspager="hr"></div>
         </div>
 
         <div class="card" style="padding:14px 16px;margin-top:14px">
@@ -690,6 +944,7 @@
                 <option value="missing">Not connected yet</option>
                 <option value="dp">Delivery boys</option>
                 <option value="tc">Telecallers</option>
+                <option value="inactive">Inactive people</option>
               </select>
               <span class="hint" id="aaInfo"></span>
             </span></div>
@@ -700,10 +955,21 @@
             Create an account here and share the password, or let the person
             sign up in the app with the same mobile number.
           </p>
+          <div class="list-tools" data-lstools="appaccess">
+            <select class="sel ls-per">
+              <option value="25">25 / page</option>
+              <option value="50" selected>50 / page</option>
+              <option value="100">100 / page</option>
+              <option value="200">200 / page</option>
+            </select>
+            <button class="btn sm ghost ls-clear">Clear</button>
+            <span class="hint ls-count"></span>
+          </div>
           <div class="table-wrap tall"><table class="tbl hover" id="aaTbl">
             <thead><tr><th>Name</th><th>Mobile</th><th>Role</th>
-              <th>App account</th><th>Last seen</th><th></th></tr></thead>
+              <th>App account</th><th>Status</th><th>Last seen</th><th></th></tr></thead>
             <tbody></tbody></table></div>
+          <div class="pager" data-lspager="appaccess"></div>
         </div>
       </section>
 
@@ -767,6 +1033,35 @@
         <button class="btn primary" id="aaSave">Create / reset password</button>
         <button class="btn ghost" data-close>Cancel</button>
       </div>
+    </div>
+  </div>
+</div>
+
+<!-- ══ DELETE BY PREFIX MODAL ══ -->
+<div class="modal hidden" id="purgeModal">
+  <div class="modal-bg" data-close></div>
+  <div class="modal-box narrow">
+    <div class="modal-head">
+      <div><h2>Delete data by prefix</h2>
+        <div class="sub">Permanent delete — hide nahi</div></div>
+      <button class="icon-btn" data-close>✕</button>
+    </div>
+    <div class="modal-body">
+      <p class="hint" style="margin:0 0 11px">
+        Prefix se sab data delete hota hai — shipments, items, bag links,
+        customer details, assignments, lead status, call log aur bridge
+        numbers. Pehle <b>Preview</b> chalao, phir confirm karo. Delete hue
+        tracking IDs private backup file me save ho jaate hain.
+      </p>
+      <div class="field"><label for="pgPrefix">Tracking ID prefix</label>
+        <input id="pgPrefix" class="sel" autocomplete="off"
+               placeholder="FMPC (many prefixes: comma separated)"></div>
+      <div class="field"><label for="pgPos4">or 4th character rule</label>
+        <input id="pgPos4" class="sel" autocomplete="off"
+               placeholder="P (every ID whose 4th character is P)"></div>
+      <button class="btn ghost" id="pgPreview">Preview</button>
+      <div id="pgPreviewBox" class="hidden" style="margin-top:12px"></div>
+      <div id="pgMsg" class="msg"></div>
     </div>
   </div>
 </div>

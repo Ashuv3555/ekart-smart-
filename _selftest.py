@@ -1662,7 +1662,7 @@ try:
 
     # 2) submit se confirmed status set ho (app token se - admin session nahi)
     _cf_leads = {k: getattr(leads, k) for k in ("team", "assignments",
-                                                 "save_assignments")}
+                                                 "save_team", "save_assignments")}
     try:
         leads.team = lambda: [
             {"mobile": "1111111111", "name": "DP One", "role": "dp"},
@@ -1768,6 +1768,643 @@ if _r.status_code in (401, 403):
     ok("DELETE /api/app/users -> admin login ke bina block (%s)" % _r.status_code)
 else:
     bad("DELETE /api/app/users open hai! (%s)" % _r.status_code)
+
+# ══════════════════════════════════════════════════════════════════════════
+section("18. BULK IMPORT (50k - 1 lakh tracking IDs, background)")
+# ── ID parsing (offline, koi network nahi) ───────────────────────────────
+from core import bulkimport
+_raw = "\n".join([
+    "tracking_id",
+    "ZZTEST0001, bag-A",
+    "ZZTEST0002",
+    "ZZTEST0001",
+    "",
+    "ZZTEST0003\tZZTEST0009",
+])
+_ids = bulkimport.parse_ids(_raw)
+if _ids == ["ZZTEST0001", "ZZTEST0002", "ZZTEST0003"]:
+    ok("parse_ids -> header hata, duplicate hata, order wala (3 unique)")
+else:
+    bad("parse_ids -> %r" % (_ids,))
+
+if bulkimport.parse_ids("") == []:
+    ok("parse_ids (empty) -> []")
+else:
+    bad("parse_ids (empty) -> list")
+
+if bulkimport.parse_ids(["ZZTEST0004", "ZZTEST0004"]) == ["ZZTEST0004"]:
+    ok("parse_ids (list input) -> unique")
+else:
+    bad("parse_ids (list input) wrong")
+
+_many = bulkimport.parse_ids("\n".join("ZZBULK%06d" % i for i in range(5000)))
+if len(_many) == 5000:
+    ok("parse_ids -> 5,000 IDs ek saath (50k-1 lakh wale path ka same)")
+else:
+    bad("parse_ids -> %d (expected 5000)" % len(_many))
+
+if bulkimport.MAX_IDS >= 100000:
+    ok("MAX_IDS = %d (1 lakh tak supported)" % bulkimport.MAX_IDS)
+else:
+    bad("MAX_IDS = %d (100k+ chahiye)" % bulkimport.MAX_IDS)
+
+# ── API shape (offline - relay secret force-empty hai) ────────────────────
+_r = c.get("/api/bulk-import")
+try:
+    _j = _r.json
+except Exception:
+    _j = {}
+if _r.status_code == 200 and _j.get("ok") and isinstance(_j.get("import"), dict):
+    _im = _j["import"]
+    if all(k in _im for k in ("status", "phase", "total", "multi_done",
+                              "multi_found", "detail_done", "errors")):
+        ok("GET /api/bulk-import -> progress (status/phase/total/counters)")
+    else:
+        bad("GET /api/bulk-import -> counters missing")
+else:
+    bad("GET /api/bulk-import -> %s" % _r.status_code)
+
+_r = c.post("/api/bulk-import", json={"ids": ""})
+if _r.status_code == 400:
+    ok("POST /api/bulk-import (empty list) -> 400")
+else:
+    bad("POST /api/bulk-import (empty) -> %s" % _r.status_code)
+
+_r = c.post("/api/bulk-import", json={"ids": ["ZZTEST0001"]})
+if _r.status_code == 400 and "secret" in str(_r.json.get("error", "")).lower():
+    ok("POST /api/bulk-import (relay secret nahi, offline) -> 400 + clear error")
+else:
+    bad("POST /api/bulk-import -> %s %s" % (_r.status_code, _r.json))
+
+_r = c.post("/api/bulk-import/cancel")
+if _r.status_code == 200 and _r.json.get("ok"):
+    ok("POST /api/bulk-import/cancel -> ok")
+else:
+    bad("POST /api/bulk-import/cancel -> %s" % _r.status_code)
+
+# cancel ke baad resume bhi shape deta hai
+_r = c.post("/api/bulk-import/resume")
+if _r.status_code in (200, 400):
+    ok("POST /api/bulk-import/resume -> %s (no network = no crash)"
+       % _r.status_code)
+else:
+    bad("POST /api/bulk-import/resume -> %s" % _r.status_code)
+
+# ── admin session zaroori hai ────────────────────────────────────────────
+_r = _c2.get("/api/bulk-import")
+if _r.status_code in (401, 403):
+    ok("GET /api/bulk-import -> admin login ke bina block (%s)" % _r.status_code)
+else:
+    bad("GET /api/bulk-import open hai! (%s)" % _r.status_code)
+
+
+# ══════════════════════════════════════════════════════════════════════════
+section("19. DATA PURGE (prefix / selected IDs / bags)")
+import shutil as _shutil2
+import tempfile as _tempfile2
+from core import purge as _purge
+
+# ── SANDBOX: asli data ko haath nahi lagana ──────────────────────────────
+_sb = _tempfile2.mkdtemp(prefix="ekart_purge_")
+_sb_data = os.path.join(_sb, "data")
+_sb_priv = os.path.join(_sb, "private")
+os.makedirs(_sb_data, exist_ok=True)
+os.makedirs(_sb_priv, exist_ok=True)
+
+_SB_IDS = ["ZZPURGE0001", "ZZPURGE0002", "ZZKEEP0001"]
+_sb_ship = {"shipments": [
+    {"shipment_id": "ZZPURGE0001", "status": "X", "status_group": "G",
+     "total_price": 100, "bag_id": "ZZBAG0001", "is_delivered": "NO"},
+    {"shipment_id": "ZZPURGE0002", "status": "Y", "status_group": "G",
+     "total_price": 200, "bag_id": "ZZBAG0001", "is_delivered": "NO"},
+    {"shipment_id": "ZZKEEP0001", "status": "Z", "status_group": "H",
+     "total_price": 300, "bag_id": "ZZBAG0002", "is_delivered": "YES"},
+    {"shipment_id": "ZZOTHER0001", "status": "W", "status_group": "I",
+     "total_price": 400, "bag_id": "ZZBAG0003", "is_delivered": "NO"},
+], "count": 4}
+_sb_items = {"items": [
+    {"shipment_id": "ZZPURGE0001", "item": "Widget"},
+    {"shipment_id": "ZZKEEP0001", "item": "Gadget"},
+], "count": 2}
+_sb_bags = {"bags": [
+    {"bag_tracking_id": "ZZBAG0001", "shipment_ids": ["ZZPURGE0001",
+                                                      "ZZPURGE0002"]},
+    {"bag_tracking_id": "ZZBAG0002", "shipment_ids": ["ZZKEEP0001"]},
+    {"bag_tracking_id": "ZZBAG0003", "shipment_ids": ["ZZOTHER0001"]},
+], "index": {}, "count": 3}
+with open(os.path.join(_sb_data, "shipments.json"), "w",
+          encoding="utf-8") as f:
+    json.dump(_sb_ship, f)
+with open(os.path.join(_sb_data, "items.json"), "w", encoding="utf-8") as f:
+    json.dump(_sb_items, f)
+with open(os.path.join(_sb_data, "bags.json"), "w", encoding="utf-8") as f:
+    json.dump(_sb_bags, f)
+with open(os.path.join(_sb_data, "meta.json"), "w", encoding="utf-8") as f:
+    json.dump({"total": 4}, f)
+with open(os.path.join(_sb_priv, "detail_pii.json"), "w",
+          encoding="utf-8") as f:
+    json.dump({"detail": {"ZZPURGE0001": {"name": "T"},
+                          "ZZPURGE0002": {"name": "T2"},
+                          "ZZKEEP0001": {"name": "K"},
+                          "ZZOTHER0001": {"name": "O"}}, "count": 4}, f)
+with open(os.path.join(_sb_priv, "bridge.json"), "w", encoding="utf-8") as f:
+    json.dump({"bridge": {"ZZPURGE0001": {"bridge": "91"},
+                          "ZZPURGE0002": {"bridge": "92"},
+                          "ZZKEEP0001": {"bridge": "93"},
+                          "ZZOTHER0001": {"bridge": "94"}}, "count": 4}, f)
+with open(os.path.join(_sb_priv, "assignments.json"), "w",
+          encoding="utf-8") as f:
+    json.dump({"assignments": {"ZZPURGE0001": {"dp": "1", "tc": "2"},
+                               "ZZPURGE0002": {"dp": "1", "tc": "2"},
+                               "ZZKEEP0001": {"dp": "3", "tc": "4"},
+                               "ZZOTHER0001": {"dp": "5", "tc": "6"}},
+               "count": 4}, f)
+with open(os.path.join(_sb_priv, "lead_status.json"), "w",
+          encoding="utf-8") as f:
+    json.dump({"status": {"ZZPURGE0001": {"status": "called"},
+                          "ZZPURGE0002": {"status": "called"},
+                          "ZZKEEP0001": {"status": "called"},
+                          "ZZOTHER0001": {"status": "called"}}, "count": 4}, f)
+with open(os.path.join(_sb_priv, "calls.json"), "w", encoding="utf-8") as f:
+    json.dump({"calls": {"ZZPURGE0001": [{"outcome": "callback"}],
+                         "ZZPURGE0002": [{"outcome": "callback"}],
+                         "ZZKEEP0001": [{"outcome": "callback"}],
+                         "ZZOTHER0001": [{"outcome": "callback"}]},
+               "count": 4}, f)
+
+
+class _SBStore(object):
+    DATA_DIR = _sb_data
+
+    @staticmethod
+    def load():
+        return {"shipments": list(_sb_ship["shipments"]),
+                "items": list(_sb_items["items"]),
+                "bags": list(_sb_bags["bags"]),
+                "detail": {"ZZPURGE0001": {}, "ZZKEEP0001": {}}}
+
+    @staticmethod
+    def reload():
+        return None
+
+
+class _SBLeads(object):
+    @staticmethod
+    def assignments():
+        return {"ZZPURGE0001": {"dp": "1", "tc": "2"},
+                "ZZPURGE0002": {"dp": "1", "tc": "2"},
+                "ZZKEEP0001": {"dp": "3", "tc": "4"},
+                "ZZOTHER0001": {"dp": "5", "tc": "6"}}
+
+
+class _SBOps(object):
+    @staticmethod
+    def status_map():
+        return {"ZZPURGE0001": {"status": "called"},
+                "ZZPURGE0002": {"status": "called"},
+                "ZZKEEP0001": {"status": "called"},
+                "ZZOTHER0001": {"status": "called"}}
+
+    @staticmethod
+    def calls_map():
+        return {"ZZPURGE0001": [{"outcome": "callback"}],
+                "ZZPURGE0002": [{"outcome": "callback"}],
+                "ZZKEEP0001": [{"outcome": "callback"}],
+                "ZZOTHER0001": [{"outcome": "callback"}]}
+
+
+class _SBIngest(object):
+    @staticmethod
+    def read_bridge(_d):
+        return {"ZZPURGE0001": {"bridge": "91"},
+                "ZZPURGE0002": {"bridge": "92"},
+                "ZZKEEP0001": {"bridge": "93"},
+                "ZZOTHER0001": {"bridge": "94"}}
+
+
+_purge_saved = (getattr(_purge, "DATA_DIR", None),
+                getattr(_purge, "PRIVATE_DIR", None),
+                _purge.store, _purge.leads, _purge.ops, _purge.ingest)
+_purge.DATA_DIR = _sb_data
+_purge.PRIVATE_DIR = _sb_priv
+_purge.store = _SBStore
+_purge.leads = _SBLeads
+_purge.ops = _SBOps
+_purge.ingest = _SBIngest
+try:
+    # ── preview (kuch delete nahi hona chahiye) ───────────────────────────
+    pv = _purge.preview("ZZPURGE")
+    if (pv.get("ok") and pv.get("shipments") == 2 and pv.get("items") == 1
+            and pv.get("assignments") == 2 and pv.get("lead_status") == 2
+            and pv.get("calls") == 2 and pv.get("bag_links") == 2
+            and pv.get("bridge") == 2
+            and pv.get("shipments_remaining") == 2):
+        ok("purge.preview -> counts sahi (kuch delete nahi hua)")
+    else:
+        bad("purge.preview -> %r" % (pv,))
+
+    _pb = _purge.preview_bags(["ZZBAG0001"])
+    if _pb.get("ok") and _pb.get("bags") == 1 and _pb.get("bag_links") == 2:
+        ok("purge.preview_bags -> bag + shipment links count")
+    else:
+        bad("purge.preview_bags -> %r" % (_pb,))
+
+    _pi = _purge.preview_ids(["ZZPURGE0001"])
+    if (_pi.get("ok") and _pi.get("shipments") == 1 and _pi.get("items") == 1
+            and _pi.get("detail_pii") == 1):
+        ok("purge.preview_ids -> selected IDs ka count")
+    else:
+        bad("purge.preview_ids -> %r" % (_pi,))
+
+    # ── safety: confirm galat ya prefix chhota → delete nahi hona chahiye ──
+    _r = _purge.purge("ZZPURGE", confirm="WRONG")
+    if not _r.get("ok"):
+        ok("purge -> galat confirm par block (%s)" % _r.get("error"))
+    else:
+        bad("purge galat confirm ke saath chal gaya!")
+
+    _r = _purge.purge("Z", confirm="Z")
+    if not _r.get("ok"):
+        ok("purge -> 1-character prefix block (min 2)")
+    else:
+        bad("purge 1-char prefix ke saath chal gaya!")
+
+    # ── bag delete (pehle - taaki baaki test ke liye ek bag bache) ─────────
+    _r = _purge.purge_bags(["ZZBAG0003"], confirm="DELETE")
+    if _r.get("ok") and (_r.get("deleted") or {}).get("bags") == 1:
+        ok("purge_bags -> selected bag delete")
+    else:
+        bad("purge_bags -> %r" % (_r,))
+    _r = _purge.purge_bags(["ZZBAG0003"], confirm="nope")
+    if not _r.get("ok"):
+        ok("purge_bags -> 'DELETE' type kiye bina block")
+    else:
+        bad("purge_bags bina confirm chal gaya!")
+
+    # ── asli delete ────────────────────────────────────────────────────────
+    _r = _purge.purge("ZZPURGE", confirm="ZZPURGE")
+    if _r.get("ok"):
+        d = _r.get("deleted") or {}
+        if (d.get("shipments") == 2 and d.get("items") == 1
+                and d.get("bag_links") == 2 and d.get("bags") == 1
+                and d.get("detail_pii") == 2
+                and d.get("assignments") == 2 and d.get("lead_status") == 2
+                and d.get("calls") == 2 and d.get("bridge") == 2):
+            ok("purge -> shipment/item/bag/PII/assignment/status/call/bridge "
+               "sab delete")
+        else:
+            bad("purge deleted counts -> %r" % (d,))
+        if _r.get("remaining_shipments") == 2:
+            ok("purge -> bacha hua data safe (2 shipment)")
+        else:
+            bad("purge remaining -> %r" % _r.get("remaining_shipments"))
+        if _r.get("backup") and os.path.exists(_r["backup"]):
+            ok("purge -> private backup file bani (wapas import ho sakti hai)")
+        else:
+            bad("purge backup file nahi bani")
+    else:
+        bad("purge -> %r" % (_r,))
+
+    with open(os.path.join(_sb_data, "shipments.json"), encoding="utf-8") as f:
+        _after = json.load(f)
+    if [s["shipment_id"] for s in _after["shipments"]] == ["ZZKEEP0001",
+                                                            "ZZOTHER0001"]:
+        ok("purge -> shipments.json me sirf bacha hua IDs hain")
+    else:
+        bad("purge -> shipments.json galat: %r"
+            % [s["shipment_id"] for s in _after["shipments"]])
+
+    with open(os.path.join(_sb_priv, "detail_pii.json"), encoding="utf-8") as f:
+        _pd = json.load(f)
+    if list(_pd.get("detail", {}).keys()) == ["ZZKEEP0001", "ZZOTHER0001"]:
+        ok("purge -> customer PII (detail_pii) bhi clean")
+    else:
+        bad("purge -> detail_pii galat")
+
+    # ── prefix na deke sirf 4th-char rule (ZZKEEP0001 ka 4th char 'E') ────
+    _r = _purge.purge(pos4="E", confirm="POS4=E")
+    if _r.get("ok") and (_r.get("deleted") or {}).get("shipments") == 1:
+        ok("purge -> 4th-character rule (pos4) bhi chalta hai")
+    else:
+        bad("purge pos4 -> %r" % (_r,))
+
+    # ── selected IDs delete ────────────────────────────────────────────────
+    _r = _purge.purge_ids(["ZZOTHER0001"], confirm="DELETE")
+    if _r.get("ok") and (_r.get("deleted") or {}).get("shipments") == 1:
+        ok("purge_ids -> selected tracking ID delete")
+    else:
+        bad("purge_ids -> %r" % (_r,))
+    _r = _purge.purge_ids(["ZZOTHER0001"], confirm="NOPE")
+    if not _r.get("ok"):
+        ok("purge_ids -> 'DELETE' type kiye bina block")
+    else:
+        bad("purge_ids bina confirm chal gaya!")
+finally:
+    (_purge.DATA_DIR, _purge.PRIVATE_DIR, _purge.store, _purge.leads,
+     _purge.ops, _purge.ingest) = _purge_saved
+    _shutil2.rmtree(_sb, ignore_errors=True)
+
+# ── API contract: admin session zaroori ───────────────────────────────────
+_r = _c2.get("/api/data/purge-preview?prefix=ZZPURGE")
+if _r.status_code in (401, 403):
+    ok("GET /api/data/purge-preview -> admin login ke bina block (%s)"
+       % _r.status_code)
+else:
+    bad("GET /api/data/purge-preview open hai! (%s)" % _r.status_code)
+_r = _c2.post("/api/data/purge", json={"prefix": "ZZPURGE", "confirm": "ZZPURGE"})
+if _r.status_code in (401, 403):
+    ok("POST /api/data/purge -> admin login ke bina block (%s)" % _r.status_code)
+else:
+    bad("POST /api/data/purge open hai! (%s)" % _r.status_code)
+_r = _c2.post("/api/data/delete-ids", json={"ids": ["ZZPURGE0001"],
+                                            "confirm": "DELETE"})
+if _r.status_code in (401, 403):
+    ok("POST /api/data/delete-ids -> admin login ke bina block (%s)"
+       % _r.status_code)
+else:
+    bad("POST /api/data/delete-ids open hai! (%s)" % _r.status_code)
+_r = _c2.post("/api/data/delete-bags", json={"ids": ["ZZBAG0001"],
+                                             "confirm": "DELETE"})
+if _r.status_code in (401, 403):
+    ok("POST /api/data/delete-bags -> admin login ke bina block (%s)"
+       % _r.status_code)
+else:
+    bad("POST /api/data/delete-bags open hai! (%s)" % _r.status_code)
+
+# preview endpoint (admin client) - shape check, delete nahi hoga
+_r = c.get("/api/data/purge-preview?prefix=ZZZ")
+if _r.status_code == 200 and _r.json.get("ok"):
+    ok("GET /api/data/purge-preview -> counts (kuch delete nahi)")
+else:
+    bad("GET /api/data/purge-preview -> %s" % _r.status_code)
+
+
+# ══════════════════════════════════════════════════════════════════════════
+section("20. TEAM: add with app login · active/inactive · delete")
+from core import leads as _leads
+from core import ops as _ops2
+from core import dpareas as _dpa
+
+# ── SANDBOX: team / assignments / app users / tokens ─────────────────────
+_sb2 = _tempfile2.mkdtemp(prefix="ekart_team_")
+_sb2_priv = os.path.join(_sb2, "private")
+_sb2_data = os.path.join(_sb2, "data")
+os.makedirs(_sb2_priv, exist_ok=True)
+os.makedirs(_sb2_data, exist_ok=True)
+
+_tm_saved = (_leads.TEAM_FILE, _leads.ASSIGN_FILE, _ops2.USERS_FILE,
+             _ops2.TOKENS_FILE, _ops2.PRIVATE_DIR, _dpa.STATE_FILE)
+_leads.TEAM_FILE = os.path.join(_sb2_priv, "team.json")
+_leads.ASSIGN_FILE = os.path.join(_sb2_priv, "assignments.json")
+_ops2.USERS_FILE = os.path.join(_sb2_priv, "app_users.json")
+_ops2.TOKENS_FILE = os.path.join(_sb2_priv, "app_tokens.json")
+_ops2.PRIVATE_DIR = _sb2_priv
+_dpa.STATE_FILE = os.path.join(_sb2_priv, "dp_areas.json")
+
+_MOB = "3333333333"
+try:
+    _r = _leads.add_member_with_account("Test DP", _MOB, "Test@1234",
+                                         role="dp", active=True,
+                                         pincodes=["110042"])
+    if _r.get("ok"):
+        ok("add_member_with_account -> member + app account ek saath")
+    else:
+        bad("add_member_with_account -> %r" % (_r,))
+
+    _mem = _leads.team()
+    _hit = [m for m in _mem if m["mobile"] == _MOB]
+    if _hit and _hit[0]["role"] == "dp" and _hit[0]["active"]:
+        ok("team list -> naya member (role dp, active) dikh raha hai")
+    else:
+        bad("team list -> member nahi mila: %r" % (_hit,))
+
+    _users = _ops2.app_users()
+    _uh = [u for u in (_users or []) if u.get("mobile") == _MOB]
+    if _uh:
+        ok("app account -> bana (app se connected)")
+    else:
+        bad("app account nahi bana")
+
+    _lg = _ops2.app_login(_MOB, "Test@1234")
+    if _lg.get("ok"):
+        ok("app login -> account se login chala")
+    else:
+        bad("app login -> %r" % (_lg,))
+
+    # ── inactive → app login block ────────────────────────────────────────
+    _r = _leads.set_member_active(_MOB, False)
+    if _r.get("ok") and not _r.get("active"):
+        ok("set_member_active(False) -> member inactive")
+    else:
+        bad("set_member_active(False) -> %r" % (_r,))
+    _mem = _leads.team()
+    _hit = [m for m in _mem if m["mobile"] == _MOB]
+    if _hit and not _hit[0]["active"]:
+        ok("inactive member -> team list me inactive dikh raha hai")
+    else:
+        bad("inactive member ka flag nahi laga")
+    _lg = _ops2.app_login(_MOB, "Test@1234")
+    if not _lg.get("ok"):
+        ok("inactive member -> app me login block")
+    else:
+        bad("inactive member app me login kar sakta hai!")
+
+    _r = _leads.set_member_active(_MOB, True)
+    if _r.get("ok") and _r.get("active"):
+        ok("set_member_active(True) -> wapas active")
+    else:
+        bad("set_member_active(True) -> %r" % (_r,))
+
+    # ── assignment unassign on delete ─────────────────────────────────────
+    _leads.assign(["ZZKEEP0001"], dp=_MOB, tc=_MOB, by="selftest")
+    if _MOB in json.dumps(_leads.assignments()):
+        ok("assign -> member ka assignment laga")
+    else:
+        bad("assign nahi laga")
+
+    _r = _leads.remove_member(_MOB, remove_app=True, unassign=True)
+    if _r.get("ok"):
+        ok("remove_member -> member hata diya")
+    else:
+        bad("remove_member -> %r" % (_r,))
+    _mem = _leads.team()
+    if not [m for m in _mem if m["mobile"] == _MOB]:
+        ok("remove_member -> team list se hat gaya")
+    else:
+        bad("remove_member ke baad bhi team me hai")
+    if _MOB not in json.dumps(_leads.assignments()):
+        ok("remove_member -> uska assignment bhi hata diya")
+    else:
+        bad("remove_member ke baad assignment bacha")
+    _users = _ops2.app_users()
+    if not [u for u in (_users or []) if u.get("mobile") == _MOB]:
+        ok("remove_member -> app account + token bhi revoke")
+    else:
+        bad("remove_member ke baad app account bacha")
+
+    # ── API contract ───────────────────────────────────────────────────────
+    _r = c.post("/api/team/connect", json={"name": "API DP",
+                                            "mobile": "3333333334",
+                                            "password": "Test@1234",
+                                            "role": "dp"})
+    if _r.status_code == 200 and _r.json.get("ok"):
+        ok("POST /api/team/connect -> member + app login bana")
+        _r2 = c.post("/api/team/active", json={"mobile": "3333333334",
+                                                "active": False})
+        if _r2.status_code == 200 and _r2.json.get("ok"):
+            ok("POST /api/team/active -> inactive kiya")
+        else:
+            bad("POST /api/team/active -> %s %s" % (_r2.status_code, _r2.json))
+        _r3 = c.delete("/api/team/3333333334")
+        if _r3.status_code == 200 and _r3.json.get("ok"):
+            ok("DELETE /api/team/<mobile> -> member delete")
+        else:
+            bad("DELETE /api/team/<mobile> -> %s %s" % (_r3.status_code,
+                                                        _r3.json))
+    else:
+        bad("POST /api/team/connect -> %s %s" % (_r.status_code, _r.json))
+
+    # ── admin session zaroori ──────────────────────────────────────────────
+    _r = _c2.post("/api/team/connect", json={"name": "Hacker",
+                                              "mobile": "3333333335",
+                                              "password": "Test@1234",
+                                              "role": "dp"})
+    if _r.status_code in (401, 403):
+        ok("POST /api/team/connect -> admin login ke bina block (%s)"
+           % _r.status_code)
+    else:
+        bad("POST /api/team/connect open hai! (%s)" % _r.status_code)
+    _r = _c2.post("/api/team/active", json={"mobile": _MOB, "active": False})
+    if _r.status_code in (401, 403):
+        ok("POST /api/team/active -> admin login ke bina block (%s)"
+           % _r.status_code)
+    else:
+        bad("POST /api/team/active open hai! (%s)" % _r.status_code)
+    _r = _c2.delete("/api/team/%s" % _MOB)
+    if _r.status_code in (401, 403):
+        ok("DELETE /api/team/<mobile> -> admin login ke bina block (%s)"
+           % _r.status_code)
+    else:
+        bad("DELETE /api/team/<mobile> open hai! (%s)" % _r.status_code)
+finally:
+    (_leads.TEAM_FILE, _leads.ASSIGN_FILE, _ops2.USERS_FILE,
+     _ops2.TOKENS_FILE, _ops2.PRIVATE_DIR, _dpa.STATE_FILE) = _tm_saved
+    _shutil2.rmtree(_sb2, ignore_errors=True)
+
+
+# ══════════════════════════════════════════════════════════════════════════
+section("21. AUTO CUSTOMER CONTACT (single tracking ID)")
+from core import contact as _ct
+
+if _ct.has_contact(None) is False:
+    ok("has_contact(None) -> False")
+else:
+    bad("has_contact(None) galat")
+if _ct.has_contact({"customer_name": "Test Person"}) is True:
+    ok("has_contact(customer_name) -> True")
+else:
+    bad("has_contact(customer_name) galat")
+if _ct.has_contact({"address1": "Test Street"}) is True:
+    ok("has_contact(address1) -> True")
+else:
+    bad("has_contact(address1) galat")
+if _ct.has_contact({"events": []}) is False:
+    ok("has_contact(sirf events) -> False (contact nahi hai)")
+else:
+    bad("has_contact(events) galat")
+if _ct.need_contact({}) is True and _ct.need_contact({"customer_name": "X"}) is False:
+    ok("need_contact -> missing ho to True, maujood ho to False")
+else:
+    bad("need_contact galat")
+
+_c = _ct.contact_of({"customer_name": "Test Person", "city": "Town",
+                      "pincode": "110042", "events": [], "attributes": []})
+if (_c.get("customer_name") == "Test Person" and _c.get("city") == "Town"
+        and "events" not in _c and "attributes" not in _c):
+    ok("contact_of -> sirf contact fields (events / attributes nahi)")
+else:
+    bad("contact_of -> %r" % (_c,))
+
+# API shape
+_r = c.get("/api/shipments/ZZNOTFOUND123/contact")
+if _r.status_code in (200, 404):
+    ok("GET /api/shipments/<id>/contact -> %s" % _r.status_code)
+else:
+    bad("GET /api/shipments/<id>/contact -> %s" % _r.status_code)
+
+# background job (offline: relay secret force-empty hai -> job fail hoga,
+# crash nahi karega)
+_j = _ct.start("ZZCONTACT0001")
+if _j.get("ok") and _j.get("job_id"):
+    ok("contact.start -> background job shuru")
+    for _i in range(40):
+        _s = _ct.status("ZZCONTACT0001")
+        if _s.get("pending") is False:
+            break
+        time.sleep(0.25)
+    _s = _ct.status("ZZCONTACT0001")
+    if _s.get("has_contact") is False and _s.get("retry_after", 0) > 0:
+        ok("contact job fail hua to cooldown lag gaya (dobara spam nahi hoga)")
+    else:
+        bad("contact status -> %r" % (_s,))
+else:
+    bad("contact.start -> %r" % (_j,))
+
+_r = _c2.get("/api/shipments/ZZNOTFOUND123/contact")
+if _r.status_code in (401, 403):
+    ok("GET /api/shipments/<id>/contact -> admin login ke bina block (%s)"
+       % _r.status_code)
+else:
+    bad("GET contact open hai! (%s)" % _r.status_code)
+
+
+# ══════════════════════════════════════════════════════════════════════════
+section("22. BAG FOLLOW-UP (bag ke shipments -> All Shipments)")
+from core import bagfollow as _bf
+
+_ids = _bf.bag_shipment_ids([])
+if isinstance(_ids, list):
+    ok("bag_shipment_ids -> %d bag-linked shipment ID(s)" % len(_ids))
+else:
+    bad("bag_shipment_ids -> %r" % (_ids,))
+
+_miss = _bf.missing_ids([])
+if len(_miss) <= len(_ids):
+    ok("missing_ids -> sirf app me nahi hain wale (%d of %d)"
+       % (len(_miss), len(_ids)))
+else:
+    bad("missing_ids > bag_shipment_ids")
+
+_st = _bf.status()
+if _st.get("ok") is not False and "status" in _st and "phase" in _st:
+    ok("bagfollow.status -> shape (status / phase / counts)")
+else:
+    bad("bagfollow.status -> %r" % (_st,))
+
+_r = c.get("/api/bag-follow")
+if _r.status_code == 200 and _r.json.get("ok") and "follow" in _r.json:
+    ok("GET /api/bag-follow -> progress (counts)")
+else:
+    bad("GET /api/bag-follow -> %s" % _r.status_code)
+
+# relay secret nahi hai (offline) -> clear error, crash nahi
+_r = c.post("/api/bag-follow", json={"bag_ids": ["ZZBAG0001"]})
+if _r.status_code == 400 and _r.json.get("error"):
+    ok("POST /api/bag-follow (relay secret nahi) -> 400 + clear error")
+else:
+    bad("POST /api/bag-follow -> %s %s" % (_r.status_code, _r.json))
+
+_r = _c2.get("/api/bag-follow")
+if _r.status_code in (401, 403):
+    ok("GET /api/bag-follow -> admin login ke bina block (%s)" % _r.status_code)
+else:
+    bad("GET /api/bag-follow open hai! (%s)" % _r.status_code)
+_r = _c2.post("/api/bag-follow", json={"bag_ids": ["ZZBAG0001"]})
+if _r.status_code in (401, 403):
+    ok("POST /api/bag-follow -> admin login ke bina block (%s)" % _r.status_code)
+else:
+    bad("POST /api/bag-follow open hai! (%s)" % _r.status_code)
+
 
 section("8. SECRET SCAN")
 import re as _re

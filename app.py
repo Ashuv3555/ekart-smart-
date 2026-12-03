@@ -29,8 +29,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from flask import (Flask, Response, jsonify, redirect, render_template, request,
                    send_file, session, url_for)
 
-from core import (advance, auth, bulkpull, dpareas, exporter, ingest, jobs,
-                   leads, ops, settings, store, tms)
+from core import (advance, auth, bagfollow, bulkimport, bulkpull, contact,
+                   dpareas, exporter, ingest, jobs, leads, ops, purge,
+                   settings, store, tms)
 
 # Hostinger ke nginx front proxy ka hard timeout 60 second hai (uske
 # baad 504/307 milta hai). Isliye har search ko usse pehle complete karna
@@ -324,7 +325,32 @@ def api_shipment(sid):
               "loc_name": e.get("location_display_name"),
               "notes": e.get("cs_notes")} for e in evs],
             key=lambda x: str(x.get("time") or ""), reverse=True)
+    # ── AUTO CUSTOMER CONTACT ────────────────────────────────────────────
+    # Customer contact (naam / address / pincode) nahi hai to background me
+    # TMS se fetch ho jaata hai - user ko manually search nahi karna padta.
+    if contact.need_contact(d):
+        j = contact.start(sid)
+        out["contact_pending"] = bool(j.get("pending"))
+        out["contact_job"] = j.get("job_id") or ""
+        out["contact_error"] = j.get("error") or ""
+    else:
+        out["contact_pending"] = False
     return jsonify(out)
+
+
+@app.route("/api/shipments/<sid>/contact")
+def api_shipment_contact(sid):
+    """Customer contact ka status (UI polling ke liye).
+
+    Missing ho to background job chal raha hota hai - job complete hone par
+    `has_contact` true ho jaata hai aur modal apne aap refresh ho jaata hai.
+    """
+    store.load()
+    if store.is_excluded(sid):
+        return jsonify({"error": "not found", "shipment_id": sid}), 404
+    st = contact.status(sid)
+    st["shipment"] = store.get(sid) or {}
+    return jsonify(st)
 
 
 # ── SUPER SMART SEARCH (single + bulk, tracking + bag) ──────────────────
@@ -342,6 +368,97 @@ def _split_ids(raw):
             seen.add(t)
             res.append(t)
     return res
+
+
+# ══ PAGINATION + BULK FILTER (har list view ke liye) ════════════════════
+# Page speed ke liye kabhi poori list nahi bhejti - sirf ek page.
+#   ?page=2&per_page=50&q=CMDC&f_hub=BallabhgarhHub_Del
+#   f_<name> = row ka field (case-insensitive exact match)
+def _int(v, default=0):
+    try:
+        return int(v)
+    except Exception:
+        return default
+
+
+def _row_text(r, fields):
+    """Row ke searchable fields ka joined text."""
+    parts = []
+    for k in fields:
+        v = r.get(k)
+        if v is None:
+            continue
+        if isinstance(v, (list, tuple)):
+            v = " ".join(str(x) for x in v)
+        elif isinstance(v, dict):
+            v = " ".join("%s %s" % (kk, vv) for kk, vv in v.items())
+        parts.append(str(v))
+    return " ".join(parts).lower()
+
+
+def _filter_rows(rows, fields=None):
+    """Bulk filter - ?q= (text search) + ?f_<field>= (exact match)."""
+    a = request.args
+    q = (a.get("q") or "").strip().lower()
+    if q:
+        fields = fields or _DEFAULT_SEARCH_FIELDS
+        rows = [r for r in rows if q in _row_text(r, fields)]
+    for k in a.keys():
+        if not k.startswith("f_") or k == "f_":
+            continue
+        name = k[2:]
+        val = a.get(k)
+        if val in (None, ""):
+            continue
+        vl = str(val).strip().lower()
+        rows = [r for r in rows
+                if str(r.get(name) or "").strip().lower() == vl]
+    return rows
+
+
+def _paginate(rows, default_per=50, max_per=500):
+    """rows -> {total, page, per_page, pages, rows} (sirf ek page)."""
+    a = request.args
+    per_page = max(10, min(_int(a.get("per_page"), default_per), max_per))
+    total = len(rows)
+    pages = max(1, (total + per_page - 1) // per_page)
+    page = min(max(1, _int(a.get("page"), 1)), pages)
+    start = (page - 1) * per_page
+    return {"total": total, "page": page, "per_page": per_page,
+            "pages": pages, "rows": rows[start:start + per_page]}
+
+
+# default searchable fields (har endpoint apne fields de sakta hai)
+_DEFAULT_SEARCH_FIELDS = ("shipment_id", "tracking_id", "item", "item_names",
+                          "hub", "delivery_hub", "bag_id", "dp", "dp_name",
+                          "tc", "tc_name", "status", "status_group",
+                          "lead_status", "feedback", "name", "by", "pincode",
+                          "delivery_pincode", "order_id", "item_type")
+
+
+def _start_bag_follow(bag_ids):
+    """Bag search ke baad us bag ke shipments All Shipments me laao.
+
+    Background job hai - 60 s nginx timeout kabhi nahi toota. Job state
+    `/api/bag-follow` se dekh sakte hain.
+    """
+    bag_ids = [str(b) for b in (bag_ids or []) if str(b).strip()]
+    if not bag_ids:
+        return {}
+    try:
+        r = bagfollow.start(bag_ids)
+    except Exception as e:
+        return {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
+    if not r.get("ok"):
+        return {"ok": False, "error": r.get("error") or "could not start"}
+    f = r.get("follow") or {}
+    return {"ok": True, "job_id": r.get("job_id") or "",
+            "already": bool(r.get("already")),
+            "note": r.get("note") or "",
+            "total": f.get("total") or 0,
+            "pending": f.get("pending_count") or 0,
+            "status": f.get("status") or "idle",
+            "phase": f.get("phase") or "idle"}
 
 
 @app.route("/api/smart-search", methods=["POST"])
@@ -425,6 +542,10 @@ def api_smart_search():
             if do_save and recs:
                 saved = ingest.merge_bags(recs, store.DATA_DIR)
                 store.reload()
+                # ── bag ke saare shipments All Shipments me laao ────────
+                follow = _start_bag_follow(list(recs.keys()))
+            else:
+                follow = {}
             if not recs:
                 le = tms.last_error()
                 if le.get("error") == "VPN_OFF":
@@ -440,7 +561,8 @@ def api_smart_search():
             return jsonify({"ok": True, "mode": mode, "requested": len(ids),
                             "found": len(recs), "bags": out_rows,
                             "hidden": hidden_ids,
-                            "saved": saved})
+                            "saved": saved,
+                            "shipment_fetch": follow})
 
         if mode == "bag_bulk":
             ids = ids[:3000]
@@ -473,6 +595,10 @@ def api_smart_search():
             if do_save and recs:
                 saved = ingest.merge_bags(recs, store.DATA_DIR)
                 store.reload()
+                # ── bag ke saare shipments All Shipments me laao ────────
+                follow = _start_bag_follow(list(recs.keys()))
+            else:
+                follow = {}
             links = sum(r["shipment_count"] for r in rows)
             bag_links = links
             if not recs and not links:
@@ -491,6 +617,7 @@ def api_smart_search():
                             "found": len(recs), "bags": rows,
                             "shipment_links": links, "saved": saved,
                             "hidden": hidden_ids,
+                            "shipment_fetch": follow,
                             "partial": bool(note), "note": note})
 
         # ── shipment modes ──
@@ -680,14 +807,9 @@ def api_bridge(sid):
 def api_items():
     store.load()
     rows = store.items()
-    q = (request.args.get("q") or "").strip().lower()
-    if q:
-        rows = [i for i in rows
-                if q in " ".join(str(i.get(k) or "") for k in
-                                 ("shipment_id", "item_type",
-                                  "item_description", "order_id",
-                                  "delivery_hub")).lower()]
-    return jsonify({"total": len(rows), "items": rows})
+    rows = _filter_rows(rows, ("shipment_id", "item_type", "item_description",
+                               "order_id", "delivery_hub"))
+    return jsonify(_paginate(rows))
 
 
 @app.route("/api/bags")
@@ -710,8 +832,13 @@ def api_bags():
             bb["shipment_ids"] = ids
             bb["shipment_count"] = len(ids)
         out.append(bb)
-    return jsonify({"total": len(out), "bags": out,
-                    "summary": store.bag_summary()})
+    out = _filter_rows(out, ("bag_tracking_id", "source_hub_name",
+                             "destination_hub_name", "current_hub_name",
+                             "bag_status"))
+    pg = _paginate(out)
+    pg["bags"] = pg["rows"]
+    pg["summary"] = store.bag_summary()
+    return jsonify(pg)
 
 
 @app.route("/api/bags/<bid>")
@@ -759,7 +886,13 @@ def api_bag(bid):
             "promise_date": s.get("promise_date"),
             "attempts": s.get("number_of_attempts"),
         })
-    return jsonify({"bag": bag, "shipments": ship_rows,
+    ship_rows = _filter_rows(ship_rows, ("shipment_id", "item", "status",
+                                         "status_group", "delivery_hub",
+                                         "current_hub", "pincode"))
+    pg = _paginate(ship_rows)
+    return jsonify({"bag": bag, "shipments": pg["rows"],
+                    "total": pg["total"], "page": pg["page"],
+                    "per_page": pg["per_page"], "pages": pg["pages"],
                     "shipment_count": len(ship_rows),
                     "hidden_count": hidden,
                     "cod": round(cod, 2)})
@@ -794,8 +927,11 @@ def api_item_match():
     except Exception:
         mn = 1
     groups = store.item_groups(q=q, min_count=mn)
-    return jsonify({"total": len(groups), "groups": groups,
-                    "summary": store.item_match_summary()})
+    groups = _filter_rows(groups, ("key", "title", "variants"))
+    pg = _paginate(groups)
+    pg["groups"] = pg["rows"]
+    pg["summary"] = store.item_match_summary()
+    return jsonify(pg)
 
 
 # ── ITEM LIST (selection step of the flow) ───────────────────────────────
@@ -828,13 +964,13 @@ def api_item_list():
                          for v in g["variants"]],
             "shipments": g["shipments"],
         })
-    return jsonify({
-        "total": len(rows),
-        "items": rows,
-        "shipments": sum(r["count"] for r in rows),
-        "cod": round(sum(r["cod"] for r in rows), 2),
-        "summary": store.item_match_summary(),
-    })
+    rows = _filter_rows(rows, ("key", "title", "variants"))
+    pg = _paginate(rows)
+    pg["items"] = pg["rows"]
+    pg["shipments"] = sum(r["count"] for r in rows)
+    pg["cod"] = round(sum(r["cod"] for r in rows), 2)
+    pg["summary"] = store.item_match_summary()
+    return jsonify(pg)
 
 
 # ── BACKGROUND JOBS (long searches) ──────────────────────────────────────
@@ -955,6 +1091,158 @@ def api_pull():
     return jsonify(r) if r.get("ok") else (jsonify(r), 400)
 
 
+# ── BULK IMPORT (50k - 1 lakh tracking IDs, background) ─────────────────
+@app.route("/api/bulk-import", methods=["GET", "POST"])
+def api_bulk_import():
+    """Badi tracking-ID list background me search karke All Shipments me daalo.
+
+    GET  -> current progress
+    POST -> start
+      Body: {"ids": "<text or list>", "with_detail": false}
+
+    100k+ IDs ek request me nahi aate - job background me chalta hai aur
+    app har 45 min restart hone par apne aap resume ho jaata hai.
+    """
+    if request.method == "GET":
+        return jsonify({"ok": True, "import": bulkimport.status()})
+    p = request.get_json(silent=True) or {}
+    raw = p.get("ids")
+    if raw is None:
+        raw = p.get("text")
+    ids = bulkimport.parse_ids(raw)
+    if not ids:
+        return jsonify({"ok": False,
+                        "error": "No tracking IDs found in the list"}), 400
+    r = bulkimport.start(ids, with_detail=bool(p.get("with_detail")))
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+@app.route("/api/bulk-import/cancel", methods=["POST"])
+def api_bulk_import_cancel():
+    """Chalu bulk import rok do (data jo save ho chuka hai wahi rahega)."""
+    return jsonify(bulkimport.cancel())
+
+
+@app.route("/api/bulk-import/resume", methods=["POST"])
+def api_bulk_import_resume():
+    """Paused bulk import wapas chalao."""
+    r = bulkimport.resume()
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+@app.route("/api/bulk-import/clear", methods=["POST"])
+def api_bulk_import_clear():
+    """Import ka history + list file hatao (shipment data nahi hatta)."""
+    return jsonify(bulkimport.clear())
+
+
+# ── BAG FOLLOW-UP (bag ke shipments -> All Shipments) ────────────────────
+@app.route("/api/bag-follow", methods=["GET"])
+def api_bag_follow():
+    """Bag follow-up ka progress (counts)."""
+    return jsonify({"ok": True, "follow": bagfollow.status()})
+
+
+@app.route("/api/bag-follow", methods=["POST"])
+def api_bag_follow_start():
+    """Bag ke shipments All Shipments me laao (background job).
+
+    Body: {"bag_ids": [...], "with_detail": false, "refresh": false}
+    """
+    p = request.get_json(silent=True) or {}
+    bag_ids = _split_ids(p.get("bag_ids") or p.get("ids"))
+    r = bagfollow.start(bag_ids,
+                         with_detail=bool(p.get("with_detail")),
+                         refresh=bool(p.get("refresh")))
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+@app.route("/api/bag-follow/resume", methods=["POST"])
+def api_bag_follow_resume():
+    """Paused bag follow-up wapas chalao."""
+    r = bagfollow.resume()
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+@app.route("/api/bag-follow/cancel", methods=["POST"])
+def api_bag_follow_cancel():
+    """Chalu bag follow-up rok do."""
+    return jsonify(bagfollow.cancel())
+
+
+# ── DATA PURGE (prefix ke hisaab se DELETE) ─────────────────────────────
+@app.route("/api/data/purge-preview", methods=["GET"])
+def api_data_purge_preview():
+    """Prefix se kitna data delete hoga - sirf counts (kuch delete nahi)."""
+    prefix = request.args.get("prefix") or request.args.get("prefixes")
+    pos4 = request.args.get("pos4")
+    r = purge.preview(prefix, pos4)
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+@app.route("/api/data/purge", methods=["POST"])
+def api_data_purge():
+    """Prefix ke hisaab se data DELETE karo (shipments, items, bags, PII,
+    assignments, statuses, calls, bridge numbers).
+
+    Body: {"prefix": "FMPC", "confirm": "FMPC"}
+    `confirm` me prefix EXACTLY type karna hoga - safety ke liye.
+    """
+    p = request.get_json(silent=True) or {}
+    prefix = p.get("prefix")
+    if prefix is None:
+        prefix = p.get("prefixes")
+    r = purge.purge(prefix, p.get("pos4"), p.get("confirm") or "")
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+@app.route("/api/data/delete-ids", methods=["POST"])
+def api_data_delete_ids():
+    """Selected tracking IDs ko sab data se DELETE karo.
+
+    Body: {"ids": [...], "confirm": "DELETE"}
+    Ye list view ke "Delete selected" button se aata hai.
+    """
+    p = request.get_json(silent=True) or {}
+    ids = _split_ids(p.get("ids"))
+    if not ids:
+        return jsonify({"ok": False, "error": "No tracking IDs selected"}), 400
+    r = purge.purge_ids(ids, confirm=p.get("confirm") or "")
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+@app.route("/api/data/delete-ids-preview", methods=["POST"])
+def api_data_delete_ids_preview():
+    """Selected tracking IDs se kitna data delete hoga - counts."""
+    p = request.get_json(silent=True) or {}
+    ids = _split_ids(p.get("ids"))
+    r = purge.preview_ids(ids)
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+@app.route("/api/data/delete-bags", methods=["POST"])
+def api_data_delete_bags():
+    """Selected bags delete karo (bag record + uske shipment links).
+
+    Body: {"ids": [...], "confirm": "DELETE"}
+    """
+    p = request.get_json(silent=True) or {}
+    ids = _split_ids(p.get("ids"))
+    if not ids:
+        return jsonify({"ok": False, "error": "No bags selected"}), 400
+    r = purge.purge_bags(ids, confirm=p.get("confirm") or "")
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+@app.route("/api/data/delete-bags-preview", methods=["POST"])
+def api_data_delete_bags_preview():
+    """Selected bags se kitna data delete hoga - counts."""
+    p = request.get_json(silent=True) or {}
+    ids = _split_ids(p.get("ids"))
+    r = purge.preview_bags(ids)
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
 # ── LEADS (delivery boy + telecaller assignment) ────────────────────────
 @app.route("/api/team")
 def api_team():
@@ -988,6 +1276,64 @@ def api_team_sheet():
         return jsonify(leads.import_team_from_sheet())
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 502
+
+
+# ── TEAM: add with app login · active / inactive · delete ───────────────
+@app.route("/api/team/connect", methods=["POST"])
+def api_team_connect():
+    """Delivery boy / telecaller add karo - app account ke saath.
+
+    Body: {"name","mobile","password","role","pincodes"}
+    role = dp | tc | both
+    Password diya to app account bhi banta hai (app se connected).
+    """
+    p = request.get_json(silent=True) or {}
+    name = (p.get("name") or "").strip()
+    mobile = (p.get("mobile") or "").strip()
+    password = (p.get("password") or "").strip()
+    role = (p.get("role") or "dp").strip().lower()
+    if role not in ("dp", "tc", "both"):
+        role = "dp"
+    if not name:
+        return jsonify({"ok": False, "error": "Full name is required"}), 400
+    if not (mobile.isdigit() and len(mobile) == 10):
+        return jsonify({"ok": False,
+                        "error": "Enter a valid 10-digit mobile number"}), 400
+    if password and len(password) < 4:
+        return jsonify({"ok": False,
+                        "error": "Password must be at least 4 characters"}), 400
+    r = leads.add_member_with_account(name, mobile, password, role,
+                                       active=bool(p.get("active", True)),
+                                       pincodes=p.get("pincodes"))
+    if not r.get("ok"):
+        return jsonify(r), 400
+    return jsonify({"ok": True, "member": r.get("member"),
+                    "account": r.get("account") or {},
+                    "warning": r.get("warning") or ""})
+
+
+@app.route("/api/team/active", methods=["POST"])
+def api_team_active():
+    """Team member active / inactive karo (app account bhi sync hota hai)."""
+    p = request.get_json(silent=True) or {}
+    mobile = (p.get("mobile") or "").strip()
+    if not mobile:
+        return jsonify({"ok": False, "error": "Mobile number is required"}), 400
+    r = leads.set_member_active(mobile, bool(p.get("active", True)))
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+@app.route("/api/team/<path:mobile>", methods=["DELETE"])
+def api_team_delete(mobile):
+    """Team member delete karo - assignments, app account aur route bhi.
+
+    ?app=0   -> app account mat hatao
+    ?keep=1  -> assignments mat hatao
+    """
+    app_on = request.args.get("app", "1") != "0"
+    keep = request.args.get("keep", "0") == "1"
+    r = leads.remove_member(mobile, remove_app=app_on, unassign=not keep)
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
 
 
 # ══ OPS - calls, lead status, hub assignment, app API ═══════════════════
@@ -1074,11 +1420,14 @@ def api_hubs():
     unassigned = [{"hub": h, "shipments": n}
                   for h, n in counts.items() if h not in hm]
     unassigned.sort(key=lambda r: -r["shipments"])
-    return jsonify({"total": len(rows), "hubs": rows,
-                    "unassigned_hubs": unassigned,
-                    "summary": {"assigned_hubs": len(rows),
-                                "total_hubs": len(counts),
-                                "unassigned_hubs": len(unassigned)}})
+    rows = _filter_rows(rows, ("hub", "dp", "dp_name", "bridge", "pin"))
+    pg = _paginate(rows)
+    pg["hubs"] = pg["rows"]
+    pg["unassigned_hubs"] = unassigned
+    pg["summary"] = {"assigned_hubs": len(rows),
+                     "total_hubs": len(counts),
+                     "unassigned_hubs": len(unassigned)}
+    return jsonify(pg)
 
 
 # ── ADMIN REPORTING: calls, delivered, cancelled ────────────────────────
@@ -1093,12 +1442,14 @@ def api_calls():
     # excluded tracking IDs call log se bhi hide
     rows = [r for r in ops.call_report(limit=0)
             if not store.is_excluded(r.get("tracking_id"))]
+    rows = _filter_rows(rows, ("tracking_id", "feedback", "by", "name",
+                               "outcome", "hub", "item"))
     if limit and limit > 0:
         rows = rows[:limit]
-    st = ops.status_counts()
-    return jsonify({"total": len(rows), "rows": rows,
-                    "stats": ops.call_stats(),
-                    "status_counts": st})
+    pg = _paginate(rows)
+    pg["stats"] = ops.call_stats()
+    pg["status_counts"] = ops.status_counts()
+    return jsonify(pg)
 
 
 @app.route("/api/calls/summary")
@@ -1129,9 +1480,12 @@ def api_calls_summary():
             "at": last.get("at") or "",
         })
     rows.sort(key=lambda r: (-r["calls"], r["tracking_id"]))
-    return jsonify({"total": len(rows), "rows": rows,
-                    "stats": ops.call_stats(),
-                    "status_counts": ops.status_counts()})
+    rows = _filter_rows(rows, ("tracking_id", "item", "hub", "lead_status",
+                               "name", "by", "feedback"))
+    pg = _paginate(rows)
+    pg["stats"] = ops.call_stats()
+    pg["status_counts"] = ops.status_counts()
+    return jsonify(pg)
 
 
 @app.route("/api/delivered")
@@ -1165,11 +1519,14 @@ def api_delivered():
             "feedback": last.get("feedback") or "",
         })
     rows.sort(key=lambda r: str(r.get("tracking_id")))
-    return jsonify({"total": len(rows), "rows": rows,
-                    "status_counts": ops.status_counts(),
-                    "stats": ops.call_stats(),
-                    "app_marked": sum(1 for r in rows if r["source"] == "app"),
-                    "tms_marked": sum(1 for r in rows if r["source"] == "tms")})
+    rows = _filter_rows(rows, ("tracking_id", "item", "hub", "source",
+                               "marked_by", "marked_by_name", "feedback"))
+    pg = _paginate(rows)
+    pg["status_counts"] = ops.status_counts()
+    pg["stats"] = ops.call_stats()
+    pg["app_marked"] = sum(1 for r in rows if r["source"] == "app")
+    pg["tms_marked"] = sum(1 for r in rows if r["source"] == "tms")
+    return jsonify(pg)
 
 
 @app.route("/api/cancelled")
@@ -1202,9 +1559,12 @@ def api_cancelled():
             "calls": len(lst),
         })
     rows.sort(key=lambda r: str(r.get("tracking_id")))
-    return jsonify({"total": len(rows), "rows": rows,
-                    "status_counts": ops.status_counts(),
-                    "stats": ops.call_stats()})
+    rows = _filter_rows(rows, ("tracking_id", "item", "hub", "cancelled_by",
+                               "cancelled_by_name", "note", "feedback"))
+    pg = _paginate(rows)
+    pg["status_counts"] = ops.status_counts()
+    pg["stats"] = ops.call_stats()
+    return jsonify(pg)
 
 
 @app.route("/api/confirmed")
@@ -1247,9 +1607,13 @@ def api_confirmed():
                 "name", ar.get("tc") or ""),
         })
     rows.sort(key=lambda r: str(r.get("tracking_id")))
-    return jsonify({"total": len(rows), "rows": rows,
-                    "status_counts": ops.status_counts(),
-                    "stats": ops.call_stats()})
+    rows = _filter_rows(rows, ("tracking_id", "item", "hub", "dp", "dp_name",
+                               "tc", "tc_name", "confirmed_by",
+                               "confirmed_by_name", "feedback"))
+    pg = _paginate(rows)
+    pg["status_counts"] = ops.status_counts()
+    pg["stats"] = ops.call_stats()
+    return jsonify(pg)
 
 
 # ── HR SECTION ───────────────────────────────────────────────────────────
@@ -1314,20 +1678,27 @@ def api_hr():
     except Exception:
         team = []
     without = len([m for m in team if m.get("mobile") not in accounts])
-    return jsonify({
-        "total": len(rows), "rows": rows,
+    all_rows = list(rows)
+    rows = _filter_rows(rows, ("mobile", "name", "role", "state",
+                               "current_lead"))
+    pg = _paginate(rows, default_per=50)
+    out = {
+        "total": len(all_rows), "rows": pg["rows"],
+        "page": pg["page"], "per_page": pg["per_page"],
+        "pages": pg["pages"], "matched": pg["total"],
         "telecallers": tcs, "delivery_boys": dps,
         "summary": {
-            "total": len(rows),
-            "working": sum(1 for r in rows if r["working"]),
-            "idle": sum(1 for r in rows if r["idle"]),
-            "live": sum(1 for r in rows if r["live"]),
-            "offline": sum(1 for r in rows if r["state"] == "offline"),
-            "calls_today": sum(r["calls"] for r in rows),
+            "total": len(all_rows),
+            "working": sum(1 for r in all_rows if r["working"]),
+            "idle": sum(1 for r in all_rows if r["idle"]),
+            "live": sum(1 for r in all_rows if r["live"]),
+            "offline": sum(1 for r in all_rows if r["state"] == "offline"),
+            "calls_today": sum(r["calls"] for r in all_rows),
             "team_total": len(team),
             "without_account": without,
         },
-    })
+    }
+    return jsonify(out)
 
 
 @app.route("/api/lead-status", methods=["POST"])
@@ -1572,6 +1943,28 @@ def api_advance_rows():
                                limit=limit, offset=offset)
     out["ok"] = True
     return jsonify(out)
+
+
+@app.route("/api/advance/rows-page", methods=["GET"])
+def api_advance_rows_page():
+    """Working data - paginated (page speed ke liye)."""
+    run_id = request.args.get("run_id") or ""
+    if not run_id:
+        run_id = advance.summary().get("latest") or ""
+    if not run_id:
+        return jsonify({"ok": False, "error": "no advance run yet",
+                        "total": 0, "rows": [], "page": 1, "pages": 1})
+    out = advance.working_rows(run_id, pincode=request.args.get("pincode") or "",
+                               q=request.args.get("q") or "",
+                               limit=0, offset=0)
+    rows = _filter_rows(out.get("rows") or [],
+                        ("shipment_id", "item", "hub", "pincode", "dp",
+                         "dp_name", "tc", "tc_name", "status", "status_group"))
+    pg = _paginate(rows)
+    pg["ok"] = True
+    pg["run_id"] = run_id
+    pg["working_count"] = out.get("total")
+    return jsonify(pg)
 
 
 @app.route("/api/advance/pincodes")
@@ -1969,17 +2362,22 @@ def api_app_users():
     for u in ops.app_users():
         rows.append(ops._public_user(u))
     # team members ka app-account status (connect karne ke liye)
-    accounts = {u.get("mobile"): u for u in ops.app_users()
-                if u.get("active", True) is not False}
+    accounts = {u.get("mobile"): u for u in ops.app_users()}
+    live_accounts = {u.get("mobile"): u for u in ops.app_users()
+                     if u.get("active", True) is not False}
     team = []
     for m in leads.team():
         mob = m.get("mobile")
         acc = accounts.get(mob) or {}
+        member_active = m.get("active", True) is not False
+        acc_active = acc.get("active", True) is not False if acc else False
         team.append({
             "mobile": mob, "name": m.get("name") or mob,
             "role": m.get("role") or "dp",
             "has_account": bool(acc),
-            "active": acc.get("active", True) if acc else False,
+            "member_active": member_active,
+            "account_active": acc_active,
+            "active": bool(member_active and (acc_active if acc else True)),
             "state": acc.get("state") or "offline",
             "last_seen": acc.get("last_seen") or "",
             "last_login": acc.get("last_login") or "",
@@ -1989,7 +2387,11 @@ def api_app_users():
     return jsonify({"total": len(rows), "users": rows, "team": team,
                     "summary": {
                         "accounts": len(rows),
+                        "live_accounts": len(live_accounts),
                         "team": len(team),
+                        "active": len([t for t in team if t["member_active"]]),
+                        "inactive": len([t for t in team
+                                         if not t["member_active"]]),
                         "without_account": len([t for t in team
                                                 if not t["has_account"]]),
                     }})
@@ -2066,14 +2468,18 @@ def api_assignments():
             "note": rec.get("note"),
         })
     rows.sort(key=lambda r: str(r.get("shipment_id")))
+    rows = _filter_rows(rows, ("shipment_id", "item", "hub", "pincode",
+                               "bag_id", "dp", "dp_name", "tc", "tc_name",
+                               "status", "status_group"))
+    pg = _paginate(rows)
     total_ship = len(store.all_shipments())
     with_dp = sum(1 for r in rows if r["dp"])
     with_tc = sum(1 for r in rows if r["tc"])
-    return jsonify({"total": len(rows), "rows": rows,
-                    "stats": {"shipments": total_ship,
-                              "assigned": len(rows),
-                              "unassigned": max(0, total_ship - len(rows)),
-                              "with_dp": with_dp, "with_tc": with_tc}})
+    pg["stats"] = {"shipments": total_ship,
+                   "assigned": len(rows),
+                   "unassigned": max(0, total_ship - len(rows)),
+                   "with_dp": with_dp, "with_tc": with_tc}
+    return jsonify(pg)
 
 
 @app.route("/api/leads")
@@ -2102,7 +2508,17 @@ def api_leads():
             "at": rec.get("at"), "by": rec.get("by"),
             "assigned": bool(dp or tc),
         })
-    return jsonify({"total": len(rows), "rows": rows})
+    rows = _filter_rows(rows, ("shipment_id", "item", "hub", "pincode",
+                               "bag_id", "dp", "dp_name", "tc", "tc_name",
+                               "status", "status_group"))
+    pg = _paginate(rows)
+    pg["stats"] = {
+        "shipments": len(store.all_shipments()),
+        "assigned": sum(1 for r in rows if r["assigned"]),
+        "with_dp": sum(1 for r in rows if r["dp"]),
+        "with_tc": sum(1 for r in rows if r["tc"]),
+    }
+    return jsonify(pg)
 
 
 @app.route("/api/assign", methods=["POST"])
@@ -2431,11 +2847,13 @@ def api_refresh():
                     "file": os.path.basename(p)})
 
 
-# ── AUTO RESUME (bulk pull) ───────────────────────────────────────────────
+# ── AUTO RESUME (bulk pull + bulk import) ────────────────────────────────
 # App ka process har ~45 min restart hota hai (host 60-min limit) - uske
 # baad pending bulk pull ko apne aap chalana hai, warna 3 ghante ka kaam
 # beech me ruk jayega. State file (private/pull_state.json) se pata chalta
 # hai ki pull chal raha hai ya nahi.
+# Bulk import (50k+ tracking IDs) bhi waise hi resume hota hai
+# (private/bulk_import_state.json).
 def _auto_resume_pull():
     if os.environ.get("EKART_AUTOPULL", "1") == "0":
         return
@@ -2447,6 +2865,18 @@ def _auto_resume_pull():
         except Exception as e:
             print("[PULL] auto-resume failed: %s: %s" % (type(e).__name__, e),
                   flush=True)
+        try:
+            ri = bulkimport.resume_if_needed()
+            print("[IMPORT] auto-resume -> %s" % ri, flush=True)
+        except Exception as e:
+            print("[IMPORT] auto-resume failed: %s: %s"
+                  % (type(e).__name__, e), flush=True)
+        try:
+            rf = bagfollow.resume_if_needed()
+            print("[BAGFOLLOW] auto-resume -> %s" % rf, flush=True)
+        except Exception as e:
+            print("[BAGFOLLOW] auto-resume failed: %s: %s"
+                  % (type(e).__name__, e), flush=True)
         # 5 min baad phir try (relay wapas aaye to pull chal padega)
         time.sleep(300)
 

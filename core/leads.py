@@ -147,8 +147,126 @@ def team_stats():
     mem = team()
     dps = [m for m in mem if m["active"] and m["role"] in ("dp", "both")]
     tcs = [m for m in mem if m["active"] and m["role"] in ("tc", "both")]
+    inactive = [m for m in mem if not m["active"]]
     return {"total": len(mem), "dp": len(dps), "tc": len(tcs),
-            "members": mem, "dps": dps, "tcs": tcs}
+            "members": mem, "dps": dps, "tcs": tcs,
+            "inactive": inactive,
+            "active": len(mem) - len(inactive)}
+
+
+# ── MEMBER ACTIVE / DELETE / APP CONNECT ────────────────────────────────
+def set_member_active(mobile, active=True):
+    """Team member ko active / inactive karo (app account bhi sync hota hai).
+
+    Inactive member:
+      * assignment dropdown me nahi aata
+      * app me login nahi kar sakta (account deactivate)
+      * uska data delete nahi hota - sirf hide hota hai
+    """
+    mob = _norm_mobile(mobile)
+    if not mob:
+        return {"ok": False, "error": "A mobile number is required"}
+    mem = team()
+    hit = False
+    for m in mem:
+        if m["mobile"] == mob:
+            m["active"] = bool(active)
+            hit = True
+    if hit:
+        save_team(mem)
+    # app account ka state bhi match karo
+    try:
+        from core import ops
+        ops.set_active(mob, bool(active))
+    except Exception:
+        pass
+    # delivery boy area ka active flag bhi sync karo
+    try:
+        from core import dpareas
+        dpareas.save_area(mob, active=bool(active))
+    except Exception:
+        pass
+    return {"ok": hit, "mobile": mob, "active": bool(active),
+            "error": "" if hit else "This person is not in the team list"}
+
+
+def remove_member(mobile, remove_app=True, unassign=True):
+    """Team member hatao - assignments, app account, tokens aur route.
+
+    App account bhi hata jata hai, isliye wo app me sign in nahi kar sakta.
+    """
+    mob = _norm_mobile(mobile)
+    if not mob:
+        return {"ok": False, "error": "A mobile number is required"}
+    mem = team()
+    keep = [m for m in mem if m["mobile"] != mob]
+    if len(keep) == len(mem):
+        return {"ok": False, "error": "This person is not in the team list"}
+    save_team(keep)
+    out = {"ok": True, "mobile": mob, "removed": True,
+           "unassigned": 0, "app_account": False, "reassigned": 0}
+    if unassign:
+        a = assignments()
+        gone = [sid for sid, rec in a.items()
+                if rec.get("dp") == mob or rec.get("tc") == mob]
+        if gone:
+            for sid in gone:
+                a.pop(sid, None)
+            save_assignments(a)
+            out["unassigned"] = len(gone)
+    if remove_app:
+        try:
+            from core import ops
+            r = ops.remove_app_user(mob)
+            out["app_account"] = bool(r.get("ok"))
+        except Exception:
+            pass
+    # delivery boy ka area / route order bhi hatao
+    try:
+        from core import dpareas
+        d = dpareas.load()
+        raw = d.get("areas") or {}
+        if mob in raw:
+            raw.pop(mob, None)
+            d["areas"] = raw
+            d["order"] = [x for x in (d.get("order") or [])
+                          if str(x) != mob]
+            dpareas.save(d)
+    except Exception:
+        pass
+    return out
+
+
+def add_member_with_account(name, mobile, password="", role="dp", active=True,
+                             pincodes=None):
+    """Team member add karo AUR app account banao (app se connected).
+
+    Role dp/both wale delivery boy ki route bhi banti hai (pincodes optional).
+    """
+    r = add_member(name, mobile, role=role, active=active)
+    if not r.get("ok"):
+        return r
+    out = {"ok": True, "member": r.get("member") or {},
+           "account": {}, "warning": ""}
+    mob = r["member"]["mobile"]
+    if role in ("dp", "both"):
+        try:
+            from core import dpareas
+            dpareas.save_area(mob, name=name or r["member"].get("name") or mob,
+                              pincodes=pincodes or [], active=bool(active))
+        except Exception as e:
+            out["warning"] = "Route not created: %s" % e
+    if password:
+        try:
+            from core import ops
+            acc = ops.create_app_user(name, mob, password, role)
+            out["account"] = acc
+            if not acc.get("ok"):
+                out["warning"] = acc.get("error") or \
+                    "App account could not be created"
+        except Exception as e:
+            out["warning"] = "App account could not be created: %s" % e
+    return out
 
 
 # ── ASSIGNMENTS ─────────────────────────────────────────────────────────

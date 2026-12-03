@@ -890,7 +890,10 @@ def working_rows(run_id, pincode=None, q=None, limit=500, offset=0):
     rows.sort(key=lambda r: (route.get(r.get("dp") or "", 9999),
                              str(r.get("pincode") or ""),
                              str(r.get("shipment_id") or "")))
-    rows = rows[offset:offset + limit]
+    if limit:                       # limit=0 -> sab rows (pagination app side)
+        rows = rows[offset:offset + limit]
+    elif offset:
+        rows = rows[offset:]
     return {"total": total, "rows": rows, "run_id": run_id,
             "run": run, "pincodes": sorted(pins)}
 
