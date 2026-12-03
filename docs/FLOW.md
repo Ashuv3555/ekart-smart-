@@ -753,6 +753,12 @@ All four accept the current dashboard filters (`q`, `status`, `group`, `hub`,
   code styled every single cell (1.7 million cells) and hit the 60 second
   nginx timeout. Colours are now file-level conditional formatting rules
   (green = delivered, yellow = not delivered, red = not found).
+* A **big** Excel report (> 20,000 rows) is built in a **background job**
+  (`core/export_job.py`, file -> `private/exports/`), because it needs more
+  than the 60 second nginx timeout. The response then contains
+  `{async:true, job_id}` and the UI polls
+  `GET /api/export/xlsx/status?job_id=…` until the file is ready, then
+  downloads it from `GET /api/export/xlsx/download?file=…`.
 * Only one Excel export runs at a time (`_export_lock`); a second request
   gets a clear "another export is running" message instead of piling up.
 

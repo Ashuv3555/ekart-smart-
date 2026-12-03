@@ -62,7 +62,8 @@ a{color:var(--acc2);text-decoration:none}
 .side-stat b{color:var(--fg);font-weight:600;font-size:12px;
   max-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .side-link{font-size:12px;padding:7px 10px;border:1px solid var(--line2);
-  border-radius:8px;text-align:center;color:var(--fg2);background:var(--card)}
+  border-radius:8px;text-align:center;color:var(--fg2);background:var(--card);
+  display:block;width:100%;font-family:inherit;cursor:pointer}
 .side-link:hover{border-color:var(--acc);color:var(--acc);background:var(--card2)}
 
 /* ── MAIN ── */

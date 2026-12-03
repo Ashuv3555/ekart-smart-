@@ -32,8 +32,8 @@ from flask import (Flask, Response, jsonify, redirect, render_template, request,
 from core import (advance, adminsec, auth, backup, bagfollow, bulkassign,
                    bulkimport, bulkpull, callbacks, capacity, contact,
                    contact_bulk, dailysummary, delivery, dpareas, exporter,
-                   ingest, jobs, leads, ops, pincodes, purge, retryq,
-                   settings, sheets_mirror, sq, store, tms)
+                   export_job, ingest, jobs, leads, ops, pincodes, purge,
+                   retryq, settings, sheets_mirror, sq, store, tms)
 
 # Hostinger ke nginx front proxy ka hard timeout 60 second hai (uske
 # baad 504/307 milta hai). Isliye har search ko usse pehle complete karna
@@ -2712,6 +2712,19 @@ def api_assignments_csv():
 
 
 _export_lock = threading.Lock()
+EXCEL_SYNC_LIMIT = 20000        # isse zyada rows -> background export
+
+
+def _export_filters_from_request():
+    """Export filters (dict) - store.query_iter() ke arguments."""
+    a = request.args
+    return dict(q=a.get("q"), status=a.getlist("status"),
+                group=a.getlist("group"), hub=a.getlist("hub"),
+                tier=a.getlist("tier"), stype=a.getlist("type"),
+                delivered=a.get("delivered"), promise=a.get("promise"),
+                bag=a.getlist("bag"), attempts=a.get("attempts"),
+                days=a.get("days"), from_date=a.get("from"),
+                to_date=a.get("to"))
 
 
 def _export_rows_from_request():
@@ -2719,16 +2732,9 @@ def _export_rows_from_request():
 
     Rows SQL se stream hote hain - poora dataset RAM me aata hi nahi.
     """
-    a = request.args
-    kw = dict(q=a.get("q"), status=a.getlist("status"),
-              group=a.getlist("group"), hub=a.getlist("hub"),
-              tier=a.getlist("tier"), stype=a.getlist("type"),
-              delivered=a.get("delivered"), promise=a.get("promise"),
-              bag=a.getlist("bag"), attempts=a.get("attempts"),
-              days=a.get("days"), from_date=a.get("from"),
-              to_date=a.get("to"))
-    rows = store.query_iter(sort=a.get("sort", "shipment_id"),
-                            order=a.get("order", "asc"), **kw)
+    kw = _export_filters_from_request()
+    rows = store.query_iter(sort=request.args.get("sort", "shipment_id"),
+                            order=request.args.get("order", "asc"), **kw)
     total = store.query_count(**kw)
     return rows, total
 
@@ -2765,10 +2771,25 @@ def api_export_json():
 
 @app.route("/api/export.xlsx")
 def api_export_xlsx():
+    """Excel report.
+
+    Chhota dataset (< EXCEL_SYNC_LIMIT rows) turant download hota hai.
+    Bada dataset background me banta hai (nginx 60 s limit safe) - response
+    me {async:true, job_id} aata hai, UI poll karke file download karta hai.
+    """
     store.load()
-    rows, _total = _export_rows_from_request()
-    # Excel export bhaari hai (68k rows) - ek waqt me ek hi export chale,
-    # warna app slow ho jayegi. Busy ho to user ko message milta hai.
+    filters = _export_filters_from_request()
+    total = store.query_count(**filters)
+    if total > EXCEL_SYNC_LIMIT:
+        r = export_job.start(filters)
+        r["async"] = True
+        r["total"] = total
+        return jsonify(r)
+    rows = store.query_iter(sort=request.args.get("sort", "shipment_id"),
+                            order=request.args.get("order", "asc"),
+                            **filters)
+    # Excel export bhaari hai - ek waqt me ek hi export chale, warna app
+    # slow ho jayegi. Busy ho to user ko message milta hai.
     if not _export_lock.acquire(timeout=8):
         return jsonify({"ok": False,
                         "error": "Another export is still running. "
@@ -2787,6 +2808,41 @@ def api_export_xlsx():
                      mimetype="application/vnd.openxmlformats-officedocument"
                               ".spreadsheetml.sheet",
                      as_attachment=True, download_name=name)
+
+
+# ── BACKGROUND EXCEL EXPORT (bada file - nginx timeout se safe) ──────────
+@app.route("/api/export/xlsx/start", methods=["POST"])
+def api_export_xlsx_start():
+    """Excel report background me banao (bade dataset ke liye)."""
+    store.load()
+    filters = _export_filters_from_request()
+    total = store.query_count(**filters)
+    r = export_job.start(filters)
+    r["async"] = True
+    r["total"] = total
+    return jsonify(r)
+
+
+@app.route("/api/export/xlsx/status")
+def api_export_xlsx_status():
+    """Background export ka status (UI polling karta hai)."""
+    jid = request.args.get("job_id") or ""
+    j = export_job.job(jid)
+    if not j:
+        return jsonify({"ok": False, "error": "Export job not found"}), 404
+    return jsonify({"ok": True, "job": j})
+
+
+@app.route("/api/export/xlsx/download")
+def api_export_xlsx_download():
+    """Ready Excel file download karo."""
+    name = request.args.get("file") or ""
+    p = export_job.file_path(name)
+    if not p:
+        return jsonify({"ok": False, "error": "Export file not found"}), 404
+    return send_file(p, as_attachment=True, download_name=os.path.basename(p),
+                     mimetype="application/vnd.openxmlformats-officedocument"
+                              ".spreadsheetml.sheet")
 
 
 @app.route("/api/reload", methods=["POST"])

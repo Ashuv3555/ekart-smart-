@@ -3705,6 +3705,79 @@ finally:
     _shutil2.rmtree(_t35, ignore_errors=True)
 
 
+section("36. BACKGROUND EXCEL EXPORT (bada file - nginx timeout safe)")
+# 68k rows ka Excel 60 second se zyada leta hai - isliye bada export
+# background thread me banta hai aur UI usko poll karke download karta hai.
+from core import export_job as _ej36
+
+_saved36 = (_sq34.DB_FILE, _sq34.PII_FILE, _store35.DATA_DIR,
+            _set34.PRIVATE_DIR, _set34.SETTINGS_FILE, _ej36.EXPORT_DIR)
+_t36 = _tempfile2.mkdtemp(prefix="ekart_expjob_")
+_t36_data = os.path.join(_t36, "data")
+_t36_priv = os.path.join(_t36, "private")
+os.makedirs(_t36_data, exist_ok=True)
+os.makedirs(_t36_priv, exist_ok=True)
+_sq34.DB_FILE = os.path.join(_t36_data, "ekart.db")
+_sq34.PII_FILE = os.path.join(_t36_priv, "ekart_pii.db")
+_store35.DATA_DIR = _t36_data
+_set34.PRIVATE_DIR = _t36_priv
+_set34.SETTINGS_FILE = os.path.join(_t36_priv, "settings.json")
+_ej36.EXPORT_DIR = os.path.join(_t36_priv, "exports")
+_sq34.close_all()
+try:
+    from core import ingest as _ing36
+    _ing36.merge_shipments({
+        "ZZJOB0001": {"shipment_id": "ZZJOB0001", "status": "Expected",
+                      "delivery_hub": "NormalHub_DEL",
+                      "current_hub": "NormalHub_DEL", "total_price": 10,
+                      "shipment_items": [{"item_id": "J1", "order_id": "JO1",
+                                          "item_type": "Job Item",
+                                          "item_price": 10}]},
+    }, _t36_data)
+    _store35.reload()
+    _r36 = _ej36.start({})
+    _jid36 = _r36.get("job_id")
+    if _r36.get("ok") and _jid36:
+        ok("background export -> job start (id=%s)" % _jid36)
+    else:
+        bad("background export -> start nahi hua: %s" % _r36)
+    _st36 = {}
+    for _i in range(60):
+        _st36 = _ej36.job(_jid36) or {}
+        if _st36.get("status") in ("done", "error"):
+            break
+        time.sleep(0.5)
+    if _st36.get("status") == "done":
+        ok("background export -> file ready (%s)" % _st36.get("file"))
+    else:
+        bad("background export -> status %s (%s)"
+            % (_st36.get("status"), _st36.get("error")))
+    _p36 = _ej36.file_path(_st36.get("file") or "")
+    if _p36 and os.path.isfile(_p36):
+        with open(_p36, "rb") as _f:
+            _head36 = _f.read(2)
+        if _head36 == b"PK":
+            ok("background export -> valid xlsx file (%d bytes)"
+               % os.path.getsize(_p36))
+        else:
+            bad("background export -> file valid nahi")
+    else:
+        bad("background export -> file nahi mili")
+    if (_ej36.file_path("../../etc/passwd") is None
+            and _ej36.file_path("nope.xlsx") is None):
+        ok("background export -> path traversal block")
+    else:
+        bad("background export -> path traversal allowed")
+except Exception as _e36:
+    bad("background export test crash: %s: %s"
+        % (type(_e36).__name__, _e36))
+finally:
+    (_sq34.DB_FILE, _sq34.PII_FILE, _store35.DATA_DIR,
+     _set34.PRIVATE_DIR, _set34.SETTINGS_FILE, _ej36.EXPORT_DIR) = _saved36
+    _sq34.close_all()
+    _shutil2.rmtree(_t36, ignore_errors=True)
+
+
 section("8. SECRET SCAN")
 import re as _re
 SECRET_PAT = ["Ekart@" + "Lavaka", "Lavaka" + "#2026"]

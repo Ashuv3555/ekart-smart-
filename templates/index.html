@@ -80,8 +80,12 @@
       <div class="side-stat"><span>Data</span><b id="footGen">—</b></div>
       <div class="side-stat"><span>COD</span><b id="footCod">—</b></div>
       <div class="side-stat"><span>Admin</span><b id="footAdmin">—</b></div>
-      <a class="side-link" href="/api/export.xlsx">Download Excel ↓</a>
-      <a class="side-link" href="/api/export.csv">Download CSV ↓</a>
+      <button class="side-link" data-export="xlsx"
+              style="cursor:pointer;border:1px solid var(--line2)">
+        Download Excel ↓</button>
+      <button class="side-link" data-export="csv"
+              style="cursor:pointer;border:1px solid var(--line2)">
+        Download CSV ↓</button>
       <a class="side-link" href="/portal/login">Team portal (DP / TC) ↗</a>
       <button class="side-link" id="logoutBtn"
               style="cursor:pointer;border:1px solid var(--line2)">Logout ⏻</button>

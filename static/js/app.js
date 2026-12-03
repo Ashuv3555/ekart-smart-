@@ -4582,8 +4582,75 @@ function init() {
     const b = e.target.closest('button[data-export]');
     if (!b) return;
     closeExportMenu();
-    window.open('/api/export.' + b.dataset.export + '?' + queryString(), '_blank');
+    downloadExport(b.dataset.export);
   };
+  /* ── EXPORT (CSV / TXT / JSON / Excel) ──
+     Chhota file turant download hota hai. Bada Excel report background
+     me banta hai (nginx 60 s limit) - uske liye UI poll karta hai. */
+  $$('[data-export]').forEach(b => {
+    if (b.closest('#exportMenu')) return;
+    b.onclick = () => downloadExport(b.dataset.export);
+  });
+
+  function saveBlob(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 2000);
+  }
+
+  function pollExport(jobId, kind) {
+    toast('Preparing the Excel report. It will download when ready.', 'ok');
+    const t = setInterval(async () => {
+      try {
+        const r = await fetch('/api/export/xlsx/status?job_id=' +
+          encodeURIComponent(jobId), {credentials: 'same-origin'});
+        const j = await r.json();
+        const st = j.job || {};
+        if (st.status === 'done') {
+          clearInterval(t);
+          const res = await fetch('/api/export/xlsx/download?file=' +
+            encodeURIComponent(st.file), {credentials: 'same-origin'});
+          if (!res.ok) { toast('Download failed', 'bad'); return; }
+          const blob = await res.blob();
+          saveBlob(blob, st.file || ('ekart-smart-shipments.' + kind));
+          toast('Excel report ready - download started', 'ok');
+        } else if (st.status === 'error') {
+          clearInterval(t);
+          toast('Export failed: ' + (st.error || 'unknown error'), 'bad');
+        }
+      } catch (e) { /* keep polling - network hiccup */ }
+    }, 2000);
+  }
+
+  async function downloadExport(kind) {
+    const url = '/api/export.' + kind + '?' + queryString();
+    let res;
+    try {
+      res = await fetch(url, {credentials: 'same-origin'});
+    } catch (e) {
+      toast('Export failed: ' + e.message, 'bad');
+      return;
+    }
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (ct.indexOf('application/json') >= 0) {
+      let j = {};
+      try { j = await res.json(); } catch (e) { /* not json */ }
+      if (j.async && j.job_id) { pollExport(j.job_id, kind); return; }
+      toast(j.error || 'Export failed', 'bad');
+      return;
+    }
+    if (!res.ok) {
+      toast('Export failed (HTTP ' + res.status + ')', 'bad');
+      return;
+    }
+    const blob = await res.blob();
+    saveBlob(blob, 'ekart-smart-shipments.' + kind);
+    toast('Download started', 'ok');
+  }
   document.addEventListener('click', e => {
     if (!e.target.closest('.export-wrap')) closeExportMenu();
   });
