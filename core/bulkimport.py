@@ -243,8 +243,14 @@ def cancel():
 def resume():
     """Paused job ko wapas chalao (list file se)."""
     st = _read_state()
-    if st.get("status") == "running":
+    # ⚠️ State file me "running" likha reh jaata hai jab app restart ho jaye.
+    # Sirf tab "already" bolo jab SACH me koi thread chal raha ho - warna
+    # Resume button kabhi kaam hi nahi karta.
+    if st.get("status") == "running" and _run_lock.locked():
         return {"ok": True, "already": True, "import": status()}
+    if st.get("status") == "running":
+        st = dict(st)
+        st["status"] = "paused"
     ids = _read_lines(IDS_FILE)
     if not ids:
         return {"ok": False, "error": "Nothing to resume"}

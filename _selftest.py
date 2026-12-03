@@ -3147,6 +3147,37 @@ finally:
     _shutil2.rmtree(_t29, ignore_errors=True)
 
 
+section("30. STALE JOB RESUME (app restart ke baad Resume kaam kare)")
+# Live par bulk import app restart ke baad "paused" dikha par Resume button
+# "already" return kar deta tha - matlab kaam kabhi nahi chalta.
+from core import bulkimport as _bi2
+
+_t30 = _tempfile2.mkdtemp(prefix="ekart_resume_")
+_saved30 = (_bi2.STATE_FILE, _bi2.IDS_FILE, _bi2.FOUND_FILE, _bi2.jobs.start)
+_bi2.STATE_FILE = os.path.join(_t30, "state.json")
+_bi2.IDS_FILE = os.path.join(_t30, "ids.txt")
+_bi2.FOUND_FILE = os.path.join(_t30, "found.txt")
+_bi2.jobs.start = lambda *a, **k: "job-test"
+try:
+    with open(_bi2.IDS_FILE, "w", encoding="utf-8") as _f:
+        _f.write("ZZRESUME001\nZZRESUME002\n")
+    # stale state: file me "running" hai par koi thread nahi (restart hua)
+    with open(_bi2.STATE_FILE, "w", encoding="utf-8") as _f:
+        json.dump({"status": "running", "phase": "multi", "total": 2,
+                   "cursor_multi": 0, "multi_done": 0, "multi_found": 0,
+                   "updated": "2020-01-01 00:00:00"}, _f)
+    _r30 = _bi2.resume()
+    if _r30.get("ok") and not _r30.get("already") \
+            and _r30.get("job_id") == "job-test":
+        ok("stale 'running' state -> Resume ne job wapas chalaya")
+    else:
+        bad("stale resume nahi chala: %s" % _r30)
+finally:
+    (_bi2.STATE_FILE, _bi2.IDS_FILE, _bi2.FOUND_FILE,
+     _bi2.jobs.start) = _saved30
+    _shutil2.rmtree(_t30, ignore_errors=True)
+
+
 section("8. SECRET SCAN")
 import re as _re
 SECRET_PAT = ["Ekart@" + "Lavaka", "Lavaka" + "#2026"]
