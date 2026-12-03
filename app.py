@@ -3349,6 +3349,18 @@ def api_admin_totp_disable():
     return jsonify(r) if r.get("ok") else (jsonify(r), 400)
 
 
+# ── TMS session refresh (VPN laptop par SESSION REFRESH command) ──────────
+@app.route("/api/tms/session-refresh", methods=["POST"])
+def api_tms_session_refresh():
+    """VPN laptop ko remote 'SESSION REFRESH' bhejo (fire and forget).
+
+    Worker us command ko apne relay se uthata hai aur naya TMS session
+    mint karta hai. Yahan wait nahi karte - 60 second ka nginx limit hai.
+    """
+    r = tms.trigger_session_refresh()
+    return jsonify({"ok": bool(r.get("ok")), "result": r})
+
+
 # ── AUTO RESUME (bulk pull + bulk import) ────────────────────────────────
 # App ka process har ~45 min restart hota hai (host 60-min limit) - uske
 # baad pending bulk pull ko apne aap chalana hai, warna 3 ghante ka kaam

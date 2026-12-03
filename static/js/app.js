@@ -4100,6 +4100,19 @@ async function rqClear() {
     loadRetryQueue();
   } catch (e) { adminMsg('rqMsg', e.message, 'bad show'); }
 }
+async function tmsSessionRefresh() {
+  adminMsg('rqMsg', 'Asking the VPN laptop for a new TMS session…', 'show');
+  try {
+    const r = await api('/api/tms/session-refresh', {method: 'POST'});
+    if (r.ok) {
+      adminMsg('rqMsg', 'Session refresh sent to the VPN laptop. It takes ' +
+        'about 30-45 seconds.', 'ok show');
+    } else {
+      adminMsg('rqMsg', r.error || 'Could not send the refresh request.',
+        'bad show');
+    }
+  } catch (e) { adminMsg('rqMsg', e.message, 'bad show'); }
+}
 
 /* ── 11 · security ──────────────────────────────────────────────────────── */
 async function loadSecurity() {
@@ -4282,6 +4295,7 @@ function init() {
   on('shmReloadBtn', loadSheetsMirror);
   on('rqPumpBtn', rqPump);
   on('rqClearBtn', rqClear);
+  on('tmsSessionBtn', tmsSessionRefresh);
   on('rqReloadBtn', loadRetryQueue);
   on('secPwBtn', secChangePw);
   on('secSetupBtn', secSetup);
