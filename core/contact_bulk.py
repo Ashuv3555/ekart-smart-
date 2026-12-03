@@ -29,6 +29,10 @@ STATE_FILE = os.path.join(PRIVATE_DIR, "contact_bulk_state.json")
 WORKERS = int(os.environ.get("EKART_CONTACT_WORKERS", "6"))
 BATCH = int(os.environ.get("EKART_CONTACT_BATCH", "25"))
 MAX_IDS = int(os.environ.get("EKART_CONTACT_MAX", "5000"))
+# Per-ID detail call ~60-90 s lagti hai - isliye timeout 90 s aur poll sleep
+# 1.5 s (relay se result thoda der aata hai).
+DETAIL_TIMEOUT = int(os.environ.get("EKART_CONTACT_TIMEOUT", "90"))
+POLL_SLEEP = float(os.environ.get("EKART_CONTACT_POLL_SLEEP", "1.5"))
 
 _lock = threading.Lock()
 _run_lock = threading.Lock()
@@ -233,12 +237,22 @@ def resume():
 
 # ── WORKER ───────────────────────────────────────────────────────────────
 def _fetch_one(sid):
+    """Ek tracking ID ka customer detail (sirf 1 relay call).
+
+    ⚠️ track_one() 2 call karta hai (multi-track + track) aur global circuit
+    breaker bhi lagata hai - bulk me usse har 2 fail ke baad 5 min ke liye
+    detail endpoint skip ho jata tha. Yahan direct _detail_raw use hota hai
+    (circuit=False) - bilkul waisa hi jaisa bulk pull karta hai.
+    """
     try:
-        rec = tms.track_one(sid, with_detail=True) or {}
+        rec = tms._detail_raw(sid, timeout=DETAIL_TIMEOUT, circuit=False,
+                              poll_sleep=POLL_SLEEP) or {}
     except Exception as e:
         return sid, None, "%s: %s" % (type(e).__name__, e)
-    if not rec or rec.get("_error"):
+    if rec.get("_error"):
         return sid, None, (rec or {}).get("_error") or "not found"
+    if not rec:
+        return sid, None, "not found"
     try:
         ingest.merge_details({sid: rec})
     except Exception:
