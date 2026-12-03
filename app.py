@@ -1882,7 +1882,8 @@ def api_app_status():
 
 ALL_STATUS_ALLOWED = (ops.STATUS_DELIVERED, ops.STATUS_NOT_DELIVERED,
                        ops.STATUS_CANCELLED, ops.STATUS_RTO,
-                       ops.STATUS_CALLED, ops.STATUS_PENDING)
+                       ops.STATUS_CALLED, ops.STATUS_PENDING,
+                       ops.STATUS_CONFIRMED)
 
 
 @app.route("/api/app/hubs")

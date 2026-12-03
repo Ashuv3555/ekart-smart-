@@ -1714,6 +1714,27 @@ try:
         ok("assign_rows -> hub-wise row assign hui")
     else:
         bad("assign_rows hub-wise -> %s" % _out)
+
+    # 5) row ka apna DP use hona chahiye (round-robin override na kare)
+    _saved_asg = getattr(leads, "assignments")
+    _saved_sasg = getattr(leads, "save_assignments")
+    _box = {}
+    try:
+        leads.assignments = lambda: {"CF0000000003": {}}
+        leads.save_assignments = lambda a: _box.update(a) or None
+        _out = _adv.assign_rows([{"shipment_id": "CF0000000003",
+                                  "pincode": "722150",
+                                  "dp": "1111111111"}],
+                                by="test", dp_by_pincode=False)
+        _rec = _box.get("CF0000000003") or {}
+        if (_out.get("fixed_dp") == 1
+                and _rec.get("dp") == "1111111111"):
+            ok("assign_rows -> row ka apna DP use hua (hub-wise honoured)")
+        else:
+            bad("assign_rows explicit dp -> %s %s" % (_out, _rec))
+    finally:
+        leads.assignments = _saved_asg
+        leads.save_assignments = _saved_sasg
 finally:
     for _k, _v in _cf_saved.items():
         setattr(_ops, _k, _v)

@@ -562,7 +562,10 @@ def assign_rows(rows, by="advance", tc=None, dp_by_pincode=True,
                 pin_map=None, dps=None, keep_tc=False):
     """Pincode-wise DP assignment + EQUAL call distribution (ek file write).
 
-    rows: [{shipment_id, pincode}]
+    rows: [{shipment_id, pincode, dp?}]
+    row["dp"] (agar diya hai) -> wahi delivery boy use hota hai (hub-wise
+                     assignment isi tarah kaam karta hai - server khud DP
+                     chunta hai, round-robin nahi).
     keep_tc=True  -> jis lead par telecaller pehle se hai usko wahi
                      telecaller milega (calls chal rahi hain to disturb
                      nahi hoti); sirf nayi leads ko sabse kam load wale
@@ -582,6 +585,7 @@ def assign_rows(rows, by="advance", tc=None, dp_by_pincode=True,
     n = 0
     hits = 0
     miss = 0
+    fixed_dp = 0
     tc_split = {}
     dp_split = {}
     # telecaller load (kitni calls already hain) - equal sharing ke liye
@@ -597,14 +601,18 @@ def assign_rows(rows, by="advance", tc=None, dp_by_pincode=True,
         if not sid:
             continue
         pin = str(row.get("pincode") or "").strip()
-        dp = ""
-        if dp_by_pincode and pin and pin in pin_map:
-            dp = pin_map[pin]
-            hits += 1
-        if not dp and dps:
-            dp = dps[dp_i % len(dps)]
-            dp_i += 1
-            miss += 1
+        dp = str(row.get("dp") or "").strip()
+        if dp:
+            # server ne khud DP chuna hai (hub-wise / pincode-wise) - use it
+            fixed_dp += 1
+        else:
+            if dp_by_pincode and pin and pin in pin_map:
+                dp = pin_map[pin]
+                hits += 1
+            if not dp and dps:
+                dp = dps[dp_i % len(dps)]
+                dp_i += 1
+                miss += 1
         rec = a.get(sid) or {}
         t = tc
         if not t and tcs:
@@ -634,6 +642,7 @@ def assign_rows(rows, by="advance", tc=None, dp_by_pincode=True,
         r.get("dp") for r in rows if r.get("dp"))),
         "pincode_hits": hits, "missing_pincode": miss,
         "dps": len(dps), "tcs": len(tcs), "dp_changed": dp_changed,
+        "fixed_dp": fixed_dp,
         "tc_split": tc_split, "dp_split": dp_split}
 
 
@@ -689,9 +698,12 @@ def auto_assign_dp(ids, by="advance-auto", hub_first=False):
         rows.append({"shipment_id": sid, "pincode": pin, "hub": hub, "dp": dp})
     if not rows:
         return {"ok": True, "assigned": 0, "skipped": len(ids or [])}
-    out = assign_rows(rows, by=by, dp_by_pincode=False)
+    # keep_tc=True -> chal rahi call ka telecaller nahi badalta (DP change
+    # hota hai, TC nahi).
+    out = assign_rows(rows, by=by, dp_by_pincode=False, keep_tc=True)
     return {"ok": True, "assigned": out["assigned"],
-            "pincode_hits": out["pincode_hits"], "hub_hits": hub_hits}
+            "pincode_hits": out["pincode_hits"], "hub_hits": hub_hits,
+            "dp_split": out.get("dp_split") or {}}
 
 
 # ── RE-APPLY (routes change ke baad, bina TMS run ke) ─────────────────────
