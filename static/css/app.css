@@ -321,6 +321,7 @@ tbody tr.nf td:first-child{box-shadow:inset 3px 0 0 var(--bad)}
 .msg.show{display:block}
 .msg.ok{background:rgba(22,163,74,.12);color:#15803d}
 .msg.bad{background:rgba(220,38,38,.11);color:#b91c1c}
+.msg.warn{background:rgba(217,119,6,.12);color:#b45309}
 .muted{color:var(--fg3);font-size:12.5px}
 
 /* detail */

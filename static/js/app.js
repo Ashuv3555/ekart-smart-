@@ -1749,12 +1749,18 @@ async function loadHealth() {
       h += `<div class="msg bad show">${esc(d.error || 'No relay answered')}</div>`;
     }
     // ── devices (VPN laptop) ──
+    const PREFERRED_HOST = 'DESKTOP-3631OUD';
     let vpnDown = false;
+    let vpnDownHosts = [];
     let staleHost = '';
     (d.devices || []).forEach(v => {
       const note = String(v.vpn || '');
       const off = note.toLowerCase().indexOf('vpn off') >= 0;
-      if (off) vpnDown = true;
+      if (off) {
+        vpnDownHosts.push(v.host || '?');
+        // sirf preferred laptop ka tunnel OFF hona hi search rokta hai
+        if (String(v.host || '').toUpperCase() === PREFERRED_HOST) vpnDown = true;
+      }
       const ok = !off && v.age_min != null && v.age_min < 8;
       if (!off && !ok) staleHost = v.host || '';
       h += `<div class="h-row">
@@ -1777,7 +1783,14 @@ async function loadHealth() {
         DESKTOP-3631OUD and log in (a "Login into HySecure" or "Idle timeout"
         dialog is waiting). Searches cannot reach TMS until the tunnel is up.
       </div>`;
-    } else if (staleHost) {
+    } else if (vpnDownHosts.length) {
+      h += `<div class="msg warn show">
+        The VPN tunnel is down on ${esc(vpnDownHosts.join(', '))} (the backup
+        laptop). The main laptop DESKTOP-3631OUD is still used for the TMS
+        traffic.
+      </div>`;
+    }
+    if (staleHost) {
       h += `<div class="msg bad show">
         The VPN laptop worker (${esc(staleHost)}) is offline - it has not sent
         a heartbeat for a while. Switch that laptop on and make sure the
@@ -3616,7 +3629,11 @@ async function cmPoll() {
           ` customer contact(s) fetched.`, 'ok show');
         loadContactMissing();
       } else if (st.status === 'paused') {
-        adminMsg('cmMsg', (st.error || 'Paused') + ' — press Resume.',
+        const why = st.error || 'Paused';
+        // job apne aap resume ho jata hai (watchdog) - sirf tab batao jab
+        // user ko kuch dabana ho (admin ne cancel kiya ho)
+        const auto = /automatically|continue after it|will continue/i.test(why);
+        adminMsg('cmMsg', auto ? why : (why + ' — press Resume.'),
                  'warn show');
       }
     }
