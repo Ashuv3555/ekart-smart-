@@ -159,6 +159,22 @@ def status():
     st["running"] = _run_lock.locked()
     st["cancelled"] = _cancel.is_set()
     st.setdefault("status", "idle")          # idle|running|paused|done|error
+    # App restart ho gaya to state file me "running" likha reh jaata hai par
+    # koi thread nahi hota - use "paused" dikhao taaki user Resume kare.
+    if st.get("status") == "running" and not st["running"]:
+        try:
+            _upd = time.mktime(time.strptime(st.get("updated") or "",
+                                              "%Y-%m-%d %H:%M:%S"))
+            _stale = (time.time() - _upd) > 30
+        except Exception:
+            _stale = True
+        if _stale:
+            st["status"] = "paused"
+            st["phase"] = "paused"
+            if not st.get("error"):
+                st["error"] = ("the app restarted while the import was "
+                               "running - press Resume to continue from the "
+                               "same point")
     st.setdefault("phase", "idle")           # multi|detail|done
     st.setdefault("total", 0)
     st.setdefault("multi_done", 0)
