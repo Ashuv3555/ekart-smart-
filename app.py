@@ -32,9 +32,9 @@ from flask import (Flask, Response, jsonify, redirect, render_template, request,
 
 from core import (advance, adminsec, auth, backup, bagfollow, bulkassign,
                    bulkimport, bulkpull, callbacks, capacity, contact,
-                   contact_bulk, dailysummary, delivery, dpareas, exporter,
-                   export_job, ingest, jobs, leads, ops, pincodes, purge,
-                   retryq, settings, sheets_mirror, sq, store, tms)
+                   contact_bulk, crashes, dailysummary, delivery, dpareas,
+                   exporter, export_job, ingest, jobs, leads, ops, pincodes,
+                   purge, retryq, settings, sheets_mirror, sq, store, tms)
 
 # Hostinger ke nginx front proxy ka hard timeout 60 second hai (uske
 # baad 504/307 milta hai). Isliye har search ko usse pehle complete karna
@@ -2264,6 +2264,45 @@ def api_app_heartbeat():
               current_lead=p.get("current_lead") or "")
     return jsonify({"ok": True, "state": st, "at": time.strftime(
         "%Y-%m-%d %H:%M:%S")})
+
+
+@app.route("/api/app/crash", methods=["POST"])
+def api_app_crash():
+    """Mobile app ka crash / error report (ErrorBoundary se aata hai).
+
+    Login zaruri nahi - crash tab bhi record hona chahiye jab token
+    expire ho gaya ya app start pe hi fail hua.
+    """
+    p = request.get_json(silent=True) or {}
+    try:
+        item = crashes.add(p)
+    except Exception as e:                       # noqa: BLE001
+        return jsonify({"ok": False, "error": "Could not save the report"}), 500
+    return jsonify({"ok": True, "id": item.get("at")})
+
+
+@app.route("/api/app/crashes")
+def api_app_crashes():
+    """Admin: latest app crash reports (newest first)."""
+    err = _admin_only()
+    if err:
+        return err
+    try:
+        limit = int(request.args.get("limit", 50))
+    except Exception:
+        limit = 50
+    app_name = (request.args.get("app") or "").strip()
+    items = crashes.list_reports(limit=limit, app=app_name or None)
+    return jsonify({"ok": True, "items": items, "count": len(items)})
+
+
+@app.route("/api/app/crashes/clear", methods=["POST"])
+def api_app_crashes_clear():
+    """Admin: crash reports saaf karo."""
+    err = _admin_only()
+    if err:
+        return err
+    return jsonify(crashes.clear())
 
 
 @app.route("/api/app/leads")

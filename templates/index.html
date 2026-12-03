@@ -1376,6 +1376,33 @@
                  border:1px solid var(--line);border-radius:9px;padding:11px"></div>
           </div>
         </div>
+
+        <!-- 12 · app crash reports -->
+        <div class="card" style="padding:14px 16px;margin-bottom:14px">
+          <div class="card-head"><h2>12 · Mobile app crash reports</h2>
+            <span class="hint" id="crashInfo">—</span></div>
+          <p class="hint" style="margin:0 0 11px">
+            Jab TeleCaller App ya Delivery Boy App me koi error aata hai,
+            app uska report yahan bhej deta hai. Yahan se pata chalega ki
+            exactly kya problem hui — guess nahi karna padta.
+          </p>
+          <div class="row-end" style="justify-content:flex-start;gap:10px;
+               flex-wrap:wrap;align-items:center">
+            <select class="sel" id="crashApp">
+              <option value="">Both apps</option>
+              <option value="telecaller">TeleCaller App</option>
+              <option value="deliveryboy">Delivery Boy App</option>
+            </select>
+            <button class="btn primary" id="crashLoadBtn">Load reports</button>
+            <button class="btn ghost" id="crashClearBtn">Clear all</button>
+          </div>
+          <div class="msg" id="crashMsg"></div>
+          <div class="table-wrap" style="margin-top:11px">
+            <table class="tbl hover" id="crashTbl">
+              <thead><tr><th>When</th><th>App</th><th>Person</th>
+                <th>Where</th><th>Error</th></tr></thead>
+              <tbody></tbody></table></div>
+        </div>
       </section>
 
     </div>

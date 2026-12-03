@@ -4267,6 +4267,42 @@ async function rqClear() {
     loadRetryQueue();
   } catch (e) { adminMsg('rqMsg', e.message, 'bad show'); }
 }
+/* ── MOBILE APP CRASH REPORTS (TeleCaller App / Delivery Boy App) ────── */
+async function loadAppCrashes() {
+  const tb = $('#crashTbl');
+  if (!tb) return;
+  const appSel = $('#crashApp');
+  const appName = appSel ? appSel.value : '';
+  try {
+    const r = await api('/api/app/crashes?limit=100' +
+      (appName ? '&app=' + encodeURIComponent(appName) : ''));
+    const items = r.items || [];
+    const info = $('#crashInfo');
+    if (info) {
+      info.textContent = items.length
+        ? `${items.length} report(s) — newest first`
+        : 'No crash reports — the apps are working fine';
+    }
+    tb.querySelector('tbody').innerHTML = items.map(x => `
+      <tr><td class="mono dim">${esc(x.at || '')}</td>
+        <td><span class="chip ${x.app === 'deliveryboy' ? 'purple' : 'info'}">
+          ${esc(x.app === 'deliveryboy' ? 'Delivery Boy App'
+              : x.app === 'telecaller' ? 'TeleCaller App' : (x.app || ''))}</span></td>
+        <td class="mono dim">${esc(x.mobile || '—')}</td>
+        <td>${esc(x.where || '—')}</td>
+        <td>${esc((x.message || '').slice(0, 120))}</td>
+      </tr>`).join('') || '<tr><td colspan="5" class="muted">' +
+      'No crash reports. If an app shows an error, it is saved here.</td></tr>';
+  } catch (e) { /* ignore */ }
+}
+async function crashClear() {
+  if (!confirm('Delete all app crash reports?')) return;
+  try {
+    await api('/api/app/crashes/clear', {method: 'POST'});
+    loadAppCrashes();
+  } catch (e) { adminMsg('crashMsg', e.message, 'bad show'); }
+}
+
 async function tmsSessionRefresh() {
   adminMsg('rqMsg', 'Asking the VPN laptop for a new TMS session…', 'show');
   try {
@@ -4360,6 +4396,7 @@ async function loadAdmin() {
   loadSheetsMirror();
   loadRetryQueue();
   loadSecurity();
+  loadAppCrashes();
   cmPoll();
 }
 
@@ -4463,6 +4500,10 @@ function init() {
   on('rqClearBtn', rqClear);
   on('tmsSessionBtn', tmsSessionRefresh);
   on('rqReloadBtn', loadRetryQueue);
+  on('crashLoadBtn', loadAppCrashes);
+  on('crashClearBtn', crashClear);
+  const crashApp = $('#crashApp');
+  if (crashApp) crashApp.onchange = loadAppCrashes;
   on('secPwBtn', secChangePw);
   on('secSetupBtn', secSetup);
   on('secEnableBtn', secEnable);

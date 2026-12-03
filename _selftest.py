@@ -3948,6 +3948,63 @@ finally:
     _shutil2.rmtree(_t37, ignore_errors=True)
 
 
+section("38. APP CRASH REPORTS (mobile app error -> server)")
+# Dono mobile apps (TeleCaller + Delivery Boy) ka ErrorBoundary crash ya
+# error hone par `POST /api/app/crash` bhejta hai. Admin unhe web panel me
+# dekh sakta hai - isse "app crash" ki asli wajah pata chalti hai.
+from core import crashes as _cr38
+
+_saved38 = _cr38.CRASH_FILE
+_t38 = _tempfile2.mkdtemp(prefix="ekart_crash38_")
+_cr38.CRASH_FILE = os.path.join(_t38, "app_crashes.json")
+try:
+    _it38 = _cr38.add({
+        "app": "telecaller", "mobile": "1111111111", "role": "tc",
+        "where": "load-data", "message": "Test crash message",
+        "stack": "Error: Test crash message\n at test.js:1:1"})
+    if _it38.get("message") == "Test crash message":
+        ok("app crash -> report save hua")
+    else:
+        bad("app crash -> save nahi hua: %s" % _it38)
+    _lst38 = _cr38.list_reports(limit=10)
+    if len(_lst38) == 1 and _lst38[0]["app"] == "telecaller":
+        ok("app crash -> list me report mila")
+    else:
+        bad("app crash -> list galat: %s" % _lst38)
+    if _cr38.list_reports(app="deliveryboy") == []:
+        ok("app crash -> app filter kaam kar raha hai")
+    else:
+        bad("app crash -> app filter nahi chal raha")
+    # API level
+    _c38 = flask_app.test_client()
+    _r38 = _c38.post("/api/app/crash", json={"app": "deliveryboy",
+                                             "message": "API crash test",
+                                             "mobile": "2222222222"})
+    if _r38.status_code == 200:
+        ok("POST /api/app/crash -> 200")
+    else:
+        bad("POST /api/app/crash -> %s" % _r38.status_code)
+    _c38b = flask_app.test_client()
+    if _admin_id and _admin_pwd:
+        _c38b.post("/api/login", json={"uid": _admin_id, "pwd": _admin_pwd})
+    _r38 = _c38b.get("/api/app/crashes")
+    _j38 = _r38.get_json(silent=True) or {}
+    if _r38.status_code == 200 and (_j38.get("count") or 0) >= 1:
+        ok("GET /api/app/crashes -> %s report(s)" % _j38.get("count"))
+    else:
+        bad("GET /api/app/crashes -> %s %s" % (_r38.status_code, _j38))
+    # crash report PUBLIC repo me nahi jani chahiye
+    if not os.path.exists(os.path.join(ROOT, "data", "app_crashes.json")):
+        ok("app crash -> report data folder me nahi hai (private storage)")
+    else:
+        bad("app crash -> report public data folder me aa gaya")
+except Exception as _e38:
+    bad("app crash test crash: %s: %s" % (type(_e38).__name__, _e38))
+finally:
+    _cr38.CRASH_FILE = _saved38
+    _shutil2.rmtree(_t38, ignore_errors=True)
+
+
 section("8. SECRET SCAN")
 import re as _re
 SECRET_PAT = ["Ekart@" + "Lavaka", "Lavaka" + "#2026"]
