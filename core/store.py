@@ -918,8 +918,11 @@ def _all_item_groups():
     return _cache_set("item_groups", out)
 
 
-def item_groups(q=None, min_count=1):
+def item_groups(q=None, min_count=1, keywords=None):
     """Items ko 'same product' groups me jodo (size/qty ignore).
+
+    q        -> simple text filter (title / variant me substring)
+    keywords -> list of keywords; har keyword name me hona chahiye (AND)
 
     Return: [{key, title, count, variants[], shipments[], cod, hubs[], groups[]}]
     """
@@ -929,6 +932,15 @@ def item_groups(q=None, min_count=1):
         out = [g for g in out
                if ql in g["key"] or ql in g["title"].lower()
                or any(ql in v["name"].lower() for v in g["variants"])]
+    if keywords:
+        kws = [str(k).strip().lower() for k in keywords if str(k or "").strip()]
+        if kws:
+            def _hit(g):
+                hay = ("%s %s %s" % (g["key"], g["title"],
+                                     " ".join(v["name"] for v in g["variants"]))
+                       ).lower()
+                return all(k in hay for k in kws)
+            out = [g for g in out if _hit(g)]
     if min_count:
         out = [g for g in out if g["count"] >= int(min_count)]
     out.sort(key=lambda g: (-g["count"], g["title"].lower()))

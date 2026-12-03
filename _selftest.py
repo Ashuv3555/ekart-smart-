@@ -3778,6 +3778,176 @@ finally:
     _shutil2.rmtree(_t36, ignore_errors=True)
 
 
+section("37. TEAM SECTION (bulk delete) + KEYWORD ITEM SEARCH")
+# Naye UI ke do naye rules:
+#   * Team Members apna alag section - list me checkbox, select-all aur
+#     "Delete selected" button (POST /api/team/bulk-delete)
+#   * Item Match section hata diya - admin khud keywords likh ke search
+#     karta hai ("shoe, black, sandal" -> AND logic, size/qty ignore)
+from core import leads as _leads37
+from core import ops as _ops37
+from core import dpareas as _dp37
+from core import store as _store37
+from core import sq as _sq37
+
+_t37 = _tempfile2.mkdtemp(prefix="ekart_team37_")
+_t37_data = os.path.join(_t37, "data")
+_t37_priv = os.path.join(_t37, "private")
+os.makedirs(_t37_data, exist_ok=True)
+os.makedirs(_t37_priv, exist_ok=True)
+_saved37 = {
+    "leads": (_leads37.PRIVATE_DIR, _leads37.TEAM_FILE, _leads37.ASSIGN_FILE),
+    "ops": (_ops37.PRIVATE_DIR, _ops37.USERS_FILE, _ops37.TOKENS_FILE),
+    "dp": (_dp37.PRIVATE_DIR, _dp37.STATE_FILE),
+    "sq": (_sq37.DB_FILE, _sq37.PII_FILE),
+    "store": _store37.DATA_DIR,
+}
+_leads37.PRIVATE_DIR = _t37_priv
+_leads37.TEAM_FILE = os.path.join(_t37_priv, "team.json")
+_leads37.ASSIGN_FILE = os.path.join(_t37_priv, "assignments.json")
+_ops37.PRIVATE_DIR = _t37_priv
+_ops37.USERS_FILE = os.path.join(_t37_priv, "app_users.json")
+_ops37.TOKENS_FILE = os.path.join(_t37_priv, "app_tokens.json")
+_dp37.PRIVATE_DIR = _t37_priv
+_dp37.STATE_FILE = os.path.join(_t37_priv, "dp_areas.json")
+_sq37.DB_FILE = os.path.join(_t37_data, "ekart.db")
+_sq37.PII_FILE = os.path.join(_t37_priv, "ekart_pii.db")
+_store37.DATA_DIR = _t37_data
+_sq37.close_all()
+try:
+    # ── A. TEAM: 3 member + app login, phir bulk delete ────────────────
+    _mob_a, _mob_b, _mob_c, _mob_x = ("1111111111", "2222222222",
+                                       "3333333333", "4444444444")
+    for _m, _nm in ((_mob_a, "Bulk A"), (_mob_b, "Bulk B"), (_mob_c, "Bulk C")):
+        _r37 = _leads37.add_member_with_account(_nm, _m, "Test@1234", role="tc")
+        if not _r37.get("ok"):
+            bad("team add fail (%s): %s" % (_m, _r37.get("error")))
+    if len(_leads37.team()) == 3:
+        ok("team -> 3 member add (app login ke saath)")
+    else:
+        bad("team -> %d member (expected 3)" % len(_leads37.team()))
+    # assignment banao taaki bulk delete unassign bhi kare
+    _leads37.save_assignments({"ZZTEAM001": {"dp": _mob_a, "tc": _mob_a,
+                                              "at": time.strftime("%Y-%m-%d"),
+                                              "by": "selftest"}})
+    if _ops37.get_user(_mob_a):
+        ok("team -> app account bana (login ready)")
+    else:
+        bad("team -> app account nahi bana")
+
+    # login check (admin session chahiye)
+    _c37 = flask_app.test_client()
+    _logged37 = False
+    if _admin_id and _admin_pwd:
+        _lr37 = _c37.post("/api/login", json={"uid": _admin_id,
+                                              "pwd": _admin_pwd})
+        _logged37 = _lr37.status_code == 200
+    if not _logged37:
+        warn("admin login nahi hua - bulk delete API test skip")
+    else:
+        _r37 = _c37.post("/api/team/bulk-delete", json={"mobiles": []})
+        if _r37.status_code == 400:
+            ok("bulk-delete koi selection nahi -> 400")
+        else:
+            bad("bulk-delete empty -> %s (expected 400)" % _r37.status_code)
+        _r37 = _c37.post("/api/team/bulk-delete",
+                         json={"mobiles": [_mob_a, _mob_b, _mob_x]})
+        _j37 = _r37.get_json(silent=True) or {}
+        if (_r37.status_code == 200 and _j37.get("ok")
+                and _j37.get("deleted_count") == 2
+                and _j37.get("failed_count") == 1):
+            ok("bulk-delete -> 2 deleted, 1 unknown failed (partial result)")
+        else:
+            bad("bulk-delete -> %s %s" % (_r37.status_code, _j37))
+        if [_m["mobile"] for _m in _leads37.team()] == [_mob_c]:
+            ok("bulk-delete -> team me sirf bacha hua member")
+        else:
+            bad("bulk-delete -> team galat: %s"
+                % [_m["mobile"] for _m in _leads37.team()])
+        if not _ops37.get_user(_mob_a):
+            ok("bulk-delete -> app login bhi hata diya")
+        else:
+            bad("bulk-delete -> app login nahi hata")
+        if "ZZTEAM001" not in _leads37.assignments():
+            ok("bulk-delete -> assignment bhi hata diya")
+        else:
+            bad("bulk-delete -> assignment bachi hui")
+
+    # ── B. ITEM SEARCH: keyword wise (AND), size/qty ignore ───────────
+    from core import ingest as _ing37
+    _ing37.merge_shipments({
+        "ZZITEM001": {"shipment_id": "ZZITEM001", "status": "Expected",
+                      "delivery_hub": "NormalHub_DEL",
+                      "current_hub": "NormalHub_DEL", "total_price": 100,
+                      "shipment_items": [{"item_id": "I1", "order_id": "IO1",
+                                          "item_type": "Warm Woolen Hat with Mask",
+                                          "item_price": 100}]},
+        "ZZITEM002": {"shipment_id": "ZZITEM002", "status": "Expected",
+                      "delivery_hub": "NormalHub_DEL",
+                      "current_hub": "NormalHub_DEL", "total_price": 200,
+                      "shipment_items": [{"item_id": "I2", "order_id": "IO2",
+                                          "item_type": "Cotton Shirt Blue",
+                                          "item_price": 200}]},
+    }, _t37_data)
+    _store37.reload()
+    _store37.clear_cache()
+    _g37 = _store37.item_groups(keywords=["hat"])
+    if len(_g37) == 1 and "Hat" in _g37[0]["title"]:
+        ok("item search -> keyword 'hat' -> 1 product")
+    else:
+        bad("item search 'hat' -> %s" % [g["title"] for g in _g37])
+    _g37 = _store37.item_groups(keywords=["hat", "mask"])
+    if len(_g37) == 1:
+        ok("item search -> 2 keywords (AND) -> 1 product")
+    else:
+        bad("item search 'hat'+'mask' -> %s" % [g["title"] for g in _g37])
+    _g37 = _store37.item_groups(keywords=["hat", "zzznotfound"])
+    if not _g37:
+        ok("item search -> match nahi hua to empty result")
+    else:
+        bad("item search 'hat'+'zzznotfound' -> %s" % [g["title"] for g in _g37])
+    _g37 = _store37.item_groups(keywords=["shirt"])
+    if len(_g37) == 1 and "Shirt" in _g37[0]["title"]:
+        ok("item search -> keyword 'shirt' -> 1 product")
+    else:
+        bad("item search 'shirt' -> %s" % [g["title"] for g in _g37])
+    # API level check
+    _c37b = flask_app.test_client()
+    if _admin_id and _admin_pwd:
+        _c37b.post("/api/login", json={"uid": _admin_id, "pwd": _admin_pwd})
+    _r37 = _c37b.get("/api/item-list?kw=hat")
+    _j37 = _r37.get_json(silent=True) or {}
+    if _r37.status_code == 200 and len(_j37.get("items") or []) == 1:
+        ok("GET /api/item-list?kw=hat -> 1 product")
+    else:
+        bad("GET /api/item-list?kw=hat -> %s %s"
+            % (_r37.status_code, len(_j37.get("items") or [])))
+    if (_j37.get("keywords") or []) == ["hat"]:
+        ok("GET /api/item-list -> keywords list wapas aayi")
+    else:
+        bad("GET /api/item-list -> keywords %s" % (_j37.get("keywords"),))
+    from app import _split_keywords as _sk37
+    if _sk37("shoe, black sandal;red|blue") == ["shoe", "black sandal", "red",
+                                                "blue"]:
+        ok("keyword split -> comma / semicolon / pipe supported")
+    else:
+        bad("keyword split -> %s" % (_sk37("shoe, black sandal;red|blue"),))
+except Exception as _e37:
+    bad("team / item search test crash: %s: %s"
+        % (type(_e37).__name__, _e37))
+finally:
+    (_leads37.PRIVATE_DIR, _leads37.TEAM_FILE, _leads37.ASSIGN_FILE) = \
+        _saved37["leads"]
+    (_ops37.PRIVATE_DIR, _ops37.USERS_FILE, _ops37.TOKENS_FILE) = \
+        _saved37["ops"]
+    (_dp37.PRIVATE_DIR, _dp37.STATE_FILE) = _saved37["dp"]
+    (_sq37.DB_FILE, _sq37.PII_FILE) = _saved37["sq"]
+    _store37.DATA_DIR = _saved37["store"]
+    _sq37.close_all()
+    _store37.clear_cache()
+    _shutil2.rmtree(_t37, ignore_errors=True)
+
+
 section("8. SECRET SCAN")
 import re as _re
 SECRET_PAT = ["Ekart@" + "Lavaka", "Lavaka" + "#2026"]

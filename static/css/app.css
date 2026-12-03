@@ -41,6 +41,10 @@ a{color:var(--acc2);text-decoration:none}
   letter-spacing:.9px;margin-top:1px}
 
 .nav{padding:12px 10px;display:flex;flex-direction:column;gap:2px;flex:1}
+.nav-group{font-size:10px;font-weight:800;letter-spacing:1.1px;
+  text-transform:uppercase;color:var(--fg3);opacity:.72;
+  padding:14px 12px 5px;margin-top:2px}
+.nav-group:first-child{padding-top:4px;margin-top:0}
 .nav-item{display:flex;align-items:center;gap:10px;width:100%;
   background:transparent;border:0;color:var(--fg2);padding:10px 12px;
   border-radius:9px;cursor:pointer;text-align:left;font-weight:500;

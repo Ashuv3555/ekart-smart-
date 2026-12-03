@@ -22,6 +22,7 @@
     </div>
 
     <nav class="nav">
+      <div class="nav-group">Operations</div>
       <button class="nav-item active" data-view="dashboard">
         <span class="nav-ico">◧</span> Dashboard
       </button>
@@ -36,21 +37,25 @@
         <span class="nav-ico">▣</span> Bags
         <span class="nav-badge" id="badgeBag">0</span>
       </button>
+      <button class="nav-item" data-view="leads">
+        <span class="nav-ico">⚑</span> Leads
+        <span class="nav-badge" id="badgeLead">0</span>
+      </button>
+
+      <div class="nav-group">Items</div>
       <button class="nav-item" data-view="items">
         <span class="nav-ico">◈</span> Items
         <span class="nav-badge" id="badgeItem">0</span>
       </button>
       <button class="nav-item" data-view="itemlist">
-        <span class="nav-ico">☐</span> Item List
+        <span class="nav-ico">⌕</span> Item Search
         <span class="nav-badge" id="badgeItemList">0</span>
       </button>
-      <button class="nav-item" data-view="itemmatch">
-        <span class="nav-ico">⧉</span> Item Match
-        <span class="nav-badge" id="badgeMatch">0</span>
-      </button>
-      <button class="nav-item" data-view="leads">
-        <span class="nav-ico">⚑</span> Leads
-        <span class="nav-badge" id="badgeLead">0</span>
+
+      <div class="nav-group">Team & Routing</div>
+      <button class="nav-item" data-view="team">
+        <span class="nav-ico">☺</span> Team Members
+        <span class="nav-badge" id="badgeTeam">0</span>
       </button>
       <button class="nav-item" data-view="routes">
         <span class="nav-ico">⇉</span> Routes & Areas
@@ -60,6 +65,8 @@
         <span class="nav-ico">⚡</span> Advance Filter
         <span class="nav-badge" id="badgeAdv">0</span>
       </button>
+
+      <div class="nav-group">Reports</div>
       <button class="nav-item" data-view="reports">
         <span class="nav-ico">☎</span> Call Reports
         <span class="nav-badge" id="badgeCalls">0</span>
@@ -68,6 +75,8 @@
         <span class="nav-ico">◍</span> HR
         <span class="nav-badge" id="badgeHR">0</span>
       </button>
+
+      <div class="nav-group">System</div>
       <button class="nav-item" data-view="health">
         <span class="nav-ico">◉</span> Relay Health
       </button>
@@ -475,31 +484,43 @@
         </div>
       </section>
 
-      <!-- ─── ITEM LIST (product selection) ─── -->
+      <!-- ─── ITEM SEARCH (keyword wise, manual) ─── -->
       <section class="view hidden" id="view-itemlist">
         <div class="page-head">
-          <h1>Item List — Product Selection</h1>
-          <p id="ilSub">—</p>
+          <h1>Item Search — keyword search</h1>
+          <p id="ilSub">Type your own keywords and search the products
+             yourself. Every keyword must be present in the item name —
+             size, pack and quantity are ignored.</p>
         </div>
         <div class="kpi-row" id="ilKpis"></div>
+
         <div class="card" style="padding:13px 16px;margin-bottom:14px;
              display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-          <input id="ilSearch" class="sel" style="max-width:360px"
-                 placeholder="Item name search… (size / quantity ignored)">
+          <input id="ilSearch" class="sel" style="max-width:460px"
+                 placeholder="Your keywords here — shoe, black, sandal…"
+                 autocomplete="off">
+          <button class="btn primary" id="ilSearchBtn">🔍 Search items</button>
+          <button class="btn ghost sm" id="ilClearKw">Clear keywords</button>
+          <span class="hint">Separate keywords with a comma — all of them
+            must match (AND)</span>
+        </div>
+
+        <div class="card" style="padding:13px 16px;margin-bottom:14px;
+             display:flex;gap:10px;align-items:center;flex-wrap:wrap">
           <select class="sel ls-per" data-lsper="itemlist">
             <option value="25">25 / page</option>
             <option value="50" selected>50 / page</option>
             <option value="100">100 / page</option>
             <option value="200">200 / page</option>
           </select>
-          <button class="btn sm ghost" id="ilAllBtn">Select all</button>
-          <button class="btn sm ghost" id="ilNoneBtn">Clear</button>
+          <button class="btn sm ghost" id="ilAllBtn">Select all on page</button>
+          <button class="btn sm ghost" id="ilNoneBtn">Clear selection</button>
           <span class="hint" id="ilSelInfo">0 products selected · 0 shipments</span>
           <button class="btn ghost sm" id="ilDeleteBtn"
                   style="background:var(--bad);color:#fff;border-color:var(--bad)">
             Delete selected data</button>
-          <button class="btn primary" id="ilSearchBtn" style="margin-left:auto">
-            🔍 Single search for selected items</button>
+          <button class="btn primary" id="ilSingleBtn" style="margin-left:auto">
+            Single search for selected items</button>
         </div>
         <div class="card tight">
           <div class="table-wrap tall"><table class="tbl hover" id="ilTbl">
@@ -509,30 +530,6 @@
             <tbody></tbody></table></div>
           <div class="pager" data-lspager="itemlist"></div>
         </div>
-      </section>
-
-      <!-- ─── ITEM MATCH ─── -->
-      <section class="view hidden" id="view-itemmatch">
-        <div class="page-head">
-          <h1>Item Match — Same Items</h1>
-          <p id="imSub">—</p>
-        </div>
-        <div class="kpi-row" id="imKpis"></div>
-        <div class="card" style="padding:13px 16px;margin-bottom:14px;
-             display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-          <input id="imSearch" class="sel" style="max-width:420px"
-                 placeholder="Item name search… (size / quantity ignored)">
-          <select class="sel ls-per" data-lsper="itemmatch">
-            <option value="25">25 / page</option>
-            <option value="50" selected>50 / page</option>
-            <option value="100">100 / page</option>
-            <option value="200">200 / page</option>
-          </select>
-          <span class="hint" style="margin-left:10px">
-            Size, pack and quantity are ignored while matching</span>
-        </div>
-        <div id="imList"></div>
-        <div class="pager" data-lspager="itemmatch"></div>
       </section>
 
       <!-- ─── LEADS ─── -->
@@ -601,21 +598,21 @@
       </section>
 
       <!-- ─── HUBS (hub-wise delivery boy + bridge number) ─── -->
-      <!-- ─── DELIVERY ROUTES (areas · pincodes · hubs) ─── -->
-      <section class="view hidden" id="view-routes">
+      <!-- ─── TEAM MEMBERS (own section) ─── -->
+      <section class="view hidden" id="view-team">
         <div class="page-head">
-          <h1>Delivery Routes — Areas, Pincodes & Hubs</h1>
-          <p id="routeSub">Set it up once here. The Advance Filter reads this
-             section automatically — a new pincode or hub added here applies
-             right away, without running the Advance Filter again.</p>
+          <h1>Team Members — delivery boys & telecallers</h1>
+          <p id="teamSub">Everyone who works with you: delivery boys,
+             telecallers and their app logins. Add a person, give him an app
+             login, make him inactive or remove him — all from this page.</p>
         </div>
-        <div class="kpi-row" id="routeKpis"></div>
+        <div class="kpi-row" id="teamKpis"></div>
 
-        <!-- 1 · team members (delivery boys + telecallers) -->
+        <!-- 1 · add a person -->
         <div class="card" style="padding:14px 16px;margin-bottom:14px">
-          <div class="card-head"><h2>1 · Team members — delivery boys & telecallers</h2>
-            <span class="hint">Add a person, create his app login, make him
-              inactive or delete him</span></div>
+          <div class="card-head"><h2>1 · Add a person</h2>
+            <span class="hint">One row per person — the mobile number is
+              the login ID in the app</span></div>
           <div class="dpa-add">
             <input id="rtDpName" class="sel" style="max-width:180px"
                    placeholder="Full name">
@@ -633,9 +630,32 @@
             <button class="btn primary" id="rtDpAddBtn">Add member + app login</button>
           </div>
           <div class="msg" id="rtMemberMsg"></div>
+          <p class="hint" style="margin:8px 0 0">
+            If you leave the password empty the person is added to the team
+            only — you can create his app login later from card 3.
+          </p>
+        </div>
+
+        <!-- 2 · team member list -->
+        <div class="card" style="padding:14px 16px;margin-bottom:14px">
+          <div class="card-head"><h2>2 · Team member list</h2>
+            <span class="hint">Select rows and delete them together</span></div>
           <div class="list-tools" data-lstools="team">
             <input class="sel ls-q" type="search" autocomplete="off"
-                   placeholder="Search team members…">
+                   placeholder="Search by name or mobile number…">
+            <select class="sel" id="teamRoleFilter">
+              <option value="">All roles</option>
+              <option value="dp">Delivery boy</option>
+              <option value="tc">Telecaller</option>
+              <option value="both">Both</option>
+            </select>
+            <select class="sel" id="teamStateFilter">
+              <option value="">All members</option>
+              <option value="active">Active only</option>
+              <option value="inactive">Inactive only</option>
+              <option value="noapp">Without app login</option>
+              <option value="withapp">With app login</option>
+            </select>
             <select class="sel ls-per">
               <option value="25">25 / page</option>
               <option value="50" selected>50 / page</option>
@@ -644,88 +664,25 @@
             </select>
             <button class="btn sm ghost ls-clear">Clear</button>
             <span class="hint ls-count"></span>
+            <button class="btn sm ls-del" id="teamDelBtn"
+                    data-kind="team">Delete selected</button>
           </div>
-          <div class="table-wrap" style="margin-top:12px">
+          <div class="table-wrap tall" style="margin-top:12px">
             <table class="tbl hover" id="rtDpTbl">
-              <thead><tr><th class="num">Route</th><th>Name</th><th>Mobile</th>
+              <thead><tr><th class="sel">
+                  <input type="checkbox" class="ls-all" data-lskey="team"></th>
+                <th class="num">Route</th><th>Name</th><th>Mobile</th>
                 <th>Role</th><th class="num">Pincodes</th><th>Status</th>
                 <th>App login</th><th></th></tr></thead>
               <tbody></tbody></table></div>
           <div class="pager" data-lspager="team"></div>
         </div>
 
-        <!-- 2 · areas & routes -->
-        <div class="card" style="padding:14px 16px;margin-bottom:14px">
-          <div class="card-head"><h2>2 · Areas & routes</h2>
-            <span class="hint">Drag to set the route order — the first area is
-              called first</span></div>
-          <p class="hint" style="margin:0 0 10px">
-            Assign pincodes to every delivery boy. <b>These assigned pincodes
-            are the serve pincodes</b> — the pincode-wise filter uses exactly
-            this list, so there is no separate serve-pincode setting.
-            <span id="rtServeInfo"></span>
-          </p>
-          <ol class="dpa-list" id="rtAreaList"></ol>
-          <div style="display:flex;gap:9px;margin-top:11px;align-items:center;
-               flex-wrap:wrap">
-            <button class="btn primary" id="rtAreaSaveBtn">Save areas</button>
-            <button class="btn ghost" id="rtAreaReloadBtn">Reload</button>
-            <button class="btn ghost sm" id="rtAreaAsc">Sort A → Z</button>
-            <button class="btn ghost sm" id="rtAreaDesc">Sort Z → A</button>
-            <button class="btn ghost" id="rtApplyBtn">Apply to current leads</button>
-            <span class="hint" id="rtAreaMsg"></span>
-          </div>
-          <p class="hint" style="margin:9px 0 0">
-            <b>Apply to current leads</b> re-checks the working data with the
-            new pincodes and re-assigns the delivery boy and telecaller — no
-            TMS search, no new Advance Filter run. A delivery boy or
-            telecaller who does not have a bridge number yet gets one made in
-            the background.
-          </p>
-        </div>
-
-        <!-- 3 · hubs -->
+        <!-- 3 · app logins -->
         <div class="card" style="padding:14px 16px">
-          <div class="card-head"><h2>3 · Hubs</h2>
-            <span class="hint">Hub → delivery boy + bridge number</span></div>
-          <div style="padding:13px 16px;margin-bottom:14px;
-               display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-            <input id="hubSearch" class="sel" style="max-width:280px"
-                   placeholder="Hub name search…">
-            <select id="hubPick" class="sel" style="max-width:300px"></select>
-            <input id="hubDp" class="sel" style="max-width:190px"
-                   placeholder="Delivery boy mobile">
-            <input id="hubDpName" class="sel" style="max-width:190px"
-                   placeholder="Delivery boy name">
-            <input id="hubBridge" class="sel" style="max-width:190px"
-                   placeholder="Bridge number">
-            <input id="hubPin" class="sel" style="max-width:140px"
-                   placeholder="PIN">
-            <button class="btn primary" id="hubSaveBtn">Save assignment</button>
-          </div>
-          <div class="list-tools" data-lstools="hubs">
-            <select class="sel ls-per">
-              <option value="25">25 / page</option>
-              <option value="50" selected>50 / page</option>
-              <option value="100">100 / page</option>
-              <option value="200">200 / page</option>
-            </select>
-            <button class="btn sm ghost ls-clear">Clear</button>
-            <span class="hint ls-count"></span>
-            <button class="btn sm ghost ls-prefix">Delete by prefix</button>
-          </div>
-          <div class="table-wrap tall"><table class="tbl hover" id="hubTbl">
-            <thead><tr><th>Hub</th><th class="num">Shipments</th>
-              <th>Delivery Boy</th><th>Mobile</th><th>Bridge</th>
-              <th>PIN</th><th>Assigned</th><th></th></tr></thead>
-            <tbody></tbody></table></div>
-          <div class="pager" data-lspager="hubs"></div>
-        </div>
-        <!-- 4 · create user -->
-        <div class="card" style="padding:14px 16px;margin-top:14px">
-          <div class="card-head"><h2>4 · Create user</h2>
-            <span class="hint">One profile per person — the mobile number is
-              the login ID</span></div>
+          <div class="card-head"><h2>3 · App logins</h2>
+            <span class="hint">Create a login for someone who is already in
+              the team, or reset a lost password</span></div>
           <p class="hint" style="margin:0 0 11px">
             There are <b>two separate apps</b>. Create the profile here, then
             the person signs in to the app that matches the role:
@@ -767,6 +724,85 @@
                 <th></th></tr></thead>
               <tbody></tbody></table></div>
           <div class="pager" data-lspager="createusers"></div>
+        </div>
+      </section>
+
+      <!-- ─── DELIVERY ROUTES (areas · pincodes · hubs) ─── -->
+      <section class="view hidden" id="view-routes">
+        <div class="page-head">
+          <h1>Delivery Routes — Areas, Pincodes & Hubs</h1>
+          <p id="routeSub">Set it up once here. The Advance Filter reads this
+             section automatically — a new pincode or hub added here applies
+             right away, without running the Advance Filter again.</p>
+        </div>
+        <div class="kpi-row" id="routeKpis"></div>
+
+        <!-- 1 · areas & routes -->
+        <div class="card" style="padding:14px 16px;margin-bottom:14px">
+          <div class="card-head"><h2>1 · Areas & routes</h2>
+            <span class="hint">Drag to set the route order — the first area is
+              called first</span></div>
+          <p class="hint" style="margin:0 0 10px">
+            Assign pincodes to every delivery boy. <b>These assigned pincodes
+            are the serve pincodes</b> — the pincode-wise filter uses exactly
+            this list, so there is no separate serve-pincode setting.
+            <span id="rtServeInfo"></span>
+          </p>
+          <ol class="dpa-list" id="rtAreaList"></ol>
+          <div style="display:flex;gap:9px;margin-top:11px;align-items:center;
+               flex-wrap:wrap">
+            <button class="btn primary" id="rtAreaSaveBtn">Save areas</button>
+            <button class="btn ghost" id="rtAreaReloadBtn">Reload</button>
+            <button class="btn ghost sm" id="rtAreaAsc">Sort A → Z</button>
+            <button class="btn ghost sm" id="rtAreaDesc">Sort Z → A</button>
+            <button class="btn ghost" id="rtApplyBtn">Apply to current leads</button>
+            <span class="hint" id="rtAreaMsg"></span>
+          </div>
+          <p class="hint" style="margin:9px 0 0">
+            <b>Apply to current leads</b> re-checks the working data with the
+            new pincodes and re-assigns the delivery boy and telecaller — no
+            TMS search, no new Advance Filter run. A delivery boy or
+            telecaller who does not have a bridge number yet gets one made in
+            the background.
+          </p>
+        </div>
+
+        <!-- 2 · hubs -->
+        <div class="card" style="padding:14px 16px">
+          <div class="card-head"><h2>2 · Hubs</h2>
+            <span class="hint">Hub → delivery boy + bridge number</span></div>
+          <div style="padding:13px 16px;margin-bottom:14px;
+               display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+            <input id="hubSearch" class="sel" style="max-width:280px"
+                   placeholder="Hub name search…">
+            <select id="hubPick" class="sel" style="max-width:300px"></select>
+            <input id="hubDp" class="sel" style="max-width:190px"
+                   placeholder="Delivery boy mobile">
+            <input id="hubDpName" class="sel" style="max-width:190px"
+                   placeholder="Delivery boy name">
+            <input id="hubBridge" class="sel" style="max-width:190px"
+                   placeholder="Bridge number">
+            <input id="hubPin" class="sel" style="max-width:140px"
+                   placeholder="PIN">
+            <button class="btn primary" id="hubSaveBtn">Save assignment</button>
+          </div>
+          <div class="list-tools" data-lstools="hubs">
+            <select class="sel ls-per">
+              <option value="25">25 / page</option>
+              <option value="50" selected>50 / page</option>
+              <option value="100">100 / page</option>
+              <option value="200">200 / page</option>
+            </select>
+            <button class="btn sm ghost ls-clear">Clear</button>
+            <span class="hint ls-count"></span>
+            <button class="btn sm ghost ls-prefix">Delete by prefix</button>
+          </div>
+          <div class="table-wrap tall"><table class="tbl hover" id="hubTbl">
+            <thead><tr><th>Hub</th><th class="num">Shipments</th>
+              <th>Delivery Boy</th><th>Mobile</th><th>Bridge</th>
+              <th>PIN</th><th>Assigned</th><th></th></tr></thead>
+            <tbody></tbody></table></div>
+          <div class="pager" data-lspager="hubs"></div>
         </div>
       </section>
 

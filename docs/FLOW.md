@@ -777,5 +777,75 @@ groups) - about 7 seconds on 68k shipments. Now:
 * Every list view (Shipments, Items, Leads, Hubs, Bags) is a SQL
   `LIMIT/OFFSET` query and answers in ~0.2 seconds.
 
+## 30. Sidebar redesign (easy for everyone)
+
+The sidebar is now grouped so that a new user can find any option without
+guessing:
+
+```
+OPERATIONS      Dashboard · Smart Search · Shipments · Bags · Leads
+ITEMS           Items · Item Search
+TEAM & ROUTING  Team Members · Routes & Areas · Advance Filter
+REPORTS         Call Reports · HR
+SYSTEM          Relay Health · Admin & Tools
+```
+
+Every page starts with a plain-English description (what the page is for)
+and every card is numbered (`1 ·`, `2 ·`, `3 ·` …) so the order of work is
+obvious.
+
+### 30.1 Team Members = its own section
+
+`Team Members` was moved out of `Routes & Areas` and now has its own page
+with three cards:
+
+1. **Add a person** - name + mobile + role (`dp` / `tc` / `both`) + optional
+   app password. One action adds the team member *and* creates the app
+   login.
+2. **Team member list** - search, role filter, status filter, pagination,
+   per-row checkbox, *Select all* and **Delete selected** (bulk delete).
+   Per row: *Create login / Reset password*, *Make active / Make inactive*,
+   *Delete*.
+3. **App logins** - create a login for someone who is already in the team,
+   or reset a lost password.
+
+`Routes & Areas` keeps only the routing work: **1 · Areas & routes** and
+**2 · Hubs**.
+
+### 30.2 Bulk delete of team members
+
+```
+POST /api/team/bulk-delete
+     {"mobiles":["…","…"], "remove_app":true, "keep_assignments":false}
+     -> {"ok":true,"deleted":[…],"failed":[{"mobile":…,"error":…}],
+         "deleted_count":2,"failed_count":1}
+```
+
+* Each member is deleted one by one - one failure never stops the rest
+  (partial result + error list).
+* A deleted member loses his assignments, his app login (so the app can no
+  longer be used) and his route/area.
+* The shipment data is **not** touched.
+* The single-row endpoint is unchanged:
+  `DELETE /api/team/<mobile>?app=0&keep=1`.
+
+### 30.3 Item Match replaced by manual keyword search
+
+The automatic **Item Match** section is gone. The admin now searches
+products himself:
+
+```
+GET /api/item-list?kw=shoe,black,sandal
+```
+
+* Keywords are separated by `,` `;` `|` or a new line.
+* **Every** keyword must be present in the item name (AND logic).
+* **Size, pack and quantity are ignored** - only the product words matter.
+* The result is the same product list as before, so *Select all on page*,
+  *Clear selection*, *Delete selected data*, *Export* and **Single search
+  for selected items** all keep working.
+* `store.item_groups(keywords=[…])` does the matching; `q=` (simple text
+  filter) still works for the API.
+
 
 

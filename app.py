@@ -20,6 +20,7 @@ API:
 """
 import io
 import os
+import re
 import sys
 import threading
 import time
@@ -1009,6 +1010,11 @@ def api_item_list():
     Names are matched ignoring size / pack / quantity, same rule as
     Item Match. Every row carries its shipment IDs so the admin can run a
     single search for the selected products only.
+
+    Keyword search (?kw=):
+      "shoe, black, sandal" -> comma / semicolon / new line se keywords
+      alag hote hain. Har keyword name me hona chahiye (AND logic).
+      Size, pack aur quantity IGNORE hote hain.
     """
     store.load()
     q = request.args.get("q")
@@ -1017,7 +1023,8 @@ def api_item_list():
         mn = int(mn)
     except Exception:
         mn = 1
-    groups = store.item_groups(q=q, min_count=mn)
+    keywords = _split_keywords(request.args.get("kw") or "")
+    groups = store.item_groups(q=q, min_count=mn, keywords=keywords)
     rows = []
     for g in groups:
         rows.append({
@@ -1036,8 +1043,19 @@ def api_item_list():
     pg["items"] = pg["rows"]
     pg["shipments"] = sum(r["count"] for r in rows)
     pg["cod"] = round(sum(r["cod"] for r in rows), 2)
+    pg["keywords"] = keywords
     pg["summary"] = store.item_match_summary()
     return jsonify(pg)
+
+
+def _split_keywords(raw):
+    """'shoe, black sandal;red' -> ['shoe', 'black sandal', 'red']"""
+    out = []
+    for part in re.split(r"[,;\n\r|]+", str(raw or "")):
+        k = part.strip().lower()
+        if k and k not in out:
+            out.append(k)
+    return out
 
 
 # ── BACKGROUND JOBS (long searches) ──────────────────────────────────────
@@ -1401,6 +1419,44 @@ def api_team_delete(mobile):
     keep = request.args.get("keep", "0") == "1"
     r = leads.remove_member(mobile, remove_app=app_on, unassign=not keep)
     return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+@app.route("/api/team/bulk-delete", methods=["POST"])
+def api_team_bulk_delete():
+    """Team members ek saath delete (list view me selected rows).
+
+    Body: {"mobiles": ["...", "..."], "remove_app": true,
+           "keep_assignments": false}
+
+    Har member alag-alag delete hota hai - agar ek fail ho to baaki delete
+    hote rehte hain (partial result + error list).
+    """
+    p = request.get_json(silent=True) or {}
+    mobiles = []
+    for m in (p.get("mobiles") or []):
+        m = str(m).strip()
+        if m and m not in mobiles:
+            mobiles.append(m)
+    if not mobiles:
+        return jsonify({"ok": False,
+                        "error": "Select at least one team member"}), 400
+    keep = bool(p.get("keep_assignments"))
+    app_on = p.get("remove_app", True) is not False
+    deleted, failed = [], []
+    for m in mobiles:
+        try:
+            r = leads.remove_member(m, remove_app=app_on, unassign=not keep)
+        except Exception as e:                       # noqa: BLE001
+            failed.append({"mobile": m, "error": str(e)})
+            continue
+        if r.get("ok"):
+            deleted.append(m)
+        else:
+            failed.append({"mobile": m,
+                           "error": r.get("error") or "Could not delete"})
+    return jsonify({"ok": True, "deleted": deleted, "failed": failed,
+                    "deleted_count": len(deleted),
+                    "failed_count": len(failed)})
 
 
 # ══ OPS - calls, lead status, hub assignment, app API ═══════════════════

@@ -93,8 +93,6 @@ async function boot() {
     $('#badgeBag').textContent = d.overview.bulk_bags || d.overview.unique_bags;
     $('#badgeItem').textContent = d.overview.items;
     if (d.item_match) {
-      const bm = $('#badgeMatch');
-      if (bm) bm.textContent = d.item_match.multi_groups || 0;
       const bil = $('#badgeItemList');
       if (bil) bil.textContent = d.item_match.groups || 0;
     }
@@ -311,8 +309,6 @@ async function reloadAfterFilter() {
   $('#badgeBag').textContent = d.overview.bulk_bags || d.overview.unique_bags;
   $('#badgeItem').textContent = d.overview.items;
   if (d.item_match) {
-    const bm = $('#badgeMatch');
-    if (bm) bm.textContent = d.item_match.multi_groups || 0;
     const bil = $('#badgeItemList');
     if (bil) bil.textContent = d.item_match.groups || 0;
   }
@@ -689,6 +685,7 @@ async function lsExport(key, kind) {
 }
 
 async function lsDelete(key, kind) {
+  if (kind === 'team') return lsTeamDelete();
   const st = ls(key);
   const ids = Array.from(st.sel);
   if (!ids.length) { toast('Select rows first', 'bad'); return; }
@@ -1245,7 +1242,7 @@ function ilSelInfo() {
     el.textContent = `${IL_SEL.size} product${IL_SEL.size === 1 ? '' : 's'} ` +
       `selected · ${ids.length} shipment${ids.length === 1 ? '' : 's'}`;
   }
-  const btn = $('#ilSearchBtn');
+  const btn = $('#ilSingleBtn');
   if (btn) btn.disabled = !ids.length;
 }
 
@@ -1280,16 +1277,23 @@ function renderItemList() {
 
 async function loadItemList() {
   const tb = $('#ilTbl tbody');
-  const q = (($('#ilSearch') || {}).value || '').trim();
+  const raw = (($('#ilSearch') || {}).value || '').trim();
+  const keywords = raw.split(/[,;|\n\r]+/).map(s => s.trim().toLowerCase())
+    .filter(Boolean);
   if (!tb.innerHTML) tb.innerHTML = '<tr><td colspan="6" class="dim pad">Loading…</td></tr>';
   try {
-    const r = await api('/api/item-list?' + lsParams('itemlist', {q: q}));
+    const r = await api('/api/item-list?' +
+      lsParams('itemlist', {kw: raw}));
     IL_ROWS = r.items || r.rows || [];
     IL_ROWS.forEach(x => { IL_MAP[x.key] = x.shipments || []; });
+    const kwTxt = keywords.length
+      ? `keywords: ${keywords.map(k => '"' + k + '"').join(' + ')} · `
+      : 'all products · ';
     $('#ilSub').textContent =
       `${Number(r.total || 0).toLocaleString('en-IN')} products · ` +
       `${Number(r.shipments || 0).toLocaleString('en-IN')} shipments · ` +
-      `₹${Number(r.cod || 0).toLocaleString('en-IN')} COD · size/quantity ignore`;
+      `₹${Number(r.cod || 0).toLocaleString('en-IN')} COD · ${kwTxt}` +
+      `size / quantity ignored`;
     const kp = [
       ['Products', r.total || 0, 'unique items', 'info'],
       ['Shipments', r.shipments || 0, 'in the product list', 'purple'],
@@ -1409,80 +1413,6 @@ function renderSearchResultTable(rows) {
       }).join('')}</tbody></table></div>`;
 }
 
-/* ── ITEM MATCH (size/qty ignore) ── */
-let IM_CACHE = null;
-
-async function loadItemMatch() {
-  const list = $('#imList');
-  const q = (($('#imSearch') || {}).value || '').trim();
-  if (!list.innerHTML) list.innerHTML = '<div class="muted pad">Loading…</div>';
-  try {
-    const r = await api('/api/item-match?' + lsParams('itemmatch', {q: q}));
-    IM_CACHE = r.groups || r.rows || [];
-    const s = r.summary || {};
-    $('#imSub').textContent =
-      `${s.groups} item groups · ${s.multi_groups} groups with the same item ` +
-      `(${s.multi_shipments} shipments) · size/quantity ignore`;
-    const kp = [
-      ['Item Groups', s.groups || 0, 'unique products', 'info'],
-      ['Same-Item Groups', s.multi_groups || 0, '2+ shipments', 'warn'],
-      ['Shipments Matched', s.multi_shipments || 0, 'in same-item groups', 'purple'],
-      ['Single Items', s.single_groups || 0, 'only one shipment', ''],
-    ];
-    $('#imKpis').innerHTML = kp.map(c => `
-      <div class="kpi ${c[3]}">
-        <div class="kpi-label">${esc(c[0])}</div>
-        <div class="kpi-val">${esc(c[1])}</div>
-        <div class="kpi-sub">${esc(c[2])}</div>
-      </div>`).join('');
-    if (!IM_CACHE.length) {
-      list.innerHTML = '<div class="muted pad">No item match found</div>';
-      lsPager('itemmatch', r);
-      return;
-    }
-    list.innerHTML = IM_CACHE.map((g, i) => `
-      <div class="im-group ${i < 3 ? 'open' : ''}" data-key="${esc(g.key)}">
-        <div class="im-head">
-          <span class="im-caret">▶</span>
-          <div class="im-title">${esc(g.title)}
-            ${g.variants.length > 1
-              ? `<span class="variants">${g.variants.length} name variants:
-                 ${g.variants.slice(0, 4).map(v => esc(v.name)).join(' · ')}</span>`
-              : ''}</div>
-          <span class="im-count ${g.count > 1 ? 'multi' : ''}">
-            ${g.count} shipment${g.count > 1 ? 's' : ''}</span>
-          <span class="im-count">₹${Number(g.cod || 0).toLocaleString('en-IN')}</span>
-          <button class="btn sm ghost im-del" data-key="${esc(g.key)}"
-            data-sids="${esc((g.shipments || []).join(','))}">Delete</button>
-        </div>
-        <div class="im-body">
-          <div style="margin-bottom:6px;font-size:11.5px;color:var(--fg3)">
-            Hubs: ${g.hubs.map(h => esc(h[0]) + ' (' + h[1] + ')').join(' · ') || '—'}
-            · Status: ${g.groups.map(x => esc(x[0]) + ' (' + x[1] + ')').join(' · ') || '—'}
-          </div>
-          ${g.shipments.map(sid =>
-            `<span class="im-ship" data-sid="${esc(sid)}">${esc(sid)}</span>`).join('')}
-          ${g.variants.length > 1 ? `<div style="margin-top:8px;font-size:11.5px;
-            color:var(--fg3)">Variants:
-            ${g.variants.map(v => esc(v.name) + ' ×' + v.count).join(' · ')}</div>` : ''}
-        </div>
-      </div>`).join('');
-    $$('#imList .im-head').forEach(h => h.onclick = ev => {
-      if (ev.target.closest('.im-del')) return;
-      h.parentElement.classList.toggle('open');
-    });
-    $$('#imList .im-ship').forEach(el => el.onclick = () =>
-      openShipment(el.dataset.sid));
-    $$('#imList button.im-del').forEach(b => b.onclick = ev => {
-      ev.stopPropagation();
-      deleteShipmentList((b.dataset.sids || '').split(',').filter(Boolean));
-    });
-    lsPager('itemmatch', r);
-  } catch (e) {
-    list.innerHTML = `<div class="muted pad">${esc(e.message)}</div>`;
-  }
-}
-
 /* Ek list ke shipment IDs delete karo */
 async function deleteShipmentList(ids) {
   ids = (ids || []).filter(Boolean);
@@ -1502,7 +1432,7 @@ async function deleteShipmentList(ids) {
     }
     toast(`Deleted ${done} shipment(s)`, 'ok');
     boot();
-    loadItemMatch();
+    loadItemList();
   } catch (e) { toast('Delete failed: ' + e.message, 'bad'); }
 }
 
@@ -2341,17 +2271,14 @@ async function loadAreas() {
 }
 
 /* ── TEAM MEMBERS (delivery boys + telecallers) ─────────────────────────
-   Card 1 me poori team: delivery boy (route order + pincodes) aur
-   telecaller dono. Har member ke liye:
+   Apna section (Team Members). Har member ke liye:
      · app login banao (connected to the app)
      · active / inactive
      · delete (assignments + app account + route sab hata jata hai)
+   List par search + role/status filter + pagination + bulk delete.
    -------------------------------------------------------------------- */
-function renderTeamMembers(data) {
-  const tb = $('#rtDpTbl tbody');
-  if (!tb) return;
-  data = data || {areas: {areas: []}};
-  const areas = (data.areas && data.areas.areas) || [];
+function teamRows() {
+  const areas = (ROUTES_LAST && ROUTES_LAST.areas && ROUTES_LAST.areas.areas) || [];
   const areaMap = {};
   areas.forEach(a => { areaMap[a.mobile] = a; });
   const team = Object.values(CU_TEAM || {});
@@ -2363,24 +2290,85 @@ function renderTeamMembers(data) {
                  account_active: false});
     }
   });
-  const dps = team.filter(t => t.role === 'dp' || t.role === 'both')
-    .sort((a, b) => {
-      const ra = areaMap[a.mobile] ? areaMap[a.mobile].route : 9999;
-      const rb = areaMap[b.mobile] ? areaMap[b.mobile].route : 9999;
-      if (ra !== rb) return ra - rb;
-      return String(a.name || '').localeCompare(String(b.name || ''));
-    });
-  const tcs = team.filter(t => t.role === 'tc')
-    .sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
-  const rows = dps.concat(tcs);
+  const roleF = (($('#teamRoleFilter') || {}).value || '').toLowerCase();
+  const stateF = (($('#teamStateFilter') || {}).value || '').toLowerCase();
+  const q = (ls('team').q || '').trim().toLowerCase();
 
-  lsClientPager('team', rows, (page) => {
+  const rows = team.filter(t => {
+    if (roleF && (t.role || '') !== roleF) return false;
+    const on = t.member_active !== false;
+    if (stateF === 'active' && !on) return false;
+    if (stateF === 'inactive' && on) return false;
+    if (stateF === 'noapp' && t.has_account) return false;
+    if (stateF === 'withapp' && !t.has_account) return false;
+    if (q) {
+      const hay = ((t.name || '') + ' ' + (t.mobile || '')).toLowerCase();
+      if (hay.indexOf(q) < 0) return false;
+    }
+    return true;
+  });
+
+  const byRoute = (a, b) => {
+    const ra = areaMap[a.mobile] ? areaMap[a.mobile].route : 9999;
+    const rb = areaMap[b.mobile] ? areaMap[b.mobile].route : 9999;
+    if (ra !== rb) return ra - rb;
+    return String(a.name || '').localeCompare(String(b.name || ''));
+  };
+  const byName = (a, b) =>
+    String(a.name || '').localeCompare(String(b.name || ''));
+  // poori team ke hisaab se counts (KPI hamesha poora team dikhaye)
+  const allDps = team.filter(t => t.role === 'dp' || t.role === 'both')
+    .sort(byRoute);
+  const allTcs = team.filter(t => t.role === 'tc').sort(byName);
+  const dps = rows.filter(t => t.role === 'dp' || t.role === 'both').sort(byRoute);
+  const tcs = rows.filter(t => t.role === 'tc').sort(byName);
+  return {rows: dps.concat(tcs), areaMap: areaMap, total: team.length,
+          dps: allDps.length, tcs: allTcs.length,
+          shown: rows.length,
+          withApp: team.filter(t => t.has_account).length,
+          active: team.filter(t => t.member_active !== false).length};
+}
+
+function renderTeamMembers(data) {
+  const tb = $('#rtDpTbl tbody');
+  if (!tb) return;
+  const info = teamRows();
+  const areaMap = info.areaMap;
+
+  const kp = [
+    ['Team Members', info.total, 'delivery boys + telecallers', 'info'],
+    ['Delivery Boys', info.dps, 'in the route order', 'purple'],
+    ['Telecallers', info.tcs, 'calling the customers', ''],
+    ['App Logins', info.withApp, 'can open the app', info.withApp ? 'ok' : 'warn'],
+  ];
+  const k = $('#teamKpis');
+  if (k) {
+    k.innerHTML = kp.map(c => `
+      <div class="kpi ${c[3]}">
+        <div class="kpi-label">${esc(c[0])}</div>
+        <div class="kpi-val">${esc(c[1])}</div>
+        <div class="kpi-sub">${esc(c[2])}</div>
+      </div>`).join('');
+  }
+  const badge = $('#badgeTeam');
+  if (badge) badge.textContent = info.total;
+  const sub = $('#teamSub');
+  if (sub) {
+    sub.textContent = `${info.total} team member(s) · ${info.dps} delivery boy ` +
+      `· ${info.tcs} telecaller · ${info.withApp} app login(s) ready` +
+      (info.shown !== info.total
+        ? ` · showing ${info.shown} matching member(s)` : '') + '.';
+  }
+
+  lsClientPager('team', info.rows, (page) => {
   tb.innerHTML = page.map((t, i) => {
     const a = areaMap[t.mobile];
     const hasAcc = !!t.has_account;
     const on = t.member_active !== false;
     const app = APP_FOR_ROLE[t.role] || '—';
     return `<tr>
+    <td class="sel"><input type="checkbox" class="ls-row" data-lskey="team"
+      data-sid="${esc(t.mobile || '')}"></td>
     <td class="num">${t.role === 'tc' ? '—' : (a ? a.route : '—')}</td>
     <td>${esc(t.name || '—')}</td>
     <td class="mono dim">${esc(t.mobile || '—')}</td>
@@ -2404,9 +2392,13 @@ function renderTeamMembers(data) {
       <button class="btn sm ghost" data-rt-del="${esc(t.mobile || '')}">
       Delete</button></td>
   </tr>`;
-  }).join('') || '<tr><td colspan="8" class="dim pad">No team member yet</td></tr>';
+  }).join('') || '<tr><td colspan="9" class="dim pad">No team member found</td></tr>';
+  lsSetIds('team', page.map(t => t.mobile).filter(Boolean));
+  lsWireChecks('team');
+  });   // lsClientPager('team') end
 
-  $$('#rtDpTbl button[data-rt-del]').forEach(b => b.onclick = async () => {    if (!confirm('Delete this person from the team?\n\n' +
+  $$('#rtDpTbl button[data-rt-del]').forEach(b => b.onclick = async () => {
+    if (!confirm('Delete this person from the team?\n\n' +
       'His assignments, app account (app login) and route are removed too. ' +
       'The shipment data stays.')) return;
     try {
@@ -2414,8 +2406,7 @@ function renderTeamMembers(data) {
         {method: 'DELETE'});
       if (!r.ok) { toast(r.error || 'Delete failed', 'bad'); return; }
       toast('Person deleted', 'ok');
-      loadRoutes();
-      loadCreateUsers();
+      loadTeamSection();
     } catch (e) { toast('Fail: ' + e.message, 'bad'); }
   });
   $$('#rtDpTbl button[data-rt-active]').forEach(b => b.onclick = async () => {
@@ -2427,9 +2418,7 @@ function renderTeamMembers(data) {
       });
       if (!r.ok) { toast(r.error || 'Fail', 'bad'); return; }
       toast(on ? 'Person made inactive' : 'Person made active', 'ok');
-      loadRoutes();
-      loadCreateUsers();
-      loadAppAccess();
+      loadTeamSection();
     } catch (e) { toast('Fail: ' + e.message, 'bad'); }
   });
   // "Create login" -> Create user card ka form pre-fill kar do
@@ -2453,7 +2442,44 @@ function renderTeamMembers(data) {
     if (card) card.scrollIntoView({ behavior: 'smooth', block: 'center' });
     if (p) setTimeout(() => p.focus(), 350);
   });
-  });   // lsClientPager('team') end
+}
+
+/* Team section load karo (list + app logins) */
+async function loadTeamSection() {
+  try {
+    await Promise.all([loadRoutes(), loadCreateUsers()]);
+    renderTeamMembers(ROUTES_LAST);
+  } catch (e) {
+    toast('Fail: ' + e.message, 'bad');
+  }
+}
+
+/* Selected team members ek saath delete */
+async function lsTeamDelete() {
+  const st = ls('team');
+  const ids = Array.from(st.sel).filter(Boolean);
+  if (!ids.length) { toast('Select rows first', 'bad'); return; }
+  const names = ids.map(m => {
+    const t = (CU_TEAM || {})[m];
+    return (t && t.name ? t.name : m) + ' (' + m + ')';
+  });
+  if (!confirm(
+    `Delete ${ids.length} selected team member(s)?\n\n` +
+    `${names.slice(0, 12).join('\n')}` +
+    `${names.length > 12 ? '\n…' : ''}\n\n` +
+    `Their assignments, app logins and routes are removed too. ` +
+    `The shipment data stays.`)) return;
+  try {
+    const r = await api('/api/team/bulk-delete', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({mobiles: ids})
+    });
+    if (!r.ok) { toast(r.error || 'Delete failed', 'bad'); return; }
+    st.sel.clear();
+    toast(`Deleted ${r.deleted_count || 0} team member(s)` +
+      ((r.failed_count || 0) ? ` · ${r.failed_count} failed` : ''), 'ok');
+    loadTeamSection();
+  } catch (e) { toast('Delete failed: ' + e.message, 'bad'); }
 }
 
 function sortAreas(dir) {
@@ -4348,8 +4374,8 @@ function showView(v) {
   if (v === 'bags') loadBags();
   if (v === 'items') loadItems();
   if (v === 'itemlist') loadItemList();
-  if (v === 'itemmatch') loadItemMatch();
   if (v === 'leads') loadLeads();
+  if (v === 'team') loadTeamSection();
   if (v === 'routes') { loadRoutes(); loadCreateUsers(); }
   if (v === 'advance') loadAdvance();
   if (v === 'reports') loadReports(REP_TAB);
@@ -4373,7 +4399,6 @@ function init() {
   lsInit('bags', loadBags, 'bags');
   lsInit('items', loadItems, 'items');
   lsInit('itemlist', loadItemList, 'itemlist');
-  lsInit('itemmatch', loadItemMatch, 'itemmatch');
   lsInit('leads', loadLeads, 'leads');
   lsInit('hubs', () => loadHubs(), 'hubs');
   lsInit('advrows', loadAdvanceRows, 'shipments');
@@ -4451,18 +4476,31 @@ function init() {
   const dlvDay = $('#dlvDay');
   if (dlvDay) dlvDay.onchange = loadDeliveryRecords;
 
-  // Item List (product selection -> single search)
+  // Item Search (keyword wise -> single search for the selected products)
   const ilSearch = $('#ilSearch');
+  const ilRunSearch = () => {
+    ls('itemlist').page = 1;
+    IL_SEL.clear();
+    IL_MAP = {};
+    loadItemList();
+  };
   if (ilSearch) {
     let ilT = null;
     ilSearch.oninput = () => {
       clearTimeout(ilT);
-      ilT = setTimeout(() => {
-        ls('itemlist').page = 1;
-        loadItemList();
-      }, 300);
+      ilT = setTimeout(ilRunSearch, 400);
+    };
+    ilSearch.onkeydown = e => {
+      if (e.key === 'Enter') { e.preventDefault(); ilRunSearch(); }
     };
   }
+  const ilKwBtn = $('#ilSearchBtn');
+  if (ilKwBtn) ilKwBtn.onclick = ilRunSearch;
+  const ilKwClear = $('#ilClearKw');
+  if (ilKwClear) ilKwClear.onclick = () => {
+    if (ilSearch) ilSearch.value = '';
+    ilRunSearch();
+  };
   const ilAll = $('#ilAllBtn');
   if (ilAll) ilAll.onclick = () => {
     IL_ROWS.forEach(r => IL_SEL.add(r.key));
@@ -4473,10 +4511,24 @@ function init() {
     IL_SEL.clear();
     renderItemList();
   };
-  const ilRun = $('#ilSearchBtn');
+  const ilRun = $('#ilSingleBtn');
   if (ilRun) ilRun.onclick = runItemSingleSearch;
   const ilDel = $('#ilDeleteBtn');
   if (ilDel) ilDel.onclick = deleteSelectedItems;
+
+  // Team Members (own section) - role / status filter
+  const teamRole = $('#teamRoleFilter');
+  if (teamRole) teamRole.onchange = () => {
+    ls('team').page = 1;
+    ls('team').sel.clear();
+    renderTeamMembers(ROUTES_LAST);
+  };
+  const teamState = $('#teamStateFilter');
+  if (teamState) teamState.onchange = () => {
+    ls('team').page = 1;
+    ls('team').sel.clear();
+    renderTeamMembers(ROUTES_LAST);
+  };
   // Hubs (hub-wise delivery partner + bridge number)
   const hubSearch = $('#hubSearch');
   if (hubSearch) {
@@ -4737,13 +4789,6 @@ function init() {
   $('#logoutBtn').onclick = async () => {
     try { await fetch('/api/logout', { method: 'POST' }); } catch (e) {}
     location.href = '/login';
-  };
-
-  /* ── ITEM MATCH search ── */
-  let it;
-  $('#imSearch').oninput = e => {
-    clearTimeout(it);
-    it = setTimeout(() => { ls('itemmatch').page = 1; loadItemMatch(); }, 300);
   };
 
   /* ── LEADS ── */
