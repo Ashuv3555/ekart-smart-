@@ -1750,11 +1750,13 @@ async function loadHealth() {
     }
     // ── devices (VPN laptop) ──
     let vpnDown = false;
+    let staleHost = '';
     (d.devices || []).forEach(v => {
       const note = String(v.vpn || '');
       const off = note.toLowerCase().indexOf('vpn off') >= 0;
       if (off) vpnDown = true;
       const ok = !off && v.age_min != null && v.age_min < 8;
+      if (!off && !ok) staleHost = v.host || '';
       h += `<div class="h-row">
         <div><div class="h-name">${esc(v.host || '?')}</div>
           <div class="h-sub" ${off ? 'style="color:var(--bad)"' : ''}>${esc(note)}</div></div>
@@ -1774,6 +1776,13 @@ async function loadHealth() {
         The VPN laptop is not connected to Accops. Open Accops HySecure on
         DESKTOP-3631OUD and log in (a "Login into HySecure" or "Idle timeout"
         dialog is waiting). Searches cannot reach TMS until the tunnel is up.
+      </div>`;
+    } else if (staleHost) {
+      h += `<div class="msg bad show">
+        The VPN laptop worker (${esc(staleHost)}) is offline - it has not sent
+        a heartbeat for a while. Switch that laptop on and make sure the
+        worker is running. Bulk jobs (import, contact fill, pull) pause
+        automatically and continue when it is back.
       </div>`;
     }
     if (d.counts && d.counts.length) {

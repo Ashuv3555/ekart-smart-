@@ -26,13 +26,17 @@ PRIVATE_DIR = os.environ.get("EKART_PRIVATE_DIR") or os.path.join(
     "data", "private")
 STATE_FILE = os.path.join(PRIVATE_DIR, "contact_bulk_state.json")
 
-WORKERS = int(os.environ.get("EKART_CONTACT_WORKERS", "10"))
-BATCH = int(os.environ.get("EKART_CONTACT_BATCH", "25"))
+WORKERS = int(os.environ.get("EKART_CONTACT_WORKERS", "6"))
+BATCH = int(os.environ.get("EKART_CONTACT_BATCH", "20"))
 MAX_IDS = int(os.environ.get("EKART_CONTACT_MAX", "5000"))
-# Per-ID detail call ~60-90 s lagti hai - isliye timeout 90 s aur poll sleep
+# Per-ID detail call ~60-90 s lagti hai - isliye timeout 120 s aur poll sleep
 # 1.5 s (relay se result thoda der aata hai).
-DETAIL_TIMEOUT = int(os.environ.get("EKART_CONTACT_TIMEOUT", "90"))
+DETAIL_TIMEOUT = int(os.environ.get("EKART_CONTACT_TIMEOUT", "120"))
 POLL_SLEEP = float(os.environ.get("EKART_CONTACT_POLL_SLEEP", "1.5"))
+# Kitni baar retry kare (transient error - timeout / relay down)
+MAX_ATTEMPTS = int(os.environ.get("EKART_CONTACT_ATTEMPTS", "3"))
+# Har N batch ke baad VPN laptop worker online hai ya nahi - check karo
+WORKER_CHECK_EVERY = int(os.environ.get("EKART_CONTACT_CHECK_EVERY", "4"))
 
 _lock = threading.Lock()
 _run_lock = threading.Lock()
@@ -83,6 +87,32 @@ _missing_cache = {"at": 0.0, "rows": []}
 def _invalidate():
     _missing_cache["at"] = 0.0
     _missing_cache["rows"] = []
+
+
+def _cache_details(flat):
+    """Naye customer details in-memory store me daal do.
+
+    PII file (private/detail_pii.json) likhne ke baad store ka in-memory
+    copy stale ho jata hai - "contact missing" list phir purana data
+    dikhati hai. Isliye naye records yahin update karte hain (poora file
+    reload karne ki zaroorat nahi).
+    """
+    if not flat:
+        return
+    try:
+        state = store.load()
+        dmap = state.get("detail")
+        if not isinstance(dmap, dict):
+            return
+        for sid, rec in flat.items():
+            cur = dict(dmap.get(sid) or {})
+            for k, v in (rec or {}).items():
+                if v not in (None, "", [], {}):
+                    cur[k] = v
+            cur.setdefault("shipment_id", sid)
+            dmap[sid] = cur
+    except Exception:
+        pass
 
 
 def _detail_map():
@@ -276,48 +306,58 @@ def _fetch_one(sid):
     breaker bhi lagata hai - bulk me usse har 2 fail ke baad 5 min ke liye
     detail endpoint skip ho jata tha. Yahan direct _detail_raw use hota hai
     (circuit=False) - bilkul waisa hi jaisa bulk pull karta hai.
+
+    Returns (sid, raw_detail, error).
     """
     try:
         rec = tms._detail_raw(sid, timeout=DETAIL_TIMEOUT, circuit=False,
                               poll_sleep=POLL_SLEEP) or {}
     except Exception as e:
-        return sid, None, "%s: %s" % (type(e).__name__, e)
+        return sid, {}, "%s: %s" % (type(e).__name__, e)
     if rec.get("_error"):
-        return sid, None, (rec or {}).get("_error") or "not found"
+        return sid, {}, (rec or {}).get("_error") or "not found"
     if not rec:
-        return sid, None, "not found"
-    try:
-        ingest.merge_details({sid: rec})
-    except Exception:
-        pass
-    _invalidate()
-    d = (store.detail(sid) or {})
-    return sid, (contact.contact_of(d) or None), ""
+        return sid, {}, "not found"
+    return sid, rec, ""
+
+
+def _is_transient(err):
+    """Ye error dobara try karne se theek ho sakta hai?"""
+    e = str(err or "").lower()
+    if "not found" in e or "http 404" in e:
+        return False
+    return True
 
 
 def _run(progress):
     from concurrent.futures import ThreadPoolExecutor, as_completed
+    try:
+        from tools.build_data import build_detail
+    except ImportError:                     # direct module import
+        from build_data import build_detail   # type: ignore
     with _run_lock:
         st = _state()
         try:
-            done = 0
-            found = 0
-            errors = 0
-            done_all = set()
+            done = int(st.get("done") or 0)
+            found = int(st.get("found") or 0)
+            errors = int(st.get("errors") or 0)
+            no_contact = int(st.get("no_contact") or 0)
+            done_all = set(st.get("done_all") or [])
+            attempts = dict(st.get("attempts") or {})
+            batches = int(st.get("batches") or 0)
+            pause_reason = ""
             # "Fetch all" ek hi run me poori missing queue khatam karta hai -
             # batch khatam hone par agle 5,000 missing IDs apne aap pick ho
             # jate hain (user ko baar baar click nahi karna padta).
             while True:
+                if _cancel.is_set():
+                    pause_reason = "cancelled by admin"
+                    break
                 # Bulk import (50k+ IDs) chal raha hai to usko relay do -
                 # contact fill baad me, warna dono ek saath slow ho jate hain.
                 if _import_running():
-                    st["status"] = "paused"
-                    st["phase"] = "paused"
-                    st["error"] = ("a bulk import is running - the customer "
-                                   "contact fill will continue after it")
-                    _save_state(st)
-                    print("[CONTACT] paused - a bulk import is running",
-                          flush=True)
+                    pause_reason = ("a bulk import is running - the customer "
+                                    "contact fill will continue after it")
                     break
                 pending = list(st.get("pending") or [])
                 if not pending:
@@ -335,29 +375,76 @@ def _run(progress):
                             break
                     else:
                         break
+                # ── VPN laptop worker online hai? ───────────────────────
+                # Laptop offline ho to relay pe request pile up hoti hai
+                # (har ID 4 minute wait karke fail) - isliye ruk jaate
+                # hain aur user ko message dikhate hain.
+                if batches % WORKER_CHECK_EVERY == 0:
+                    w = tms.worker_online()
+                    if not w.get("ok"):
+                        pause_reason = (
+                            "the VPN laptop worker is not available (%s) - "
+                            "the customer contact fill will continue "
+                            "automatically when it is back"
+                            % (w.get("reason") or "offline"))
+                        break
+                chunk = pending[:BATCH]
+                ok_recs = {}
+                failed = []
                 with ThreadPoolExecutor(max_workers=WORKERS) as ex:
-                    futs = {ex.submit(_fetch_one, sid): sid for sid in pending}
+                    futs = {ex.submit(_fetch_one, sid): sid for sid in chunk}
                     for f in as_completed(futs):
-                        if _cancel.is_set():
-                            break
                         sid = futs[f]
                         try:
-                            _, det, err = f.result()
-                        except Exception:
-                            det, err = None, "failed"
-                        done_all.add(sid)
-                        if det:
-                            found += 1
+                            _, rec, err = f.result()
+                        except Exception as e:
+                            rec, err = {}, "%s: %s" % (type(e).__name__, e)
+                        if err:
+                            failed.append((sid, err))
+                            st["last_error"] = str(err)[:200]
                         else:
-                            errors += 1
-                        done += 1
-                        st["pending"] = [x for x in pending if x not in done_all]
-                        st["done"] = done
-                        st["found"] = found
-                        st["errors"] = errors
-                        _save_state(st)
-                        if progress:
-                            progress(done, len(pending), "customer contact")
+                            ok_recs[sid] = rec
+                batches += 1
+                # ── poora chunk ek hi write me merge karo ───────────────
+                if ok_recs:
+                    try:
+                        ingest.merge_details(ok_recs)
+                    except Exception as e:
+                        print("[CONTACT] merge failed: %s: %s"
+                              % (type(e).__name__, e), flush=True)
+                # customer contact check (record ke andar hai - PII file
+                # ka in-memory copy stale ho sakti hai, isliye record se
+                # hi dekhte hain)
+                flat = build_detail({"results": ok_recs})
+                _cache_details(flat)
+                for sid in ok_recs:
+                    fr = flat.get(sid) or {}
+                    if contact.has_contact(fr):
+                        found += 1
+                    else:
+                        no_contact += 1
+                done += len(chunk)
+                errors += len(failed)
+                # fail hue IDs ek dobara try honge (transient error)
+                retry = []
+                for sid, err in failed:
+                    n = int(attempts.get(sid) or 0) + 1
+                    attempts[sid] = n
+                    if n < MAX_ATTEMPTS and _is_transient(err):
+                        retry.append(sid)
+                processed = set(ok_recs) | set(s for s, _ in failed)
+                done_all |= processed
+                st["pending"] = [x for x in pending if x not in processed] + retry
+                st["done"] = done
+                st["found"] = found
+                st["errors"] = errors
+                st["no_contact"] = no_contact
+                st["attempts"] = attempts
+                st["done_all"] = sorted(done_all)
+                st["batches"] = batches
+                _save_state(st)
+                if progress:
+                    progress(done, len(st["pending"]), "customer contact")
             try:
                 store.reload()
             except Exception:
@@ -366,8 +453,9 @@ def _run(progress):
             if st.get("pending"):
                 st["status"] = "paused"
                 st["phase"] = "paused"
-                st["error"] = ("the relay / TMS did not answer - %d shipment(s) "
-                               "are still pending" % len(st["pending"]))
+                st["error"] = pause_reason or (
+                    "the relay / TMS did not answer - %d shipment(s) are still "
+                    "pending" % len(st["pending"]))
             else:
                 st["status"] = "done"
                 st["phase"] = "done"
@@ -375,7 +463,7 @@ def _run(progress):
                 st["error"] = ""
             _save_state(st)
             return {"total": st.get("total"), "done": done, "found": found,
-                    "errors": errors}
+                    "errors": errors, "no_contact": no_contact}
         except Exception as e:
             st["status"] = "paused"
             st["error"] = "%s: %s" % (type(e).__name__, e)

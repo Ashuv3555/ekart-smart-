@@ -246,6 +246,21 @@ def _phase_multi(st, progress):
     while pending:
         if _cancel.is_set():
             return
+        # ── VPN laptop worker online hai? ───────────────────────────────
+        # Laptop offline ho to har chunk 4-5 minute wait karke fail hota
+        # hai (relay pe request atak jaati hai).
+        w = tms.worker_online()
+        if not w.get("ok"):
+            st["status"] = "paused"
+            st["phase"] = "paused"
+            st["error"] = (
+                "the VPN laptop worker is not available (%s) - the bag follow "
+                "is paused and will continue when the worker is back."
+                % (w.get("reason") or "offline"))
+            st["updated"] = _stamp()
+            _write_state(st)
+            print("[BAGFOLLOW] paused - %s" % st["error"], flush=True)
+            return
         chunk = pending[:MULTI_CHUNK]
         recs = tms.multi_track(chunk, chunk=MULTI_CHUNK, timeout=280)
         if recs:
@@ -329,6 +344,20 @@ def _phase_detail(st, progress):
             flush()
             if progress:
                 progress(done, len(pending), "customer contact")
+            # ── VPN laptop worker offline ho gaya? ───────────────────────
+            if done % 25 == 0 and errors >= 10:
+                w = tms.worker_online()
+                if not w.get("ok"):
+                    st["status"] = "paused"
+                    st["error"] = (
+                        "the VPN laptop worker is not available (%s) - the bag "
+                        "follow is paused."
+                        % (w.get("reason") or "offline"))
+                    st["updated"] = _stamp()
+                    _write_state(st)
+                    print("[BAGFOLLOW] detail paused - %s" % st["error"],
+                          flush=True)
+                    break
     flush(force=True)
     st["detail_pending"] = [x for x in pending if x not in done_set]
     st["errors"] = (st.get("errors") or 0) + errors

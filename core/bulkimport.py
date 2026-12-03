@@ -352,6 +352,24 @@ def _phase_multi(st, ids, progress):
         while cur < len(ids):
             if _cancel.is_set():
                 break
+            # ── VPN laptop worker online hai? ───────────────────────────
+            # Laptop offline ho to har chunk 4-5 minute wait karke fail
+            # hota hai (relay pe request atak jaati hai). Isliye pehle
+            # check karo - worker wapas aayega to job khud chalega.
+            w = tms.worker_online()
+            if not w.get("ok"):
+                st["status"] = "paused"
+                st["phase"] = "paused"
+                st["error"] = (
+                    "the VPN laptop worker is not available (%s) - the import "
+                    "is paused and your ID list is safe. It continues "
+                    "automatically when the worker is back."
+                    % (w.get("reason") or "offline"))
+                st["updated"] = _stamp()
+                _write_state(st)
+                print("[IMPORT] paused at %d - %s" % (cur, st["error"]),
+                      flush=True)
+                break
             chunk = ids[cur:cur + MULTI_CHUNK]
             try:
                 recs = tms.multi_track(chunk, chunk=MULTI_CHUNK, timeout=280)
@@ -473,6 +491,22 @@ def _phase_detail(st, progress):
             # sab fail ho raha hai (relay/TMS down) - ruk jao
             if last_fail >= 30:
                 break
+            # ── VPN laptop worker offline ho gaya? ───────────────────────
+            # 30 consecutive fail = worker band hai. Ruk jao, warna har
+            # ID 2 minute wait karke fail hoga.
+            if done % 25 == 0 and last_fail >= 10:
+                w = tms.worker_online()
+                if not w.get("ok"):
+                    st["status"] = "paused"
+                    st["phase"] = "paused"
+                    st["error"] = (
+                        "the VPN laptop worker is not available (%s) - the "
+                        "import is paused and your ID list is safe."
+                        % (w.get("reason") or "offline"))
+                    _write_state(st)
+                    print("[IMPORT] detail paused - %s" % st["error"],
+                          flush=True)
+                    break
     finally:
         ex.shutdown(wait=True)
     flush(force=True)

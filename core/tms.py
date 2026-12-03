@@ -944,6 +944,60 @@ def vpn_canary(timeout=10):
             "secs": round(time.time() - t0, 1)}
 
 
+def _device_age_min(last_seen):
+    """Heartbeat ki age (minute) - UTC parse karke."""
+    try:
+        import calendar
+        ls = str(last_seen or "")
+        t = time.strptime(ls[:19], "%Y-%m-%d %H:%M:%S")
+        # last_seen UTC me hota hai - calendar.timegm use karo
+        # (time.mktime local time maanta hai -> age galat nikalta hai)
+        return round((time.time() - calendar.timegm(t)) / 60.0, 1)
+    except Exception:
+        return None
+
+
+def worker_online(timeout=25, target=None, stale_minutes=10):
+    """VPN laptop worker abhi ONLINE hai? (relay heartbeat se, LIVE)
+
+    Bulk jobs (import / pull / contact fill) ke liye - agar worker offline
+    hai to relay pe request pile up hoti hai aur har ID 4 minute wait
+    karke fail hota hai. Isliye job ruk jaata hai aur user ko message
+    dikhata hai.
+
+    ⚠️ Ye canary NAHI chalata (canary ko worker chahiye hi) - sirf
+    heartbeat age + VPN note dekhta hai.
+    """
+    tgt = (target or PREFER_HOST).lower()
+    try:
+        st = client_status(timeout=timeout)
+    except Exception as e:
+        return {"ok": True, "host": tgt, "reason": "", "unknown": True,
+                "error": "%s: %s" % (type(e).__name__, e)}
+    devs = st.get("devices") or []
+    if not devs:
+        # device list nahi mili - block mat karo (relay version mismatch)
+        return {"ok": True, "host": tgt, "reason": "", "unknown": True}
+    for d in devs:
+        if str(d.get("host") or "").lower() != tgt:
+            continue
+        vpn = str(d.get("vpn") or "")
+        age = _device_age_min(d.get("last_seen"))
+        low = vpn.lower()
+        if "vpn off" in low:
+            return {"ok": False, "host": d.get("host"), "vpn": vpn,
+                    "age_min": age,
+                    "reason": "%s reports the VPN is OFF" % d.get("host")}
+        if age is not None and age > stale_minutes:
+            return {"ok": False, "host": d.get("host"), "vpn": vpn,
+                    "age_min": age,
+                    "reason": ("%s has not sent a heartbeat for %.0f minutes"
+                               % (d.get("host"), age))}
+        return {"ok": True, "host": d.get("host"), "vpn": vpn, "age_min": age,
+                "reason": ""}
+    return {"ok": True, "host": tgt, "reason": "", "unknown": True}
+
+
 def vpn_ready(target=None, stale_minutes=12):
     """VPN laptop ka live status - search se pehle check (2-3 second).
 
@@ -960,16 +1014,7 @@ def vpn_ready(target=None, stale_minutes=12):
         if str(d.get("host") or "").lower() != tgt:
             continue
         vpn = str(d.get("vpn") or "")
-        age_min = None
-        try:
-            import calendar
-            ls = str(d.get("last_seen") or "")
-            t = time.strptime(ls[:19], "%Y-%m-%d %H:%M:%S")
-            # last_seen UTC me hota hai - calendar.timegm use karo
-            # (time.mktime local time maanta hai -> age galat nikalta hai)
-            age_min = round((time.time() - calendar.timegm(t)) / 60.0, 1)
-        except Exception:
-            pass
+        age_min = _device_age_min(d.get("last_seen"))
         low = vpn.lower()
         off = "vpn off" in low
         # worker "VPN ON (server HTTP 500)" bolta hai matlab tunnel UP hai,

@@ -3244,11 +3244,24 @@ _t32 = _tempfile2.mkdtemp(prefix="ekart_cmbulk_")
 _t32_priv = os.path.join(_t32, "private")
 os.makedirs(_t32_priv, exist_ok=True)
 _saved32 = (_cmb2.PRIVATE_DIR, _cmb2.STATE_FILE, _cmb2.tms.secret,
-            _cmb2._fetch_one, _cmb2.missing_ids, _cmb2.jobs.start)
+            _cmb2._fetch_one, _cmb2.missing_ids, _cmb2.jobs.start,
+            _cmb2.ingest.merge_details, _cmb2._cache_details,
+            _cmb2.store.reload, _cmb2.tms.worker_online)
 _cmb2.PRIVATE_DIR = _t32_priv
 _cmb2.STATE_FILE = os.path.join(_t32_priv, "contact_bulk_state.json")
 _cmb2.tms.secret = lambda: "test-secret"
-_cmb2._fetch_one = lambda sid: (sid, {"customer_name": "Test %s" % sid}, "")
+# ⚠️ _fetch_one ab RAW TMS record return karta hai (customer_info nested) -
+#    contact usi se nikalta hai (build_detail).
+_cmb2._fetch_one = lambda sid: (
+    sid, {"customer_info": {"name": "Test %s" % sid, "pincode": "110001"}}, "")
+# PII file likhte mat (test me real data file nahi badalni chahiye)
+_cmb2.ingest.merge_details = lambda recs, **kw: {"pii": len(recs or {}),
+                                                 "total": len(recs or {})}
+_cmb2._cache_details = lambda flat: None
+_cmb2.store.reload = lambda: None
+# worker check (network call nahi hona chahiye test me)
+_cmb2.tms.worker_online = lambda *a, **k: {"ok": True, "host": "TEST",
+                                            "reason": ""}
 _batch = {"n": 0}
 
 
@@ -3282,8 +3295,98 @@ except Exception as _e32:
         % (type(_e32).__name__, _e32))
 finally:
     (_cmb2.PRIVATE_DIR, _cmb2.STATE_FILE, _cmb2.tms.secret,
-     _cmb2._fetch_one, _cmb2.missing_ids, _cmb2.jobs.start) = _saved32
+     _cmb2._fetch_one, _cmb2.missing_ids, _cmb2.jobs.start,
+     _cmb2.ingest.merge_details, _cmb2._cache_details,
+     _cmb2.store.reload, _cmb2.tms.worker_online) = _saved32
     _shutil2.rmtree(_t32, ignore_errors=True)
+
+
+section("33. VPN WORKER OFFLINE: jobs pause, worker_online logic")
+# Jab VPN laptop ka worker offline ho to bulk job REQUEST nahi bhejni
+# chahiye (relay pe pile up hoti hai) - pause ho ke message dikhana chahiye.
+from core import contact_bulk as _cmb3
+from core import tms as _tms33
+
+# ── worker_online logic (relay ke bina, mocked device list) ──
+_saved33 = (_tms33.client_status, _tms33.PREFER_HOST)
+_now33 = time.time()
+_utc33 = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(_now33 - 3600))
+_tms33.client_status = lambda timeout=25: {
+    "ok": True, "devices": [{"host": "DESKTOP-TEST", "vpn": "VPN ON",
+                              "last_seen": _utc33}]}
+_tms33.PREFER_HOST = "DESKTOP-TEST"
+try:
+    _w33 = _tms33.worker_online()
+    if not _w33.get("ok") and "heartbeat" in str(_w33.get("reason") or ""):
+        ok("worker_online -> stale worker = not ok (%s)"
+           % (_w33.get("reason") or ""))
+    else:
+        bad("worker_online stale check galat: %s" % _w33)
+    _tms33.client_status = lambda timeout=25: {
+        "ok": True, "devices": [{"host": "DESKTOP-TEST",
+                                  "vpn": "VPN OFF (connection timeout)",
+                                  "last_seen": time.strftime(
+                                      "%Y-%m-%d %H:%M:%S", time.gmtime())}]}
+    _w33b = _tms33.worker_online()
+    if not _w33b.get("ok") and "VPN is OFF" in str(_w33b.get("reason") or ""):
+        ok("worker_online -> VPN OFF = not ok (%s)"
+           % (_w33b.get("reason") or ""))
+    else:
+        bad("worker_online VPN OFF check galat: %s" % _w33b)
+    _tms33.client_status = lambda timeout=25: {
+        "ok": True, "devices": [{"host": "DESKTOP-TEST", "vpn": "VPN ON",
+                                  "last_seen": time.strftime(
+                                      "%Y-%m-%d %H:%M:%S", time.gmtime())}]}
+    if _tms33.worker_online().get("ok"):
+        ok("worker_online -> fresh worker = ok")
+    else:
+        bad("worker_online fresh check galat")
+finally:
+    _tms33.client_status, _tms33.PREFER_HOST = _saved33
+
+# ── contact bulk: worker offline -> pause, TMS call zero ──
+_t33 = _tempfile2.mkdtemp(prefix="ekart_cmbulk3_")
+_t33_priv = os.path.join(_t33, "private")
+os.makedirs(_t33_priv, exist_ok=True)
+_saved33b = (_cmb3.PRIVATE_DIR, _cmb3.STATE_FILE, _cmb3.tms.secret,
+             _cmb3._fetch_one, _cmb3.jobs.start, _cmb3.tms.worker_online,
+             _cmb3.store.reload)
+_cmb3.PRIVATE_DIR = _t33_priv
+_cmb3.STATE_FILE = os.path.join(_t33_priv, "contact_bulk_state.json")
+_cmb3.tms.secret = lambda: "test-secret"
+_cmb3.store.reload = lambda: None
+_called33 = {"n": 0}
+
+
+def _no_call33(sid):
+    _called33["n"] += 1
+    return sid, {}, "should not be called"
+
+
+_cmb3._fetch_one = _no_call33
+_cmb3.tms.worker_online = lambda *a, **k: {
+    "ok": False, "host": "DESKTOP-TEST",
+    "reason": "DESKTOP-TEST has not sent a heartbeat for 42 minutes"}
+_cmb3.jobs.start = lambda fn, kind=None, meta=None: (
+    fn(lambda *a, **k: None), "job-test")[1]
+try:
+    _r33 = _cmb3.start(ids=["ZZOFFLINE001"], with_missing=False)
+    _st33 = _cmb3.status()
+    if _st33.get("status") == "paused" and "not available" in str(
+            _st33.get("error") or ""):
+        ok("worker offline -> contact fill paused (message shown)")
+    else:
+        bad("worker offline par pause nahi hua: %s" % _st33)
+    if not _called33["n"]:
+        ok("worker offline -> zero TMS calls (relay safe)")
+    else:
+        bad("worker offline par %d TMS call ho gaye" % _called33["n"])
+except Exception as _e33:
+    bad("worker offline test crash: %s: %s" % (type(_e33).__name__, _e33))
+finally:
+    (_cmb3.PRIVATE_DIR, _cmb3.STATE_FILE, _cmb3.tms.secret, _cmb3._fetch_one,
+     _cmb3.jobs.start, _cmb3.tms.worker_online, _cmb3.store.reload) = _saved33b
+    _shutil2.rmtree(_t33, ignore_errors=True)
 
 
 section("8. SECRET SCAN")

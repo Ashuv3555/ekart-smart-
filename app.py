@@ -3407,6 +3407,41 @@ threading.Thread(target=_auto_resume_pull, daemon=True).start()
 # ── BACKGROUND SCHEDULERS (backup, sheet mirror, daily summary, retry) ───
 # Hostinger par cron nahi hai - isliye ye app ke andar chalte hain.
 # Selftest me EKART_SCHEDULERS=0 se band hote hain.
+def _job_watchdog():
+    """VPN laptop worker wapas aaye to paused job APNE AAP resume.
+
+    Worker offline hote hi bulk jobs (import / contact fill / pull / bag
+    follow) pause ho jate hain - ID list safe rehti hai. Laptop wapas
+    aata hai to user ko kuch dabane ki zaroorat nahi.
+    """
+    while True:
+        time.sleep(120)
+        try:
+            w = tms.worker_online()
+            if not w.get("ok"):
+                continue
+            for mod, kind in ((contact_bulk, "contact"), (bulkimport, "import"),
+                              (bulkpull, "pull"), (bagfollow, "bagfollow")):
+                try:
+                    st = mod.status()
+                except Exception:
+                    continue
+                if st.get("status") != "paused":
+                    continue
+                err = str(st.get("error") or "")
+                if "cancelled by admin" in err:
+                    continue
+                try:
+                    mod.resume()
+                    print("[WATCHDOG] resumed the %s job" % kind, flush=True)
+                except Exception as e:
+                    print("[WATCHDOG] resume %s failed: %s: %s"
+                          % (kind, type(e).__name__, e), flush=True)
+        except Exception as e:
+            print("[WATCHDOG] failed: %s: %s" % (type(e).__name__, e),
+                  flush=True)
+
+
 def _start_schedulers():
     if os.environ.get("EKART_SCHEDULERS", "1") == "0":
         return
@@ -3419,6 +3454,11 @@ def _start_schedulers():
             print("[SCHED] %s scheduler started" % name, flush=True)
         except Exception as e:
             print("[SCHED] %s scheduler failed: %s" % (name, e), flush=True)
+    try:
+        threading.Thread(target=_job_watchdog, daemon=True).start()
+        print("[SCHED] job watchdog started", flush=True)
+    except Exception as e:
+        print("[SCHED] job watchdog failed: %s" % (name, e), flush=True)
 
 
 _start_schedulers()

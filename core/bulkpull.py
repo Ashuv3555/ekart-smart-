@@ -349,6 +349,22 @@ def _phase_detail(st, progress):
                           % (err_count, err_sample), flush=True)
                     ex.shutdown(wait=False, cancel_futures=True)
                     break
+                # ── VPN laptop worker offline ho gaya? ───────────────────
+                # 10 consecutive fail + worker stale = laptop band hai.
+                # Ruk jao (ID list safe rehti hai).
+                if n_done % 25 == 0 and last_fail >= 10:
+                    w = tms.worker_online()
+                    if not w.get("ok"):
+                        st["status"] = "paused"
+                        st["error"] = (
+                            "the VPN laptop worker is not available (%s) - "
+                            "the pull is paused."
+                            % (w.get("reason") or "offline"))
+                        _write_state(st)
+                        print("[PULL] detail paused - %s" % st["error"],
+                              flush=True)
+                        ex.shutdown(wait=False, cancel_futures=True)
+                        break
         finally:
             ex.shutdown(wait=True)
         return retry_ids, err_count
