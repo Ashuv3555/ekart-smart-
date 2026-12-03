@@ -90,6 +90,34 @@ def prune(keep=None):
     return {"ok": True, "removed": removed, "kept": min(len(items), keep)}
 
 
+def _checkpoint_sqlite():
+    """SQLite WAL ko flush karo (backup me poora DB mile, na ki half).
+
+    Data layer SQLite hai (data/ekart.db + private/ekart_pii.db) - WAL mode
+    me recent writes -wal file me rehte hain. Backup se pehle checkpoint
+    kar dete hain taaki archive me pura data ho.
+    """
+    try:
+        from core import sq
+    except ImportError:                     # direct module import
+        try:
+            from . import sq  # type: ignore
+        except Exception:
+            return False
+    ok = False
+    for path in (getattr(sq, "DB_FILE", None), getattr(sq, "PII_FILE", None)):
+        if not path:
+            continue
+        try:
+            conn = sq.connect(path)
+            conn.execute("PRAGMA wal_checkpoint(FULL)")
+            conn.commit()
+            ok = True
+        except Exception:
+            continue
+    return ok
+
+
 def backup_now(reason="manual"):
     """Abhi backup banao."""
     with _lock:
@@ -98,6 +126,7 @@ def backup_now(reason="manual"):
         path = os.path.join(BACKUP_DIR, name)
         n_files = 0
         try:
+            _checkpoint_sqlite()
             with tarfile.open(path, "w:gz") as tf:
                 for folder, arc in ((PRIVATE_DIR, "private"),
                                     (DATA_DIR, "data")):

@@ -26,9 +26,9 @@ import threading
 import time
 
 try:
-    from core import ingest, leads, ops, paths, store
+    from core import ingest, leads, ops, paths, sq, store
 except ImportError:                     # direct module import
-    from . import ingest, leads, ops, paths, store  # type: ignore
+    from . import ingest, leads, ops, paths, sq, store  # type: ignore
 
 PRIVATE_DIR = paths.PRIVATE_DIR
 DATA_DIR = paths.DATA_DIR
@@ -142,9 +142,9 @@ def preview(prefix=None, pos4=None):
 
     store.load()
     st = store.load()
-    shipments = [s for s in st["shipments"] if m(s.get("shipment_id"))]
-    items = [i for i in st["items"] if m(i.get("shipment_id"))]
-    detail = [k for k in (st["detail"] or {}) if m(k)]
+    ship_ids = [sid for sid in sq.shipment_ids() if m(sid)]
+    item_ids = [i for i in sq.item_shipment_ids() if m(i)]
+    detail = [k for k in sq.detail_ids() if m(k)]
     bags_hit = 0
     bag_links = 0
     bags = st["bags"] or []
@@ -176,15 +176,15 @@ def preview(prefix=None, pos4=None):
         bridges = {}
     bridge_hit = [k for k in bridges if m(k)]
 
-    total_ship = len(st["shipments"])
+    total_ship = sq.shipment_count()
     return {
         "ok": True,
         "prefixes": prefixes,
         "pos4": p4,
-        "shipments": len(shipments),
+        "shipments": len(ship_ids),
         "shipments_total": total_ship,
-        "shipments_remaining": max(0, total_ship - len(shipments)),
-        "items": len(items),
+        "shipments_remaining": max(0, total_ship - len(ship_ids)),
+        "items": len(item_ids),
         "detail_pii": len(detail),
         "bags": bags_hit,
         "bag_links": bag_links,
@@ -192,10 +192,10 @@ def preview(prefix=None, pos4=None):
         "lead_status": len(status_hit),
         "calls": call_rows,
         "bridge": len(bridge_hit),
-        "total_records": (len(shipments) + len(items) + len(detail)
+        "total_records": (len(ship_ids) + len(item_ids) + len(detail)
                           + len(assign_hit) + len(status_hit) + call_rows
                           + len(bridge_hit) + bag_links),
-        "sample": sorted(s.get("shipment_id") for s in shipments[:12]),
+        "sample": sorted(ship_ids[:12]),
     }
 
 
@@ -228,28 +228,14 @@ def purge(prefix=None, pos4=None, confirm="", backup=True):
         out = {"ok": True, "prefixes": prefixes, "pos4": p4,
                "deleted": {}, "backup": ""}
 
-        # 1) shipments + items
-        sp = os.path.join(DATA_DIR, "shipments.json")
-        ip = os.path.join(DATA_DIR, "items.json")
-        ship_doc = _read(sp, {}) or {}
-        rows = list(ship_doc.get("shipments") or [])
-        keep_rows = [s for s in rows if not m(s.get("shipment_id"))]
-        gone_ship = len(rows) - len(keep_rows)
-        if gone_ship:
-            ship_doc["shipments"] = keep_rows
-            ship_doc["count"] = len(keep_rows)
-            ship_doc["generated"] = _stamp()
-            _write_json(sp, ship_doc, compact=True)
-
-        item_doc = _read(ip, {}) or {}
-        items = list(item_doc.get("items") or [])
-        keep_items = [i for i in items if not m(i.get("shipment_id"))]
-        gone_items = len(items) - len(keep_items)
-        if gone_items:
-            item_doc["items"] = keep_items
-            item_doc["count"] = len(keep_items)
-            item_doc["generated"] = _stamp()
-            _write_json(ip, item_doc, compact=True)
+        # 1) shipments + items (SQLite se delete)
+        rows = [sid for sid in sq.shipment_ids() if m(sid)]
+        gone_ship = 0
+        gone_items = 0
+        if rows:
+            r = sq.delete_shipment_ids(rows)
+            gone_ship = r.get("shipments", 0)
+            gone_items = r.get("items", 0)
 
         # 2) bags - shipment IDs hatao, khaali bag hatao
         bp = os.path.join(DATA_DIR, "bags.json")
@@ -284,8 +270,16 @@ def purge(prefix=None, pos4=None, confirm="", backup=True):
             _write_json(bp, bag_doc, compact=True)
 
         # 3) private files
-        gone_detail = _purge_map(os.path.join(PRIVATE_DIR, "detail_pii.json"),
-                                 "detail", m)
+        gone_detail = 0
+        det_ids = [k for k in sq.detail_ids() if m(k)]
+        if det_ids:
+            gone_detail = sq.delete_detail_ids(det_ids)
+        # legacy JSON PII file (pehle ka format) - wahi saaf karo
+        try:
+            gone_detail += _purge_map(
+                os.path.join(PRIVATE_DIR, "detail_pii.json"), "detail", m)
+        except Exception:
+            pass
         gone_bridge = _purge_map(os.path.join(PRIVATE_DIR, "bridge.json"),
                                  "bridge", m)
         gone_status = _purge_map(os.path.join(PRIVATE_DIR, "lead_status.json"),
@@ -295,45 +289,13 @@ def purge(prefix=None, pos4=None, confirm="", backup=True):
         gone_calls, gone_call_rows = _purge_calls(
             os.path.join(PRIVATE_DIR, "calls.json"), m)
 
-        # 4) meta recalculate
-        try:
-            from tools.build_data import build_items  # noqa: F401
-        except Exception:
-            pass
-        meta = _read(os.path.join(DATA_DIR, "meta.json"), {}) or {}
-        grp = {}
-        stc = {}
-        cod = 0.0
-        for s in keep_rows:
-            g = s.get("status_group") or "UNKNOWN"
-            grp[g] = grp.get(g, 0) + 1
-            st = s.get("status") or "UNKNOWN"
-            stc[st] = stc.get(st, 0) + 1
-            try:
-                cod += float(s.get("total_price") or 0)
-            except Exception:
-                pass
-        meta.update({
-            "generated": _stamp(),
-            "total": len(keep_rows),
-            "found": sum(1 for s in keep_rows if s.get("status") != "NOT_FOUND"),
-            "missing": sum(1 for s in keep_rows if s.get("status") == "NOT_FOUND"),
-            "delivered": sum(1 for s in keep_rows
-                             if s.get("is_delivered") == "YES"),
-            "non_delivered": sum(1 for s in keep_rows
-                                 if s.get("is_delivered") == "NO"
-                                 and s.get("status") != "NOT_FOUND"),
-            "cod_total": round(cod, 2),
-            "unique_bags": len(set(s.get("bag_id") for s in keep_rows
-                                   if s.get("bag_id"))),
-            "status_counts": stc,
-            "group_counts": grp,
-        })
+        # 4) meta recalculate (SQLite se)
+        meta = sq.meta_stats()
+        meta.setdefault("source", "TMS multi-track (bulk search) via VPN relay tunnel")
         _write_json(os.path.join(DATA_DIR, "meta.json"), meta)
 
         # 5) backup of deleted IDs
-        deleted_ids = [s.get("shipment_id") for s in rows
-                       if m(s.get("shipment_id"))]
+        deleted_ids = list(rows)
         if backup and deleted_ids:
             ts = time.strftime("%Y%m%d_%H%M%S")
             bpath = os.path.join(PRIVATE_DIR, "purged_%s.txt" % ts)
@@ -356,7 +318,7 @@ def purge(prefix=None, pos4=None, confirm="", backup=True):
             "assignments": gone_assign,
             "calls": gone_call_rows,
         }
-        out["remaining_shipments"] = len(keep_rows)
+        out["remaining_shipments"] = sq.shipment_count()
 
         # 6) in-memory store refresh
         try:
@@ -488,9 +450,9 @@ def preview_ids(ids):
     m = lambda sid: sid in want
     store.load()
     st = store.load()
-    shipments = [s for s in st["shipments"] if m(s.get("shipment_id"))]
-    items = [i for i in st["items"] if m(i.get("shipment_id"))]
-    detail = [k for k in (st["detail"] or {}) if m(k)]
+    shipments = [sid for sid in sq.shipment_ids() if m(sid)]
+    item_ids = [i for i in sq.item_shipment_ids() if m(i)]
+    detail = [k for k in sq.detail_ids() if m(k)]
     bag_links = 0
     bags_hit = 0
     for b in st["bags"] or []:
@@ -521,15 +483,15 @@ def preview_ids(ids):
     return {
         "ok": True, "requested": len(ids),
         "shipments": len(shipments),
-        "shipments_total": len(st["shipments"]),
-        "items": len(items), "detail_pii": len(detail),
+        "shipments_total": sq.shipment_count(),
+        "items": len(item_ids), "detail_pii": len(detail),
         "bags": bags_hit, "bag_links": bag_links,
         "assignments": len(assign_hit), "lead_status": len(status_hit),
         "calls": call_rows, "bridge": len(bridge_hit),
-        "total_records": (len(shipments) + len(items) + len(detail)
+        "total_records": (len(shipments) + len(item_ids) + len(detail)
                           + len(assign_hit) + len(status_hit) + call_rows
                           + len(bridge_hit) + bag_links),
-        "sample": sorted(s.get("shipment_id") for s in shipments[:12]),
+        "sample": sorted(shipments[:12]),
     }
 
 
@@ -548,27 +510,13 @@ def purge_ids(ids, confirm=False, backup=True):
     m = lambda sid: sid in want
     with _lock:
         out = {"ok": True, "deleted": {}, "backup": "", "ids": len(ids)}
-        sp = os.path.join(DATA_DIR, "shipments.json")
-        ip = os.path.join(DATA_DIR, "items.json")
-        ship_doc = _read(sp, {}) or {}
-        rows = list(ship_doc.get("shipments") or [])
-        keep_rows = [s for s in rows if not m(s.get("shipment_id"))]
-        gone_ship = len(rows) - len(keep_rows)
-        if gone_ship:
-            ship_doc["shipments"] = keep_rows
-            ship_doc["count"] = len(keep_rows)
-            ship_doc["generated"] = _stamp()
-            _write_json(sp, ship_doc, compact=True)
-
-        item_doc = _read(ip, {}) or {}
-        items = list(item_doc.get("items") or [])
-        keep_items = [i for i in items if not m(i.get("shipment_id"))]
-        gone_items = len(items) - len(keep_items)
-        if gone_items:
-            item_doc["items"] = keep_items
-            item_doc["count"] = len(keep_items)
-            item_doc["generated"] = _stamp()
-            _write_json(ip, item_doc, compact=True)
+        rows = [sid for sid in sq.shipment_ids() if m(sid)]
+        gone_ship = 0
+        gone_items = 0
+        if rows:
+            r = sq.delete_shipment_ids(rows)
+            gone_ship = r.get("shipments", 0)
+            gone_items = r.get("items", 0)
 
         bp = os.path.join(DATA_DIR, "bags.json")
         bag_doc = _read(bp, {}) or {}
@@ -601,8 +549,15 @@ def purge_ids(ids, confirm=False, backup=True):
             bag_doc["generated"] = _stamp()
             _write_json(bp, bag_doc, compact=True)
 
-        gone_detail = _purge_map(os.path.join(PRIVATE_DIR, "detail_pii.json"),
-                                 "detail", m)
+        gone_detail = 0
+        det_ids = [k for k in sq.detail_ids() if m(k)]
+        if det_ids:
+            gone_detail = sq.delete_detail_ids(det_ids)
+        try:
+            gone_detail += _purge_map(
+                os.path.join(PRIVATE_DIR, "detail_pii.json"), "detail", m)
+        except Exception:
+            pass
         gone_bridge = _purge_map(os.path.join(PRIVATE_DIR, "bridge.json"),
                                  "bridge", m)
         gone_status = _purge_map(os.path.join(PRIVATE_DIR, "lead_status.json"),
@@ -612,36 +567,12 @@ def purge_ids(ids, confirm=False, backup=True):
         gone_calls, gone_call_rows = _purge_calls(
             os.path.join(PRIVATE_DIR, "calls.json"), m)
 
-        meta = _read(os.path.join(DATA_DIR, "meta.json"), {}) or {}
-        grp = {}
-        stc = {}
-        cod = 0.0
-        for s in keep_rows:
-            g = s.get("status_group") or "UNKNOWN"
-            grp[g] = grp.get(g, 0) + 1
-            st = s.get("status") or "UNKNOWN"
-            stc[st] = stc.get(st, 0) + 1
-            try:
-                cod += float(s.get("total_price") or 0)
-            except Exception:
-                pass
-        meta.update({
-            "generated": _stamp(), "total": len(keep_rows),
-            "found": sum(1 for s in keep_rows if s.get("status") != "NOT_FOUND"),
-            "missing": sum(1 for s in keep_rows if s.get("status") == "NOT_FOUND"),
-            "delivered": sum(1 for s in keep_rows if s.get("is_delivered") == "YES"),
-            "non_delivered": sum(1 for s in keep_rows
-                                 if s.get("is_delivered") == "NO"
-                                 and s.get("status") != "NOT_FOUND"),
-            "cod_total": round(cod, 2),
-            "unique_bags": len(set(s.get("bag_id") for s in keep_rows
-                                   if s.get("bag_id"))),
-            "status_counts": stc, "group_counts": grp,
-        })
+        meta = sq.meta_stats()
+        meta.setdefault("source", "TMS multi-track (bulk search) via VPN relay tunnel")
         _write_json(os.path.join(DATA_DIR, "meta.json"), meta)
+        _SKIP_META_BLOCK = True
 
-        deleted_ids = [s.get("shipment_id") for s in rows
-                       if m(s.get("shipment_id"))]
+        deleted_ids = list(rows)
         if backup and deleted_ids:
             ts = time.strftime("%Y%m%d_%H%M%S")
             bpath = os.path.join(PRIVATE_DIR, "purged_%s.txt" % ts)
@@ -659,7 +590,7 @@ def purge_ids(ids, confirm=False, backup=True):
             "bridge": gone_bridge, "lead_status": gone_status,
             "assignments": gone_assign, "calls": gone_call_rows,
         }
-        out["remaining_shipments"] = len(keep_rows)
+        out["remaining_shipments"] = sq.shipment_count()
         try:
             store.reload()
         except Exception:

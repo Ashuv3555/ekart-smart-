@@ -456,16 +456,18 @@ def multi_track(ids, chunk=None, timeout=300, progress=None):
 
 
 def save_result(records, out_dir):
-    """Fetched records ko data/shipments.json format me save karo."""
-    from tools.build_data import build_shipments
-    mt = {"shipments": records, "ids": sorted(records.keys())}
-    ships = build_shipments(mt)
-    p = os.path.join(out_dir, "shipments.json")
-    with open(p, "w", encoding="utf-8") as f:
-        json.dump({"generated": time.strftime("%Y-%m-%d %H:%M:%S"),
-                   "count": len(ships), "shipments": ships},
-                  f, ensure_ascii=False, separators=(",", ":"))
-    return p, len(ships)
+    """Fetched records -> app data (MERGE - purana dataset safe rehta hai).
+
+    ⚠️ Pehle ye function poora shipments.json OVERWRITE kar deta tha - sirf
+    latest search ka result bachta tha. Ab data SQLite me merge hota hai
+    (core/sq.py), purane rows kabhi nahi mitte.
+    """
+    try:
+        from core import ingest
+    except ImportError:                     # direct module import
+        from . import ingest  # type: ignore
+    r = ingest.merge_shipments(records, out_dir)
+    return os.path.join(out_dir, "ekart.db"), int(r.get("shipments") or 0)
 
 
 # ══ BULK / SINGLE BAG SEARCH ════════════════════════════════════════════
@@ -550,32 +552,18 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
 
 
 def save_bags(records, out_dir):
-    """Bag records -> data/bags.json (web app ke liye)."""
-    index = {}
-    rows = []
-    for bid in sorted(records):
-        b = records[bid]
-        sids = b.get("shipment_ids") or []
-        for s in sids:
-            index.setdefault(s, []).append(bid)
-        rows.append({
-            "bag_tracking_id": bid,
-            "bag_status": b.get("bag_status"),
-            "shipment_count": len(sids),
-            "consignment_id": b.get("consignment_id"),
-            "source_hub_name": b.get("source_hub_name"),
-            "destination_hub_name": b.get("destination_hub_name"),
-            "current_hub_name": b.get("current_hub_name"),
-            "bag_receive_time": b.get("bag_receive_time"),
-            "shipment_ids": sids,
-        })
-    p = os.path.join(out_dir, "bags.json")
-    with open(p, "w", encoding="utf-8") as f:
-        json.dump({"generated": time.strftime("%Y-%m-%d %H:%M:%S"),
-                   "count": len(rows), "unique_shipments": len(index),
-                   "bags": rows, "index": index},
-                  f, ensure_ascii=False, separators=(",", ":"))
-    return p, len(rows), len(index)
+    """Bag records -> data/bags.json (web app ke liye).
+
+    ⚠️ Purane bags MERGE hote hain - sirf naye bags se purana bag data
+    overwrite nahi hota.
+    """
+    try:
+        from core import ingest
+    except ImportError:                     # direct module import
+        from . import ingest  # type: ignore
+    r = ingest.merge_bags(records, out_dir)
+    return os.path.join(out_dir, "bags.json"), int(r.get("bags") or 0), \
+        int(r.get("shipments") or 0)
 
 
 # ══ SINGLE ITEM SEARCH ═════════════════════════════════════════════════

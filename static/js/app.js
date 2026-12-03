@@ -111,6 +111,7 @@ async function boot() {
       `${d.overview.total} shipments · ${d.overview.found} in TMS · ` +
       `source: ${d.overview.source || 'bulk search'}`;
     renderPrefixUI(d);
+    loadStatusFilter();
     await Promise.all([loadWatch(), loadShipments()]);
     checkVpn();
   } catch (e) {
@@ -180,6 +181,120 @@ async function applyPrefixFilter() {
   } finally {
     if (btn) btn.disabled = false;
   }
+}
+
+/* ── STATUS EXCLUSION (status-wise hide + RTO / Marked RTO) ── */
+S.statuses = [];
+S.excludeRto = true;
+S.statusOptions = [];
+
+function renderStatusUI(d) {
+  const sts = (d && (d.statuses || d.status)) || S.statuses || [];
+  const rto = d && d.exclude_rto !== undefined
+    ? !!d.exclude_rto : (d && d.exclude_rto === false ? false : S.excludeRto);
+  const hidden = d && d.hidden_shipments !== undefined
+    ? d.hidden_shipments : (d && d.hidden) || 0;
+  const total = d && d.total !== undefined ? d.total : 0;
+  const marked = (d && (d.marked_rto || d.marked_rto_count)) || 0;
+  const opts = (d && d.available) || S.statusOptions || [];
+  S.statuses = sts;
+  S.excludeRto = rto;
+  S.statusOptions = opts;
+  const inp = $('#statusInput');
+  if (inp && document.activeElement !== inp) inp.value = sts.join(', ');
+  const box = $('#statusRto');
+  if (box) box.checked = !!rto;
+  const hint = $('#statusHint');
+  if (hint) {
+    const rules = sts.length + (rto ? 1 : 0);
+    hint.textContent = rules
+      ? (rules + ' rule(s) active · ' + hidden + ' shipment(s) hidden')
+      : 'No status excluded';
+  }
+  const act = $('#statusActive');
+  if (act) {
+    const chips = [];
+    if (rto) chips.push('<span class="chip bad">RTO / Marked RTO</span>');
+    sts.forEach(s => chips.push('<span class="chip bad">' + esc(s) + '</span>'));
+    act.innerHTML = chips.length
+      ? 'Hidden in every view (shipments, items, item list, bags, leads, ' +
+        'hubs, reports and the mobile apps): ' + chips.join('') +
+        ' <b>' + hidden + '</b> shipment(s) hidden.'
+      : 'Every status is visible in every view.';
+    if (marked) {
+      act.innerHTML += ' <b>' + marked + '</b> shipment(s) are marked as ' +
+        '<b>Marked RTO</b> (hub name contains MPHub).';
+    }
+  }
+  const list = $('#statusList');
+  if (list) {
+    if (!opts.length) {
+      list.innerHTML = '<span class="dim">No status data yet.</span>';
+    } else {
+      list.innerHTML = opts.map(o => {
+        const on = sts.some(x => String(x).toLowerCase()
+          === String(o.status).toLowerCase());
+        return '<label class="' + (on ? 'on' : '') + '" data-st="' +
+          esc(o.status) + '"><input type="checkbox"' +
+          (on ? ' checked' : '') + '><span>' + esc(o.status) +
+          '</span><span class="n">' + (o.count || 0) + '</span></label>';
+      }).join('');
+      list.querySelectorAll('input').forEach(cb => {
+        cb.onchange = () => {
+          const lab = cb.closest('label');
+          if (lab) lab.classList.toggle('on', cb.checked);
+          syncStatusInput();
+        };
+      });
+    }
+  }
+}
+
+function syncStatusInput() {
+  const list = $('#statusList');
+  const inp = $('#statusInput');
+  if (!list || !inp) return;
+  const picked = [];
+  list.querySelectorAll('input').forEach(cb => {
+    if (!cb.checked) return;
+    const lab = cb.closest('label');
+    const st = lab && lab.dataset.st;
+    if (st) picked.push(st);
+  });
+  inp.value = picked.join(', ');
+}
+
+async function applyStatusFilter() {
+  const inp = $('#statusInput');
+  const box = $('#statusRto');
+  const val = (inp && inp.value || '').trim();
+  const rto = !!(box && box.checked);
+  const btn = $('#statusApply');
+  if (btn) btn.disabled = true;
+  try {
+    const r = await api('/api/status-filter', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ statuses: val, exclude_rto: rto })
+    });
+    if (r.ok === false) { toast(r.error || 'Fail', 'bad'); return; }
+    const rules = (r.statuses || []).length + (r.exclude_rto ? 1 : 0);
+    toast(rules
+      ? (rules + ' rule(s) applied · ' + r.hidden + ' shipment(s) hidden')
+      : 'Status filter cleared', 'ok');
+    renderStatusUI(r);
+    await reloadAfterFilter();
+  } catch (e) {
+    toast('Fail: ' + e.message, 'bad');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function loadStatusFilter() {
+  try {
+    const r = await api('/api/status-filter');
+    renderStatusUI(r);
+  } catch (e) { /* ignore - card stays empty */ }
 }
 
 async function reloadAfterFilter() {
@@ -4528,6 +4643,27 @@ function init() {
   const pInput = $('#prefixInput');
   if (pInput) {
     pInput.onkeydown = e => { if (e.key === 'Enter') applyPrefixFilter(); };
+  }
+
+  /* ── STATUS EXCLUSION ── */
+  const sApply = $('#statusApply');
+  if (sApply) sApply.onclick = applyStatusFilter;
+  const sClear = $('#statusClear');
+  if (sClear) sClear.onclick = async () => {
+    const inp = $('#statusInput');
+    if (inp) inp.value = '';
+    const list = $('#statusList');
+    if (list) {
+      list.querySelectorAll('input').forEach(cb => { cb.checked = false; });
+      list.querySelectorAll('label').forEach(l => l.classList.remove('on'));
+    }
+    await applyStatusFilter();
+  };
+  const sBox = $('#statusRto');
+  if (sBox) sBox.onchange = () => applyStatusFilter();
+  const sInput = $('#statusInput');
+  if (sInput) {
+    sInput.onkeydown = e => { if (e.key === 'Enter') applyStatusFilter(); };
   }
 
   /* ── LOGOUT ── */

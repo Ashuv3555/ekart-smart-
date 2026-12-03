@@ -663,5 +663,73 @@ emptied the dataset. Now:
 all 45 rows, a corrupt file is refused, and the Resume button works again
 after an app restart.
 
+## 26. SQLite data layer (the "0 shipments" fix)
+
+**Symptom:** the dashboard showed **0 shipments** although 68,104 rows were
+on disk. The app loaded the whole dataset into RAM (`shipments.json` = 80 MB,
+`items.json` = 35 MB, plus ~106k customer records) - that is ~700 MB RSS and
+a 4 GB virtual-memory peak. The app process hit its memory limit
+(`MemoryError`) and served empty lists.
+
+**Fix:** the data layer is now **SQLite** (`core/sq.py`):
+
+| File | What | Where |
+|---|---|---|
+| `data/ekart.db` | shipments + items (indexed columns + full row JSON) | web root (public rows only, no PII) |
+| `private/ekart_pii.db` | customer contact (PII) | **outside** the web root |
+
+* The app never loads the whole dataset - list views are SQL `LIMIT/OFFSET`
+  queries, counts are `COUNT(*)`, filters are indexed.
+* `core/store.py` keeps the same public API (`load`, `all_shipments`,
+  `items`, `get`, `detail`, `query`, `facets`, `overview`) but returns lazy
+  views instead of Python lists.
+* Every merge (`ingest.merge_shipments`) is an UPSERT inside a transaction -
+  parallel writers can never lose a row.
+* `tools/migrate_to_sqlite.py` converts the old JSON files once. The app also
+  runs it automatically in a **separate process** on the first boot, so the
+  app process never holds the big JSON in RAM.
+* The nightly backup checkpoints the WAL first, so the archive always holds
+  the complete database.
+
+```
+python tools/migrate_to_sqlite.py            # migrate (one time)
+python tools/migrate_to_sqlite.py --verify   # counts
+python tools/migrate_to_sqlite.py --json-backup
+```
+
+## 27. MPHub = Marked RTO + status-wise exclusion
+
+**Rule:** every hub whose name contains **`MPHub`** (`UttamNagarMPHub_DEL`,
+`MakranaMPHub_MAK`, …) means the parcel is already **returned** - its status
+is shown as **Marked RTO** and its status group becomes **RTO**. The original
+TMS status is kept in `tms_status`.
+
+* The rule is a **derived** status: it is computed while the row is written
+  and again in every SQL query, so the 68k existing rows are covered without
+  re-importing anything.
+* **RTO / Marked RTO orders are not useful** - they are excluded from the
+  working data by default (toggle in the UI).
+* The admin can exclude **any other status** as well (status-wise exclude):
+  every unwanted status disappears from all views.
+
+```
+GET  /api/status-filter
+     -> {statuses:[], exclude_rto:true, marked_rto:42, hidden:1200,
+         total:68104, visible:66904, available:[{status,count},…]}
+POST /api/status-filter {statuses:"Undelivered_Not_Attended, Not_Received"}
+POST /api/status-filter {exclude_rto:false}
+```
+
+* The rules live in the **private** settings file
+  (`private/settings.json`, keys `exclude_statuses` and `exclude_rto`).
+* They are applied **everywhere** - Dashboard KPIs, Shipments, Items, Item
+  List, Item Match, Bags, Leads, Hubs, Reports, exports and both mobile apps
+  (`/api/app/leads`).
+* Excluded shipments are not assigned to a telecaller or a delivery boy, and
+  they never reach the apps.
+
+UI: Dashboard -> **Status Exclusion** (checkbox for RTO / Marked RTO, a
+status text field and a clickable status list with counts).
+
 
 

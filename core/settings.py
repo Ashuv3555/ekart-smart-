@@ -63,9 +63,12 @@ def all_settings():
     d = _read()
     out = {"bridge_phone": get("bridge_phone"),
            "exclude_prefixes": exclude_prefixes(),
-           "exclude_pos4": exclude_pos4()}
+           "exclude_pos4": exclude_pos4(),
+           "exclude_statuses": exclude_statuses(),
+           "exclude_rto": exclude_rto()}
     for k in d:
-        if k not in ("updated", "exclude_prefixes", "exclude_pos4"):
+        if k not in ("updated", "exclude_prefixes", "exclude_pos4",
+                     "exclude_statuses", "exclude_rto"):
             out[k] = d[k]
     return out
 
@@ -153,3 +156,72 @@ def set_exclude_pos4(raw):
     chars = parse_chars(raw)
     set_value("exclude_pos4", chars)
     return chars
+
+
+# ── STATUS-WISE EXCLUSION ────────────────────────────────────────────────
+# Admin dashboard se unwanted STATUS hata sakta hai (jaise "Undelivered",
+# "Not_Received", "Marked RTO"). Ye list PRIVATE settings file me rehti hai
+# aur har view (shipments, items, leads, reports, app API) me lagti hai.
+def parse_statuses(raw):
+    """Raw text / list se clean status list (unique, ordered, as typed).
+
+    Status names me spaces / underscores dono aate hain - isliye compare
+    case-insensitive hota hai, par store me jaisa likha hai waisa hi rehta hai.
+    """
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple, set)):
+        parts = list(raw)
+    else:
+        parts = str(raw).replace(",", "\n").replace(";", "\n") \
+            .replace("\t", "\n").replace("\r", "\n").split("\n")
+    out = []
+    seen = set()
+    for p in parts:
+        t = str(p or "").strip()
+        if not t:
+            continue
+        key = t.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(t)
+    return out
+
+
+def exclude_statuses():
+    """Active excluded status list.
+
+    Env override : EKART_EXCLUDE_STATUSES (comma separated)
+    """
+    env = os.environ.get("EKART_EXCLUDE_STATUSES")
+    if env:
+        return parse_statuses(env)
+    return parse_statuses(_read().get("exclude_statuses"))
+
+
+def set_exclude_statuses(raw):
+    """Excluded status list save karo - returns the clean list."""
+    sts = parse_statuses(raw)
+    set_value("exclude_statuses", sts)
+    return sts
+
+
+def exclude_rto():
+    """RTO / Marked RTO shipments hidden? (default ON - kaam ke nahi hain)."""
+    env = os.environ.get("EKART_EXCLUDE_RTO")
+    if env is not None and env.strip() != "":
+        return str(env).strip().lower() in ("1", "true", "yes", "on")
+    v = _read().get("exclude_rto")
+    if v is None:
+        return True
+    if isinstance(v, str):
+        return v.strip().lower() in ("1", "true", "yes", "on")
+    return bool(v)
+
+
+def set_exclude_rto(flag):
+    """RTO exclusion on/off - returns the stored value."""
+    val = bool(flag)
+    set_value("exclude_rto", val)
+    return val

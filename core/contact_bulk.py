@@ -17,9 +17,9 @@ import threading
 import time
 
 try:
-    from core import contact, ingest, jobs, store, tms
+    from core import contact, ingest, jobs, sq, store, tms
 except ImportError:                     # direct module import
-    from . import contact, ingest, jobs, store, tms  # type: ignore
+    from . import contact, ingest, jobs, sq, store, tms  # type: ignore
 
 PRIVATE_DIR = os.environ.get("EKART_PRIVATE_DIR") or os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -90,27 +90,25 @@ def _invalidate():
 
 
 def _cache_details(flat):
-    """Naye customer details in-memory store me daal do.
+    """Naye customer details turant dikhne layak banao.
 
-    PII file (private/detail_pii.json) likhne ke baad store ka in-memory
-    copy stale ho jata hai - "contact missing" list phir purana data
-    dikhati hai. Isliye naye records yahin update karte hain (poora file
-    reload karne ki zaroorat nahi).
+    PII PRIVATE SQLite DB me likha ja chuka hai (ingest.merge_details), to
+    store.detail(sid) turant naya data de deta hai. Ye function sirf
+    in-memory cache (agar koi ho) update karta hai.
     """
     if not flat:
         return
     try:
         state = store.load()
         dmap = state.get("detail")
-        if not isinstance(dmap, dict):
-            return
-        for sid, rec in flat.items():
-            cur = dict(dmap.get(sid) or {})
-            for k, v in (rec or {}).items():
-                if v not in (None, "", [], {}):
-                    cur[k] = v
-            cur.setdefault("shipment_id", sid)
-            dmap[sid] = cur
+        if isinstance(dmap, dict):
+            for sid, rec in flat.items():
+                cur = dict(dmap.get(sid) or {})
+                for k, v in (rec or {}).items():
+                    if v not in (None, "", [], {}):
+                        cur[k] = v
+                cur.setdefault("shipment_id", sid)
+                dmap[sid] = cur
     except Exception:
         pass
 
@@ -125,16 +123,17 @@ def _missing_rows_all():
     now = time.time()
     if _missing_cache["rows"] and (now - _missing_cache["at"]) < _MISS_TTL:
         return _missing_cache["rows"]
-    det = _detail_map()
+    # jin IDs ka customer contact mil chuka hai - ek set (fast)
+    try:
+        have = sq.detail_ids_with_contact()
+    except Exception:
+        have = set()
     rows = []
     for s in store.all_shipments():
         sid = s.get("shipment_id")
         if not sid:
             continue
-        if store.is_excluded(sid):
-            continue
-        d = det.get(sid) or {}
-        if contact.has_contact(d):
+        if sid in have:
             continue
         rows.append({"shipment_id": sid,
                      "item": s.get("item_names") or "",

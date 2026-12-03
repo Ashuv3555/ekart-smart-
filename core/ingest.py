@@ -20,9 +20,9 @@ import time
 from collections import Counter
 
 try:
-    from core import paths
+    from core import paths, sq
 except ImportError:                     # direct module import
-    from . import paths  # type: ignore
+    from . import paths, sq  # type: ignore
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -204,108 +204,80 @@ def _recalc_meta(rows, meta):
 
 
 def merge_shipments(records, data_dir):
-    """records: {tracking_id: raw TMS shipment record} -> merge into app data."""
+    """records: {tracking_id: raw TMS shipment record} -> merge into app data.
+
+    ⚠️ Data SQLite me jaata hai (data/ekart.db):
+      * shipments + items  -> ek hi indexed DB (RAM me poori list nahi)
+      * customer contact   -> private/ekart_pii.db (web root ke BAHAR)
+
+    Purana JSON (shipments.json) sirf FIRST-TIME migration ke liye tha.
+    """
     from tools.build_data import build_detail, build_items, build_shipments
     records = records or {}
     if not records:
         return {"shipments": 0, "items": 0, "new": 0, "updated": 0}
-    sp = os.path.join(data_dir, "shipments.json")
-    ip = os.path.join(data_dir, "items.json")
-    mp = os.path.join(data_dir, "meta.json")
 
-    with _write_lock, _FileLock(sp):
-        old = _read_strict(sp)
-        if old is None:
-            # purana data padha nahi ja saka - likhna BAND (wipe ka risk)
-            raise IOError("could not read %s - refusing to overwrite it"
-                          % sp)
-        rows = list(old.get("shipments") or [])
-        idx = {r.get("shipment_id"): i for i, r in enumerate(rows)}
+    mt = {"shipments": records, "ids": sorted(records.keys())}
+    new_rows = build_shipments(mt)
+    new_items = build_items(mt)
 
-        mt = {"shipments": records, "ids": sorted(records.keys())}
-        new_rows = build_shipments(mt)
-        new_items = build_items(mt)
+    # public data se txn id + PII hata do
+    _sanitize_public(new_rows)
+    # hub rule: MPHub wale shipment "Marked RTO" ho jaate hain
+    for r in new_rows:
+        sq.apply_status_rules(r)
 
-        added = 0
-        updated = 0
-        for r in new_rows:
-            sid = r.get("shipment_id")
-            if sid in idx:
-                rows[idx[sid]] = r
-                updated += 1
-            else:
-                idx[sid] = len(rows)
-                rows.append(r)
-                added += 1
+    res = sq.upsert_shipments(new_rows)
+    sq.upsert_items(new_items)
 
-        # items merge (shipment_id + item_id)
-        old_items = (_read(ip, {}) or {}).get("items") or []
-        key = lambda it: (it.get("shipment_id"), str(it.get("item_id")))
-        okeys = {key(it): i for i, it in enumerate(old_items)}
-        for it in new_items:
-            k = key(it)
-            if k in okeys:
-                old_items[okeys[k]] = it
-            else:
-                okeys[k] = len(old_items)
-                old_items.append(it)
+    # meta (counts SQLite se)
+    meta = sq.meta_stats()
+    meta.setdefault("source", "TMS multi-track (bulk search) via VPN relay tunnel")
+    try:
+        _write_json(os.path.join(data_dir, "meta.json"), meta)
+    except Exception:
+        pass
+    try:
+        sq.set_meta("overview", meta)
+    except Exception:
+        pass
 
-        # safety: merge kabhi rows kam nahi karta
-        if len(rows) < len(old.get("shipments") or []):
-            raise IOError("merge would reduce the shipment data - aborted")
-
-        _write_compact(sp, {"generated": time.strftime("%Y-%m-%d %H:%M:%S"),
-                             "count": len(rows),
-                             "shipments": _sanitize_public(rows)})
-        _write_compact(ip, {"generated": time.strftime("%Y-%m-%d %H:%M:%S"),
-                             "count": len(old_items), "items": old_items})
-
-        meta = _recalc_meta(rows, _read(mp, {}) or {})
-        meta.setdefault("source", "TMS multi-track (bulk search) via VPN relay tunnel")
-        _write_json(mp, meta, indent=1)
-
-    # PII detail (private folder - web root ke bahar ho sakta hai)
-    det_path = os.path.join(paths.PRIVATE_DIR, "detail_pii.json")
-    with _write_lock, _FileLock(det_path):
-        det_old = (_read(det_path, {}) or {}).get("detail") or {}
-        det_new = build_detail({"results": records})
-    # ⚠️ PII ko kabhi null se replace mat karo. Kabhi-kabhi TMS ek shipment
-    # ke liye khaali customer_info bhej deta hai - usse purana (asli) naam,
-    # address aur pincode gayab ho jaata tha. Ab sirf khaali fields bhare
-    # jaate hain, bharne wale fields naye data se update hote hain.
-    # ⚠️ Memory: 19k+ rows me har None field RAM jata hai - sirf filled
-    # fields rakhte hain (khaali key ka matlab "data nahi mila").
-    with _write_lock, _FileLock(det_path):
-        for sid, rec in det_new.items():
-            clean = {k: v for k, v in rec.items() if v not in (None, "", [], {})}
-            clean.pop("shipment_id", None)
-            if not clean:
-                # bilkul khaali record - entry banao hi nahi (multi-track me
-                # customer_info nahi aata, to 19k khali rows bante)
-                continue
-            cur = dict(det_old.get(sid) or {})
-            for k, v in clean.items():
-                if k in ("events", "attributes"):
-                    cur[k] = v or cur.get(k) or []
-                else:
-                    cur[k] = v
-            cur.setdefault("shipment_id", sid)
-            det_old[sid] = cur
-        if det_old:
-            _write_json(det_path, {"generated": time.strftime("%Y-%m-%d %H:%M:%S"),
-                                   "count": len(det_old), "detail": det_old},
-                        indent=1)
+    # PII detail (private DB - web root ke bahar)
+    det_new = build_detail({"results": records})
+    pii = _merge_pii(det_new)
     try:
         paths.trim_memory()
     except Exception:
         pass
-    return {"shipments": len(rows), "items": len(old_items),
-            "new": added, "updated": updated,
-            "pii": len(det_new)}
+    return {"shipments": meta["total"], "items": sq.item_count(),
+            "new": res.get("new", 0), "updated": res.get("updated", 0),
+            "pii": pii}
+
+
+def _merge_pii(det_new):
+    """Customer contact -> private SQLite DB (purana data kabhi mita nahi)."""
+    if not det_new:
+        return 0
+    pairs = []
+    for sid, rec in det_new.items():
+        clean = {k: v for k, v in (rec or {}).items()
+                 if v not in (None, "", [], {})}
+        clean.pop("shipment_id", None)
+        if not clean:
+            # bilkul khaali record - entry banao hi nahi
+            continue
+        pairs.append((sid, clean))
+    if not pairs:
+        return 0
+    try:
+        sq.merge_detail_records(pairs)
+    except Exception:
+        return 0
+    return len(pairs)
 
 
 def merge_details(records, data_dir=None, compact=False):
-    """Per-ID detail records -> PRIVATE PII file (public rows nahi chhunte).
+    """Per-ID detail records -> PRIVATE PII DB (public rows nahi chhunte).
 
     `compact=True` se events/attributes chhute hain (bulk pull me ~19k IDs
     ke liye memory bachane ke liye) - customer contact block poora rehta hai.
@@ -317,35 +289,32 @@ def merge_details(records, data_dir=None, compact=False):
     records = records or {}
     if not records:
         return {"pii": 0, "total": 0}
-    det_path = os.path.join(paths.PRIVATE_DIR, "detail_pii.json")
-    with _write_lock, _FileLock(det_path):
-        det_old = (_read(det_path, {}) or {}).get("detail") or {}
-        det_new = build_detail({"results": records})
-        for sid, rec in det_new.items():
-            if compact:
-                rec.pop("events", None)
-                rec.pop("attributes", None)
-            # sirf filled fields rakho (memory + file size dono bache)
-            clean = {k: v for k, v in rec.items() if v not in (None, "", [], {})}
-            clean.pop("shipment_id", None)
-            cur = dict(det_old.get(sid) or {})
-            if not clean:
-                if cur:
-                    continue                  # naya khaali data purana mat mare
-                continue                      # khaali entry mat banao
-            for k, v in clean.items():
-                cur[k] = v
-            cur.setdefault("shipment_id", sid)
-            det_old[sid] = cur
-        if det_old:
-            _write_json(det_path, {"generated": time.strftime("%Y-%m-%d %H:%M:%S"),
-                                   "count": len(det_old), "detail": det_old},
-                        indent=1)
+    det_new = build_detail({"results": records})
+    if compact:
+        for rec in det_new.values():
+            rec.pop("events", None)
+            rec.pop("attributes", None)
+    pairs = []
+    for sid, rec in det_new.items():
+        # sirf filled fields rakho (memory + file size dono bache)
+        clean = {k: v for k, v in (rec or {}).items()
+                 if v not in (None, "", [], {})}
+        clean.pop("shipment_id", None)
+        if not clean:
+            continue                  # khaali entry mat banao
+        pairs.append((sid, clean))
+    total = 0
+    if pairs:
+        try:
+            r = sq.merge_detail_records(pairs)
+            total = r.get("total", 0)
+        except Exception:
+            total = 0
     try:
         paths.trim_memory()
     except Exception:
         pass
-    return {"pii": len(det_new), "total": len(det_old)}
+    return {"pii": len(det_new), "total": sq.detail_count() or total}
 
 
 def merge_bags(records, data_dir):

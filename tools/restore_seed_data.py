@@ -52,6 +52,9 @@ def main() -> int:
         print("OK   %-16s %d bytes -> %s" % (name, len(data), path))
         ok += 1
     print("\nrestored %d file(s)" % ok)
+    if "shipments.json" in wanted:
+        print("\nAb SQLite me migrate karo (app ka data layer):")
+        print("  python tools/migrate_to_sqlite.py")
     return 0 if ok else 1
 
 

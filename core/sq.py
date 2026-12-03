@@ -1,0 +1,954 @@
+"""SQLITE DATA LAYER - shipments / items / customer contact.
+
+⚠️ Ye module KYUN bana:
+Pehle sab data JSON files me tha. `data/shipments.json` 68,104 rows ka
+80 MB ka file ban gaya - use RAM me load karne me ~400 MB lagta tha.
+Hostinger (shared hosting) par app MemoryError pe mar jaati thi aur
+dashboard pe "0 shipments" dikhta tha.
+
+Ab:
+  * data/ekart.db         public rows (shipments + items) - indexed, low RAM
+  * private/ekart_pii.db  customer contact (PII) - web root ke BAHAR
+
+WAL mode + per-thread connection:
+  * ek writer (import / merge) aur kai readers (screens) ek saath
+  * crash hone par data safe (SQLite transaction atomic hai)
+
+JSON files (shipments.json / items.json) sirf FIRST-TIME migration ke liye
+rehte hain - naya data DB me jaata hai.
+"""
+import json
+import os
+import sqlite3
+import threading
+import time
+
+try:
+    from core import paths
+except ImportError:                     # direct module import
+    from . import paths  # type: ignore
+
+DATA_DIR = paths.DATA_DIR
+PRIVATE_DIR = paths.PRIVATE_DIR
+
+DB_FILE = os.environ.get("EKART_DB_FILE") or os.path.join(DATA_DIR,
+                                                            "ekart.db")
+PII_FILE = os.environ.get("EKART_PII_DB_FILE") or os.path.join(
+    PRIVATE_DIR, "ekart_pii.db")
+
+# ── thread local connections (sqlite connection share nahi hota) ─────────
+_local = threading.local()
+_write_lock = threading.RLock()
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS shipments (
+  shipment_id TEXT PRIMARY KEY,
+  status TEXT DEFAULT '',
+  status_group TEXT DEFAULT '',
+  delivery_hub TEXT DEFAULT '',
+  current_hub TEXT DEFAULT '',
+  bag_id TEXT DEFAULT '',
+  delivery_pincode TEXT DEFAULT '',
+  is_delivered TEXT DEFAULT '',
+  promise_met TEXT DEFAULT '',
+  tier_type TEXT DEFAULT '',
+  shipment_type TEXT DEFAULT '',
+  total_price REAL DEFAULT 0,
+  latest_update_time TEXT DEFAULT '',
+  number_of_attempts REAL DEFAULT 0,
+  days_in_transit REAL,
+  hours_to_promise REAL,
+  items_count INTEGER DEFAULT 0,
+  hours_since_update REAL,
+  bag_shipments_in_batch INTEGER DEFAULT 0,
+  q TEXT DEFAULT '',
+  row_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_ship_status ON shipments(status);
+CREATE INDEX IF NOT EXISTS ix_ship_group ON shipments(status_group);
+CREATE INDEX IF NOT EXISTS ix_ship_hub ON shipments(delivery_hub);
+CREATE INDEX IF NOT EXISTS ix_ship_bag ON shipments(bag_id);
+CREATE INDEX IF NOT EXISTS ix_ship_deliv ON shipments(is_delivered);
+CREATE INDEX IF NOT EXISTS ix_ship_pin ON shipments(delivery_pincode);
+
+CREATE TABLE IF NOT EXISTS items (
+  item_key TEXT PRIMARY KEY,
+  shipment_id TEXT DEFAULT '',
+  item_id TEXT DEFAULT '',
+  order_id TEXT DEFAULT '',
+  status TEXT DEFAULT '',
+  status_group TEXT DEFAULT '',
+  delivery_hub TEXT DEFAULT '',
+  item_type TEXT DEFAULT '',
+  item_description TEXT DEFAULT '',
+  item_price REAL DEFAULT 0,
+  total_price REAL DEFAULT 0,
+  q TEXT DEFAULT '',
+  row_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_items_ship ON items(shipment_id);
+CREATE INDEX IF NOT EXISTS ix_items_type ON items(item_type);
+CREATE INDEX IF NOT EXISTS ix_items_order ON items(order_id);
+
+CREATE TABLE IF NOT EXISTS meta (
+  k TEXT PRIMARY KEY,
+  v TEXT
+);
+"""
+
+PII_SCHEMA = """
+CREATE TABLE IF NOT EXISTS detail (
+  shipment_id TEXT PRIMARY KEY,
+  has_contact INTEGER DEFAULT 0,
+  row_json TEXT NOT NULL
+);
+"""
+
+
+# ── connection helpers ───────────────────────────────────────────────────
+def connect(path=None, init=True):
+    """Thread-local SQLite connection (WAL mode)."""
+    path = path or DB_FILE
+    key = "conn_" + path
+    conn = getattr(_local, key, None)
+    if conn is not None:
+        try:
+            conn.execute("SELECT 1")
+            return conn
+        except Exception:
+            conn = None
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+    except Exception:
+        pass
+    conn = sqlite3.connect(path, timeout=30, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA temp_store=MEMORY")
+    except Exception:
+        pass
+    setattr(_local, key, conn)
+    if init:
+        _create_tables(conn, path)
+    return conn
+
+
+def _create_tables(conn, path):
+    try:
+        conn.executescript(PII_SCHEMA if path == PII_FILE else SCHEMA)
+        # purane DB me naya column add karo (ALTER safe - hamesha try/catch)
+        if path == PII_FILE:
+            try:
+                conn.execute("ALTER TABLE detail ADD COLUMN has_contact "
+                             "INTEGER DEFAULT 0")
+            except Exception:
+                pass
+        conn.commit()
+    except Exception:
+        pass
+
+
+def init():
+    """Schema ready karo (idempotent)."""
+    connect(DB_FILE)
+    connect(PII_FILE)
+    return True
+
+
+def db_ready():
+    """DB tables exist karti hain? (health check ke liye)"""
+    try:
+        c = connect(DB_FILE)
+        row = c.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
+                        "AND name='shipments'").fetchone()
+        return bool(row and row[0])
+    except Exception:
+        return False
+
+
+def close_all():
+    """Thread ke connections band karo (reload se pehle)."""
+    for k, v in list(vars(_local).items()):
+        if k.startswith("conn_"):
+            try:
+                v.close()
+            except Exception:
+                pass
+            setattr(_local, k, None)
+
+
+# ── status rules (MPHub = Marked RTO) ────────────────────────────────────
+# Hub name me "MPHub" (jaise "UttamNagarMPHub_DEL", "MakranaMPHub_MAK")
+# ka matlab - wo parcel MARKED RTO ho chuka hai. Ye rule data me hard-code
+# nahi - query time par lagta hai, isliye TMS ka asli status bhi bacha rehta
+# hai (row["tms_status"]).
+MPHUB = "MPHUB"
+MARKED_RTO = "Marked RTO"
+RTO_GROUP = "RTO"
+
+HUB_FIELDS = ("delivery_hub", "current_hub", "bag_source_hub",
+              "first_assigned_hub", "first_recieve_hub", "hub_name")
+
+# SQL expression - derived status (filters + facets + counts ke liye)
+STATUS_EXPR = (
+    "CASE WHEN UPPER(IFNULL(delivery_hub,'')) LIKE '%MPHUB%' "
+    "OR UPPER(IFNULL(current_hub,'')) LIKE '%MPHUB%' "
+    "THEN 'Marked RTO' ELSE status END")
+GROUP_EXPR = (
+    "CASE WHEN UPPER(IFNULL(delivery_hub,'')) LIKE '%MPHUB%' "
+    "OR UPPER(IFNULL(current_hub,'')) LIKE '%MPHUB%' "
+    "THEN 'RTO' ELSE status_group END")
+# items table me current_hub column nahi hai - sirf delivery_hub
+ITEM_STATUS_EXPR = (
+    "CASE WHEN UPPER(IFNULL(delivery_hub,'')) LIKE '%MPHUB%' "
+    "THEN 'Marked RTO' ELSE status END")
+ITEM_GROUP_EXPR = (
+    "CASE WHEN UPPER(IFNULL(delivery_hub,'')) LIKE '%MPHUB%' "
+    "THEN 'RTO' ELSE status_group END")
+
+
+def is_mphub(row):
+    """Ye shipment MPHub par hai? (Marked RTO)"""
+    for f in HUB_FIELDS:
+        v = str((row or {}).get(f) or "")
+        if MPHUB in v.upper():
+            return True
+    return False
+
+
+def effective_status(row):
+    """Row ka derived status - MPHub wale 'Marked RTO'."""
+    row = row or {}
+    orig = row.get("status") or ""
+    if is_mphub(row):
+        return MARKED_RTO, orig
+    return orig, orig
+
+
+def apply_status_rules(row):
+    """Row me derived status laga do (tms_status bacha kar)."""
+    if not isinstance(row, dict):
+        return row
+    st, orig = effective_status(row)
+    if st != orig:
+        row["tms_status"] = orig
+        row["status"] = st
+        row["status_group"] = RTO_GROUP
+    return row
+
+
+def row_to_db(row):
+    """Shipment row -> DB columns (list of values)."""
+    q = " ".join(str(row.get(k) or "") for k in (
+        "shipment_id", "status", "delivery_hub", "current_hub", "bag_id",
+        "item_names", "order_ids", "delivery_pincode", "hub_notes",
+        "cs_notes", "on_hold_by_ops_reason")).lower()
+    def num(k, d=0.0):
+        try:
+            return float(row.get(k) or d)
+        except Exception:
+            return d
+    return (
+        str(row.get("shipment_id") or ""),
+        str(row.get("status") or ""),
+        str(row.get("status_group") or ""),
+        str(row.get("delivery_hub") or ""),
+        str(row.get("current_hub") or ""),
+        str(row.get("bag_id") or ""),
+        str(row.get("delivery_pincode") or ""),
+        str(row.get("is_delivered") or ""),
+        str(row.get("promise_met") or ""),
+        str(row.get("tier_type") or ""),
+        str(row.get("shipment_type") or ""),
+        num("total_price"),
+        str(row.get("latest_update_time") or ""),
+        num("number_of_attempts"),
+        row.get("days_in_transit"),
+        row.get("hours_to_promise"),
+        int(num("items_count")),
+        row.get("hours_since_update"),
+        int(num("bag_shipments_in_batch")),
+        q,
+        json.dumps(row, ensure_ascii=False, separators=(",", ":")),
+    )
+
+
+SHIP_COLS = ("shipment_id, status, status_group, delivery_hub, current_hub, "
+             "bag_id, delivery_pincode, is_delivered, promise_met, tier_type, "
+             "shipment_type, total_price, latest_update_time, "
+             "number_of_attempts, days_in_transit, hours_to_promise, "
+             "items_count, hours_since_update, bag_shipments_in_batch, q, "
+             "row_json")
+
+ITEM_COLS = ("item_key, shipment_id, item_id, order_id, status, "
+             "status_group, delivery_hub, item_type, item_description, "
+             "item_price, total_price, q, row_json")
+
+
+def item_to_db(item):
+    key = "%s|%s" % (item.get("shipment_id") or "",
+                     str(item.get("item_id") or ""))
+    q = " ".join(str(item.get(k) or "") for k in (
+        "shipment_id", "item_id", "order_id", "item_type",
+        "item_description", "status", "delivery_hub")).lower()
+
+    def num(k):
+        try:
+            return float(item.get(k) or 0)
+        except Exception:
+            return 0.0
+    return (key, str(item.get("shipment_id") or ""), str(item.get("item_id") or ""),
+            str(item.get("order_id") or ""), str(item.get("status") or ""),
+            str(item.get("status_group") or ""),
+            str(item.get("delivery_hub") or ""),
+            str(item.get("item_type") or item.get("item_description") or ""),
+            str(item.get("item_description") or ""), num("item_price"),
+            num("total_price"), q,
+            json.dumps(item, ensure_ascii=False, separators=(",", ":")))
+
+
+# ── writes ───────────────────────────────────────────────────────────────
+def upsert_shipments(rows):
+    """rows: list of shipment dicts -> DB. Returns {new, updated}."""
+    rows = [r for r in (rows or []) if r.get("shipment_id")]
+    if not rows:
+        return {"new": 0, "updated": 0}
+    conn = connect(DB_FILE)
+    ids = [str(r.get("shipment_id")) for r in rows]
+    existing = set()
+    with _write_lock:
+        for i in range(0, len(ids), 500):
+            part = ids[i:i + 500]
+            qs = ",".join("?" for _ in part)
+            try:
+                for rr in conn.execute(
+                        "SELECT shipment_id FROM shipments WHERE shipment_id IN "
+                        "(%s)" % qs, part):
+                    existing.add(rr[0])
+            except Exception:
+                pass
+        payload = [row_to_db(r) for r in rows]
+        conn.executemany(
+            "INSERT INTO shipments (%s) VALUES (%s) "
+            "ON CONFLICT(shipment_id) DO UPDATE SET "
+            "status=excluded.status, status_group=excluded.status_group, "
+            "delivery_hub=excluded.delivery_hub, current_hub=excluded.current_hub, "
+            "bag_id=excluded.bag_id, delivery_pincode=excluded.delivery_pincode, "
+            "is_delivered=excluded.is_delivered, promise_met=excluded.promise_met, "
+            "tier_type=excluded.tier_type, shipment_type=excluded.shipment_type, "
+            "total_price=excluded.total_price, "
+            "latest_update_time=excluded.latest_update_time, "
+            "number_of_attempts=excluded.number_of_attempts, "
+            "days_in_transit=excluded.days_in_transit, "
+            "hours_to_promise=excluded.hours_to_promise, "
+            "items_count=excluded.items_count, "
+            "hours_since_update=excluded.hours_since_update, "
+            "bag_shipments_in_batch=excluded.bag_shipments_in_batch, "
+            "q=excluded.q, row_json=excluded.row_json"
+            % (SHIP_COLS, ",".join("?" for _ in range(21))), payload)
+        conn.commit()
+    new = len([i for i in ids if i not in existing])
+    return {"new": new, "updated": len(ids) - new, "total": len(ids)}
+
+
+def upsert_items(items):
+    """items: list of item dicts -> DB."""
+    items = [i for i in (items or []) if i.get("shipment_id")]
+    if not items:
+        return {"total": 0}
+    conn = connect(DB_FILE)
+    payload = [item_to_db(i) for i in items]
+    with _write_lock:
+        conn.executemany(
+            "INSERT INTO items (%s) VALUES (%s) "
+            "ON CONFLICT(item_key) DO UPDATE SET "
+            "shipment_id=excluded.shipment_id, status=excluded.status, "
+            "status_group=excluded.status_group, "
+            "delivery_hub=excluded.delivery_hub, item_type=excluded.item_type, "
+            "item_description=excluded.item_description, "
+            "item_price=excluded.item_price, total_price=excluded.total_price, "
+            "q=excluded.q, row_json=excluded.row_json"
+            % (ITEM_COLS, ",".join("?" for _ in range(13))), payload)
+        conn.commit()
+    return {"total": len(items)}
+
+
+def upsert_details(detail_map):
+    """Customer contact (PII) -> private DB (replace)."""
+    if not detail_map:
+        return {"total": 0}
+    conn = connect(PII_FILE)
+    payload = []
+    for sid, rec in detail_map.items():
+        rec = rec or {}
+        flag = 1 if (rec.get("customer_name") or rec.get("address1")
+                     or rec.get("address2") or rec.get("pincode")) else 0
+        payload.append((str(sid), flag,
+                        json.dumps(rec, ensure_ascii=False,
+                                   separators=(",", ":"))))
+    with _write_lock:
+        conn.executemany(
+            "INSERT INTO detail (shipment_id, has_contact, row_json) "
+            "VALUES (?, ?, ?) "
+            "ON CONFLICT(shipment_id) DO UPDATE SET "
+            "has_contact=excluded.has_contact, row_json=excluded.row_json",
+            payload)
+        conn.commit()
+    return {"total": len(payload)}
+
+
+def merge_detail_records(pairs):
+    """Customer contact MERGE - purana field kabhi mita nahi.
+
+    pairs: [(shipment_id, record_dict), ...]
+    Naya record me sirf filled fields likhte hain; khaali field purana
+    value (naam / address / pincode) bacha rehta hai.
+    """
+    pairs = [(str(s), r or {}) for s, r in (pairs or []) if str(s or "").strip()]
+    if not pairs:
+        return {"total": 0}
+    conn = connect(PII_FILE)
+    out = []
+    with _write_lock:
+        for sid, rec in pairs:
+            try:
+                row = conn.execute(
+                    "SELECT row_json FROM detail WHERE shipment_id=?",
+                    (sid,)).fetchone()
+                cur = json.loads(row[0]) if row else {}
+            except Exception:
+                cur = {}
+            if not isinstance(cur, dict):
+                cur = {}
+            for k, v in rec.items():
+                if v in (None, "", [], {}):
+                    continue
+                if k in ("events", "attributes"):
+                    cur[k] = v or cur.get(k) or []
+                else:
+                    cur[k] = v
+            cur.setdefault("shipment_id", sid)
+            flag = 1 if (cur.get("customer_name") or cur.get("address1")
+                         or cur.get("address2") or cur.get("pincode")) else 0
+            out.append((sid, flag,
+                        json.dumps(cur, ensure_ascii=False,
+                                   separators=(",", ":"))))
+        conn.executemany(
+            "INSERT INTO detail (shipment_id, has_contact, row_json) "
+            "VALUES (?, ?, ?) "
+            "ON CONFLICT(shipment_id) DO UPDATE SET "
+            "has_contact=excluded.has_contact, row_json=excluded.row_json",
+            out)
+        conn.commit()
+    return {"total": len(out)}
+
+
+def detail_ids_with_contact():
+    """Set of shipment IDs jinke paas customer contact hai."""
+    conn = connect(PII_FILE)
+    out = set()
+    try:
+        for r in conn.execute("SELECT shipment_id FROM detail "
+                              "WHERE has_contact=1"):
+            out.add(r[0])
+    except Exception:
+        pass
+    return out
+
+
+def meta_stats():
+    """meta.json ke liye counts (SQL se - RAM low)."""
+    conn = connect(DB_FILE)
+    total = shipment_count()
+    stc = status_counts()
+    grp = group_counts()
+    cod = 0.0
+    deliv = 0
+    miss = 0
+    nd = 0
+    bags = 0
+    try:
+        r = conn.execute(
+            "SELECT SUM(IFNULL(total_price,0)), "
+            "SUM(CASE WHEN %s='Delivered' OR is_delivered='YES' THEN 1 "
+            "ELSE 0 END), "
+            "SUM(CASE WHEN %s='NOT_FOUND' THEN 1 ELSE 0 END), "
+            "SUM(CASE WHEN is_delivered='NO' AND %s<>'NOT_FOUND' THEN 1 "
+            "ELSE 0 END), "
+            "COUNT(DISTINCT IFNULL(bag_id,'')) "
+            % (STATUS_EXPR, STATUS_EXPR, STATUS_EXPR)).fetchone()
+        cod = float(r[0] or 0)
+        deliv = int(r[1] or 0)
+        miss = int(r[2] or 0)
+        nd = int(r[3] or 0)
+        bags = int(r[4] or 0)
+    except Exception:
+        pass
+    return {
+        "total": total,
+        "found": max(0, total - miss),
+        "missing": miss,
+        "delivered": deliv,
+        "non_delivered": nd,
+        "cod_total": round(cod, 2),
+        "unique_bags": bags,
+        "status_counts": stc,
+        "group_counts": grp,
+        "generated": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+
+def set_meta(key, value):
+    conn = connect(DB_FILE)
+    with _write_lock:
+        conn.execute("INSERT INTO meta (k, v) VALUES (?, ?) "
+                     "ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                     (str(key), json.dumps(value, ensure_ascii=False)))
+        conn.commit()
+
+
+def get_meta(key, default=None):
+    try:
+        conn = connect(DB_FILE)
+        row = conn.execute("SELECT v FROM meta WHERE k=?", (str(key),)).fetchone()
+        if not row:
+            return default
+        return json.loads(row[0])
+    except Exception:
+        return default
+
+
+# ── deletes ──────────────────────────────────────────────────────────────
+def delete_shipment_ids(ids):
+    """Ye tracking IDs hata do (shipments + items)."""
+    ids = [str(i) for i in (ids or []) if str(i or "").strip()]
+    if not ids:
+        return {"shipments": 0, "items": 0}
+    conn = connect(DB_FILE)
+    gone_s = 0
+    gone_i = 0
+    with _write_lock:
+        for i in range(0, len(ids), 500):
+            part = ids[i:i + 500]
+            qs = ",".join("?" for _ in part)
+            cur = conn.execute("DELETE FROM shipments WHERE shipment_id IN (%s)"
+                               % qs, part)
+            gone_s += cur.rowcount or 0
+            cur = conn.execute("DELETE FROM items WHERE shipment_id IN (%s)"
+                               % qs, part)
+            gone_i += cur.rowcount or 0
+        conn.commit()
+    return {"shipments": gone_s, "items": gone_i}
+
+
+def delete_detail_ids(ids):
+    ids = [str(i) for i in (ids or []) if str(i or "").strip()]
+    if not ids:
+        return 0
+    conn = connect(PII_FILE)
+    gone = 0
+    with _write_lock:
+        for i in range(0, len(ids), 500):
+            part = ids[i:i + 500]
+            qs = ",".join("?" for _ in part)
+            cur = conn.execute("DELETE FROM detail WHERE shipment_id IN (%s)"
+                               % qs, part)
+            gone += cur.rowcount or 0
+        conn.commit()
+    return gone
+
+
+# ── reads ────────────────────────────────────────────────────────────────
+def _rows_from(conn, sql, params=()):
+    out = []
+    for r in conn.execute(sql, params):
+        try:
+            row = json.loads(r["row_json"])
+        except Exception:
+            continue
+        out.append(apply_status_rules(row))
+    return out
+
+
+def shipment_count(where="", params=()):
+    conn = connect(DB_FILE)
+    sql = "SELECT COUNT(*) FROM shipments"
+    if where:
+        sql += " WHERE " + where
+    try:
+        return int(conn.execute(sql, params).fetchone()[0])
+    except Exception:
+        return 0
+
+
+def item_count(where="", params=()):
+    conn = connect(DB_FILE)
+    sql = "SELECT COUNT(*) FROM items"
+    if where:
+        sql += " WHERE " + where
+    try:
+        return int(conn.execute(sql, params).fetchone()[0])
+    except Exception:
+        return 0
+
+
+def detail_count():
+    conn = connect(PII_FILE)
+    try:
+        return int(conn.execute("SELECT COUNT(*) FROM detail").fetchone()[0])
+    except Exception:
+        return 0
+
+
+def query_shipments(where="", params=(), order="shipment_id ASC",
+                    limit=50, offset=0):
+    """(rows, total)."""
+    conn = connect(DB_FILE)
+    total = shipment_count(where, params)
+    sql = "SELECT row_json FROM shipments"
+    if where:
+        sql += " WHERE " + where
+    sql += " ORDER BY " + (order or "shipment_id ASC")
+    if limit:
+        sql += " LIMIT ? OFFSET ?"
+        params = list(params) + [int(limit), int(offset)]
+    else:
+        params = list(params)
+    try:
+        cur = conn.execute(sql, params)
+    except Exception:
+        return [], total
+    out = []
+    for r in cur:
+        try:
+            out.append(apply_status_rules(json.loads(r[0])))
+        except Exception:
+            continue
+    return out, total
+
+
+def iter_shipments(where="", params=()):
+    """Streaming iterator (RAM me sab rows nahi aate)."""
+    conn = connect(DB_FILE)
+    sql = "SELECT row_json FROM shipments"
+    if where:
+        sql += " WHERE " + where
+    try:
+        cur = conn.execute(sql, list(params))
+    except Exception:
+        return
+    for r in cur:
+        try:
+            yield apply_status_rules(json.loads(r[0]))
+        except Exception:
+            continue
+
+
+def iter_items(where="", params=()):
+    conn = connect(DB_FILE)
+    sql = "SELECT row_json FROM items"
+    if where:
+        sql += " WHERE " + where
+    try:
+        cur = conn.execute(sql, list(params))
+    except Exception:
+        return
+    for r in cur:
+        try:
+            yield apply_status_rules(json.loads(r[0]))
+        except Exception:
+            continue
+
+
+def query_items(where="", params=(), order="rowid ASC", limit=50, offset=0):
+    """(rows, total) - item rows, sirf ek page (RAM low)."""
+    conn = connect(DB_FILE)
+    total = item_count(where, params)
+    sql = "SELECT row_json FROM items"
+    if where:
+        sql += " WHERE " + where
+    sql += " ORDER BY " + (order or "rowid ASC")
+    args = list(params)
+    if limit:
+        sql += " LIMIT ? OFFSET ?"
+        args += [int(limit), int(offset)]
+    try:
+        cur = conn.execute(sql, args)
+    except Exception:
+        return [], total
+    out = []
+    for r in cur:
+        try:
+            out.append(apply_status_rules(json.loads(r[0])))
+        except Exception:
+            continue
+    return out, total
+
+
+def item_facets_sql(where="", params=()):
+    """Item-level distinct values (status / hub / type / order)."""
+    conn = connect(DB_FILE)
+    out = {}
+    specs = (("status", ITEM_STATUS_EXPR), ("group", ITEM_GROUP_EXPR),
+             ("hub", "delivery_hub"), ("type", "item_type"),
+             ("order", "order_id"))
+    for name, expr in specs:
+        rows = []
+        sql = "SELECT %s AS v, COUNT(*) AS n FROM items" % expr
+        if where:
+            sql += " WHERE " + where
+        sql += " GROUP BY v"
+        try:
+            for r in conn.execute(sql, list(params)):
+                v = r["v"]
+                if v in (None, ""):
+                    continue
+                rows.append((v, int(r["n"])))
+        except Exception:
+            rows = []
+        rows.sort(key=lambda kv: (-kv[1], str(kv[0])))
+        out[name] = rows
+    return out
+
+
+def hub_counts(where="", params=()):
+    """{delivery_hub: count} - SQL se (RAM low)."""
+    conn = connect(DB_FILE)
+    out = {}
+    sql = "SELECT delivery_hub, COUNT(*) FROM shipments"
+    if where:
+        sql += " WHERE " + where
+    sql += " GROUP BY delivery_hub"
+    try:
+        for r in conn.execute(sql, list(params)):
+            if r[0]:
+                out[r[0]] = int(r[1])
+    except Exception:
+        pass
+    return out
+
+
+def shipment_ids(where="", params=()):
+    """Sirf tracking IDs (RAM-light)."""
+    conn = connect(DB_FILE)
+    sql = "SELECT shipment_id FROM shipments"
+    if where:
+        sql += " WHERE " + where
+    try:
+        for r in conn.execute(sql, list(params)):
+            yield r[0]
+    except Exception:
+        return
+
+
+def item_shipment_ids():
+    """Item rows ke shipment IDs (unique nahi - list)."""
+    conn = connect(DB_FILE)
+    try:
+        for r in conn.execute("SELECT shipment_id FROM items"):
+            yield r[0]
+    except Exception:
+        return
+
+
+def detail_ids():
+    """PII detail ke shipment IDs."""
+    conn = connect(PII_FILE)
+    try:
+        for r in conn.execute("SELECT shipment_id FROM detail"):
+            yield r[0]
+    except Exception:
+        return
+
+
+def get_shipment(sid):
+    conn = connect(DB_FILE)
+    try:
+        r = conn.execute("SELECT row_json FROM shipments WHERE shipment_id=?",
+                         (str(sid),)).fetchone()
+    except Exception:
+        return None
+    if not r:
+        return None
+    try:
+        return apply_status_rules(json.loads(r[0]))
+    except Exception:
+        return None
+
+
+def get_detail(sid):
+    conn = connect(PII_FILE)
+    try:
+        r = conn.execute("SELECT row_json FROM detail WHERE shipment_id=?",
+                         (str(sid),)).fetchone()
+    except Exception:
+        return None
+    if not r:
+        return None
+    try:
+        return json.loads(r[0])
+    except Exception:
+        return None
+
+
+def facets_sql(where="", params=()):
+    """status / group / hub / tier / type / bag counts (derived status)."""
+    conn = connect(DB_FILE)
+    out = {}
+    specs = (("status", STATUS_EXPR), ("group", GROUP_EXPR),
+             ("hub", "delivery_hub"), ("tier", "tier_type"),
+             ("type", "shipment_type"), ("bag", "bag_id"))
+    for name, expr in specs:
+        rows = []
+        sql = ("SELECT %s AS v, COUNT(*) AS n FROM shipments" % expr)
+        if where:
+            sql += " WHERE " + where
+        sql += " GROUP BY v"
+        try:
+            for r in conn.execute(sql, list(params)):
+                v = r["v"]
+                if v in (None, ""):
+                    continue
+                rows.append((v, int(r["n"])))
+        except Exception:
+            rows = []
+        rows.sort(key=lambda kv: (-kv[1], str(kv[0])))
+        out[name] = rows
+    return out
+
+
+def status_counts(where="", params=()):
+    """{status: count} - derived status ke saath."""
+    conn = connect(DB_FILE)
+    out = {}
+    sql = "SELECT %s AS v, COUNT(*) AS n FROM shipments" % STATUS_EXPR
+    if where:
+        sql += " WHERE " + where
+    sql += " GROUP BY v"
+    try:
+        for r in conn.execute(sql, list(params)):
+            out[r["v"] or "UNKNOWN"] = int(r["n"])
+    except Exception:
+        pass
+    return out
+
+
+def group_counts(where="", params=()):
+    conn = connect(DB_FILE)
+    out = {}
+    sql = "SELECT %s AS v, COUNT(*) AS n FROM shipments" % GROUP_EXPR
+    if where:
+        sql += " WHERE " + where
+    sql += " GROUP BY v"
+    try:
+        for r in conn.execute(sql, list(params)):
+            out[r["v"] or "UNKNOWN"] = int(r["n"])
+    except Exception:
+        pass
+    return out
+
+
+# ── first-time migration (JSON -> SQLite) ────────────────────────────────
+def migrate_from_json(data_dir=None, log=print):
+    """Pehli baar: JSON files -> SQLite. Returns counts."""
+    data_dir = data_dir or DATA_DIR
+    sp = os.path.join(data_dir, "shipments.json")
+    ip = os.path.join(data_dir, "items.json")
+    res = {"shipments": 0, "items": 0}
+    if shipment_count() > 0:
+        return res
+    if not os.path.exists(sp):
+        return res
+    try:
+        with open(sp, encoding="utf-8") as f:
+            doc = json.load(f)
+    except Exception as e:
+        log("[DB] shipments.json read failed: %s" % e)
+        return res
+    rows = doc.get("shipments") or []
+    if not rows:
+        return res
+    log("[DB] migrating %d shipments into SQLite…" % len(rows))
+    res = upsert_shipments(rows)
+    if os.path.exists(ip):
+        try:
+            with open(ip, encoding="utf-8") as f:
+                idoc = json.load(f)
+            its = idoc.get("items") or []
+            if its:
+                log("[DB] migrating %d items into SQLite…" % len(its))
+                upsert_items(its)
+                res["items"] = len(its)
+        except Exception as e:
+            log("[DB] items.json read failed: %s" % e)
+    return res
+
+
+def pii_migrate_from_json(log=print):
+    """PII detail JSON -> private DB (first time)."""
+    if detail_count() > 0:
+        return 0
+    p = os.path.join(PRIVATE_DIR, "detail_pii.json")
+    if not os.path.exists(p):
+        return 0
+    try:
+        with open(p, encoding="utf-8") as f:
+            doc = json.load(f)
+    except Exception as e:
+        log("[DB] detail_pii.json read failed: %s" % e)
+        return 0
+    det = (doc or {}).get("detail") or {}
+    if not det:
+        return 0
+    log("[DB] migrating %d customer details into SQLite…" % len(det))
+    try:
+        merge_detail_records([(sid, rec) for sid, rec in det.items()])
+    except Exception as e:
+        log("[DB] detail migration failed: %s" % e)
+        return 0
+    return len(det)
+
+
+def rebuild_contact_flags():
+    """has_contact flag dobara banao (purane rows ke liye)."""
+    conn = connect(PII_FILE)
+    n = 0
+    try:
+        rows = conn.execute("SELECT shipment_id, row_json FROM detail "
+                            "WHERE has_contact=0").fetchall()
+    except Exception:
+        return 0
+    upd = []
+    for r in rows:
+        try:
+            d = json.loads(r[1])
+        except Exception:
+            d = {}
+        flag = 1 if (d.get("customer_name") or d.get("address1")
+                     or d.get("address2") or d.get("pincode")) else 0
+        if flag:
+            upd.append((flag, r[0]))
+    if upd:
+        with _write_lock:
+            conn.executemany("UPDATE detail SET has_contact=? "
+                             "WHERE shipment_id=?", upd)
+            conn.commit()
+    n = len(upd)
+    return n
+
+
+def db_stats():
+    """Health / status screen ke liye."""
+    return {
+        "db_file": DB_FILE,
+        "pii_file": PII_FILE,
+        "shipments": shipment_count(),
+        "items": item_count(),
+        "details": detail_count(),
+        "db_mb": round(os.path.getsize(DB_FILE) / 1048576.0, 2)
+        if os.path.exists(DB_FILE) else 0,
+        "checked": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }

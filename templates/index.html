@@ -273,6 +273,25 @@
           <div class="dim prefix-note" id="prefixActive"></div>
         </div>
 
+        <div class="card">
+          <div class="card-head"><h2>Status Exclusion</h2>
+            <span class="hint" id="statusHint">Loading…</span></div>
+          <label class="prefix-rule">
+            <input type="checkbox" id="statusRto">
+            <span>Hide <b>RTO / Marked RTO</b> shipments &mdash; every hub whose
+              name contains <b>MPHub</b> is treated as <b>Marked RTO</b></span>
+          </label>
+          <div class="filter-bar" style="margin:10px 0 8px">
+            <input id="statusInput" class="sel prefix-input" type="text"
+                   autocomplete="off"
+                   placeholder="Status names to hide, e.g. Undelivered_Not_Attended, Not_Received">
+            <button class="btn primary" id="statusApply">Apply</button>
+            <button class="btn ghost" id="statusClear">Clear statuses</button>
+          </div>
+          <div class="dim prefix-note" id="statusActive"></div>
+          <div class="status-list" id="statusList"></div>
+        </div>
+
         <div class="grid-2">
           <div class="card">
             <div class="card-head"><h2>Status Breakdown</h2>

@@ -33,7 +33,7 @@ from core import (advance, adminsec, auth, backup, bagfollow, bulkassign,
                    bulkimport, bulkpull, callbacks, capacity, contact,
                    contact_bulk, dailysummary, delivery, dpareas, exporter,
                    ingest, jobs, leads, ops, pincodes, purge, retryq,
-                   settings, sheets_mirror, store, tms)
+                   settings, sheets_mirror, sq, store, tms)
 
 # Hostinger ke nginx front proxy ka hard timeout 60 second hai (uske
 # baad 504/307 milta hai). Isliye har search ko usse pehle complete karna
@@ -219,6 +219,8 @@ def api_meta():
                     "bridge_phone": settings.get("bridge_phone"),
                     "exclude_prefixes": store.excluded_prefixes(),
                     "exclude_pos4": store.excluded_pos4(),
+                    "exclude_statuses": store.excluded_statuses(),
+                    "exclude_rto": store.exclude_rto(),
                     "hidden_shipments": ov.get("hidden_shipments", 0),
                     "hidden_tracking_ids": ov.get("hidden_tracking_ids", 0),
                     "relay_ok": bool(tms.secret())})
@@ -229,7 +231,7 @@ def _prefix_state():
     """Current exclusion state (prefixes + pos4 rule + kitne IDs hide hue)."""
     prefs = store.excluded_prefixes()
     pos4 = store.excluded_pos4()
-    total = len(store.load()["shipments"])
+    total = sq.shipment_count()
     hidden = store.hidden_count()
     return {"ok": True, "prefixes": prefs,
             "prefix_text": ", ".join(prefs),
@@ -275,6 +277,57 @@ def api_prefix_filter():
     elif p.get("pos4_p") is False or p.get("exclude_pos4_p") is False:
         settings.set_exclude_pos4([])
     return jsonify(_prefix_state())
+
+
+# ── STATUS-WISE EXCLUSION (admin only) ────────────────────────────────────
+def _status_state():
+    """Status exclusion ka current state + available statuses + counts."""
+    sts = store.excluded_statuses()
+    total = sq.shipment_count()
+    hidden = store.hidden_shipment_count()
+    try:
+        counts = sq.status_counts()
+    except Exception:
+        counts = {}
+    available = sorted(counts.items(), key=lambda kv: (-kv[1], str(kv[0])))
+    marked_rto = int(counts.get("Marked RTO") or 0)
+    return {"ok": True,
+            "statuses": sts,
+            "status_text": ", ".join(sts),
+            "exclude_rto": store.exclude_rto(),
+            "marked_rto": marked_rto,
+            "marked_rto_count": marked_rto,
+            "hidden": hidden,
+            "hidden_shipments": hidden,
+            "total": total,
+            "visible": max(0, total - hidden),
+            "available": [{"status": s, "count": n} for s, n in available]}
+
+
+@app.route("/api/status-filter", methods=["GET", "POST"])
+def api_status_filter():
+    """Status-wise exclusion - read / update.
+
+    POST body:
+      {"statuses": "Undelivered_Not_Attended, Not_Received"}
+      {"exclude_rto": true}     RTO / Marked RTO shipments hide karo
+
+    RTO rule default ON hai (MPHub wale orders kaam ke nahi hain).
+    """
+    if request.method == "GET":
+        return jsonify(_status_state())
+    p = request.get_json(silent=True) or {}
+    if "statuses" in p:
+        settings.set_exclude_statuses(p.get("statuses"))
+    elif "status" in p:
+        settings.set_exclude_statuses(p.get("status"))
+    elif "status_text" in p:
+        settings.set_exclude_statuses(p.get("status_text"))
+    if "exclude_rto" in p:
+        settings.set_exclude_rto(bool(p.get("exclude_rto")))
+    elif "rto" in p:
+        settings.set_exclude_rto(bool(p.get("rto")))
+    return jsonify(_status_state())
 
 
 @app.route("/api/shipments")
@@ -816,10 +869,14 @@ def api_bridge(sid):
 @app.route("/api/items")
 def api_items():
     store.load()
-    rows = store.items()
-    rows = _filter_rows(rows, ("shipment_id", "item_type", "item_description",
-                               "order_id", "delivery_hub"))
-    return jsonify(_paginate(rows))
+    a = request.args
+    r = store.query_items(
+        q=a.get("q"), status=a.getlist("status"), group=a.getlist("group"),
+        hub=a.getlist("hub"), stype=a.getlist("type"),
+        order=a.get("sort"), order_id=a.get("order_id"),
+        shipment_id=a.get("shipment_id"),
+        page=a.get("page", 1), per_page=a.get("per_page", 50))
+    return jsonify(r)
 
 
 @app.route("/api/bags")
@@ -1411,11 +1468,7 @@ def api_hubs():
     store.load()
     hm = ops.hubs_map()
     mem = {m["mobile"]: m for m in leads.team()}
-    counts = {}
-    for s in store.all_shipments():
-        h = s.get("delivery_hub") or ""
-        if h:
-            counts[h] = counts.get(h, 0) + 1
+    counts = store.hub_counts()
     rows = []
     for h, rec in hm.items():
         rows.append({
@@ -1756,11 +1809,7 @@ def api_routes():
     store.load()
     hm = ops.hubs_map()
     mem = {m["mobile"]: m for m in leads.team()}
-    counts = {}
-    for s in store.all_shipments():
-        h = s.get("delivery_hub") or ""
-        if h:
-            counts[h] = counts.get(h, 0) + 1
+    counts = store.hub_counts()
     hubs = []
     for h, rec in hm.items():
         hubs.append({
@@ -2759,6 +2808,23 @@ def api_reload():
         return jsonify({"ok": False, "error": str(e)}), 500
 
 
+def _data_state():
+    """Data layer ka quick snapshot (health screen ke liye)."""
+    try:
+        st = sq.db_stats()
+    except Exception:
+        st = {}
+    try:
+        st["visible_shipments"] = len(store.all_shipments())
+    except Exception:
+        st["visible_shipments"] = 0
+    try:
+        st["hidden_shipments"] = store.hidden_shipment_count()
+    except Exception:
+        st["hidden_shipments"] = 0
+    return st
+
+
 @app.route("/api/status")
 def api_status():
     """Relay + VPN laptop health.
@@ -2803,6 +2869,7 @@ def api_status():
                     "dead": hs.get("dead") or {},
                     "secs": hs.get("secs"),
                     "devices": devices, "counts": counts,
+                    "data": _data_state(),
                     "error": "" if hs.get("ok") else
                              ("No relay answered - the relay tunnel or the "
                               "VPN laptop is down.")})

@@ -1,10 +1,20 @@
-"""DATA STORE - shipments/items load, filter, sort, paginate.
+"""DATA STORE - shipments/items/detail load, filter, sort, paginate.
 
-Data files (data/):
-  shipments.json  - flattened shipments (public, PII-free)
-  items.json      - one row per item
-  meta.json       - counts + status breakdown
-  private/detail_pii.json - OPTIONAL customer detail (gitignored)
+⚠️ SQLite backend (core/sq.py):
+Pehle sab data JSON files me tha (shipments.json 80 MB) - use RAM me load
+karne me ~400 MB lagta tha aur Hostinger par app MemoryError pe "0
+shipments" dikha deti thi. Ab data SQLite DB me hai:
+  * data/ekart.db         shipments + items (indexed)
+  * private/ekart_pii.db  customer contact (PII, web root ke bahar)
+
+Is file ka public API SAME hai (load / all_shipments / items / get /
+detail / query / facets / overview ...) - bas data RAM me nahi rehta.
+
+Exclusion rules (dashboard wide):
+  * tracking-ID prefix list      (jaise "FMPP")
+  * 4th-character rule           (jaise "P" -> FMPP..., MYEP...)
+  * STATUS rule list             (admin status-wise exclude karta hai)
+  * RTO rule                     (Marked RTO / RTO shipments hide)
 """
 import json
 import os
@@ -15,16 +25,19 @@ try:                                    # package import
     from core import match as matcher
     from core import paths
     from core import settings as settings_mod
+    from core import sq
 except ImportError:                     # direct module import
     from . import match as matcher  # type: ignore
     from . import paths  # type: ignore
     from . import settings as settings_mod  # type: ignore
+    from . import sq  # type: ignore
 
 DATA_DIR = paths.DATA_DIR
 
 _lock = threading.Lock()
-_state = {"shipments": [], "items": [], "meta": {}, "detail": {},
-          "bags": [], "bag_index": {}, "loaded_at": None, "by_id": {}}
+_state = {"shipments": None, "items": None, "meta": {}, "detail": None,
+          "bags": [], "bag_index": {}, "loaded_at": None, "by_id": None}
+_migrated = {"shipments": False, "pii": False}
 
 
 def _read(name, default=None):
@@ -38,29 +51,250 @@ def _read(name, default=None):
         return default
 
 
-def load(force=False):
-    """(Re)load data files into memory."""
-    with _lock:
-        if _state["shipments"] and not force:
-            return _state
-        sh = _read("shipments.json", {}) or {}
-        it = _read("items.json", {}) or {}
-        mt = _read("meta.json", {}) or {}
-        dt = _read(os.path.join(paths.PRIVATE_DIR, "detail_pii.json"), {}) or {}
-        bg = _read("bags.json", {}) or {}
-        _state["shipments"] = sh.get("shipments") or []
-        _state["items"] = it.get("items") or []
-        _state["meta"] = mt
-        _state["detail"] = dt.get("detail") or {}
-        _state["bags"] = bg.get("bags") or []
-        _state["bag_index"] = bg.get("index") or {}
-        _state["by_id"] = {s.get("shipment_id"): s
-                           for s in _state["shipments"]}
-        _state["loaded_at"] = time.time()
+# ── lazy views (RAM me poori list nahi) ──────────────────────────────────
+def _exclusion_sql(table="shipments"):
+    """Active exclusion rules -> (SQL, params).
+
+    Ye har list view (shipments, items, leads, reports, app API) me lagti
+    hai - sirf ek jagah nahi.
+
+    table = "shipments" | "items"
+    """
+    parts = []
+    params = []
+    prefixes, pos4 = exclusion_rules()
+    for p in prefixes:
+        parts.append("UPPER(shipment_id) NOT LIKE ?")
+        params.append(p + "%")
+    for ch in pos4:
+        parts.append("SUBSTR(UPPER(shipment_id),4,1) <> ?")
+        params.append(ch)
+    expr = sq.STATUS_EXPR if table == "shipments" else sq.ITEM_STATUS_EXPR
+    # status-wise exclusion (admin settings)
+    sts = settings_mod.exclude_statuses()
+    if sts:
+        marks = ",".join("?" for _ in sts)
+        parts.append("%s NOT IN (%s)" % (expr, marks))
+        params.extend(sts)
+    # RTO rule - "Marked RTO" / RTO status wale order kaam ke nahi
+    if settings_mod.exclude_rto():
+        parts.append("UPPER(%s) NOT LIKE '%%RTO%%'" % expr)
+    if not parts:
+        return "", []
+    return " AND ".join(parts), params
+
+
+class _View:
+    """Lazy list-like view - list() chahiye to list(view) karo."""
+
+    def __init__(self, kind):
+        self.kind = kind
+
+    # -- helpers --
+    def _where(self):
+        return _exclusion_sql(self.kind)
+
+    def __iter__(self):
+        w, p = self._where()
+        if self.kind == "shipments":
+            return sq.iter_shipments(w, p)
+        return sq.iter_items(w, p)
+
+    def __len__(self):
+        w, p = self._where()
+        if self.kind == "shipments":
+            return sq.shipment_count(w, p)
+        return sq.item_count(w, p)
+
+    def __bool__(self):
         try:
-            paths.trim_memory()
+            return len(self) > 0
+        except Exception:
+            return False
+
+    def __getitem__(self, i):
+        w, p = self._where()
+        if isinstance(i, slice):
+            start = i.start or 0
+            stop = i.stop if i.stop is not None else None
+            limit = None
+            if stop is not None:
+                limit = max(0, stop - start)
+            if self.kind == "shipments":
+                rows, _ = sq.query_shipments(w, p, "shipment_id ASC",
+                                             limit=limit, offset=start)
+                return rows
+            rows, _ = sq.query_items(w, p, "rowid ASC", limit=limit,
+                                     offset=start)
+            return rows
+        if self.kind == "shipments":
+            rows, _ = sq.query_shipments(w, p, "shipment_id ASC", limit=1,
+                                         offset=int(i))
+            return rows[0] if rows else None
+        rows, _ = sq.query_items(w, p, "rowid ASC", limit=1, offset=int(i))
+        return rows[0] if rows else None
+
+
+class _DetailView:
+    """Lazy mapping - customer contact (PII) SQLite se."""
+
+    def get(self, sid, default=None):
+        d = sq.get_detail(sid)
+        return d if d is not None else default
+
+    def __getitem__(self, sid):
+        d = sq.get_detail(sid)
+        if d is None:
+            raise KeyError(sid)
+        return d
+
+    def __contains__(self, sid):
+        return sq.get_detail(sid) is not None
+
+    def __len__(self):
+        return sq.detail_count()
+
+    def __iter__(self):
+        return iter(self.keys())
+
+    def keys(self):
+        conn = sq.connect(sq.PII_FILE)
+        try:
+            for r in conn.execute("SELECT shipment_id FROM detail"):
+                yield r[0]
+        except Exception:
+            return
+
+    def items(self):
+        for k in self.keys():
+            yield k, sq.get_detail(k)
+
+    def values(self):
+        for k in self.keys():
+            yield sq.get_detail(k)
+
+    def get_map(self):
+        """Poora map (rarely needed - RAM heavy)."""
+        out = {}
+        conn = sq.connect(sq.PII_FILE)
+        try:
+            for r in conn.execute("SELECT shipment_id, row_json FROM detail"):
+                try:
+                    out[r[0]] = json.loads(r[1])
+                except Exception:
+                    continue
         except Exception:
             pass
+        return out
+
+
+class _ByIdView:
+    """shipment_id -> row (lazy, SQLite se)."""
+
+    def get(self, sid, default=None):
+        row = sq.get_shipment(sid)
+        return row if row is not None else default
+
+    def __getitem__(self, sid):
+        row = sq.get_shipment(sid)
+        if row is None:
+            raise KeyError(sid)
+        return row
+
+    def __contains__(self, sid):
+        return sq.get_shipment(sid) is not None
+
+    def __len__(self):
+        return sq.shipment_count()
+
+    def keys(self):
+        conn = sq.connect(sq.DB_FILE)
+        try:
+            for r in conn.execute("SELECT shipment_id FROM shipments"):
+                yield r[0]
+        except Exception:
+            return
+
+    def items(self):
+        for k in self.keys():
+            yield k, sq.get_shipment(k)
+
+    def values(self):
+        for k in self.keys():
+            yield sq.get_shipment(k)
+
+
+# ── load / reload ────────────────────────────────────────────────────────
+def _migrate_subprocess(log=None):
+    """Bade JSON ko app process me NAHI, alag process me migrate karo.
+
+    80 MB ka shipments.json app process me parse karne se ~500 MB RAM chahiye
+    - app uss waqt MemoryError pe mar jaati thi ("0 shipments"). Isliye
+    migration ek chhote subprocess me hoti hai; uske baad app sirf SQLite
+    DB kholti hai (RAM me data nahi).
+    """
+    script = os.path.join(paths.APP_ROOT, "tools", "migrate_to_sqlite.py")
+    if not os.path.exists(script):
+        sq.migrate_from_json(DATA_DIR)
+        sq.pii_migrate_from_json()
+        return False
+    env = dict(os.environ)
+    env["EKART_DATA_DIR"] = DATA_DIR
+    env["EKART_PRIVATE_DIR"] = paths.PRIVATE_DIR
+    try:
+        import subprocess
+        import sys as _sys
+        subprocess.run([_sys.executable, script], env=env, timeout=2400,
+                       stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+    except Exception:
+        try:
+            sq.migrate_from_json(DATA_DIR)
+            sq.pii_migrate_from_json()
+        except Exception:
+            return False
+    return True
+
+
+def _ensure_migrated():
+    """First time: JSON files -> SQLite (agar abhi tak nahi hua)."""
+    if not _migrated["shipments"]:
+        try:
+            if sq.shipment_count() == 0 and os.path.exists(
+                    os.path.join(DATA_DIR, "shipments.json")):
+                _migrate_subprocess()
+            _migrated["shipments"] = True
+        except Exception:
+            pass
+    if not _migrated["pii"]:
+        try:
+            if sq.detail_count() == 0 and os.path.exists(
+                    os.path.join(paths.PRIVATE_DIR, "detail_pii.json")):
+                _migrate_subprocess()
+            _migrated["pii"] = True
+        except Exception:
+            pass
+
+
+def load(force=False):
+    """(Re)load data - heavy rows SQLite se aate hain (RAM me nahi)."""
+    with _lock:
+        _ensure_migrated()
+        if force or not _state["bags"]:
+            bg = _read("bags.json", {}) or {}
+            _state["bags"] = bg.get("bags") or []
+            _state["bag_index"] = bg.get("index") or {}
+        if force or not _state["meta"]:
+            _state["meta"] = _read("meta.json", {}) or {}
+        if _state["shipments"] is None:
+            _state["shipments"] = _View("shipments")
+        if _state["items"] is None:
+            _state["items"] = _View("items")
+        if _state["detail"] is None:
+            _state["detail"] = _DetailView()
+        if _state["by_id"] is None:
+            _state["by_id"] = _ByIdView()
+        _state["loaded_at"] = time.time()
         return _state
 
 
@@ -73,13 +307,7 @@ def meta():
     return st["meta"]
 
 
-# ── TRACKING-ID PREFIX EXCLUSION ─────────────────────────────────────────
-# Admin dashboard se kuch tracking IDs hide kar sakta hai:
-#   * exact prefix list          (jaise "FMPP")
-#   * 4th-position character rule (jaise "P" -> FMPP..., MYEP..., SDLP...)
-# Ye list PRIVATE settings file me rehti hai aur har view (shipments,
-# items, item list, bags, leads, hubs, reports, app API) me same filter
-# lagta hai - sirf ek jagah nahi.
+# ── TRACKING-ID / STATUS EXCLUSION ───────────────────────────────────────
 def excluded_prefixes():
     """Active excluded tracking-ID prefixes (upper-case)."""
     return settings_mod.exclude_prefixes()
@@ -90,15 +318,25 @@ def excluded_pos4():
     return settings_mod.exclude_pos4()
 
 
+def excluded_statuses():
+    """Status-wise exclusion list (admin settings)."""
+    return settings_mod.exclude_statuses()
+
+
+def exclude_rto():
+    """RTO / Marked RTO shipments hidden? (default ON)"""
+    return settings_mod.exclude_rto()
+
+
 def exclusion_rules():
     """(prefixes, pos4-chars) - active exclusion rules."""
     return settings_mod.exclude_prefixes(), settings_mod.exclude_pos4()
 
 
 def has_exclusion():
-    """True agar koi exclusion rule active hai (prefix ya 4th-char)."""
+    """True agar koi exclusion rule active hai."""
     prefixes, pos4 = exclusion_rules()
-    return bool(prefixes or pos4)
+    return bool(prefixes or pos4 or excluded_statuses() or exclude_rto())
 
 
 def _match_id(shipment_id, prefixes, pos4):
@@ -144,55 +382,64 @@ def filter_ids(ids):
 
 
 def all_shipments():
-    """Shipments WITHOUT the excluded tracking-ID prefixes."""
-    return exclude_hidden(load()["shipments"])
+    """Shipments WITHOUT the excluded tracking-ID prefixes (lazy view)."""
+    load()
+    return _state["shipments"]
 
 
 def items():
-    """Items WITHOUT the excluded shipments."""
-    return exclude_hidden(load()["items"])
+    """Items WITHOUT the excluded shipments (lazy view)."""
+    load()
+    return _state["items"]
 
 
 def get(shipment_id):
-    """Raw shipment record (excluded IDs bhi - internal flow ke liye).
+    """Raw shipment record (excluded IDs bhi - internal flow ke liye)."""
+    load()
+    return sq.get_shipment(shipment_id)
 
-    Listing ke liye hamesha all_shipments() use karo (filter lagega).
-    """
-    return load()["by_id"].get(shipment_id)
+
+def detail(shipment_id):
+    load()
+    return sq.get_detail(shipment_id)
+
+
+def has_detail():
+    load()
+    return sq.detail_count() > 0
 
 
 def hidden_shipment_count():
     """Shipment store me se kitne tracking IDs exclude hue hain."""
-    st = load()
-    return max(0, len(st["shipments"]) - len(exclude_hidden(st["shipments"])))
+    w, p = _exclusion_sql("shipments")
+    total = sq.shipment_count()
+    vis = sq.shipment_count(w, p) if w else total
+    return max(0, total - vis)
 
 
 def hidden_count():
     """Kitne known tracking IDs exclude hue hain (shipments + bags dono)."""
-    prefixes, pos4 = exclusion_rules()
-    if not prefixes and not pos4:
-        return 0
-    ids = set()
-    for s in load()["shipments"]:
-        sid = s.get("shipment_id")
-        if sid and _match_id(sid, prefixes, pos4):
-            ids.add(sid)
-    for b in load()["bags"]:
-        for sid in (b.get("shipment_ids") or []):
-            if sid and _match_id(sid, prefixes, pos4):
-                ids.add(sid)
-    return len(ids)
+    load()
+    hidden_ship = hidden_shipment_count()
+    hidden_items = 0
+    w, p = _exclusion_sql("shipments")
+    if w:
+        total_items = sq.item_count()
+        vis_items = sq.item_count(w, p)
+        hidden_items = max(0, total_items - vis_items)
+    return hidden_ship + hidden_items
 
 
-def detail(shipment_id):
-    return load()["detail"].get(shipment_id)
+def status_hidden_counts():
+    """Kitne shipments status rule se hide hue (UI ke liye)."""
+    load()
+    w, p = _exclusion_sql("shipments")
+    total = sq.shipment_count()
+    vis = sq.shipment_count(w, p) if w else total
+    return {"total": total, "visible": vis, "hidden": max(0, total - vis)}
 
 
-def has_detail():
-    return bool(load()["detail"])
-
-
-# ── filtering / sorting / pagination ───────────────────────────────────
+# ── filtering / sorting / pagination ────────────────────────────────────
 def _num(v):
     try:
         return float(v)
@@ -204,9 +451,8 @@ def query(q=None, status=None, group=None, hub=None, tier=None,
           stype=None, delivered=None, promise=None, bag=None,
           attempts=None, days=None, from_date=None, to_date=None,
           sort="shipment_id", order="asc", page=1, per_page=50):
-    """Filter + sort + paginate shipments."""
-    rows = all_shipments()
-    q = (q or "").strip().lower()
+    """Filter + sort + paginate shipments (SQL - fast + low RAM)."""
+    load()
     status = status or []
     group = group or []
     hub = hub or []
@@ -226,161 +472,262 @@ def query(q=None, status=None, group=None, hub=None, tier=None,
     if isinstance(bag, str):
         bag = [bag]
 
-    out = []
-    for s in rows:
-        if group and s.get("status_group") not in group:
-            continue
-        if status and s.get("status") not in status:
-            continue
-        if hub and s.get("delivery_hub") not in hub:
-            continue
-        if tier and s.get("tier_type") not in tier:
-            continue
-        if stype and s.get("shipment_type") not in stype:
-            continue
-        if bag and s.get("bag_id") not in bag:
-            continue
-        if delivered in ("YES", "NO") and s.get("is_delivered") != delivered:
-            continue
-        if promise and s.get("promise_met") != promise:
-            continue
-        if attempts:
-            try:
-                if int(s.get("number_of_attempts") or 0) < int(attempts):
-                    continue
-            except Exception:
-                pass
-        if days:
-            d = _num(s.get("days_in_transit"))
-            if d is None or d > float(days):
-                continue
-        if from_date:
-            t = str(s.get("latest_update_time") or "")
-            if t and t[:10] < from_date:
-                continue
-        if to_date:
-            t = str(s.get("latest_update_time") or "")
-            if t and t[:10] > to_date:
-                continue
-        if q:
-            hay = " ".join(str(s.get(k) or "") for k in (
-                "shipment_id", "status", "delivery_hub", "current_hub",
-                "bag_id", "item_names", "order_ids", "delivery_pincode",
-                "hub_notes", "cs_notes", "on_hold_by_ops_reason"))
-            if q not in hay.lower():
-                continue
-        out.append(s)
+    where, params = _exclusion_sql("shipments")
+    parts = [where] if where else []
+    args = list(params)
 
-    rev = str(order).lower() == "desc"
-    key = sort or "shipment_id"
+    def in_clause(expr, values):
+        marks = ",".join("?" for _ in values)
+        parts.append("%s IN (%s)" % (expr, marks))
+        args.extend(values)
 
-    def sk(s):
-        v = s.get(key)
-        if key in ("total_price", "number_of_attempts", "days_in_transit",
-                   "hours_to_promise", "items_count", "hours_since_update",
-                   "bag_shipments_in_batch"):
-            n = _num(v)
-            return (n is None, n if n is not None else 0)
-        return (v is None, str(v).lower() if v is not None else "")
+    if group:
+        in_clause(sq.GROUP_EXPR, group)
+    if status:
+        in_clause(sq.STATUS_EXPR, status)
+    if hub:
+        in_clause("delivery_hub", hub)
+    if tier:
+        in_clause("tier_type", tier)
+    if stype:
+        in_clause("shipment_type", stype)
+    if bag:
+        in_clause("bag_id", bag)
+    if delivered in ("YES", "NO"):
+        parts.append("is_delivered = ?")
+        args.append(delivered)
+    if promise:
+        parts.append("promise_met = ?")
+        args.append(promise)
+    if attempts:
+        try:
+            parts.append("IFNULL(number_of_attempts,0) >= ?")
+            args.append(int(attempts))
+        except Exception:
+            pass
+    if days:
+        try:
+            parts.append("IFNULL(days_in_transit,0) <= ?")
+            args.append(float(days))
+        except Exception:
+            pass
+    if from_date:
+        parts.append("IFNULL(latest_update_time,'') >= ?")
+        args.append(from_date)
+    if to_date:
+        parts.append("IFNULL(latest_update_time,'') <= ?")
+        args.append(to_date + " 23:59:59")
+    if q:
+        parts.append("q LIKE ?")
+        args.append("%" + str(q).strip().lower() + "%")
 
-    out.sort(key=sk, reverse=rev)
+    wsql = " AND ".join([p for p in parts if p])
+    # sort
+    sort_cols = {
+        "shipment_id": "shipment_id", "status": sq.STATUS_EXPR,
+        "status_group": sq.GROUP_EXPR, "delivery_hub": "delivery_hub",
+        "current_hub": "current_hub", "bag_id": "bag_id",
+        "total_price": "total_price", "number_of_attempts":
+            "number_of_attempts", "days_in_transit": "days_in_transit",
+        "hours_to_promise": "hours_to_promise", "items_count": "items_count",
+        "hours_since_update": "hours_since_update",
+        "bag_shipments_in_batch": "bag_shipments_in_batch",
+        "latest_update_time": "latest_update_time",
+        "delivery_pincode": "delivery_pincode",
+    }
+    col = sort_cols.get(str(sort or "shipment_id"), "shipment_id")
+    direction = "DESC" if str(order or "asc").lower() == "desc" else "ASC"
+    order_sql = "%s %s" % (col, direction)
 
-    total = len(out)
-    # per_page=0 -> no pagination (exports / reports need every row)
+    total = sq.shipment_count(wsql, args)
     if int(per_page or 0) == 0:
+        rows, _ = sq.query_shipments(wsql, args, order_sql, limit=0)
         return {"total": total, "page": 1, "per_page": total,
-                "pages": 1, "rows": out}
+                "pages": 1, "rows": rows}
     per_page = max(1, min(int(per_page or 50), 500))
     page = max(1, int(page or 1))
     start = (page - 1) * per_page
+    rows, _ = sq.query_shipments(wsql, args, order_sql, limit=per_page,
+                                 offset=start)
     return {"total": total, "page": page, "per_page": per_page,
-            "pages": (total + per_page - 1) // per_page,
-            "rows": out[start:start + per_page]}
+            "pages": (total + per_page - 1) // per_page, "rows": rows}
+
+
+def hub_counts():
+    """{delivery_hub: shipment count} (SQL se - RAM low)."""
+    load()
+    w, p = _exclusion_sql("shipments")
+    return sq.hub_counts(w, p)
 
 
 def facets():
     """Distinct values + counts for filter dropdowns."""
-    rows = all_shipments()
-    def collect(f):
-        c = {}
-        for s in rows:
-            v = s.get(f)
-            if v not in (None, ""):
-                c[v] = c.get(v, 0) + 1
-        return sorted(c.items(), key=lambda kv: (-kv[1], str(kv[0])))
-    return {
-        "status": collect("status"),
-        "group": collect("status_group"),
-        "hub": collect("delivery_hub"),
-        "tier": collect("tier_type"),
-        "type": collect("shipment_type"),
-        "bag": collect("bag_id"),
-    }
+    load()
+    w, p = _exclusion_sql("shipments")
+    return sq.facets_sql(w, p)
+
+
+def query_items(q=None, status=None, group=None, hub=None, stype=None,
+                order=None, order_id=None, shipment_id=None,
+                page=1, per_page=50):
+    """Filter + paginate ITEM rows (SQL - poori list RAM me nahi aati)."""
+    load()
+    status = status or []
+    group = group or []
+    hub = hub or []
+    stype = stype or []
+    for name, val in (("status", status), ("group", group),
+                      ("hub", hub), ("type", stype)):
+        if isinstance(val, str):
+            if name == "status":
+                status = [val]
+            elif name == "group":
+                group = [val]
+            elif name == "hub":
+                hub = [val]
+            else:
+                stype = [val]
+    where, params = _exclusion_sql("items")
+    parts = [where] if where else []
+    args = list(params)
+
+    def in_clause(expr, values):
+        marks = ",".join("?" for _ in values)
+        parts.append("%s IN (%s)" % (expr, marks))
+        args.extend(values)
+
+    if status:
+        in_clause(sq.ITEM_STATUS_EXPR, status)
+    if group:
+        in_clause(sq.ITEM_GROUP_EXPR, group)
+    if hub:
+        in_clause("delivery_hub", hub)
+    if stype:
+        in_clause("item_type", stype)
+    if order_id:
+        parts.append("order_id = ?")
+        args.append(str(order_id))
+    if shipment_id:
+        parts.append("shipment_id = ?")
+        args.append(str(shipment_id))
+    if q:
+        parts.append("q LIKE ?")
+        args.append("%" + str(q).strip().lower() + "%")
+    wsql = " AND ".join([p for p in parts if p])
+    sort_cols = {"item_type": "item_type", "shipment_id": "shipment_id",
+                 "status": sq.ITEM_STATUS_EXPR, "hub": "delivery_hub",
+                 "item_price": "item_price", "total_price": "total_price",
+                 "order_id": "order_id"}
+    col = sort_cols.get(str(order or "rowid"), "rowid")
+    direction = "DESC" if str(order or "").lower() == "desc" else "ASC"
+    if col == "rowid":
+        order_sql = "rowid ASC"
+    else:
+        order_sql = "%s %s" % (col, direction)
+    total = sq.item_count(wsql, args)
+    if int(per_page or 0) == 0:
+        rows, _ = sq.query_items(wsql, args, order_sql, limit=0)
+        return {"total": total, "page": 1, "per_page": total,
+                "pages": 1, "rows": rows}
+    per_page = max(1, min(int(per_page or 50), 500))
+    page = max(1, int(page or 1))
+    start = (page - 1) * per_page
+    rows, _ = sq.query_items(wsql, args, order_sql, limit=per_page,
+                             offset=start)
+    return {"total": total, "page": page, "per_page": per_page,
+            "pages": (total + per_page - 1) // per_page, "rows": rows}
+
+
+def item_facets():
+    """Item-level distinct values + counts."""
+    load()
+    w, p = _exclusion_sql("items")
+    return sq.item_facets_sql(w, p)
+
+
+def all_shipment_ids():
+    """Sirf tracking IDs (RAM-light)."""
+    load()
+    return list(sq.shipment_ids(*_exclusion_sql("shipments")))
+
+
+def all_item_ids():
+    """Sirf item keys (RAM-light)."""
+    load()
+    conn = sq.connect(sq.DB_FILE)
+    w, p = _exclusion_sql("items")
+    sql = "SELECT item_key FROM items"
+    if w:
+        sql += " WHERE " + w
+    try:
+        return [r[0] for r in conn.execute(sql, list(p))]
+    except Exception:
+        return []
 
 
 def overview():
     """Dashboard aggregates."""
-    rows = all_shipments()
+    load()
+    w, p = _exclusion_sql("shipments")
+    total = sq.shipment_count(w, p)
     m = dict(load()["meta"])
-    groups, hubs, tiers, types = {}, {}, {}, {}
+    groups = sq.group_counts(w, p)
+    stc = sq.status_counts(w, p)
+    facets_all = sq.facets_sql(w, p)
+    hubs = facets_all.get("hub") or []
+    tiers = facets_all.get("tier") or []
+    types = facets_all.get("type") or []
+    conn = sq.connect(sq.DB_FILE)
     cod = 0.0
     deliv = 0
     nd = 0
     miss = 0
     late = 0
     buckets = {"0-1": 0, "1-3": 0, "3-7": 0, "7-14": 0, "14+": 0}
-    for s in rows:
-        g = s.get("status_group") or "UNKNOWN"
-        groups[g] = groups.get(g, 0) + 1
-        h = s.get("delivery_hub")
-        if h:
-            hubs[h] = hubs.get(h, 0) + 1
-        t = s.get("tier_type")
-        if t:
-            tiers[t] = tiers.get(t, 0) + 1
-        y = s.get("shipment_type")
-        if y:
-            types[y] = types.get(y, 0) + 1
-        try:
-            cod += float(s.get("total_price") or 0)
-        except Exception:
-            pass
-        if s.get("status") == "NOT_FOUND":
-            miss += 1
-        elif s.get("is_delivered") == "YES":
-            deliv += 1
-        else:
-            nd += 1
-        if s.get("promise_met") == "NO":
-            late += 1
-        d = _num(s.get("days_in_transit"))
-        if d is not None:
-            if d < 1:
-                buckets["0-1"] += 1
-            elif d < 3:
-                buckets["1-3"] += 1
-            elif d < 7:
-                buckets["3-7"] += 1
-            elif d < 14:
-                buckets["7-14"] += 1
-            else:
-                buckets["14+"] += 1
+    sql = ("SELECT SUM(IFNULL(total_price,0)) AS cod, "
+           "SUM(CASE WHEN %s='Delivered' OR is_delivered='YES' THEN 1 ELSE 0 END)"
+           " AS deliv, SUM(CASE WHEN %s='NOT_FOUND' THEN 1 ELSE 0 END) AS miss, "
+           "SUM(CASE WHEN promise_met='NO' THEN 1 ELSE 0 END) AS late, "
+           "SUM(CASE WHEN IFNULL(days_in_transit,0)<1 THEN 1 ELSE 0 END) AS b1, "
+           "SUM(CASE WHEN IFNULL(days_in_transit,0)>=1 AND "
+           "IFNULL(days_in_transit,0)<3 THEN 1 ELSE 0 END) AS b2, "
+           "SUM(CASE WHEN IFNULL(days_in_transit,0)>=3 AND "
+           "IFNULL(days_in_transit,0)<7 THEN 1 ELSE 0 END) AS b3, "
+           "SUM(CASE WHEN IFNULL(days_in_transit,0)>=7 AND "
+           "IFNULL(days_in_transit,0)<14 THEN 1 ELSE 0 END) AS b4, "
+           "SUM(CASE WHEN IFNULL(days_in_transit,0)>=14 THEN 1 ELSE 0 END) "
+           "AS b5, COUNT(DISTINCT IFNULL(bag_id,'')) AS bags "
+           % (sq.STATUS_EXPR, sq.STATUS_EXPR))
+    if w:
+        sql += " WHERE " + w
+    try:
+        r = conn.execute(sql, list(p)).fetchone()
+        cod = float(r["cod"] or 0)
+        deliv = int(r["deliv"] or 0)
+        miss = int(r["miss"] or 0)
+        late = int(r["late"] or 0)
+        buckets = {"0-1": int(r["b1"] or 0), "1-3": int(r["b2"] or 0),
+                   "3-7": int(r["b3"] or 0), "7-14": int(r["b4"] or 0),
+                   "14+": int(r["b5"] or 0)}
+        unique_bags = int(r["bags"] or 0)
+    except Exception:
+        unique_bags = 0
+    nd = max(0, total - deliv - miss)
     bs = bag_summary()
     return {
-        "total": len(rows),
-        "found": len(rows) - miss,
+        "total": total,
+        "found": total - miss,
         "delivered": deliv,
         "non_delivered": nd,
         "missing": miss,
         "cod_total": round(cod, 2),
-        "unique_bags": len(set(s.get("bag_id") for s in rows
-                               if s.get("bag_id"))),
+        "unique_bags": unique_bags,
         "items": len(items()),
         "promise_late": late,
         "groups": sorted(groups.items(), key=lambda kv: -kv[1]),
-        "hubs": sorted(hubs.items(), key=lambda kv: -kv[1])[:40],
-        "tiers": sorted(tiers.items(), key=lambda kv: -kv[1]),
-        "types": sorted(types.items(), key=lambda kv: -kv[1]),
+        "hubs": sorted(hubs, key=lambda kv: -kv[1])[:40],
+        "tiers": sorted(tiers, key=lambda kv: -kv[1]),
+        "types": sorted(types, key=lambda kv: -kv[1]),
         "ageing": buckets,
         "has_detail": has_detail(),
         "meta_generated": m.get("generated"),
@@ -391,14 +738,15 @@ def overview():
         "excluded_prefixes": excluded_prefixes(),
         "hidden_shipments": hidden_shipment_count(),
         "hidden_tracking_ids": hidden_count(),
+        "status_counts": stc,
     }
 
 
 def bag_rows():
     """Group shipments by bag (from shipment data)."""
-    rows = all_shipments()
+    load()
     bags = {}
-    for s in rows:
+    for s in sq.iter_shipments(*_exclusion_sql("shipments")):
         b = s.get("bag_id")
         if not b:
             continue
@@ -435,8 +783,13 @@ def item_groups(q=None, min_count=1):
 
     Return: [{key, title, count, variants[], shipments[], cod, hubs[], groups[]}]
     """
-    rows = all_shipments()
-    by_ship = {s.get("shipment_id"): s for s in rows}
+    load()
+    # sirf zaruri fields ka light map (poori rows RAM me nahi)
+    by_ship = {}
+    for s in sq.iter_shipments(*_exclusion_sql("shipments")):
+        by_ship[s.get("shipment_id")] = (s.get("delivery_hub"),
+                                         s.get("total_price"),
+                                         s.get("status_group") or "UNKNOWN")
     buckets = {}
     for it in items():
         name = (it.get("item_type") or it.get("item_description") or "").strip()
@@ -453,15 +806,13 @@ def item_groups(q=None, min_count=1):
         if sid and sid not in g["shipments"]:
             g["shipments"].append(sid)
         g["total_items"] += 1
-        s = by_ship.get(sid) or {}
+        hub, price, sg = by_ship.get(sid) or (None, 0, "UNKNOWN")
         try:
-            g["cod"] += float(s.get("total_price") or 0)
+            g["cod"] += float(price or 0)
         except Exception:
             pass
-        h = s.get("delivery_hub")
-        if h:
-            g["hubs"][h] = g["hubs"].get(h, 0) + 1
-        sg = s.get("status_group") or "UNKNOWN"
+        if hub:
+            g["hubs"][hub] = g["hubs"].get(hub, 0) + 1
         g["groups"][sg] = g["groups"].get(sg, 0) + 1
 
     out = []
@@ -502,14 +853,30 @@ def item_match_summary():
 
 # ── BULK BAG SEARCH dataset (data/bags.json) ──────────────────────────
 def bag_dataset():
-    """397 bags from bulk bag search + shipment->bags index."""
-    return load()["bags"], load()["bag_index"]
+    """Bags from bulk bag search + shipment->bags index."""
+    st = load()
+    return st["bags"], st["bag_index"]
 
 
 def bag_visible_ids(bag):
     """Bag ke sirf visible (non-excluded) shipment IDs."""
     ids = bag.get("shipment_ids") or []
-    return filter_ids(ids)
+    out = filter_ids(ids)
+    # status rules bhi apply
+    sts = excluded_statuses()
+    rto = exclude_rto()
+    if not sts and not rto:
+        return out
+    keep = []
+    for sid in out:
+        row = sq.get_shipment(sid) or {}
+        stt = row.get("status") or ""
+        if sts and stt in sts:
+            continue
+        if rto and "RTO" in stt.upper():
+            continue
+        keep.append(sid)
+    return keep
 
 
 def bag_summary():

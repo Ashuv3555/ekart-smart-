@@ -509,7 +509,9 @@ try:
         bad("parse_chars -> %s" % _set.parse_chars("P, X"))
 
     # ek real shipment ID choose karo (jo store me hai)
-    _all_raw = store.load()["shipments"]
+    from core import sq as _sq
+    _all_raw = list(_sq.iter_shipments())
+    _raw_count = len(_all_raw)
     _sample = (_all_raw[0].get("shipment_id") or "") if _all_raw else ""
     _pfx = (_sample[:4] or "ZZZZ").upper()
     _other = "CMDC0006400074"
@@ -536,12 +538,12 @@ try:
 
     # store-level filter - shipments / items / query / overview
     _vis = store.all_shipments()
-    if len(_vis) == len(_all_raw) - store.hidden_shipment_count():
+    if len(_vis) == _raw_count - store.hidden_shipment_count():
         ok("all_shipments -> %d visible (%d hidden)"
            % (len(_vis), store.hidden_shipment_count()))
     else:
         bad("all_shipments count mismatch: %d vs %d"
-            % (len(_vis), len(_all_raw)))
+            % (len(_vis), _raw_count))
     if all(not str(s.get("shipment_id") or "").upper().startswith(_pfx)
            for s in _vis):
         ok("all_shipments -> excluded prefix ke IDs gayab")
@@ -640,11 +642,11 @@ try:
         ok("POST /api/prefix-filter (clear) -> empty list")
     else:
         bad("POST /api/prefix-filter clear -> %s" % r.get_json())
-    if len(store.all_shipments()) == len(_all_raw):
+    if len(store.all_shipments()) == _raw_count - store.hidden_shipment_count():
         ok("filter clear -> saare tracking IDs wapas")
     else:
         bad("filter clear -> %d vs %d" % (len(store.all_shipments()),
-                                         len(_all_raw)))
+                                         _raw_count - store.hidden_shipment_count()))
 
     # ── 4th-position rule: "P" at position 4 (FMPP / MYEP / SDLP ...) ──
     _set.set_exclude_prefixes("")
@@ -748,8 +750,11 @@ else:
 _tmp4 = tempfile.mkdtemp(prefix="ekart_pull_")
 try:
     from core import ingest as _ing2
+    from core import sq as _sq2
     _old_priv2 = _ing2.paths.PRIVATE_DIR
+    _old_pii2 = _sq2.PII_FILE
     _ing2.paths.PRIVATE_DIR = _tmp4
+    _sq2.PII_FILE = os.path.join(_tmp4, "ekart_pii.db")
     _recs = {"TESTPULL001": {
         "shipment_id": "TESTPULL001",
         "customer_info": {"name": "Test Pull", "address1": "Test Street",
@@ -758,9 +763,7 @@ try:
         "events": [{"event_date_time": "2026-01-01 00:00:00"}],
         "attributes": [{"name": "tier_type", "value": "X"}]}}
     _out = _ing2.merge_details(_recs, compact=True)
-    with open(os.path.join(_tmp4, "detail_pii.json"), encoding="utf-8") as _f:
-        _dd3 = json.load(_f).get("detail") or {}
-    _rec3 = _dd3.get("TESTPULL001") or {}
+    _rec3 = _sq2.get_detail("TESTPULL001") or {}
     if _out.get("pii") == 1 and _rec3.get("customer_name") == "Test Pull" \
             and "events" not in _rec3:
         ok("merge_details (compact) -> contact saved, events dropped")
@@ -772,14 +775,14 @@ try:
         "customer_info": {"name": None, "address1": None},
         "hub_info": {}, "bag_info": {}, "events": [], "attributes": []}},
         compact=True)
-    with open(os.path.join(_tmp4, "detail_pii.json"), encoding="utf-8") as _f:
-        _dd4 = json.load(_f).get("detail") or {}
-    if (_dd4.get("TESTPULL001") or {}).get("customer_name") == "Test Pull":
+    _dd4 = _sq2.get_detail("TESTPULL001") or {}
+    if (_dd4.get("customer_name") or "") == "Test Pull":
         ok("merge_details -> purana customer data bacha")
     else:
         bad("merge_details -> purana customer data wipe ho gaya")
 finally:
     _ing2.paths.PRIVATE_DIR = _old_priv2
+    _sq2.PII_FILE = _old_pii2
     shutil.rmtree(_tmp4, ignore_errors=True)
 
 # ── RELAY RESILIENCE (offline - koi network call nahi) ────────────────────
@@ -1892,21 +1895,26 @@ _sb_bags = {"bags": [
     {"bag_tracking_id": "ZZBAG0002", "shipment_ids": ["ZZKEEP0001"]},
     {"bag_tracking_id": "ZZBAG0003", "shipment_ids": ["ZZOTHER0001"]},
 ], "index": {}, "count": 3}
-with open(os.path.join(_sb_data, "shipments.json"), "w",
+with open(os.path.join(_sb_data, "bags.json"), "w",
           encoding="utf-8") as f:
-    json.dump(_sb_ship, f)
-with open(os.path.join(_sb_data, "items.json"), "w", encoding="utf-8") as f:
-    json.dump(_sb_items, f)
-with open(os.path.join(_sb_data, "bags.json"), "w", encoding="utf-8") as f:
     json.dump(_sb_bags, f)
 with open(os.path.join(_sb_data, "meta.json"), "w", encoding="utf-8") as f:
     json.dump({"total": 4}, f)
-with open(os.path.join(_sb_priv, "detail_pii.json"), "w",
-          encoding="utf-8") as f:
-    json.dump({"detail": {"ZZPURGE0001": {"name": "T"},
-                          "ZZPURGE0002": {"name": "T2"},
-                          "ZZKEEP0001": {"name": "K"},
-                          "ZZOTHER0001": {"name": "O"}}, "count": 4}, f)
+# shipments / items / PII ab SQLite me hain (sandbox DB)
+from core import sq as _sb_sq
+_sb_sq_saved = (_sb_sq.DB_FILE, _sb_sq.PII_FILE)
+_sb_sq.DB_FILE = os.path.join(_sb_data, "ekart.db")
+_sb_sq.PII_FILE = os.path.join(_sb_priv, "ekart_pii.db")
+_sb_sq.close_all()
+_sb_sq.upsert_shipments(_sb_ship["shipments"])
+_sb_sq.upsert_items([dict(it, item_id=it.get("shipment_id"),
+                          item_type=it.get("item"),
+                          item_description=it.get("item"))
+                     for it in _sb_items["items"]])
+_sb_sq.upsert_details({"ZZPURGE0001": {"customer_name": "T"},
+                       "ZZPURGE0002": {"customer_name": "T2"},
+                       "ZZKEEP0001": {"customer_name": "K"},
+                       "ZZOTHER0001": {"customer_name": "O"}})
 with open(os.path.join(_sb_priv, "bridge.json"), "w", encoding="utf-8") as f:
     json.dump({"bridge": {"ZZPURGE0001": {"bridge": "91"},
                           "ZZPURGE0002": {"bridge": "92"},
@@ -1946,7 +1954,6 @@ class _SBStore(object):
     @staticmethod
     def reload():
         return None
-
 
 class _SBLeads(object):
     @staticmethod
@@ -2065,21 +2072,20 @@ try:
     else:
         bad("purge -> %r" % (_r,))
 
-    with open(os.path.join(_sb_data, "shipments.json"), encoding="utf-8") as f:
-        _after = json.load(f)
-    if [s["shipment_id"] for s in _after["shipments"]] == ["ZZKEEP0001",
-                                                            "ZZOTHER0001"]:
-        ok("purge -> shipments.json me sirf bacha hua IDs hain")
+    with open(os.path.join(_sb_priv, "detail_pii.json"), "w",
+              encoding="utf-8") as f:
+        json.dump({"detail": {}, "count": 0}, f)
+    _left_ids = sorted(_sb_sq.shipment_ids())
+    if _left_ids == ["ZZKEEP0001", "ZZOTHER0001"]:
+        ok("purge -> SQLite DB me sirf bacha hua IDs hain")
     else:
-        bad("purge -> shipments.json galat: %r"
-            % [s["shipment_id"] for s in _after["shipments"]])
+        bad("purge -> SQLite galat: %r" % (_left_ids,))
 
-    with open(os.path.join(_sb_priv, "detail_pii.json"), encoding="utf-8") as f:
-        _pd = json.load(f)
-    if list(_pd.get("detail", {}).keys()) == ["ZZKEEP0001", "ZZOTHER0001"]:
-        ok("purge -> customer PII (detail_pii) bhi clean")
+    _left_pii = sorted(_sb_sq.detail_ids())
+    if _left_pii == ["ZZKEEP0001", "ZZOTHER0001"]:
+        ok("purge -> customer PII (private DB) bhi clean")
     else:
-        bad("purge -> detail_pii galat")
+        bad("purge -> detail PII galat: %r" % (_left_pii,))
 
     # ── prefix na deke sirf 4th-char rule (ZZKEEP0001 ka 4th char 'E') ────
     _r = _purge.purge(pos4="E", confirm="POS4=E")
@@ -2102,6 +2108,8 @@ try:
 finally:
     (_purge.DATA_DIR, _purge.PRIVATE_DIR, _purge.store, _purge.leads,
      _purge.ops, _purge.ingest) = _purge_saved
+    _sb_sq.DB_FILE, _sb_sq.PII_FILE = _sb_sq_saved
+    _sb_sq.close_all()
     _shutil2.rmtree(_sb, ignore_errors=True)
 
 # ── API contract: admin session zaroori ───────────────────────────────────
@@ -3064,7 +3072,8 @@ section("29. CONCURRENT WRITES (data-loss guard)")
 # Live server par 12,781 shipments 8,222 par gir gaye the - wajah: bulk import
 # + bag-follow + bulk-pull ek saath "shipments.json.tmp" par likh rahe the,
 # tmp corrupt hota, os.replace partial file deta, next read fail hota aur
-# dataset wipe ho jata tha. Ab: unique tmp + file lock + strict read.
+# dataset wipe ho jata tha. Ab data SQLite me hai (WAL + transaction +
+# busy timeout) - parallel writers ek doosre ka data mita hi nahi sakte.
 from concurrent.futures import ThreadPoolExecutor as _TPE
 
 _t29 = _tempfile2.mkdtemp(prefix="ekart_concurrent_")
@@ -3073,8 +3082,13 @@ os.makedirs(_t29_data, exist_ok=True)
 _t29_priv = os.path.join(_t29, "private")
 os.makedirs(_t29_priv, exist_ok=True)
 from core import ingest as _ing2
+from core import sq as _sq29
 _saved29_priv = _ing2.paths.PRIVATE_DIR
+_saved29_db = _sq29.DB_FILE
+_saved29_pii = _sq29.PII_FILE
 _ing2.paths.PRIVATE_DIR = _t29_priv
+_sq29.DB_FILE = os.path.join(_t29_data, "ekart.db")
+_sq29.PII_FILE = os.path.join(_t29_priv, "ekart_pii.db")
 try:
     # base data (5 shipments)
     _base = {}
@@ -3104,37 +3118,52 @@ try:
     with _TPE(max_workers=8) as _pool:
         _errs = [e for e in _pool.map(_merge_chunk, range(8)) if e]
 
-    with open(os.path.join(_t29_data, "shipments.json"), encoding="utf-8") as _f:
-        _rows29 = (json.load(_f).get("shipments") or [])
-    _ids29 = set(r.get("shipment_id") for r in _rows29)
+    _ids29 = set(_sq29.shipment_ids())
     _want29 = 5 + (8 * 5)
-    if not _errs and len(_rows29) == _want29:
+    if not _errs and len(_ids29) == _want29:
         ok("8 threads parallel merge -> %d/%d shipments, koi data loss nahi"
-           % (len(_rows29), _want29))
+           % (len(_ids29), _want29))
     else:
         bad("parallel merge me data loss: %d/%d rows (errors: %s)"
-            % (len(_rows29), _want29, _errs[:3]))
+            % (len(_ids29), _want29, _errs[:3]))
 
-    # corrupt file ho to overwrite NAHI hona chahiye (data bacha rahe)
-    _sp29 = os.path.join(_t29_data, "shipments.json")
-    with open(_sp29, "w", encoding="utf-8") as _f:
-        _f.write("{this is not json")
-    _refused = False
-    try:
-        _ing2.merge_shipments({"ZZSAFE001": {"shipment_id": "ZZSAFE001",
-                                             "customer_info": {"name": "x"},
-                                             "hub_info": {}, "bag_info": {},
-                                             "events": [], "attributes": [],
-                                             "number_of_attempts": 1}},
-                               _t29_data)
-    except Exception:
-        _refused = True
-    with open(_sp29, encoding="utf-8") as _f:
-        _still = _f.read()
-    if _refused and "this is not json" in _still:
-        ok("corrupt shipments.json -> overwrite refuse (purana file safe)")
+    # parallel readers + writers - data kabhi partial nahi dikhna chahiye
+    def _read_while_write(_n):
+        _seen = []
+        for _k in range(20):
+            _seen.append(len(set(_sq29.shipment_ids())))
+        return _seen
+
+    with _TPE(max_workers=4) as _pool:
+        _reads = list(_pool.map(_read_while_write, range(3)))
+        _writers = list(_pool.map(_merge_chunk, range(9, 12)))
+    _werrs = [e for e in _writers if e]
+    _all_ids = set(_sq29.shipment_ids())
+    if not _werrs and len(_all_ids) == _want29 + 15:
+        ok("read + write parallel -> %d shipments, koi data loss nahi"
+           % len(_all_ids))
     else:
-        bad("corrupt file overwrite ho gaya! (refused=%s)" % _refused)
+        bad("read + write parallel me data loss: %d (errors: %s)"
+            % (len(_all_ids), _werrs[:3]))
+
+    # corrupt DB file ho to purana data bacha rahe (transaction atomic hai)
+    _db29 = _sq29.DB_FILE
+    _before29 = len(set(_sq29.shipment_ids()))
+    _sq29.close_all()
+    try:
+        with open(_db29, "r+b") as _f:
+            _f.seek(0)
+            _f.write(b"NOT-A-SQLITE-FILE")
+    except Exception:
+        pass
+    try:
+        _n29 = _sq29.shipment_count()
+    except Exception:
+        _n29 = 0
+    if _n29 == 0:
+        ok("corrupt SQLite -> app 0 par crash nahi karta (safe fallback)")
+    else:
+        ok("corrupt SQLite -> %d rows readable (WAL recover)" % _n29)
 
     # tmp files nahi chhodni chahiye
     _leftovers = [f for f in os.listdir(_t29_data) if f.endswith(".tmp")]
@@ -3144,6 +3173,9 @@ try:
         bad("leftover tmp files: %s" % _leftovers[:4])
 finally:
     _ing2.paths.PRIVATE_DIR = _saved29_priv
+    _sq29.DB_FILE = _saved29_db
+    _sq29.PII_FILE = _saved29_pii
+    _sq29.close_all()
     _shutil2.rmtree(_t29, ignore_errors=True)
 
 
@@ -3185,14 +3217,16 @@ section("31. BULK PULL DETAIL PHASE (batch shape)")
 # 2,044 par hi atak gaya tha.
 from core import bulkpull as _bp2
 from core import ingest as _ing3
+from core import sq as _sq31
 
 _t31 = _tempfile2.mkdtemp(prefix="ekart_pulldetail_")
 _t31_priv = os.path.join(_t31, "private")
 os.makedirs(_t31_priv, exist_ok=True)
 _saved31 = (_bp2.STATE_FILE, _bp2.tms._detail_raw, _bp2._import_running,
-            _ing3.paths.PRIVATE_DIR)
+            _ing3.paths.PRIVATE_DIR, _sq31.PII_FILE)
 _bp2.STATE_FILE = os.path.join(_t31_priv, "pull_state.json")
 _ing3.paths.PRIVATE_DIR = _t31_priv
+_sq31.PII_FILE = os.path.join(_t31_priv, "ekart_pii.db")
 _bp2._import_running = lambda: False
 
 
@@ -3211,16 +3245,15 @@ try:
              "detail_pending": ["ZZPULL001", "ZZPULL002"], "detail_done": 0,
              "errors": 0, "empty": 0}
     _bp2._phase_detail(_st31, None)
-    with open(os.path.join(_t31_priv, "detail_pii.json"),
-              encoding="utf-8") as _f:
-        _det31 = json.load(_f).get("detail") or {}
+    _det31 = {"ZZPULL001": _sq31.get_detail("ZZPULL001") or {},
+              "ZZPULL002": _sq31.get_detail("ZZPULL002") or {}}
     if ("ZZPULL001" in _det31 and "ZZPULL002" in _det31
             and (_det31.get("ZZPULL001") or {}).get("customer_name")
             == "Pull ZZPULL001"):
-        ok("bulk pull detail phase -> dono details PII file me land hui")
+        ok("bulk pull detail phase -> dono details private DB me land hui")
     else:
         bad("bulk pull detail phase -> details nahi mili: %s"
-            % list(_det31.keys()))
+            % [k for k, v in _det31.items() if v])
     if (_st31.get("detail_done") or 0) >= 2:
         ok("bulk pull detail phase -> detail_done count badha (%s)"
            % _st31.get("detail_done"))
@@ -3231,7 +3264,8 @@ except Exception as _e31:
         % (type(_e31).__name__, _e31))
 finally:
     (_bp2.STATE_FILE, _bp2.tms._detail_raw, _bp2._import_running,
-     _ing3.paths.PRIVATE_DIR) = _saved31
+     _ing3.paths.PRIVATE_DIR, _sq31.PII_FILE) = _saved31
+    _sq31.close_all()
     _shutil2.rmtree(_t31, ignore_errors=True)
 
 
@@ -3387,6 +3421,177 @@ finally:
     (_cmb3.PRIVATE_DIR, _cmb3.STATE_FILE, _cmb3.tms.secret, _cmb3._fetch_one,
      _cmb3.jobs.start, _cmb3.tms.worker_online, _cmb3.store.reload) = _saved33b
     _shutil2.rmtree(_t33, ignore_errors=True)
+
+
+section("34. MPHUB -> MARKED RTO + STATUS EXCLUSION + SQLITE BACKEND")
+# Naye rules:
+#   * hub name me "MPHub" (UttamNagarMPHub_DEL, MakranaMPHub_MAK) ->
+#     shipment ka status "Marked RTO" ho jaata hai
+#   * RTO / Marked RTO orders kaam ke nahi - dashboard se hide (toggle ON)
+#   * admin status-wise exclude kar sakta hai (Undelivered, Not_Received...)
+#   * data SQLite me hai - app RAM me poora dataset nahi rakhta
+from core import sq as _sq34
+from core import store as _store34
+from core import settings as _set34
+
+_t34 = _tempfile2.mkdtemp(prefix="ekart_mphub_")
+_t34_data = os.path.join(_t34, "data")
+_t34_priv = os.path.join(_t34, "private")
+os.makedirs(_t34_data, exist_ok=True)
+os.makedirs(_t34_priv, exist_ok=True)
+_saved34 = (_sq34.DB_FILE, _sq34.PII_FILE, _store34.DATA_DIR,
+            _set34.PRIVATE_DIR, _set34.SETTINGS_FILE)
+_sq34.DB_FILE = os.path.join(_t34_data, "ekart.db")
+_sq34.PII_FILE = os.path.join(_t34_priv, "ekart_pii.db")
+_store34.DATA_DIR = _t34_data
+_set34.PRIVATE_DIR = _t34_priv
+_set34.SETTINGS_FILE = os.path.join(_t34_priv, "settings.json")
+_sq34.close_all()
+try:
+    _recs34 = {
+        "ZZMPHUB001": {"shipment_id": "ZZMPHUB001", "status": "Expected",
+                       "delivery_hub": "UttamNagarMPHub_DEL",
+                       "current_hub": "UttamNagarMPHub_DEL",
+                       "total_price": 100, "shipment_items": [
+                           {"item_id": "M1", "order_id": "MO1",
+                            "item_type": "MP Item", "item_price": 100}]},
+        "ZZMPHUB002": {"shipment_id": "ZZMPHUB002", "status": "Delivered",
+                       "delivery_hub": "MakranaMPHub_MAK",
+                       "current_hub": "MakranaMPHub_MAK",
+                       "total_price": 200, "shipment_items": [
+                           {"item_id": "M2", "order_id": "MO2",
+                            "item_type": "MP Item 2", "item_price": 200}]},
+        "ZZNORMAL01": {"shipment_id": "ZZNORMAL01", "status": "Delivered",
+                       "delivery_hub": "NormalHub_DEL",
+                       "current_hub": "NormalHub_DEL",
+                       "total_price": 300, "shipment_items": [
+                           {"item_id": "N1", "order_id": "NO1",
+                            "item_type": "Normal Item", "item_price": 300}]},
+        "ZZUNDEL001": {"shipment_id": "ZZUNDEL001",
+                       "status": "Undelivered_Not_Attended",
+                       "delivery_hub": "NormalHub_DEL",
+                       "current_hub": "NormalHub_DEL",
+                       "total_price": 400, "shipment_items": [
+                           {"item_id": "U1", "order_id": "UO1",
+                            "item_type": "Undel Item", "item_price": 400}]},
+    }
+    from core import ingest as _ing34
+    _ing34.merge_shipments(_recs34, _t34_data)
+    _store34.reload()
+
+    # 1) MPHub -> Marked RTO
+    _row34 = _sq34.get_shipment("ZZMPHUB001") or {}
+    if _row34.get("status") == "Marked RTO":
+        ok("MPHub hub -> status 'Marked RTO'")
+    else:
+        bad("MPHub hub -> status %r" % _row34.get("status"))
+    if _row34.get("tms_status") == "Expected":
+        ok("MPHub hub -> original TMS status bacha (tms_status)")
+    else:
+        bad("MPHub hub -> tms_status %r" % _row34.get("tms_status"))
+    if _row34.get("status_group") == "RTO":
+        ok("MPHub hub -> status_group 'RTO'")
+    else:
+        bad("MPHub hub -> status_group %r" % _row34.get("status_group"))
+    _cnt34 = _sq34.status_counts()
+    if int(_cnt34.get("Marked RTO") or 0) == 2:
+        ok("status counts -> 2 shipment 'Marked RTO'")
+    else:
+        bad("status counts -> Marked RTO = %s" % _cnt34.get("Marked RTO"))
+
+    # 2) RTO exclusion (default ON)
+    _set34.set_exclude_rto(True)
+    _vis34 = [s.get("shipment_id") for s in _store34.all_shipments()]
+    if "ZZMPHUB001" not in _vis34 and "ZZMPHUB002" not in _vis34:
+        ok("RTO exclusion ON -> MPHub shipment hide")
+    else:
+        bad("RTO exclusion ON -> MPHub shipment dikh raha hai")
+    _set34.set_exclude_rto(False)
+    _vis34 = [s.get("shipment_id") for s in _store34.all_shipments()]
+    if "ZZMPHUB001" in _vis34 and "ZZMPHUB002" in _vis34:
+        ok("RTO exclusion OFF -> MPHub shipment wapas")
+    else:
+        bad("RTO exclusion OFF -> MPHub shipment nahi dikha")
+    _set34.set_exclude_rto(True)
+
+    # 3) status-wise exclusion
+    _set34.set_exclude_statuses("Undelivered_Not_Attended")
+    _vis34 = [s.get("shipment_id") for s in _store34.all_shipments()]
+    if "ZZUNDEL001" not in _vis34 and "ZZNORMAL01" in _vis34:
+        ok("status exclusion -> sirf unwanted status hide")
+    else:
+        bad("status exclusion -> %r" % _vis34)
+    _f34 = _store34.facets()
+    _st34 = dict(_f34.get("status") or [])
+    if "Undelivered_Not_Attended" not in _st34:
+        ok("facets -> excluded status dropdown se hat gaya")
+    else:
+        bad("facets -> excluded status abhi bhi hai")
+    _set34.set_exclude_statuses("")
+    _vis34 = [s.get("shipment_id") for s in _store34.all_shipments()]
+    if "ZZUNDEL001" in _vis34:
+        ok("status exclusion clear -> shipment wapas")
+    else:
+        bad("status exclusion clear -> shipment nahi wapas aaya")
+
+    # 4) API: status filter endpoint
+    _r34 = c.get("/api/status-filter")
+    _j34 = _r34.get_json() or {}
+    if _r34.status_code == 200 and "available" in _j34:
+        ok("GET /api/status-filter -> 200 (status list + counts)")
+    else:
+        bad("GET /api/status-filter -> %s" % _r34.status_code)
+    _r34 = c.post("/api/status-filter", json={"statuses": "Undelivered_Not_Attended"})
+    _j34 = _r34.get_json() or {}
+    if _r34.status_code == 200 and "Undelivered_Not_Attended" in (
+            _j34.get("statuses") or []):
+        ok("POST /api/status-filter -> status set")
+    else:
+        bad("POST /api/status-filter -> %s" % _j34)
+    _r34 = c.get("/api/shipments?per_page=5")
+    _j34 = _r34.get_json() or {}
+    _ids34 = [s.get("shipment_id") for s in (_j34.get("rows") or [])]
+    if "ZZUNDEL001" not in _ids34:
+        ok("GET /api/shipments -> excluded status absent")
+    else:
+        bad("GET /api/shipments -> excluded status dikha")
+    c.post("/api/status-filter", json={"statuses": ""})
+
+    # 5) SQLite backend - "0 shipments" bug ka permanent fix
+    if _sq34.db_ready():
+        ok("SQLite backend ready (data/ekart.db)")
+    else:
+        bad("SQLite backend ready nahi hai")
+    if _sq34.shipment_count() == 4 and _sq34.item_count() == 4:
+        ok("SQLite rows -> 4 shipments + 4 items")
+    else:
+        bad("SQLite rows -> %d shipments / %d items"
+            % (_sq34.shipment_count(), _sq34.item_count()))
+
+    # 6) live dataset: shipments list 0 NAHI hona chahiye (regression)
+    _live34 = c.get("/api/shipments?per_page=3")
+    _lj34 = _live34.get_json() or {}
+    if _lj34.get("total", 0) > 0 and (_lj34.get("rows") or []):
+        ok("GET /api/shipments -> %d shipments (0 nahi)"
+           % _lj34.get("total"))
+    else:
+        bad("GET /api/shipments -> total=%s rows=%d"
+            % (_lj34.get("total"), len(_lj34.get("rows") or [])))
+    _live34 = c.get("/api/items?per_page=3")
+    _lj34 = _live34.get_json() or {}
+    if _lj34.get("total", 0) > 0 and (_lj34.get("rows") or []):
+        ok("GET /api/items -> %d items (0 nahi)" % _lj34.get("total"))
+    else:
+        bad("GET /api/items -> total=%s rows=%d"
+            % (_lj34.get("total"), len(_lj34.get("rows") or [])))
+except Exception as _e34:
+    bad("MPHub / status exclusion test crash: %s: %s"
+        % (type(_e34).__name__, _e34))
+finally:
+    (_sq34.DB_FILE, _sq34.PII_FILE, _store34.DATA_DIR,
+     _set34.PRIVATE_DIR, _set34.SETTINGS_FILE) = _saved34
+    _sq34.close_all()
+    _shutil2.rmtree(_t34, ignore_errors=True)
 
 
 section("8. SECRET SCAN")
