@@ -144,13 +144,43 @@ def _hash(s):
     return hashlib.sha256(str(s).encode("utf-8")).hexdigest()
 
 
-def authenticate(user_id, password):
+def authenticate(user_id, password, totp=None):
+    """Admin login check.
+
+    Password: private hashed password (core/adminsec.py) agar set hai,
+    warna env / admin.json ka plain password.
+    2FA: TOTP code (agar on hai).
+    """
     cid, cpass = credentials()
     if not user_id or not password:
         return False
     ok_id = hmac.compare_digest(str(user_id).strip(), str(cid))
-    ok_pw = hmac.compare_digest(_hash(password), _hash(cpass))
-    return bool(ok_id and ok_pw)
+    if not ok_id:
+        return False
+    try:
+        from core import adminsec
+        ok_pw = adminsec.verify_password(password)
+    except Exception:
+        ok_pw = hmac.compare_digest(_hash(password), _hash(cpass))
+    if not ok_pw:
+        return False
+    try:
+        from core import adminsec
+        if not adminsec.check_totp(totp):
+            return False
+    except Exception:
+        if totp:
+            return False
+    return True
+
+
+def totp_required():
+    """2FA on hai? (login form me code field dikhane ke liye)"""
+    try:
+        from core import adminsec
+        return bool(adminsec.totp_enabled())
+    except Exception:
+        return False
 
 
 def secret_key():

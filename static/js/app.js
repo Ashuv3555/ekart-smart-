@@ -487,10 +487,21 @@ function lsPager(key, r) {
   });
 }
 
-function lsInit(key, loader) {
+function lsInit(key, loader, kind) {
   const st = ls(key);
   st.loader = loader;
+  st.kind = kind || st.kind;
   const tools = document.querySelector(`[data-lstools="${key}"]`);
+  // har list view me "Export selected (Excel)" - generic button
+  if (tools && kind && !tools.querySelector('.ls-exp')) {
+    const b = document.createElement('button');
+    b.className = 'btn sm ghost ls-exp';
+    b.type = 'button';
+    b.textContent = 'Export selected';
+    b.onclick = () => lsExport(key, kind);
+    const clr = tools.querySelector('.ls-clear');
+    if (clr) tools.insertBefore(b, clr); else tools.appendChild(b);
+  }
   const q = tools ? tools.querySelector('.ls-q') : null;
   const per = tools ? tools.querySelector('.ls-per')
     : document.querySelector(`.ls-per[data-lsper="${key}"]`);
@@ -529,6 +540,36 @@ function lsInit(key, loader) {
     if (del) del.onclick = () => lsDelete(key, del.dataset.kind || 'shipments');
     const pfx = tools.querySelector('.ls-prefix');
     if (pfx) pfx.onclick = openPurge;
+  }
+}
+
+async function lsExport(key, kind) {
+  const st = ls(key);
+  const ids = Array.from(st.sel);
+  if (!ids.length) { toast('Select rows first', 'bad'); return; }
+  toast('Preparing the Excel file…');
+  try {
+    const r = await fetch('/api/export/rows', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({kind: kind, ids: ids})
+    });
+    if (!r.ok) {
+      let m = 'Export failed';
+      try { m = (await r.json()).error || m; } catch (e) {}
+      toast(m, 'bad');
+      return;
+    }
+    const blob = await r.blob();
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'ekart-' + kind + '-' +
+      new Date().toISOString().slice(0, 10) + '.xlsx';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
+    toast(`Exported ${ids.length.toLocaleString('en-IN')} row(s)`, 'ok');
+  } catch (e) {
+    toast(e.message || 'Export failed', 'bad');
   }
 }
 
@@ -3433,6 +3474,715 @@ async function bfCancel() {
   }
 }
 
+/* ══════════════════════════════════════════════════════════════════════════
+   ADMIN & TOOLS (TOP 15)
+   ══════════════════════════════════════════════════════════════════════════ */
+let ADMIN_TEAM = {dps: [], tcs: []};
+
+function adminMsg(id, text, kind) {
+  const el = $('#' + id);
+  if (!el) return;
+  el.className = 'msg ' + (kind || 'show');
+  el.textContent = text;
+}
+
+async function loadAdminTeam() {
+  try {
+    const r = await api('/api/team');
+    ADMIN_TEAM = r || {dps: [], tcs: []};
+    const fill = (sel, list, label) => {
+      const el = $(sel);
+      if (!el) return;
+      const cur = el.value;
+      el.innerHTML = `<option value="">${label}</option>` +
+        (list || []).map(m =>
+          `<option value="${esc(m.mobile)}">${esc(m.name || m.mobile)}` +
+          ` · ${esc(m.mobile)}</option>`).join('');
+      if (cur) el.value = cur;
+    };
+    fill('#baDp', ADMIN_TEAM.dps, 'Delivery boy — auto');
+    fill('#baTc', ADMIN_TEAM.tcs, 'Telecaller — auto (equal)');
+    fill('#cbTc', ADMIN_TEAM.tcs, 'Telecaller — pick one');
+    fill('#ptDp', ADMIN_TEAM.dps, 'Delivery boy — pick one');
+    fill('#ptTc', ADMIN_TEAM.tcs, 'Telecaller — pick one');
+    fill('#capDp', ADMIN_TEAM.dps, 'Delivery boy — pick one');
+    fill('#dlvDp', ADMIN_TEAM.dps, 'All delivery boys');
+  } catch (e) { /* ignore */ }
+}
+
+/* ── 1 · bulk customer contact + missing queue ─────────────────────────── */
+async function loadContactMissing() {
+  const st = ls('cmissing');
+  const params = new URLSearchParams();
+  if (st.q) params.set('q', st.q);
+  params.set('limit', st.perPage || 50);
+  params.set('page', st.page || 1);
+  try {
+    const r = await api('/api/contact-missing?' + params.toString());
+    const rows = r.rows || [];
+    lsSetIds('cmissing', rows.map(x => x.shipment_id));
+    const info = $('#cmMissingInfo');
+    if (info) {
+      info.textContent = `${(r.all_missing || r.total || 0).toLocaleString('en-IN')}` +
+        ` shipment(s) without the customer contact`;
+    }
+    const tb = $('#cmTbl');
+    if (tb) {
+      tb.querySelector('tbody').innerHTML = rows.map(x => `
+        <tr>
+          <td class="sel"><input type="checkbox" class="ls-row"
+            data-lskey="cmissing" data-sid="${esc(x.shipment_id)}"></td>
+          <td class="mono"><a href="#" class="lnk" data-sid="${esc(x.shipment_id)}"
+            >${esc(x.shipment_id)}</a></td>
+          <td class="dim">${esc(x.item || '—')}</td>
+          <td class="dim">${esc(x.hub || '—')}</td>
+          <td class="mono">${esc(x.pincode || '—')}</td>
+          <td>${groupChip(x.status_group)}</td>
+          <td class="num">${esc(x.cod || 0)}</td>
+        </tr>`).join('') || '<tr><td colspan="7" class="muted">Nothing missing — ' +
+        'every shipment has the customer contact.</td></tr>';
+      tb.querySelectorAll('a[data-sid]').forEach(a => {
+        a.onclick = ev => { ev.preventDefault(); openShipment(a.dataset.sid); };
+      });
+    }
+    lsWireChecks('cmissing');
+    lsPager('cmissing', {total: r.total || 0, page: r.page || 1,
+                         per_page: r.per_page || 50, pages: r.pages || 1});
+  } catch (e) { /* ignore */ }
+}
+
+function cmRender(st) {
+  const wrap = $('#cmProgress');
+  if (!wrap) return;
+  const total = st.total || 0;
+  const done = st.done || 0;
+  let pct = total ? (100 * done / total) : 0;
+  if (st.status === 'done') pct = 100;
+  wrap.classList.remove('hidden');
+  const bar = $('#cmBar');
+  if (bar) bar.style.width = pct.toFixed(1) + '%';
+  const bw = $('#cmBarWrap');
+  if (bw) {
+    bw.classList.toggle('done', st.status === 'done');
+    bw.classList.toggle('paused', st.status === 'paused' || st.status === 'error');
+  }
+  const kp = [
+    ['Status', st.status || 'idle', '', st.status === 'done' ? 'ok'
+      : st.status === 'running' ? 'info' : st.status === 'paused' ? 'warn' : ''],
+    ['Shipments', total.toLocaleString('en-IN'), 'in this batch', ''],
+    ['Fetched', done.toLocaleString('en-IN'), pct.toFixed(0) + '% complete', 'info'],
+    ['Contact found', (st.found || 0).toLocaleString('en-IN'),
+      'customer details saved', 'ok'],
+    ['Errors', (st.errors || 0).toLocaleString('en-IN'), 'could not fetch',
+      st.errors ? 'warn' : ''],
+  ];
+  const box = $('#cmStats');
+  if (box) {
+    box.innerHTML = kp.map(c => `
+      <div class="kpi ${c[3]}">
+        <div class="kpi-label">${esc(c[0])}</div>
+        <div class="kpi-val">${esc(c[1])}</div>
+        <div class="kpi-sub">${esc(c[2])}</div>
+      </div>`).join('');
+  }
+}
+
+let CM_TIMER = null;
+async function cmPoll() {
+  try {
+    const r = await api('/api/contact-bulk');
+    const st = r.follow || {};
+    cmRender(st);
+    const info = $('#cmMissingInfo');
+    if (info && r.missing !== undefined) {
+      info.textContent = `${(r.missing || 0).toLocaleString('en-IN')}` +
+        ` shipment(s) without the customer contact`;
+    }
+    if (st.status === 'running') {
+      startCmPoll();
+    } else {
+      stopCmPoll();
+      if (st.status === 'done') {
+        adminMsg('cmMsg', `Done — ${(st.found || 0).toLocaleString('en-IN')}` +
+          ` customer contact(s) fetched.`, 'ok show');
+        loadContactMissing();
+      } else if (st.status === 'paused') {
+        adminMsg('cmMsg', (st.error || 'Paused') + ' — press Resume.',
+                 'warn show');
+      }
+    }
+  } catch (e) { /* ignore */ }
+}
+function startCmPoll() {
+  stopCmPoll();
+  CM_TIMER = setInterval(cmPoll, 4000);
+}
+function stopCmPoll() {
+  if (CM_TIMER) { clearInterval(CM_TIMER); CM_TIMER = null; }
+}
+
+async function cmStart(ids, withMissing) {
+  try {
+    const r = await api('/api/contact-bulk', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ids: ids || [], with_missing: !!withMissing})
+    });
+    if (!r.ok) { adminMsg('cmMsg', r.error || 'Could not start', 'bad show'); return; }
+    adminMsg('cmMsg', r.note || 'Fetching the customer contact in the ' +
+      'background…', 'show');
+    cmRender(r.follow || {});
+    startCmPoll();
+  } catch (e) {
+    adminMsg('cmMsg', e.message, 'bad show');
+  }
+}
+
+async function cmFetchMissing() {
+  adminMsg('cmMsg', 'Starting…', 'show');
+  await cmStart([], true);
+}
+async function cmFetchSelected() {
+  const st = ls('cmissing');
+  const ids = Array.from(st.sel);
+  const info = $('#cmSelectionInfo');
+  if (info) info.textContent = ids.length
+    ? `${ids.length} row(s) selected` : 'no rows selected';
+  if (!ids.length) {
+    adminMsg('cmMsg', 'Select the rows in the table below first.', 'warn show');
+    return;
+  }
+  await cmStart(ids, false);
+}
+async function cmResume() {
+  try {
+    const r = await api('/api/contact-bulk/resume', {method: 'POST'});
+    if (!r.ok) { adminMsg('cmMsg', r.error || 'Could not resume', 'bad show'); return; }
+    adminMsg('cmMsg', 'Resumed…', 'show');
+    cmRender(r.follow || {});
+    startCmPoll();
+  } catch (e) { adminMsg('cmMsg', e.message, 'bad show'); }
+}
+async function cmCancel() {
+  try {
+    const r = await api('/api/contact-bulk/cancel', {method: 'POST'});
+    cmRender(r.follow || {});
+    adminMsg('cmMsg', 'Stopped. The data already saved stays.', 'warn show');
+    stopCmPoll();
+  } catch (e) { adminMsg('cmMsg', e.message, 'bad show'); }
+}
+
+/* ── 2 · bulk assignment ────────────────────────────────────────────────── */
+function selectedShipmentIds() {
+  const a = Array.from(ls('shipments').sel);
+  const b = Array.from(ls('cmissing').sel);
+  return Array.from(new Set(a.concat(b)));
+}
+async function baAssign() {
+  const ids = selectedShipmentIds();
+  const info = $('#baSelInfo');
+  if (info) info.textContent = ids.length
+    ? `${ids.length.toLocaleString('en-IN')} shipment(s) selected`
+    : 'no rows selected';
+  if (!ids.length) {
+    adminMsg('baMsg', 'Select rows in the Shipments view (or the ' +
+      'customer-contact table) first.', 'warn show');
+    return;
+  }
+  try {
+    const r = await api('/api/bulk-assign', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ids: ids, dp: ($('#baDp') || {}).value || '',
+        tc: ($('#baTc') || {}).value || '',
+        keep_tc: ($('#baKeepTc') || {}).checked !== false
+      })
+    });
+    if (!r.ok) { adminMsg('baMsg', r.error || 'Could not assign', 'bad show'); return; }
+    const tcN = Object.keys(r.tc_split || {}).length;
+    const dpN = Object.keys(r.dp_split || {}).length;
+    adminMsg('baMsg', `Assigned ${(r.assigned || 0).toLocaleString('en-IN')} ` +
+      `shipment(s) — ${dpN} delivery boy(ies), ${tcN} telecaller(s).`, 'ok show');
+    toast('Assignment done', 'ok');
+    loadShipments();
+    loadLeads();
+  } catch (e) { adminMsg('baMsg', e.message, 'bad show'); }
+}
+async function baPreview() {
+  const ids = selectedShipmentIds();
+  if (!ids.length) {
+    adminMsg('baMsg', 'Select rows first.', 'warn show');
+    return;
+  }
+  try {
+    const r = await api('/api/bulk-assign/preview', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ids: ids, dp: ($('#baDp') || {}).value || '',
+        tc: ($('#baTc') || {}).value || ''
+      })
+    });
+    adminMsg('baMsg', `${r.total} shipment(s) selected — ` +
+      `${r.dp_change} delivery boy change(s), ${r.tc_change} telecaller ` +
+      `change(s), ${r.already_assigned} already assigned.`, 'show');
+  } catch (e) { adminMsg('baMsg', e.message, 'bad show'); }
+}
+
+/* ── 3 · callback queue ─────────────────────────────────────────────────── */
+async function loadCallbacks() {
+  const st = ls('callbacks');
+  const params = new URLSearchParams();
+  const tools = document.querySelector('[data-lstools="callbacks"]');
+  const sf = tools ? tools.querySelector('.ls-filter') : null;
+  const status = sf ? sf.value : 'open';
+  const dueBox = tools ? tools.querySelector('.ls-check') : null;
+  if (status !== undefined) params.set('status', status);
+  if (dueBox && dueBox.checked) params.set('due', '1');
+  try {
+    const r = await api('/api/callbacks?' + params.toString());
+    const rows = r.rows || [];
+    lsSetIds('callbacks', rows.map(x => x.tracking_id));
+    const info = $('#cbInfo');
+    if (info) {
+      const c = r.counts || {};
+      info.textContent = `${(c.open || 0)} open · ${(c.due || 0)} due now`;
+    }
+    const tb = $('#cbTbl');
+    if (tb) {
+      tb.querySelector('tbody').innerHTML = rows.map(x => `
+        <tr>
+          <td class="mono"><a href="#" class="lnk" data-sid="${esc(x.tracking_id)}"
+            >${esc(x.tracking_id)}</a></td>
+          <td class="mono">${esc(x.due_at || '—')}</td>
+          <td class="mono">${esc(x.tc || '—')}</td>
+          <td class="dim">${esc(x.note || '')}</td>
+          <td>${x.status === 'done'
+            ? '<span class="chip ok">done</span>'
+            : '<span class="chip warn">open</span>'}</td>
+          <td class="num">${x.status === 'done'
+            ? '<button class="btn sm ghost" data-del="${esc(x.id)}">Remove</button>'
+            : `<button class="btn sm ghost" data-done="${esc(x.id)}">Done</button>
+               <button class="btn sm ghost" data-del="${esc(x.id)}">Remove</button>`}
+          </td>
+        </tr>`).join('') || '<tr><td colspan="6" class="muted">No callbacks.</td></tr>';
+      tb.querySelectorAll('a[data-sid]').forEach(a => {
+        a.onclick = ev => { ev.preventDefault(); openShipment(a.dataset.sid); };
+      });
+      tb.querySelectorAll('button[data-done]').forEach(b => {
+        b.onclick = async () => {
+          try {
+            await api('/api/callbacks/' + encodeURIComponent(b.dataset.done) +
+              '/done', {method: 'POST'});
+            adminMsg('cbMsg', 'Callback marked as done.', 'ok show');
+            loadCallbacks();
+          } catch (e) { adminMsg('cbMsg', e.message, 'bad show'); }
+        };
+      });
+      tb.querySelectorAll('button[data-del]').forEach(b => {
+        b.onclick = async () => {
+          try {
+            await api('/api/callbacks/' + encodeURIComponent(b.dataset.del),
+              {method: 'DELETE'});
+            loadCallbacks();
+          } catch (e) { adminMsg('cbMsg', e.message, 'bad show'); }
+        };
+      });
+    }
+    lsWireChecks('callbacks');
+    lsPager('callbacks', {total: rows.length, page: 1, per_page: rows.length || 1,
+                           pages: 1});
+  } catch (e) { /* ignore */ }
+}
+async function cbAdd() {
+  const sid = ($('#cbSid') || {}).value || '';
+  if (!sid.trim()) { adminMsg('cbMsg', 'Enter a tracking ID.', 'warn show'); return; }
+  try {
+    const r = await api('/api/callbacks', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        tracking_id: sid.trim(), due_at: ($('#cbDue') || {}).value || '',
+        tc: ($('#cbTc') || {}).value || '', note: ($('#cbNote') || {}).value || ''
+      })
+    });
+    if (!r.ok) { adminMsg('cbMsg', r.error || 'Could not add', 'bad show'); return; }
+    adminMsg('cbMsg', 'Callback added.', 'ok show');
+    if ($('#cbSid')) $('#cbSid').value = '';
+    if ($('#cbNote')) $('#cbNote').value = '';
+    loadCallbacks();
+  } catch (e) { adminMsg('cbMsg', e.message, 'bad show'); }
+}
+
+/* ── 4 · pincode → team ─────────────────────────────────────────────────── */
+async function loadPincodes() {
+  const st = ls('pincodes');
+  const params = new URLSearchParams();
+  if (st.q) params.set('q', st.q);
+  try {
+    const r = await api('/api/pincode-team?' + params.toString());
+    const rows = r.rows || [];
+    lsSetIds('pincodes', rows.map(x => x.pincode));
+    const info = $('#ptInfo');
+    if (info) {
+      const c = r.counts || {};
+      info.textContent = `${c.total || 0} pincode(s) · ${c.with_dp || 0} ` +
+        `with a delivery boy`;
+    }
+    const tb = $('#ptTbl');
+    if (tb) {
+      tb.querySelector('tbody').innerHTML = rows.map(x => `
+        <tr>
+          <td class="mono">${esc(x.pincode)}</td>
+          <td class="mono">${esc(x.dp || '—')}</td>
+          <td class="mono">${esc(x.tc || '—')}</td>
+          <td class="num">${esc(x.shipments || 0)}</td>
+          <td class="dim">${esc(x.hub || '—')}</td>
+          <td class="dim">${esc(x.note || '')}</td>
+          <td class="num"><button class="btn sm ghost" data-del="${esc(x.pincode)}"
+            >Remove</button></td>
+        </tr>`).join('') || '<tr><td colspan="7" class="muted">' +
+        'No pincode mapping yet — add the first one above.</td></tr>';
+      tb.querySelectorAll('button[data-del]').forEach(b => {
+        b.onclick = async () => {
+          try {
+            await api('/api/pincode-team/' + encodeURIComponent(b.dataset.del),
+              {method: 'DELETE'});
+            adminMsg('ptMsg', 'Pincode removed.', 'ok show');
+            loadPincodes();
+          } catch (e) { adminMsg('ptMsg', e.message, 'bad show'); }
+        };
+      });
+    }
+    lsWireChecks('pincodes');
+    lsPager('pincodes', {total: rows.length, page: 1, per_page: rows.length || 1,
+                          pages: 1});
+  } catch (e) { /* ignore */ }
+}
+async function ptSave() {
+  const pin = ($('#ptPin') || {}).value || '';
+  if (!pin.trim()) { adminMsg('ptMsg', 'Enter a pincode.', 'warn show'); return; }
+  try {
+    const r = await api('/api/pincode-team', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        pincode: pin.trim(), dp: ($('#ptDp') || {}).value || '',
+        tc: ($('#ptTc') || {}).value || ''
+      })
+    });
+    if (!r.ok) { adminMsg('ptMsg', r.error || 'Could not save', 'bad show'); return; }
+    adminMsg('ptMsg', `Pincode ${pin.trim()} saved. Press "Apply to current ` +
+      `leads" to use it right now.`, 'ok show');
+    if ($('#ptPin')) $('#ptPin').value = '';
+    loadPincodes();
+  } catch (e) { adminMsg('ptMsg', e.message, 'bad show'); }
+}
+async function ptApply() {
+  try {
+    const r = await api('/api/pincode-team/apply', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({})
+    });
+    adminMsg('ptMsg', `Applied — ${r.shipments} shipment(s) updated ` +
+      `(${r.dp_changed} delivery boy, ${r.tc_changed} telecaller).`, 'ok show');
+    loadLeads();
+  } catch (e) { adminMsg('ptMsg', e.message, 'bad show'); }
+}
+
+/* ── 5 · delivery boy capacity ──────────────────────────────────────────── */
+async function loadCapacity() {
+  try {
+    const r = await api('/api/dp-capacity');
+    const rows = (r.report || {}).rows || [];
+    const tb = $('#capTbl');
+    if (tb) {
+      tb.querySelector('tbody').innerHTML = rows.map(x => `
+        <tr>
+          <td class="mono">${esc(x.dp)}</td>
+          <td class="num">${esc(x.assigned_today || 0)}</td>
+          <td class="num">${x.limit ? esc(x.limit) : '—'}</td>
+          <td>${x.full ? '<span class="chip bad">full</span>'
+            : (x.limit ? '<span class="chip ok">room left</span>'
+              : '<span class="chip gray">no limit</span>')}</td>
+        </tr>`).join('') || '<tr><td colspan="4" class="muted">' +
+        'No delivery boy in the route order yet.</td></tr>';
+    }
+  } catch (e) { /* ignore */ }
+}
+async function capSave() {
+  const dp = ($('#capDp') || {}).value || '';
+  const v = parseInt(($('#capVal') || {}).value, 10);
+  if (!dp) { adminMsg('capMsg', 'Pick a delivery boy first.', 'warn show'); return; }
+  try {
+    const r = await api('/api/dp-capacity', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({mobile: dp, limit: v || 0})
+    });
+    adminMsg('capMsg', v ? `Limit set to ${v} parcel(s) per day.`
+      : 'Limit removed.', 'ok show');
+    loadCapacity();
+  } catch (e) { adminMsg('capMsg', e.message, 'bad show'); }
+}
+
+/* ── 6 · delivery records ───────────────────────────────────────────────── */
+async function loadDeliveryRecords() {
+  const params = new URLSearchParams();
+  const dp = ($('#dlvDp') || {}).value || '';
+  const day = ($('#dlvDay') || {}).value || '';
+  if (dp) params.set('dp', dp);
+  if (day) params.set('day', day);
+  try {
+    const r = await api('/api/delivery/settlement?' + params.toString());
+    const rows = r.rows || [];
+    const info = $('#dlvInfo');
+    if (info) {
+      info.textContent = `${r.total} record(s) · collected ` +
+        `Rs ${(r.cod_collected || 0).toLocaleString('en-IN')}` +
+        (r.short ? ` · short Rs ${(r.short || 0).toLocaleString('en-IN')}` : '');
+    }
+    const tb = $('#dlvTbl');
+    if (tb) {
+      tb.querySelector('tbody').innerHTML = rows.map(x => `
+        <tr>
+          <td class="mono">${esc(x.tracking_id)}</td>
+          <td>${x.status === 'delivered'
+            ? '<span class="chip ok">delivered</span>'
+            : '<span class="chip bad">failed</span>'}</td>
+          <td class="mono">${esc(x.by || '—')}</td>
+          <td class="num">${esc(x.cod_expected || '—')}</td>
+          <td class="num">${esc(x.cod_collected || '—')}</td>
+          <td class="dim">${esc(x.reason || '—')}</td>
+          <td class="mono dim">${esc(x.reattempt_at || '—')}</td>
+          <td class="num">${esc(x.photos || 0)}</td>
+          <td class="dim">${esc(x.delivered_at || x.failed_at || '')}</td>
+        </tr>`).join('') || '<tr><td colspan="9" class="muted">' +
+        'No delivery record yet — the delivery boy app se aayega.</td></tr>';
+    }
+  } catch (e) { /* ignore */ }
+}
+async function dlvExport() {
+  const ids = $$('#dlvTbl tbody tr').map(tr =>
+    (tr.querySelector('td.mono') || {}).textContent).filter(Boolean);
+  if (!ids.length) { adminMsg('dlvMsg', 'Nothing to export.', 'warn show'); return; }
+  try {
+    const r = await fetch('/api/export/rows', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({kind: 'delivery', ids: ids})
+    });
+    if (!r.ok) {
+      let m = 'Export failed';
+      try { m = (await r.json()).error || m; } catch (e) {}
+      adminMsg('dlvMsg', m, 'bad show');
+      return;
+    }
+    const blob = await r.blob();
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'ekart-delivery-settlement.xlsx';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
+    adminMsg('dlvMsg', 'Settlement sheet downloaded.', 'ok show');
+  } catch (e) { adminMsg('dlvMsg', e.message, 'bad show'); }
+}
+
+/* ── 7 · daily summary ──────────────────────────────────────────────────── */
+async function loadSummary() {
+  try {
+    const r = await api('/api/summary/daily');
+    const s = r.summary || {};
+    const day = $('#sumDay');
+    if (day) day.textContent = s.day || '—';
+    const pre = $('#sumText');
+    if (pre) pre.textContent = r.text || '';
+  } catch (e) { /* ignore */ }
+}
+async function sumSend() {
+  try {
+    const r = await api('/api/summary/send', {method: 'POST'});
+    adminMsg('sumMsg', r.sent ? 'Summary sent and saved.'
+      : 'Summary saved (no webhook configured — set one in the private ' +
+        'folder to send it).', 'ok show');
+    loadSummary();
+  } catch (e) { adminMsg('sumMsg', e.message, 'bad show'); }
+}
+
+/* ── 8 · backup ─────────────────────────────────────────────────────────── */
+async function loadBackup() {
+  try {
+    const r = await api('/api/backup');
+    const st = r.status || {};
+    const info = $('#bakInfo');
+    if (info) {
+      info.textContent = `${st.backups || 0} backup(s) · ` +
+        `${(st.total_mb || 0)} MB total · last: ${st.last_at || 'never'}`;
+    }
+    const tb = $('#bakTbl');
+    if (tb) {
+      tb.querySelector('tbody').innerHTML = (r.backups || []).map(b => `
+        <tr><td class="mono">${esc(b.name)}</td>
+          <td class="num">${esc(b.size_mb)}</td>
+          <td class="dim">${esc(b.at)}</td></tr>`).join('') ||
+        '<tr><td colspan="3" class="muted">No backup yet.</td></tr>';
+    }
+  } catch (e) { /* ignore */ }
+}
+async function bakNow() {
+  adminMsg('bakMsg', 'Taking the backup…', 'show');
+  try {
+    const r = await api('/api/backup', {method: 'POST'});
+    if (!r.ok) { adminMsg('bakMsg', r.error || 'Backup failed', 'bad show'); return; }
+    adminMsg('bakMsg', `Backup created — ${r.files} files, ${r.size_mb} MB.`,
+             'ok show');
+    loadBackup();
+  } catch (e) { adminMsg('bakMsg', e.message, 'bad show'); }
+}
+
+/* ── 9 · google sheet mirror ────────────────────────────────────────────── */
+async function loadSheetsMirror() {
+  try {
+    const r = await api('/api/sheets-mirror');
+    const st = r.status || {};
+    const info = $('#shmInfo');
+    if (info) {
+      info.textContent = st.available
+        ? `ready · last update: ${st.last_at || 'never'} (${st.last_rows || 0} rows)`
+        : 'Google Sheet credentials not found — set EKART_SHEET_CREDENTIALS';
+    }
+  } catch (e) { /* ignore */ }
+}
+async function shmRun() {
+  adminMsg('shmMsg', 'Updating the sheet…', 'show');
+  try {
+    const r = await api('/api/sheets-mirror', {method: 'POST'});
+    if (!r.ok) {
+      adminMsg('shmMsg', r.error || 'Could not update the sheet', 'warn show');
+    } else {
+      adminMsg('shmMsg', `Sheet updated — ${r.rows} row(s) written.`, 'ok show');
+    }
+    loadSheetsMirror();
+  } catch (e) { adminMsg('shmMsg', e.message, 'bad show'); }
+}
+
+/* ── 10 · retry queue ───────────────────────────────────────────────────── */
+async function loadRetryQueue() {
+  try {
+    const r = await api('/api/retry-queue');
+    const st = r.stats || {};
+    const info = $('#rqInfo');
+    if (info) {
+      info.textContent = `${st.pending || 0} pending · ${st.done || 0} done · ` +
+        `${st.failed || 0} failed`;
+    }
+    const tb = $('#rqTbl');
+    if (tb) {
+      tb.querySelector('tbody').innerHTML = (r.rows || []).map(x => `
+        <tr><td class="mono">${esc(x.id)}</td>
+          <td>${esc(x.kind)}</td>
+          <td class="dim">${esc(x.note || '')}</td>
+          <td class="num">${esc(x.attempts || 0)}</td>
+          <td class="mono dim">${esc(x.next_at || '')}</td>
+          <td>${esc(x.state || '')}</td>
+          <td class="dim">${esc((x.last_error || '').slice(0, 60))}</td>
+        </tr>`).join('') || '<tr><td colspan="7" class="muted">' +
+        'The queue is empty.</td></tr>';
+    }
+  } catch (e) { /* ignore */ }
+}
+async function rqPump() {
+  try {
+    const r = await api('/api/retry-queue/pump', {method: 'POST'});
+    adminMsg('rqMsg', `Processed ${r.processed || 0} item(s) — ` +
+      `${r.done || 0} done, ${r.retry || 0} will be retried.`, 'ok show');
+    loadRetryQueue();
+  } catch (e) { adminMsg('rqMsg', e.message, 'bad show'); }
+}
+async function rqClear() {
+  try {
+    await api('/api/retry-queue/clear', {method: 'POST'});
+    loadRetryQueue();
+  } catch (e) { adminMsg('rqMsg', e.message, 'bad show'); }
+}
+
+/* ── 11 · security ──────────────────────────────────────────────────────── */
+async function loadSecurity() {
+  try {
+    const r = await api('/api/admin/security');
+    const s = r.security || {};
+    const info = $('#secInfo');
+    if (info) {
+      info.textContent = `password ${s.password_changed ? 'changed' : 'default'} · ` +
+        `2FA ${s.totp_enabled ? 'ON' : 'off'}`;
+    }
+  } catch (e) { /* ignore */ }
+}
+async function secChangePw() {
+  try {
+    const r = await api('/api/admin/password', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        old_password: ($('#secOld') || {}).value || '',
+        new_password: ($('#secNew') || {}).value || ''
+      })
+    });
+    if (!r.ok) { adminMsg('secMsg', r.error || 'Could not change', 'bad show'); return; }
+    adminMsg('secMsg', 'The admin password was changed.', 'ok show');
+    if ($('#secOld')) $('#secOld').value = '';
+    if ($('#secNew')) $('#secNew').value = '';
+    loadSecurity();
+  } catch (e) { adminMsg('secMsg', e.message, 'bad show'); }
+}
+async function secSetup() {
+  try {
+    const r = await api('/api/admin/totp/setup', {method: 'POST'});
+    const box = $('#secSecret');
+    if (box) {
+      box.classList.remove('hidden');
+      box.innerHTML = `Secret: <b>${esc(r.secret || '')}</b><br>` +
+        `Add it to your authenticator app (Google Authenticator / Authy), ` +
+        `then type the 6-digit code below and press "Enable 2FA".`;
+    }
+    adminMsg('sec2faMsg', r.message || 'Setup started.', 'show');
+  } catch (e) { adminMsg('sec2faMsg', e.message, 'bad show'); }
+}
+async function secEnable() {
+  try {
+    const r = await api('/api/admin/totp/enable', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({code: ($('#secCode') || {}).value || ''})
+    });
+    if (!r.ok) { adminMsg('sec2faMsg', r.error || 'Could not enable', 'bad show'); return; }
+    adminMsg('sec2faMsg', 'Two-factor authentication is on.', 'ok show');
+    const box = $('#secSecret');
+    if (box) box.classList.add('hidden');
+    loadSecurity();
+  } catch (e) { adminMsg('sec2faMsg', e.message, 'bad show'); }
+}
+async function secDisable() {
+  try {
+    const r = await api('/api/admin/totp/disable', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({code: ($('#secCode') || {}).value || ''})
+    });
+    if (!r.ok) { adminMsg('sec2faMsg', r.error || 'Could not disable', 'bad show'); return; }
+    adminMsg('sec2faMsg', 'Two-factor authentication is off.', 'warn show');
+    loadSecurity();
+  } catch (e) { adminMsg('sec2faMsg', e.message, 'bad show'); }
+}
+
+/* ── ADMIN VIEW LOADER ──────────────────────────────────────────────────── */
+async function loadAdmin() {
+  await loadAdminTeam();
+  loadContactMissing();
+  loadCallbacks();
+  loadPincodes();
+  loadCapacity();
+  loadDeliveryRecords();
+  loadSummary();
+  loadBackup();
+  loadSheetsMirror();
+  loadRetryQueue();
+  loadSecurity();
+  cmPoll();
+}
+
 /* ── NAV ── */
 function showView(v) {
   S.view = v;
@@ -3451,6 +4201,7 @@ function showView(v) {
   if (v === 'reports') loadReports(REP_TAB);
   if (v === 'hr') { loadHR(); loadAppAccess(); }
   if (v === 'health') loadHealth();
+  if (v === 'admin') loadAdmin();
   if (v === 'shipments') loadShipments();
   if (v === 'search') checkVpn();
 }
@@ -3464,19 +4215,22 @@ function init() {
   $('#searchSingle').onkeydown = e => { if (e.key === 'Enter') runSmartSearch(); };
 
   /* ── GENERIC LISTS: pagination + filter + delete ── */
-  lsInit('shipments', loadShipments);
-  lsInit('bags', loadBags);
-  lsInit('items', loadItems);
-  lsInit('itemlist', loadItemList);
-  lsInit('itemmatch', loadItemMatch);
-  lsInit('leads', loadLeads);
-  lsInit('hubs', () => loadHubs());
-  lsInit('advrows', loadAdvanceRows);
-  lsInit('reports', () => loadReports(REP_TAB));
-  lsInit('hr', loadHR);
-  lsInit('team', () => renderTeamMembers(ROUTES_LAST));
-  lsInit('createusers', () => renderCreateUsers(CU_LAST || {team: [], summary: {}}));
-  lsInit('appaccess', loadAppAccess);
+  lsInit('shipments', loadShipments, 'shipments');
+  lsInit('bags', loadBags, 'bags');
+  lsInit('items', loadItems, 'items');
+  lsInit('itemlist', loadItemList, 'itemlist');
+  lsInit('itemmatch', loadItemMatch, 'itemmatch');
+  lsInit('leads', loadLeads, 'leads');
+  lsInit('hubs', () => loadHubs(), 'hubs');
+  lsInit('advrows', loadAdvanceRows, 'shipments');
+  lsInit('reports', () => loadReports(REP_TAB), 'reports');
+  lsInit('hr', loadHR, 'hr');
+  lsInit('team', () => renderTeamMembers(ROUTES_LAST), 'team');
+  lsInit('createusers', () => renderCreateUsers(CU_LAST || {team: [], summary: {}}), 'team');
+  lsInit('appaccess', loadAppAccess, 'team');
+  lsInit('cmissing', loadContactMissing, 'shipments');
+  lsInit('callbacks', loadCallbacks, 'callbacks');
+  lsInit('pincodes', loadPincodes, 'pincodes');
 
   /* ── BULK IMPORT (50k - 1 lakh IDs) ── */
   const biStartBtn = $('#biStart');
@@ -3505,6 +4259,42 @@ function init() {
   const bfCancelBtn = $('#bfCancel');
   if (bfCancelBtn) bfCancelBtn.onclick = bfCancel;
   bfPoll();
+
+  /* ── ADMIN & TOOLS (TOP 15) ── */
+  const on = (id, fn) => { const el = $('#' + id); if (el) el.onclick = fn; };
+  on('cmFetchMissingBtn', cmFetchMissing);
+  on('cmFetchSelectedBtn', cmFetchSelected);
+  on('cmResumeBtn', cmResume);
+  on('cmCancelBtn', cmCancel);
+  on('baAssignBtn', baAssign);
+  on('baPreviewBtn', baPreview);
+  on('cbAddBtn', cbAdd);
+  on('ptSaveBtn', ptSave);
+  on('ptApplyBtn', ptApply);
+  on('capSaveBtn', capSave);
+  on('dlvReloadBtn', loadDeliveryRecords);
+  on('dlvExportBtn', dlvExport);
+  on('sumSendBtn', sumSend);
+  on('sumReloadBtn', loadSummary);
+  on('bakNowBtn', bakNow);
+  on('bakReloadBtn', loadBackup);
+  on('shmRunBtn', shmRun);
+  on('shmReloadBtn', loadSheetsMirror);
+  on('rqPumpBtn', rqPump);
+  on('rqClearBtn', rqClear);
+  on('rqReloadBtn', loadRetryQueue);
+  on('secPwBtn', secChangePw);
+  on('secSetupBtn', secSetup);
+  on('secEnableBtn', secEnable);
+  on('secDisableBtn', secDisable);
+  const cbFilter = document.querySelector('[data-lstools="callbacks"] .ls-filter');
+  if (cbFilter) cbFilter.onchange = loadCallbacks;
+  const cbDue = document.querySelector('[data-lstools="callbacks"] .ls-check');
+  if (cbDue) cbDue.onchange = loadCallbacks;
+  const dlvDp = $('#dlvDp');
+  if (dlvDp) dlvDp.onchange = loadDeliveryRecords;
+  const dlvDay = $('#dlvDay');
+  if (dlvDay) dlvDay.onchange = loadDeliveryRecords;
 
   // Item List (product selection -> single search)
   const ilSearch = $('#ilSearch');

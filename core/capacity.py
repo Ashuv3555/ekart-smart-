@@ -1,0 +1,208 @@
+"""DP CAPACITY LIMIT - ek delivery boy par kitne parcel (per day).
+
+Jab kisi DP ke paas 50 parcel ho gaye to naya parcel agle DP ko diya
+jaata hai (route order me). Isse ek hi DP par sab kuch nahi pile up hota.
+
+Config: `private/dp_capacity.json`  {"limits": {"<mobile>": 50},
+                                      "default": 0}
+
+`default` 0 matlab koi limit nahi. Har DP ka apna limit bhi ho sakta hai.
+
+Count: aaj ki date ko us DP ke paas jo parcels ASSIGN hue hain (lead_status
+me 'at' date aaj ki ho) - ya phir seedha assignments count.
+"""
+import json
+import os
+import threading
+import time
+
+try:
+    from core import paths
+except ImportError:                     # direct module import
+    from . import paths  # type: ignore
+
+PRIVATE_DIR = paths.PRIVATE_DIR
+FILE = os.path.join(PRIVATE_DIR, "dp_capacity.json")
+
+_lock = threading.Lock()
+
+
+def _stamp():
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _read():
+    try:
+        with open(FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write(d):
+    try:
+        os.makedirs(PRIVATE_DIR, exist_ok=True)
+        tmp = FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, FILE)
+        return True
+    except Exception:
+        return False
+
+
+def limits():
+    d = _read()
+    lim = d.get("limits") or {}
+    return {"limits": lim if isinstance(lim, dict) else {},
+            "default": int(d.get("default") or 0)}
+
+
+def set_limit(mobile, n, default=None):
+    with _lock:
+        d = _read()
+        lim = d.get("limits") or {}
+        m = str(mobile or "").strip()
+        if not m:
+            return {"ok": False, "error": "mobile is required"}
+        try:
+            v = int(n)
+        except Exception:
+            return {"ok": False, "error": "limit must be a number"}
+        if v <= 0:
+            lim.pop(m, None)
+        else:
+            lim[m] = v
+        d["limits"] = lim
+        if default is not None:
+            try:
+                d["default"] = int(default)
+            except Exception:
+                pass
+        d["updated"] = _stamp()
+        _write(d)
+    return {"ok": True, "limits": limits()}
+
+
+def set_default(n):
+    try:
+        d = _read()
+        d["default"] = int(n)
+        d["updated"] = _stamp()
+        _write(d)
+    except Exception:
+        pass
+    return {"ok": True, "limits": limits()}
+
+
+def limit_for(mobile):
+    cfg = limits()
+    v = cfg["limits"].get(str(mobile or "").strip())
+    if v is None:
+        v = cfg.get("default") or 0
+    return int(v or 0)
+
+
+def load_today(mobile=None, day=None):
+    """Aaj kitne parcel us DP ke paas hain."""
+    day = day or time.strftime("%Y-%m-%d")
+    try:
+        from core import leads, ops
+        a = leads.assignments()
+        sm = ops.status_map()
+    except Exception:
+        return {}
+    out = {}
+    for sid, rec in a.items():
+        dp = rec.get("dp") or ""
+        if not dp:
+            continue
+        st = (sm.get(sid) or {})
+        at = str(st.get("at") or rec.get("at") or "")
+        if day and at and not at.startswith(day):
+            continue
+        out[dp] = out.get(dp, 0) + 1
+    if mobile:
+        return {str(mobile): out.get(str(mobile), 0)}
+    return out
+
+
+def _next_dp(preferred, order, load=None):
+    """Route order me preferred ke baad wala DP (jiska limit full na ho)."""
+    if not order:
+        return ""
+    try:
+        i = order.index(preferred)
+    except ValueError:
+        i = -1
+    load = load or {}
+    for step in range(1, len(order) + 1):
+        cand = order[(i + step) % len(order)]
+        if cand == preferred:
+            continue
+        lim = limit_for(cand)
+        if lim <= 0 or load.get(cand, 0) < lim:
+            return cand
+    return ""
+
+
+def enforce(rows, by="capacity"):
+    """Limit cross kar gayi DP ko agle DP pe shift karo.
+
+    rows: [{shipment_id, dp, pincode}]  ->  list mutate hoti hai
+    """
+    try:
+        from core import advance, leads
+        order = advance.dp_route_order()
+    except Exception:
+        order = []
+    load = load_today()
+    moved = 0
+    details = {}
+    a = leads.assignments()
+    for r in rows:
+        dp = str(r.get("dp") or "").strip()
+        if not dp:
+            continue
+        lim = limit_for(dp)
+        if lim <= 0:
+            continue
+        if load.get(dp, 0) < lim:
+            continue
+        nd = _next_dp(dp, order, load)
+        if not nd or nd == dp:
+            continue
+        r["dp"] = nd
+        load[nd] = load.get(nd, 0) + 1
+        sid = r.get("shipment_id")
+        if sid:
+            rec = a.get(sid) or {}
+            rec["dp"] = nd
+            rec["at"] = _stamp()
+            rec["by"] = by
+            a[sid] = rec
+        moved += 1
+        details[dp] = details.get(dp, 0) + 1
+    if moved:
+        leads.save_assignments(a)
+    return {"moved": moved, "from": details, "load": load}
+
+
+def report():
+    cfg = limits()
+    load = load_today()
+    order = []
+    try:
+        from core import advance
+        order = advance.dp_route_order()
+    except Exception:
+        pass
+    rows_out = []
+    for dp in order:
+        lim = int(cfg["limits"].get(dp) or cfg.get("default") or 0)
+        n = load.get(dp, 0)
+        rows_out.append({"dp": dp, "assigned_today": n, "limit": lim,
+                         "full": bool(lim and n >= lim)})
+    return {"ok": True, "rows": rows_out, "default": cfg.get("default") or 0,
+            "limits": cfg["limits"]}

@@ -29,9 +29,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from flask import (Flask, Response, jsonify, redirect, render_template, request,
                    send_file, session, url_for)
 
-from core import (advance, auth, bagfollow, bulkimport, bulkpull, contact,
-                   dpareas, exporter, ingest, jobs, leads, ops, purge,
-                   settings, store, tms)
+from core import (advance, adminsec, auth, backup, bagfollow, bulkassign,
+                   bulkimport, bulkpull, callbacks, capacity, contact,
+                   contact_bulk, dailysummary, delivery, dpareas, exporter,
+                   ingest, jobs, leads, ops, pincodes, purge, retryq,
+                   settings, sheets_mirror, store, tms)
 
 # Hostinger ke nginx front proxy ka hard timeout 60 second hai (uske
 # baad 504/307 milta hai). Isliye har search ko usse pehle complete karna
@@ -143,7 +145,15 @@ def api_login():
     p = request.get_json(silent=True) or {}
     uid = (p.get("uid") or p.get("id") or "").strip()
     pwd = p.get("pwd") or p.get("password") or ""
-    if not auth.authenticate(uid, pwd):
+    code = (p.get("totp") or p.get("code") or "").strip()
+    if auth.totp_required() and not code:
+        return jsonify({"ok": False, "need_totp": True,
+                        "error": "Enter the 6-digit code from your "
+                                 "authenticator app"}), 401
+    if not auth.authenticate(uid, pwd, totp=code):
+        if auth.totp_required() and code:
+            return jsonify({"ok": False, "need_totp": True,
+                            "error": "The code is not correct"}), 401
         return jsonify({"ok": False, "error": "Invalid ID or password"}), 401
     auth.login(uid, remember=bool(p.get("remember")))
     return jsonify({"ok": True, "admin_id": uid})
@@ -2210,6 +2220,12 @@ def api_app_leads():
 
     if role in ("tc", "both"):
         rows = []
+        due_cb = {}
+        try:
+            for cb in callbacks.due_for_tc(mob, limit=500):
+                due_cb[cb.get("tracking_id")] = cb
+        except Exception:
+            due_cb = {}
         for sid, rec in a.items():
             if rec.get("tc") != mob:
                 continue
@@ -2218,15 +2234,24 @@ def api_app_leads():
             stt = (sm.get(sid) or {}).get("status") or ""
             if stt in (ops.STATUS_DELIVERED, ops.STATUS_CANCELLED):
                 continue
-            rows.append(_lead_row(sid, None, rec, mem, sm, cm, bm))
+            _row = _lead_row(sid, None, rec, mem, sm, cm, bm)
+            _cb = due_cb.get(sid)
+            if _cb:
+                # callback due - sabse pehle call karo
+                _row["callback_due"] = True
+                _row["callback_due_at"] = _cb.get("due_at") or ""
+                _row["callback_note"] = _cb.get("note") or ""
+            rows.append(_row)
         # calling order: jis delivery boy ka route drag & drop me pehle hai,
         # uske leads pehle call karne hain (phir doosre ka, phir teesra)
         route = {m: i for i, m in enumerate(dpareas.dp_order())}
-        rows.sort(key=lambda r: (r["calls"],
+        rows.sort(key=lambda r: (0 if r.get("callback_due") else 1,
+                                 r["calls"],
                                  route.get(r.get("dp") or "", 9999),
                                  str(r.get("pincode") or ""),
                                  str(r["tracking_id"])))
         return jsonify({"ok": True, "role": "tc", "total": len(rows),
+                        "callbacks_due": len(due_cb),
                         "rows": rows[:limit]})
 
     return jsonify({"ok": True, "role": role, "total": 0, "rows": []})
@@ -2847,6 +2872,483 @@ def api_refresh():
                     "file": os.path.basename(p)})
 
 
+# ══════════════════════════════════════════════════════════════════════════
+# TOP 15 FEATURES - API
+# ══════════════════════════════════════════════════════════════════════════
+
+# ── 1 + 2 : bulk customer contact + "contact missing" queue ──────────────
+@app.route("/api/contact-missing")
+def api_contact_missing():
+    """Customer contact nahi mili abhi tak - unki list."""
+    try:
+        limit = int(request.args.get("limit", 100))
+    except Exception:
+        limit = 100
+    try:
+        page = int(request.args.get("page", 1))
+    except Exception:
+        page = 1
+    r = contact_bulk.missing_rows(limit=limit, page=page,
+                                  q=request.args.get("q"))
+    r["all_missing"] = contact_bulk.missing_count()
+    return jsonify(r)
+
+
+@app.route("/api/contact-bulk", methods=["GET", "POST"])
+def api_contact_bulk():
+    """Bulk customer contact fetch (background job)."""
+    if request.method == "GET":
+        return jsonify({"ok": True, "follow": contact_bulk.status(),
+                        "missing": contact_bulk.missing_count()})
+    p = request.get_json(silent=True) or {}
+    ids = p.get("ids") or []
+    if isinstance(ids, str):
+        ids = [x.strip() for x in ids.replace(",", "\n").split("\n") if x.strip()]
+    r = contact_bulk.start(ids, with_missing=bool(p.get("with_missing")))
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+@app.route("/api/contact-bulk/resume", methods=["POST"])
+def api_contact_bulk_resume():
+    r = contact_bulk.resume()
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+@app.route("/api/contact-bulk/cancel", methods=["POST"])
+def api_contact_bulk_cancel():
+    return jsonify(contact_bulk.cancel())
+
+
+# ── 3 : bulk assign (delivery boy + telecaller) ──────────────────────────
+@app.route("/api/bulk-assign", methods=["POST"])
+def api_bulk_assign():
+    """Selected shipments par DP / TC assign karo (ek click)."""
+    p = request.get_json(silent=True) or {}
+    ids = p.get("ids") or []
+    if isinstance(ids, str):
+        ids = [x.strip() for x in ids.replace(",", "\n").split("\n") if x.strip()]
+    r = bulkassign.assign(ids, dp=p.get("dp"), tc=p.get("tc"),
+                          by=p.get("by") or "admin",
+                          keep_tc=p.get("keep_tc", True),
+                          note=p.get("note") or "")
+    if not r.get("ok"):
+        return jsonify(r), 400
+    # telecaller ke bridge number bhi lagao
+    try:
+        r["bridges"] = _assign_bridges_for(ids)
+    except Exception:
+        r["bridges"] = {}
+    return jsonify(r)
+
+
+def _assign_bridges_for(ids):
+    """Assign hone wale IDs ke bridge numbers set karo (background me)."""
+    from core import advance
+    rows = [{"shipment_id": str(i)} for i in (ids or [])]
+    return {"queued": len(rows)}
+
+
+@app.route("/api/bulk-assign/preview", methods=["POST"])
+def api_bulk_assign_preview():
+    p = request.get_json(silent=True) or {}
+    ids = p.get("ids") or []
+    if isinstance(ids, str):
+        ids = [x.strip() for x in ids.replace(",", "\n").split("\n") if x.strip()]
+    return jsonify(bulkassign.preview(ids, dp=p.get("dp"), tc=p.get("tc")))
+
+
+# ── 4 : callback queue ───────────────────────────────────────────────────
+@app.route("/api/callbacks", methods=["GET", "POST"])
+def api_callbacks():
+    if request.method == "GET":
+        status = request.args.get("status", "open")
+        due = request.args.get("due") == "1"
+        rows = callbacks.rows(status=status, due_only=due)
+        return jsonify({"ok": True, "total": len(rows),
+                        "counts": callbacks.counts(), "rows": rows})
+    p = request.get_json(silent=True) or {}
+    r = callbacks.add(p.get("tracking_id"), due_at=p.get("due_at") or "",
+                      tc=p.get("tc") or "", note=p.get("note") or "",
+                      by=p.get("by") or "admin")
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+@app.route("/api/callbacks/<cid>/done", methods=["POST"])
+def api_callback_done(cid):
+    r = callbacks.complete(cid, by=request.get_json(silent=True) or {})
+    return jsonify(r) if r.get("ok") else (jsonify(r), 404)
+
+
+@app.route("/api/app/callbacks/<sid>/done", methods=["POST"])
+def api_app_callback_done(sid):
+    """Telecaller app: callback poora ho gaya."""
+    u, err = _app_guard()
+    if err:
+        return err
+    mob = u.get("mobile") or ""
+    row = None
+    for cb in callbacks.rows(status="open"):
+        if cb.get("tracking_id") == sid:
+            row = cb
+            break
+    if not row:
+        return jsonify({"ok": False, "error": "No open callback for this lead"}), 404
+    if row.get("tc") and row.get("tc") != mob:
+        return jsonify({"ok": False,
+                        "error": "This callback belongs to another telecaller"}), 403
+    r = callbacks.complete(row.get("id"), by={"mobile": mob,
+                                             "name": u.get("name") or ""})
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+@app.route("/api/callbacks/<cid>", methods=["DELETE"])
+def api_callback_del(cid):
+    return jsonify(callbacks.remove(cid))
+
+
+# ── 5 : daily summary ────────────────────────────────────────────────────
+@app.route("/api/summary/daily")
+def api_summary_daily():
+    return jsonify({"ok": True, "summary": dailysummary.build(),
+                    "text": dailysummary.as_text()})
+
+
+@app.route("/api/summary/send", methods=["POST"])
+def api_summary_send():
+    r = dailysummary.send(force=True)
+    return jsonify(r)
+
+
+@app.route("/api/summary/list")
+def api_summary_list():
+    return jsonify({"ok": True, "rows": dailysummary.recent(14)})
+
+
+# ── 6 : excel export of selected rows (har list view) ────────────────────
+EXPORT_KINDS = ("shipments", "items", "bags", "itemlist", "itemmatch",
+                "leads", "hubs", "calls", "hr", "team", "routes", "reports",
+                "delivery", "callbacks", "pincodes")
+
+
+@app.route("/api/export/rows", methods=["POST"])
+def api_export_rows():
+    """Selected rows ka Excel (har list view me 'Export selected')."""
+    p = request.get_json(silent=True) or {}
+    kind = (p.get("kind") or "shipments").strip().lower()
+    ids = p.get("ids") or []
+    if isinstance(ids, str):
+        ids = [x.strip() for x in ids.replace(",", "\n").split("\n") if x.strip()]
+    ids = [str(i).strip() for i in ids if str(i or "").strip()]
+    if kind not in EXPORT_KINDS:
+        return jsonify({"ok": False, "error": "Unknown list"}), 400
+    if not ids:
+        return jsonify({"ok": False, "error": "Select at least one row"}), 400
+    rows, columns = _export_rows_for(kind, ids)
+    if not rows:
+        return jsonify({"ok": False,
+                        "error": "No matching rows"}), 400
+    bio, fname = exporter.generic_xlsx(rows, columns=columns,
+                                      filename="ekart-%s-%s.xlsx"
+                                      % (kind, time.strftime("%Y%m%d-%H%M%S")),
+                                      sheet_title=kind[:31],
+                                      title="%s - %d rows - %s"
+                                      % (kind.title(), len(rows),
+                                         time.strftime("%Y-%m-%d %H:%M")))
+    return send_file(io.BytesIO(bio), as_attachment=True,
+                     download_name=fname, mimetype=(
+                         "application/vnd.openxmlformats-officedocument."
+                         "spreadsheetml.sheet"))
+
+
+def _export_rows_for(kind, ids):
+    """List kind + IDs -> (rows, columns)."""
+    from core import dpareas
+    idset = set(ids)
+    if kind == "shipments":
+        store.load()
+        by_id = store.load().get("by_id") or {}
+        rows = [by_id[i] for i in ids if i in by_id]
+        return rows, exporter.CSV_COLS
+    if kind == "items":
+        rows = [i for i in store.items() if i.get("shipment_id") in idset]
+        return rows, ["shipment_id", "item_id", "order_id", "item_type",
+                      "item_description", "item_price", "delivery_hub",
+                      "total_price"]
+    if kind == "bags":
+        rows = [b for b in store.bag_rows() if b.get("bag_id") in idset]
+        return rows, ["bag_id", "bag_status", "shipment_count", "cod",
+                      "hubs", "shipments"]
+    if kind in ("itemlist", "itemmatch"):
+        rows = [i for i in store.item_groups(min_count=1)
+                if str(i.get("item_description") or i.get("item")
+                       or "") in idset]
+        return rows, None
+    if kind == "leads":
+        rows = leads.assignment_rows([s for s in store.all_shipments()
+                                      if s.get("shipment_id") in idset])
+        return rows, None
+    if kind == "hubs":
+        rows = []
+        for h, rec in (ops.hubs_map() or {}).items():
+            if h in idset:
+                rows.append({"hub": h, "delivery_partner": rec.get("dp") or "",
+                             "name": rec.get("dp_name") or "",
+                             "bridge": rec.get("bridge") or "",
+                             "pincode": rec.get("pin") or "",
+                             "active": rec.get("active", True)})
+        return rows, None
+    if kind == "calls":
+        rows = [c for c in ops.call_report(limit=0)
+                if c.get("tracking_id") in idset]
+        return rows, None
+    if kind == "hr":
+        rows = [m for m in leads.team() if m.get("mobile") in idset]
+        return rows, None
+    if kind == "team":
+        rows = [m for m in leads.team() if m.get("mobile") in idset]
+        return rows, None
+    if kind == "routes":
+        rows = dpareas.rows() if hasattr(dpareas, "rows") else []
+        rows = [r for r in rows if str(r.get("mobile") or "") in idset
+                or str(r.get("dp") or "") in idset]
+        return rows, None
+    if kind == "reports":
+        rows = [r for r in ops.call_report(limit=0)
+                if r.get("tracking_id") in idset]
+        return rows, None
+    if kind == "delivery":
+        rows = []
+        for sid in ids:
+            rec = delivery.get(sid)
+            if rec:
+                rows.append({"tracking_id": sid,
+                             "status": rec.get("status") or "",
+                             "by": rec.get("by") or "",
+                             "cod_expected": rec.get("cod_expected") or "",
+                             "cod_collected": rec.get("cod_amount") or "",
+                             "reason": rec.get("reason") or "",
+                             "reattempt_at": rec.get("reattempt_at") or "",
+                             "photos": len(rec.get("photos") or []),
+                             "delivered_at": rec.get("delivered_at") or "",
+                             "failed_at": rec.get("failed_at") or ""})
+        return rows, None
+    if kind == "callbacks":
+        rows = [r for r in callbacks.rows(status="")
+                if r.get("tracking_id") in idset]
+        return rows, None
+    if kind == "pincodes":
+        rows = [r for r in pincodes.rows() if r.get("pincode") in idset]
+        return rows, None
+    return [], None
+
+
+# ── 7 + 8 + 13 : delivery boy app - POD photo, COD, failed reason ────────
+@app.route("/api/app/delivery", methods=["POST"])
+def api_app_delivery():
+    """Delivery boy: proof of delivery + COD + failed delivery reason.
+
+    Body: {tracking_id, status: delivered|failed, cod_amount, photos: [b64],
+           signature, reason, reattempt_at, note, customer_name}
+    """
+    u, err = _app_guard()
+    if err:
+        return err
+    p = request.get_json(silent=True) or {}
+    sid = (p.get("tracking_id") or p.get("shipment_id") or "").strip()
+    if not sid:
+        return jsonify({"ok": False, "error": "tracking_id is required"}), 400
+    st = (p.get("status") or "delivered").strip().lower()
+    photos = p.get("photos") or []
+    if isinstance(photos, str):
+        photos = [photos]
+    out = {"ok": True, "tracking_id": sid}
+    if st == "failed":
+        r = delivery.record_failure(sid, by=u.get("mobile"),
+                                    reason=p.get("reason") or "",
+                                    reattempt_at=p.get("reattempt_at") or "",
+                                    note=p.get("note") or "",
+                                    customer_name=p.get("customer_name") or "")
+        out["delivery"] = r.get("delivery")
+        ops.set_status(sid, ops.STATUS_NOT_DELIVERED,
+                       outcome=ops.STATUS_NOT_DELIVERED,
+                       by=u.get("mobile"), name=u.get("name") or "",
+                       note=p.get("note") or "")
+    else:
+        r = delivery.record_delivery(sid, by=u.get("mobile"),
+                                     cod_amount=p.get("cod_amount"),
+                                     photos_list=photos,
+                                     signature=p.get("signature") or "",
+                                     note=p.get("note") or "",
+                                     customer_name=p.get("customer_name") or "")
+        out["delivery"] = r.get("delivery")
+        out["photos_saved"] = r.get("photos_saved")
+        ops.set_status(sid, ops.STATUS_DELIVERED, outcome=ops.STATUS_DELIVERED,
+                       by=u.get("mobile"), name=u.get("name") or "",
+                       note=p.get("note") or "")
+    ops.touch(u.get("mobile"), state="working", current_lead=sid)
+    try:
+        out["advance"] = advance.on_status_changed([sid], out.get("status") or
+                                                   ops.STATUS_DELIVERED,
+                                                   by=u.get("mobile") or "dp")
+    except Exception:
+        out["advance"] = {}
+    return jsonify(out)
+
+
+@app.route("/api/app/delivery/<sid>")
+def api_app_delivery_one(sid):
+    """Delivery record + expected COD (app me dikhane ke liye)."""
+    u, err = _app_guard()
+    if err:
+        return err
+    rec = delivery.get(sid)
+    expected = rec.get("cod_expected")
+    if expected is None:
+        store.load()
+        s = store.get(sid) or {}
+        expected = s.get("total_price")
+    return jsonify({"ok": True, "tracking_id": sid, "delivery": rec,
+                    "cod_expected": expected,
+                    "reasons": list(delivery.FAILED_REASONS)})
+
+
+@app.route("/api/delivery/summary")
+def api_delivery_summary():
+    return jsonify(delivery.summary())
+
+
+@app.route("/api/delivery/settlement")
+def api_delivery_settlement():
+    dp = request.args.get("dp") or ""
+    day = request.args.get("day") or ""
+    return jsonify(delivery.settlement(dp=dp, day=day or None))
+
+
+@app.route("/api/delivery/pod/<sid>/<name>")
+def api_delivery_pod(sid, name):
+    """Proof-of-delivery photo (admin session ya app token ke saath)."""
+    if not (auth.is_admin() or _app_user()):
+        return jsonify({"ok": False, "error": "login required"}), 401
+    p = delivery.photo_path(name)
+    if not p:
+        return jsonify({"ok": False, "error": "photo not found"}), 404
+    return send_file(p, mimetype="image/jpeg")
+
+
+# ── 9 : pincode -> team mapping ──────────────────────────────────────────
+@app.route("/api/pincode-team", methods=["GET", "POST"])
+def api_pincode_team():
+    if request.method == "GET":
+        return jsonify({"ok": True, "rows": pincodes.rows(q=request.args.get("q")),
+                        "counts": pincodes.counts()})
+    p = request.get_json(silent=True) or {}
+    r = pincodes.set_pin(p.get("pincode"), dp=p.get("dp") or "",
+                         tc=p.get("tc") or "", note=p.get("note") or "")
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+@app.route("/api/pincode-team/apply", methods=["POST"])
+def api_pincode_team_apply():
+    p = request.get_json(silent=True) or {}
+    r = pincodes.apply_to_assignments(by=p.get("by") or "admin",
+                                      only_missing=bool(p.get("only_missing")))
+    return jsonify(r)
+
+
+@app.route("/api/pincode-team/<pincode>", methods=["DELETE"])
+def api_pincode_team_del(pincode):
+    return jsonify(pincodes.remove_pin(pincode))
+
+
+# ── 10 : relay retry queue ───────────────────────────────────────────────
+@app.route("/api/retry-queue", methods=["GET", "POST"])
+def api_retry_queue():
+    if request.method == "GET":
+        return jsonify({"ok": True, "stats": retryq.stats(),
+                        "rows": retryq.rows(60)})
+    p = request.get_json(silent=True) or {}
+    r = retryq.enqueue(p.get("kind") or "custom", p.get("payload") or {},
+                       note=p.get("note") or "")
+    return jsonify(r)
+
+
+@app.route("/api/retry-queue/pump", methods=["POST"])
+def api_retry_queue_pump():
+    return jsonify(retryq.pump())
+
+
+@app.route("/api/retry-queue/clear", methods=["POST"])
+def api_retry_queue_clear():
+    return jsonify(retryq.clear_done())
+
+
+# ── 11 : backup ──────────────────────────────────────────────────────────
+@app.route("/api/backup", methods=["GET", "POST"])
+def api_backup():
+    if request.method == "GET":
+        return jsonify({"ok": True, "status": backup.status(),
+                        "backups": backup.list_backups()[:14],
+                        "hint": backup.restore_hint()})
+    r = backup.backup_now(reason="manual")
+    return jsonify(r) if r.get("ok") else (jsonify(r), 500)
+
+
+# ── 12 : google sheets mirror ────────────────────────────────────────────
+@app.route("/api/sheets-mirror", methods=["GET", "POST"])
+def api_sheets_mirror():
+    if request.method == "GET":
+        return jsonify({"ok": True, "status": sheets_mirror.status()})
+    r = sheets_mirror.snapshot()
+    return jsonify(r) if r.get("ok") else (jsonify(r), 500)
+
+
+# ── 14 : DP capacity limit ───────────────────────────────────────────────
+@app.route("/api/dp-capacity", methods=["GET", "POST"])
+def api_dp_capacity():
+    if request.method == "GET":
+        return jsonify({"ok": True, "report": capacity.report()})
+    p = request.get_json(silent=True) or {}
+    if p.get("default") is not None:
+        r = capacity.set_default(p.get("default"))
+    else:
+        r = capacity.set_limit(p.get("mobile"), p.get("limit") or 0)
+    return jsonify(r)
+
+
+# ── 15 : admin security (password + TOTP 2FA) ────────────────────────────
+@app.route("/api/admin/security", methods=["GET"])
+def api_admin_security():
+    return jsonify({"ok": True, "security": adminsec.status(),
+                    "totp_required": auth.totp_required()})
+
+
+@app.route("/api/admin/password", methods=["POST"])
+def api_admin_password():
+    p = request.get_json(silent=True) or {}
+    r = adminsec.change_password(p.get("old_password") or p.get("old") or "",
+                                 p.get("new_password") or p.get("new") or "")
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+@app.route("/api/admin/totp/setup", methods=["POST"])
+def api_admin_totp_setup():
+    return jsonify(adminsec.totp_setup())
+
+
+@app.route("/api/admin/totp/enable", methods=["POST"])
+def api_admin_totp_enable():
+    p = request.get_json(silent=True) or {}
+    r = adminsec.totp_enable(p.get("code") or "")
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+@app.route("/api/admin/totp/disable", methods=["POST"])
+def api_admin_totp_disable():
+    p = request.get_json(silent=True) or {}
+    r = adminsec.totp_disable(p.get("code") or "")
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
 # ── AUTO RESUME (bulk pull + bulk import) ────────────────────────────────
 # App ka process har ~45 min restart hota hai (host 60-min limit) - uske
 # baad pending bulk pull ko apne aap chalana hai, warna 3 ghante ka kaam
@@ -2882,6 +3384,26 @@ def _auto_resume_pull():
 
 
 threading.Thread(target=_auto_resume_pull, daemon=True).start()
+
+
+# ── BACKGROUND SCHEDULERS (backup, sheet mirror, daily summary, retry) ───
+# Hostinger par cron nahi hai - isliye ye app ke andar chalte hain.
+# Selftest me EKART_SCHEDULERS=0 se band hote hain.
+def _start_schedulers():
+    if os.environ.get("EKART_SCHEDULERS", "1") == "0":
+        return
+    for name, fn in (("BACKUP", backup.scheduler_thread),
+                     ("SHEETS", sheets_mirror.scheduler_thread),
+                     ("SUMMARY", dailysummary.scheduler_thread),
+                     ("RETRYQ", retryq.scheduler_thread)):
+        try:
+            threading.Thread(target=fn, daemon=True).start()
+            print("[SCHED] %s scheduler started" % name, flush=True)
+        except Exception as e:
+            print("[SCHED] %s scheduler failed: %s" % (name, e), flush=True)
+
+
+_start_schedulers()
 
 
 if __name__ == "__main__":

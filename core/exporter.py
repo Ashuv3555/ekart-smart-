@@ -31,6 +31,76 @@ def _val(v):
     return v
 
 
+def generic_xlsx(rows, columns=None, filename=None, sheet_title="Export",
+                 title=None):
+    """Kisi bhi list view ka Excel export (columns auto-detect hote hain).
+
+    rows     : list of dict
+    columns  : list of column names (None = pehli row ke keys)
+    """
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment
+    from openpyxl.utils import get_column_letter
+
+    rows = list(rows or [])
+    if not columns:
+        cols = []
+        for r in rows[:50]:
+            for k in r.keys():
+                if k not in cols:
+                    cols.append(k)
+        columns = cols or ["value"]
+    columns = list(columns)
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = (sheet_title or "Export")[:31]
+    HDR_FILL = PatternFill("solid", fgColor="1F4E78")
+    HDR_FONT = Font(color="FFFFFF", bold=True, size=10)
+    TITLE = Font(bold=True, size=12)
+
+    if title:
+        ws.cell(row=1, column=1, value=str(title)).font = TITLE
+        ws.append([])
+    ws.append([str(c) for c in columns])
+    head_row = ws.max_row
+    for i, c in enumerate(columns, 1):
+        ws.column_dimensions[get_column_letter(i)].width = \
+            min(46, max(12, len(str(c)) + 4))
+        cell = ws.cell(row=head_row, column=i)
+        cell.fill = HDR_FILL
+        cell.font = HDR_FONT
+        cell.alignment = Alignment(vertical="center", wrap_text=True)
+    for r in rows:
+        ws.append([_val(r.get(c)) for c in columns])
+    ws.freeze_panes = ws.cell(row=head_row + 1, column=1)
+    ws.auto_filter.ref = "A%d:%s%d" % (head_row,
+                                       get_column_letter(len(columns)),
+                                       ws.max_row)
+    bio = io.BytesIO()
+    wb.save(bio)
+    return bio.getvalue(), filename or ("ekart-%s.xlsx"
+                                        % time.strftime("%Y%m%d-%H%M%S"))
+
+
+def generic_csv(rows, columns=None):
+    """Kisi bhi list view ka CSV export."""
+    rows = list(rows or [])
+    if not columns:
+        cols = []
+        for r in rows[:50]:
+            for k in r.keys():
+                if k not in cols:
+                    cols.append(k)
+        columns = cols or ["value"]
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(list(columns))
+    for r in rows:
+        w.writerow([_val(r.get(c)) for c in columns])
+    return buf.getvalue().encode("utf-8-sig")
+
+
 def to_csv(rows=None):
     if rows is None:
         rows = store.all_shipments()

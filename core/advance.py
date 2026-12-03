@@ -638,7 +638,16 @@ def assign_rows(rows, by="advance", tc=None, dp_by_pincode=True,
         a[sid] = rec
         n += 1
     leads.save_assignments(a)          # ek hi write
-    return {"assigned": n, "dp_used": len(set(
+    # ── DP CAPACITY LIMIT ────────────────────────────────────────────────
+    # Jis DP par aaj ki limit cross ho gayi, uska parcel agle DP ko shift
+    # ho jaata hai (route order me).
+    cap = {}
+    try:
+        from core import capacity
+        cap = capacity.enforce(rows, by=by)
+    except Exception:
+        cap = {}
+    return {"assigned": n, "capacity": cap, "dp_used": len(set(
         r.get("dp") for r in rows if r.get("dp"))),
         "pincode_hits": hits, "missing_pincode": miss,
         "dps": len(dps), "tcs": len(tcs), "dp_changed": dp_changed,

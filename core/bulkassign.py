@@ -1,0 +1,134 @@
+"""BULK ASSIGN - ek saath 100 / 500 shipments par delivery boy + telecaller.
+
+Pehle Advance Filter chala kar hi assignment hota tha. Ab list view me
+multi-select karke ek click me assign ho jaata hai.
+
+Rules (Advance Filter wahi):
+  * DP   -> HUB-wise (Routes & Areas card 3) > PINCODE-wise > route order
+  * TC   -> EQUAL distribution (sabse kam load wala telecaller)
+  * DP capacity limit (core/capacity.py) - limit cross ho gayi to agla DP
+
+`keep_tc=True` - jis lead par telecaller pehle se hai usko wahi telecaller
+milega (calls chal rahi hain to disturb nahi hoti).
+"""
+try:
+    from core import advance, leads, store
+except ImportError:                     # direct module import
+    from . import advance, leads, store  # type: ignore
+
+
+def _rows_for(ids):
+    store.load()
+    by_id = store.load().get("by_id") or {}
+    rows = []
+    for sid in ids:
+        sid = str(sid or "").strip()
+        if not sid:
+            continue
+        s = by_id.get(sid) or {}
+        pin = str(s.get("delivery_pincode") or "").strip()
+        rows.append({"shipment_id": sid, "pincode": pin,
+                     "hub": s.get("delivery_hub") or "",
+                     "item": s.get("item_names") or "",
+                     "cod": s.get("total_price") or 0})
+    return rows
+
+
+def preview(ids, dp=None, tc=None):
+    """Assign hone se pehle ka diff (kya badlega)."""
+    rows = _rows_for(ids)
+    a = leads.assignments()
+    dp_now = {}
+    tc_now = {}
+    for r in rows:
+        rec = a.get(r["shipment_id"]) or {}
+        dp_now[r["shipment_id"]] = rec.get("dp") or ""
+        tc_now[r["shipment_id"]] = rec.get("tc") or ""
+    pm = advance.pincode_dp_map()
+    hm = advance.hub_dp_map()
+    new_dp = {}
+    new_tc = {}
+    for r in rows:
+        sid = r["shipment_id"]
+        want_dp = str(dp or "").strip()
+        if not want_dp:
+            want_dp = hm.get(r.get("hub") or "") or ""
+        if not want_dp:
+            want_dp = pm.get(r.get("pincode") or "") or ""
+        new_dp[sid] = want_dp or dp_now.get(sid) or ""
+        new_tc[sid] = str(tc or "").strip() or tc_now.get(sid) or ""
+    changed_dp = [s for s in new_dp if new_dp[s] and new_dp[s] != dp_now.get(s)]
+    changed_tc = [s for s in new_tc if new_tc[s] and new_tc[s] != tc_now.get(s)]
+    already = len([r["shipment_id"] for r in rows
+                   if dp_now.get(r["shipment_id"]) and
+                   tc_now.get(r["shipment_id"])])
+    return {"ok": True, "total": len(rows),
+            "dp_change": len(changed_dp), "tc_change": len(changed_tc),
+            "already_assigned": already,
+            "sample": [{"shipment_id": r["shipment_id"],
+                        "dp_now": dp_now.get(r["shipment_id"]),
+                        "dp_new": new_dp.get(r["shipment_id"]),
+                        "tc_now": tc_now.get(r["shipment_id"]),
+                        "tc_new": new_tc.get(r["shipment_id"])}
+                       for r in rows[:20]]}
+
+
+def assign(ids, dp=None, tc=None, by="admin", keep_tc=True, note=""):
+    """Selected tracking IDs par DP / TC assign karo.
+
+    dp="" aur tc="" (auto) -> hub-wise / pincode-wise / equal distribution
+    dp="<mobile>"          -> sab par wahi delivery boy
+    tc="<mobile>"          -> sab par wahi telecaller
+    """
+    ids = [str(i).strip() for i in (ids or []) if str(i or "").strip()]
+    if not ids:
+        return {"ok": False, "error": "Select at least one shipment"}
+    rows = _rows_for(ids)
+    if not rows:
+        return {"ok": False, "error": "No matching shipments"}
+    dp = str(dp or "").strip()
+    tc = str(tc or "").strip()
+
+    if dp or tc:
+        # manual assignment - ek hi write
+        a = leads.assignments()
+        now = time_stamp()
+        for r in rows:
+            sid = r["shipment_id"]
+            rec = a.get(sid) or {}
+            if dp:
+                rec["dp"] = dp
+            if tc:
+                rec["tc"] = tc
+            rec["at"] = now
+            rec["by"] = by
+            if note:
+                rec["note"] = note
+            a[sid] = rec
+        leads.save_assignments(a)
+        return {"ok": True, "assigned": len(rows), "dp": dp, "tc": tc,
+                "mode": "manual"}
+
+    # auto: hub-wise DP pehle, phir pincode, phir route order
+    hm = advance.hub_dp_map()
+    pm = advance.pincode_dp_map()
+    dps = advance._dp_list()
+    for r in rows:
+        h = r.get("hub") or ""
+        if h and hm.get(h):
+            r["dp"] = hm[h]
+    out = advance.assign_rows(rows, by=by, keep_tc=keep_tc)
+    # capacity limit - limit cross kar gaye DP ko agla DP do
+    # (advance.assign_rows ke andar hi apply hota hai)
+    cap = out.get("capacity") or {}
+    return {"ok": True, "assigned": out.get("assigned") or len(rows),
+            "mode": "auto", "dp_split": out.get("dp_split") or {},
+            "tc_split": out.get("tc_split") or {},
+            "pincode_hits": out.get("pincode_hits") or 0,
+            "missing_pincode": out.get("missing_pincode") or 0,
+            "capacity": cap}
+
+
+def time_stamp():
+    import time
+    return time.strftime("%Y-%m-%d %H:%M:%S")

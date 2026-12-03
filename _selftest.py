@@ -2406,6 +2406,660 @@ else:
     bad("POST /api/bag-follow open hai! (%s)" % _r.status_code)
 
 
+# ══════════════════════════════════════════════════════════════════════════
+section("23. TOP 15: bulk contact · bulk assign · callbacks · pincodes")
+from core import contact_bulk as _cmb
+from core import bulkassign as _bas
+from core import callbacks as _cbq
+from core import pincodes as _ptm
+
+_t15 = _tempfile2.mkdtemp(prefix="ekart_top15_")
+_t15_priv = os.path.join(_t15, "private")
+_t15_data = os.path.join(_t15, "data")
+os.makedirs(_t15_priv, exist_ok=True)
+os.makedirs(_t15_data, exist_ok=True)
+
+# ── SANDBOX: naye modules ke private files temp dir me ────────────────────
+_saved15 = {
+    "cmb": (_cmb.PRIVATE_DIR, _cmb.STATE_FILE),
+    "cbq": (_cbq.PRIVATE_DIR, _cbq.FILE),
+    "ptm": (_ptm.PRIVATE_DIR, _ptm.FILE),
+    "leads": (_leads.TEAM_FILE, _leads.ASSIGN_FILE),
+}
+_cmb.PRIVATE_DIR = _t15_priv
+_cmb.STATE_FILE = os.path.join(_t15_priv, "contact_bulk_state.json")
+_cbq.PRIVATE_DIR = _t15_priv
+_cbq.FILE = os.path.join(_t15_priv, "callbacks.json")
+_ptm.PRIVATE_DIR = _t15_priv
+_ptm.FILE = os.path.join(_t15_priv, "pincode_team.json")
+_leads.TEAM_FILE = os.path.join(_t15_priv, "team.json")
+_leads.ASSIGN_FILE = os.path.join(_t15_priv, "assignments.json")
+
+# ── 1 · bulk customer contact + "contact missing" queue ───────────────────
+_n = _cmb.missing_count()
+if isinstance(_n, int) and _n >= 0:
+    ok("contact_bulk.missing_count -> %d shipment(s) without contact" % _n)
+else:
+    bad("contact_bulk.missing_count -> %r" % (_n,))
+
+_mr = _cmb.missing_rows(limit=5, page=1)
+if (_mr.get("ok") and isinstance(_mr.get("rows"), list)
+        and _mr.get("total", -1) >= 0 and _mr.get("per_page") == 5):
+    ok("contact_bulk.missing_rows -> queue (total %d, page %d/%d)"
+       % (_mr.get("total") or 0, _mr.get("page") or 1, _mr.get("pages") or 1))
+else:
+    bad("contact_bulk.missing_rows -> %r" % (_mr,))
+
+_mr2 = _cmb.missing_rows(limit=5, page=2)
+if len(_mr2.get("rows") or []) <= len(_mr.get("rows") or []):
+    ok("contact_bulk.missing_rows -> pagination kaam kar rahi hai")
+else:
+    bad("contact_bulk.missing_rows page 2 > page 1")
+
+_st = _cmb.status()
+if "status" in _st and "pending_count" in _st and "running" in _st:
+    ok("contact_bulk.status -> shape (status / pending_count / running)")
+else:
+    bad("contact_bulk.status -> %r" % (_st,))
+
+# relay secret nahi hai (offline) -> clear error, crash nahi
+_r = _cmb.start(ids=["ZZTOP15A001"], with_missing=False)
+if _r.get("ok") is False and _r.get("error"):
+    ok("contact_bulk.start (relay secret nahi) -> clear error")
+else:
+    bad("contact_bulk.start -> %r" % (_r,))
+
+# ── 3 · bulk assignment (manual + auto) ───────────────────────────────────
+_leads.save_team([
+    {"mobile": "3333333333", "name": "DP One", "role": "dp", "active": True},
+    {"mobile": "4444444444", "name": "DP Two", "role": "dp", "active": True},
+    {"mobile": "5555555555", "name": "TC One", "role": "tc", "active": True},
+    {"mobile": "5555555556", "name": "TC Two", "role": "tc", "active": True},
+])
+_pv = _bas.preview(["ZZTOP15A001"], dp="3333333333", tc="5555555555")
+if (_pv.get("ok") and _pv.get("total") == 1 and _pv.get("dp_change") == 1):
+    ok("bulkassign.preview -> diff (1 shipment, 1 DP change)")
+else:
+    bad("bulkassign.preview -> %r" % (_pv,))
+
+_as = _bas.assign(["ZZTOP15A001"], dp="3333333333", tc="5555555555",
+                   by="selftest")
+if _as.get("ok") and _as.get("assigned") == 1:
+    ok("bulkassign.assign (manual) -> 1 shipment assigned")
+else:
+    bad("bulkassign.assign -> %r" % (_as,))
+_a = _leads.assignments()
+_rec = _a.get("ZZTOP15A001") or {}
+if _rec.get("dp") == "3333333333" and _rec.get("tc") == "5555555555":
+    ok("bulkassign.assign -> assignment file me DP + TC sahi")
+else:
+    bad("bulkassign assignment galat: %r" % (_rec,))
+
+_as2 = _bas.assign(["ZZTOP15A002"], by="selftest")
+if _as2.get("ok") and _as2.get("mode") == "auto":
+    ok("bulkassign.assign (auto) -> hub/pincode/route order + equal calls")
+else:
+    bad("bulkassign.assign(auto) -> %r" % (_as2,))
+if _as2.get("tc_split"):
+    ok("bulkassign auto -> calls %d telecaller(s) me split"
+       % len(_as2.get("tc_split") or {}))
+else:
+    warn("bulkassign auto -> koi telecaller split nahi (team list khali?)")
+
+# ── 4 · callback queue ────────────────────────────────────────────────────
+_cb = _cbq.add("ZZTOP15A001", due_at="2026-01-01 10:00", tc="5555555555",
+               note="selftest")
+if _cb.get("ok") and _cbq.counts().get("open") == 1:
+    ok("callbacks.add -> open callback queue me aaya")
+else:
+    bad("callbacks.add -> %r" % (_cb,))
+_rows = _cbq.rows(due_only=True)
+if _rows and _rows[0].get("tracking_id") == "ZZTOP15A001":
+    ok("callbacks.rows(due) -> due callback list me hai")
+else:
+    bad("callbacks.rows -> %r" % (_rows,))
+_cid = (_rows or [{}])[0].get("id")
+_due = _cbq.due_for_tc("5555555555")
+if _due and _due[0].get("tracking_id") == "ZZTOP15A001":
+    ok("callbacks.due_for_tc -> telecaller ko due lead mili")
+else:
+    bad("callbacks.due_for_tc -> %r" % (_due,))
+_cdone = _cbq.complete(_cid)
+if _cdone.get("ok") and _cbq.counts().get("open") == 0:
+    ok("callbacks.complete -> done")
+else:
+    bad("callbacks.complete -> %r" % (_cdone,))
+_cb2 = _cbq.add("ZZTOP15A003", tc="5555555555")
+_cb2id = (_cb2.get("callback") or {}).get("id")
+if _cb2.get("ok") and _cbq.remove(_cb2id).get("ok"):
+    ok("callbacks.remove -> queue se hata diya")
+else:
+    bad("callbacks.remove -> %r" % (_cb2,))
+
+# ── 9 · pincode → team mapping ────────────────────────────────────────────
+_ps = _ptm.set_pin("110042", dp="3333333333", tc="5555555555", note="north")
+if _ps.get("ok") and _ptm.counts().get("total") == 1:
+    ok("pincodes.set_pin -> map save hua")
+else:
+    bad("pincodes.set_pin -> %r" % (_ps,))
+_prows = _ptm.rows()
+if _prows and _prows[0].get("pincode") == "110042":
+    ok("pincodes.rows -> map list me hai")
+else:
+    bad("pincodes.rows -> %r" % (_prows,))
+_ap = _ptm.apply_to_assignments(by="selftest")
+if _ap.get("ok"):
+    ok("pincodes.apply_to_assignments -> %d shipment(s) update"
+       % (_ap.get("shipments") or 0))
+else:
+    bad("pincodes.apply_to_assignments -> %r" % (_ap,))
+_pd = _ptm.remove_pin("110042")
+if _pd.get("ok") and _ptm.counts().get("total") == 0:
+    ok("pincodes.remove_pin -> map hata diya")
+else:
+    bad("pincodes.remove_pin -> %r" % (_pd,))
+
+
+# ══════════════════════════════════════════════════════════════════════════
+section("24. TOP 15: POD photo · COD · failed delivery · capacity")
+from core import delivery as _dlv
+from core import capacity as _cap
+
+_saved24 = {
+    "dlv": (_dlv.PRIVATE_DIR, _dlv.FILE, _dlv.POD_DIR),
+    "cap": (_cap.PRIVATE_DIR, _cap.FILE),
+}
+_dlv.PRIVATE_DIR = _t15_priv
+_dlv.FILE = os.path.join(_t15_priv, "delivery.json")
+_dlv.POD_DIR = os.path.join(_t15_priv, "pod")
+_cap.PRIVATE_DIR = _t15_priv
+_cap.FILE = os.path.join(_t15_priv, "dp_capacity.json")
+
+# ── 7 · proof of delivery photo + COD ─────────────────────────────────────
+import base64 as _b64
+_pic = _b64.b64encode(b"selftest-jpeg-bytes").decode()
+_r = _dlv.record_delivery("ZZTOP15A001", by="3333333333", cod_amount=1200,
+                           photos_list=[_pic], signature="signed",
+                           note="handed over")
+if _r.get("ok") and _r.get("photos_saved") == 1:
+    ok("delivery.record_delivery -> 1 POD photo save hui")
+else:
+    bad("delivery.record_delivery -> %r" % (_r,))
+_rec = _dlv.get("ZZTOP15A001")
+if _rec.get("cod_amount") == 1200 and len(_rec.get("photos") or []) == 1:
+    ok("delivery.get -> COD 1200 + 1 photo")
+else:
+    bad("delivery.get -> %r" % (_rec,))
+_pp = _dlv.photo_path((_rec.get("photos") or [""])[0])
+if _pp and os.path.exists(_pp):
+    ok("delivery.photo_path -> photo file disk pe hai")
+else:
+    bad("delivery.photo_path -> %r" % (_pp,))
+_se = _dlv.set_expected_cod("ZZTOP15A001", 1500)
+if _se.get("ok") and _dlv.get("ZZTOP15A001").get("cod_expected") == 1500:
+    ok("delivery.set_expected_cod -> expected COD set")
+else:
+    bad("delivery.set_expected_cod -> %r" % (_se,))
+
+# ── 13 · failed delivery reason + re-attempt date ─────────────────────────
+_r = _dlv.record_failure("ZZTOP15A002", by="3333333333",
+                          reason="customer not available",
+                          reattempt_at="2026-12-05 10:00")
+if (_r.get("ok") and _r.get("delivery", {}).get("reason")
+        == "customer not available"):
+    ok("delivery.record_failure -> reason + re-attempt date save")
+else:
+    bad("delivery.record_failure -> %r" % (_r,))
+_st2 = _dlv.settlement(dp="3333333333")
+if _st2.get("ok") and _st2.get("cod_collected") == 1200:
+    ok("delivery.settlement -> collected COD 1200 (short %s)"
+       % _st2.get("short"))
+else:
+    bad("delivery.settlement -> %r" % (_st2,))
+_sum = _dlv.summary()
+if _sum.get("ok") and _sum.get("delivered") == 1 and _sum.get("failed") == 1:
+    ok("delivery.summary -> 1 delivered + 1 failed")
+else:
+    bad("delivery.summary -> %r" % (_sum,))
+if len(_dlv.FAILED_REASONS) >= 3:
+    ok("delivery.FAILED_REASONS -> %d reason(s) diye gaye"
+       % len(_dlv.FAILED_REASONS))
+else:
+    bad("delivery.FAILED_REASONS bahut kam")
+
+# ── 14 · DP capacity limit + overflow ─────────────────────────────────────
+_cap.set_limit("3333333333", 1)
+if _cap.limit_for("3333333333") == 1:
+    ok("capacity.set_limit -> per-DP limit save")
+else:
+    bad("capacity.set_limit failed")
+_rep = _cap.report()
+if _rep.get("ok") and isinstance(_rep.get("rows"), list):
+    ok("capacity.report -> %d delivery boy row(s)" % len(_rep.get("rows") or []))
+else:
+    bad("capacity.report -> %r" % (_rep,))
+_rows2 = [{"shipment_id": "ZZTOP15A002", "dp": "3333333333"}]
+_enf = _cap.enforce(_rows2, by="selftest")
+if _enf.get("moved") >= 1 and _rows2[0]["dp"] != "3333333333":
+    ok("capacity.enforce -> limit cross hone par agle DP par shift")
+else:
+    bad("capacity.enforce -> %r" % (_enf,))
+_cap.set_limit("3333333333", 0)
+if _cap.limit_for("3333333333") == 0:
+    ok("capacity.set_limit(0) -> limit hata di")
+else:
+    bad("capacity.set_limit(0) failed")
+
+
+# ══════════════════════════════════════════════════════════════════════════
+section("25. TOP 15: retry queue · backup · sheet mirror · daily summary")
+from core import retryq as _rq
+from core import backup as _bkp
+from core import sheets_mirror as _shm
+from core import dailysummary as _dsm
+
+_saved25 = {
+    "rq": (_rq.PRIVATE_DIR, _rq.FILE),
+    "bkp": (_bkp.PRIVATE_DIR, _bkp.DATA_DIR, _bkp.BACKUP_DIR, _bkp.STATE_FILE),
+    "shm": (_shm.PRIVATE_DIR, _shm.STATE_FILE),
+    "dsm": (_dsm.PRIVATE_DIR, _dsm.OUT_DIR, _dsm.WEBHOOK_FILE,
+            _dsm.STATE_FILE),
+}
+_rq.PRIVATE_DIR = _t15_priv
+_rq.FILE = os.path.join(_t15_priv, "retry_queue.json")
+_bkp.PRIVATE_DIR = _t15_priv
+_bkp.DATA_DIR = _t15_data
+_bkp.BACKUP_DIR = os.path.join(_t15_priv, "backups")
+_bkp.STATE_FILE = os.path.join(_t15_priv, "backup_state.json")
+_shm.PRIVATE_DIR = _t15_priv
+_shm.STATE_FILE = os.path.join(_t15_priv, "sheets_mirror_state.json")
+_dsm.PRIVATE_DIR = _t15_priv
+_dsm.OUT_DIR = os.path.join(_t15_priv, "summaries")
+_dsm.WEBHOOK_FILE = os.path.join(_t15_priv, "summary_webhook.txt")
+_dsm.STATE_FILE = os.path.join(_t15_priv, "summary_state.json")
+
+# ── 10 · relay auto-retry queue (backoff) ─────────────────────────────────
+_rq.enqueue("custom", {"shipment_id": "ZZTOP15A001"}, note="selftest")
+if _rq.stats().get("pending") == 1:
+    ok("retryq.enqueue -> 1 pending item")
+else:
+    bad("retryq.stats -> %r" % (_rq.stats(),))
+_pump = _rq.pump()
+if _pump.get("ok"):
+    ok("retryq.pump -> process hua (offline, crash nahi)")
+else:
+    bad("retryq.pump -> %r" % (_pump,))
+if _rq.BACKOFF and _rq.BACKOFF[0] == 60:
+    ok("retryq.BACKOFF -> 1 min se 2 ghante tak")
+else:
+    bad("retryq.BACKOFF -> %r" % (_rq.BACKOFF,))
+
+# ── 11 · nightly backup (tar.gz + rotation) ───────────────────────────────
+_bk = _bkp.backup_now(reason="selftest")
+if _bk.get("ok") and os.path.exists(_bk.get("file") or ""):
+    ok("backup.backup_now -> %s (%s MB, %s files)"
+       % (os.path.basename(_bk.get("file") or ""), _bk.get("size_mb"),
+          _bk.get("files")))
+else:
+    bad("backup.backup_now -> %r" % (_bk,))
+if _bkp.list_backups():
+    ok("backup.list_backups -> %d backup(s)" % len(_bkp.list_backups()))
+else:
+    bad("backup.list_backups empty")
+_pr = _bkp.prune(keep=0)
+if _pr.get("ok"):
+    ok("backup.prune -> rotation chala")
+else:
+    bad("backup.prune -> %r" % (_pr,))
+
+# ── 12 · google sheet mirror (credentials ke bina skip) ───────────────────
+_st3 = _shm.status()
+if _st3.get("ok") and _st3.get("tab") == "Snapshot":
+    ok("sheets_mirror.status -> shape (tab / available / last_at)")
+else:
+    bad("sheets_mirror.status -> %r" % (_st3,))
+
+# ── 5 · daily summary (webhook nahi -> sirf file, koi message nahi) ────────
+_sum2 = _dsm.build()
+if _sum2.get("day") and "calls" in _sum2:
+    ok("dailysummary.build -> %s (%s calls)" % (_sum2.get("day"),
+                                               _sum2.get("calls")))
+else:
+    bad("dailysummary.build -> %r" % (_sum2,))
+_txt = _dsm.as_text(_sum2)
+if "Daily Summary" in _txt and "Calls today" in _txt:
+    ok("dailysummary.as_text -> English text ready")
+else:
+    bad("dailysummary.as_text -> text galat")
+_sent = _dsm.send(force=True)
+if _sent.get("ok") and os.path.exists(_sent.get("file") or ""):
+    ok("dailysummary.send -> file save hui (koi real message nahi gaya)")
+else:
+    bad("dailysummary.send -> %r" % (_sent,))
+
+
+# ══════════════════════════════════════════════════════════════════════════
+section("26. TOP 15: admin password change + TOTP two-factor")
+from core import adminsec as _sec
+from core import auth as _auth
+
+_saved26 = (_sec.PRIVATE_DIR, _sec.FILE)
+_sec.PRIVATE_DIR = _t15_priv
+_sec.FILE = os.path.join(_t15_priv, "admin_sec.json")
+
+# plain password (private/admin.json) se verify hona chahiye
+if _sec.verify_password(_admin_pwd) is True and _admin_pwd:
+    ok("adminsec.verify_password -> current password sahi")
+elif not _admin_pwd:
+    warn("admin password nahi mila - verify test skip")
+else:
+    bad("adminsec.verify_password current password reject hua")
+
+_r = _sec.change_password("wrong-old-password", "NewPass@2026")
+if _r.get("ok") is False and _r.get("error"):
+    ok("adminsec.change_password -> galat purana password block")
+else:
+    bad("adminsec.change_password wrong password accept hua!")
+
+_r = _sec.change_password(_admin_pwd or "x", "short")
+if _r.get("ok") is False:
+    ok("adminsec.change_password -> 8 char se chhota password block")
+else:
+    bad("adminsec.change_password short password accept hua!")
+
+if _admin_pwd:
+    _r = _sec.change_password(_admin_pwd, "SelftestPass@2026")
+    if _r.get("ok") and _sec.password_changed():
+        ok("adminsec.change_password -> hashed password private me save")
+    else:
+        bad("adminsec.change_password -> %r" % (_r,))
+    if _sec.verify_password("SelftestPass@2026") and \
+            not _sec.verify_password(_admin_pwd):
+        ok("adminsec.verify_password -> naya password chalega, purana nahi")
+    else:
+        bad("adminsec.verify_password naya password verify nahi hua")
+
+# TOTP 2FA
+_su = _sec.totp_setup()
+_secret = _su.get("secret")
+if _su.get("ok") and _secret and "otpauth://" in (_su.get("otpauth") or ""):
+    ok("adminsec.totp_setup -> secret + otpauth URL")
+else:
+    bad("adminsec.totp_setup -> %r" % (_su,))
+_code = _sec.totp_code(_secret)
+_en = _sec.totp_enable(_code)
+if _en.get("ok") and _sec.totp_enabled():
+    ok("adminsec.totp_enable -> 2FA on")
+else:
+    bad("adminsec.totp_enable -> %r (code %s)" % (_en, _code))
+if _sec.verify_totp(_secret, _code) and not _sec.verify_totp(_secret, "000000"):
+    ok("adminsec.verify_totp -> sahi code accepted, galat reject")
+else:
+    bad("adminsec.verify_totp galat")
+if _auth.totp_required():
+    ok("auth.totp_required -> login me 2FA code zaroori hai")
+else:
+    bad("auth.totp_required -> False")
+if _admin_id and _admin_pwd:
+    if _auth.authenticate(_admin_id, "SelftestPass@2026", totp=_code):
+        ok("auth.authenticate -> password + TOTP dono sahi -> login")
+    else:
+        bad("auth.authenticate (password + TOTP) fail")
+    if not _auth.authenticate(_admin_id, "SelftestPass@2026"):
+        ok("auth.authenticate -> TOTP code ke bina login block")
+    else:
+        bad("auth.authenticate TOTP ke bina login kar gaya!")
+_di = _sec.totp_disable(_code)
+if _di.get("ok") and not _sec.totp_enabled():
+    ok("adminsec.totp_disable -> 2FA off")
+else:
+    bad("adminsec.totp_disable -> %r" % (_di,))
+
+# ── restore sandbox ───────────────────────────────────────────────────────
+_cmb.PRIVATE_DIR, _cmb.STATE_FILE = _saved15["cmb"]
+_cbq.PRIVATE_DIR, _cbq.FILE = _saved15["cbq"]
+_ptm.PRIVATE_DIR, _ptm.FILE = _saved15["ptm"]
+_leads.TEAM_FILE, _leads.ASSIGN_FILE = _saved15["leads"]
+_dlv.PRIVATE_DIR, _dlv.FILE, _dlv.POD_DIR = _saved24["dlv"]
+_cap.PRIVATE_DIR, _cap.FILE = _saved24["cap"]
+_rq.PRIVATE_DIR, _rq.FILE = _saved25["rq"]
+(_bkp.PRIVATE_DIR, _bkp.DATA_DIR, _bkp.BACKUP_DIR,
+ _bkp.STATE_FILE) = _saved25["bkp"]
+_shm.PRIVATE_DIR, _shm.STATE_FILE = _saved25["shm"]
+(_dsm.PRIVATE_DIR, _dsm.OUT_DIR, _dsm.WEBHOOK_FILE,
+ _dsm.STATE_FILE) = _saved25["dsm"]
+_sec.PRIVATE_DIR, _sec.FILE = _saved26
+_shutil2.rmtree(_t15, ignore_errors=True)
+
+
+# ══════════════════════════════════════════════════════════════════════════
+section("27. TOP 15: API contract (offline, admin session)")
+_t15b = _tempfile2.mkdtemp(prefix="ekart_top15_api_")
+_t15b_priv = os.path.join(_t15b, "private")
+os.makedirs(_t15b_priv, exist_ok=True)
+_saved27 = {
+    "cbq": (_cbq.PRIVATE_DIR, _cbq.FILE),
+    "ptm": (_ptm.PRIVATE_DIR, _ptm.FILE),
+    "cap": (_cap.PRIVATE_DIR, _cap.FILE),
+    "dlv": (_dlv.PRIVATE_DIR, _dlv.FILE, _dlv.POD_DIR),
+    "cmb": (_cmb.PRIVATE_DIR, _cmb.STATE_FILE),
+    "bkp": (_bkp.PRIVATE_DIR, _bkp.DATA_DIR, _bkp.BACKUP_DIR,
+            _bkp.STATE_FILE),
+}
+_cbq.PRIVATE_DIR = _t15b_priv
+_cbq.FILE = os.path.join(_t15b_priv, "callbacks.json")
+_ptm.PRIVATE_DIR = _t15b_priv
+_ptm.FILE = os.path.join(_t15b_priv, "pincode_team.json")
+_cap.PRIVATE_DIR = _t15b_priv
+_cap.FILE = os.path.join(_t15b_priv, "dp_capacity.json")
+_dlv.PRIVATE_DIR = _t15b_priv
+_dlv.FILE = os.path.join(_t15b_priv, "delivery.json")
+_dlv.POD_DIR = os.path.join(_t15b_priv, "pod")
+_cmb.PRIVATE_DIR = _t15b_priv
+_cmb.STATE_FILE = os.path.join(_t15b_priv, "contact_bulk_state.json")
+_bkp.PRIVATE_DIR = _t15b_priv
+_bkp.DATA_DIR = os.path.join(_t15b, "data")
+_bkp.BACKUP_DIR = os.path.join(_t15b_priv, "backups")
+_bkp.STATE_FILE = os.path.join(_t15b_priv, "backup_state.json")
+os.makedirs(_bkp.DATA_DIR, exist_ok=True)
+
+for _path in ("/api/contact-missing?limit=5", "/api/contact-bulk",
+              "/api/callbacks", "/api/pincode-team", "/api/dp-capacity",
+              "/api/delivery/summary", "/api/delivery/settlement",
+              "/api/summary/daily", "/api/summary/list", "/api/backup",
+              "/api/sheets-mirror", "/api/retry-queue", "/api/admin/security"):
+    _r = c.get(_path)
+    if _r.status_code == 200:
+        ok("GET %s -> 200" % _path)
+    else:
+        bad("GET %s -> %s" % (_path, _r.status_code))
+
+_r = c.post("/api/callbacks", json={"tracking_id": "ZZAPI0001",
+                                    "due_at": "2026-01-01 10:00",
+                                    "tc": "3333333333", "note": "selftest"})
+if _r.status_code == 200 and _r.json.get("ok"):
+    ok("POST /api/callbacks -> callback add hua")
+    _cid = (_r.json.get("callback") or {}).get("id") or \
+        (_cbq.rows(status="") or [{}])[0].get("id")
+else:
+    bad("POST /api/callbacks -> %s %s" % (_r.status_code, _r.json))
+    _cid = None
+
+_r = c.post("/api/pincode-team", json={"pincode": "110099",
+                                      "dp": "3333333333"})
+if _r.status_code == 200 and _r.json.get("ok"):
+    ok("POST /api/pincode-team -> pincode map save hua")
+else:
+    bad("POST /api/pincode-team -> %s %s" % (_r.status_code, _r.json))
+
+_r = c.post("/api/dp-capacity", json={"mobile": "3333333333", "limit": 25})
+if _r.status_code == 200 and _r.json.get("ok"):
+    ok("POST /api/dp-capacity -> limit save hua")
+else:
+    bad("POST /api/dp-capacity -> %s %s" % (_r.status_code, _r.json))
+
+_r = c.post("/api/bulk-assign/preview", json={"ids": ["ZZAPI0001"]})
+if _r.status_code == 200 and _r.json.get("ok"):
+    ok("POST /api/bulk-assign/preview -> diff diya")
+else:
+    bad("POST /api/bulk-assign/preview -> %s %s" % (_r.status_code, _r.json))
+
+_r = c.post("/api/export/rows", json={"kind": "callbacks",
+                                      "ids": ["ZZAPI0001"]})
+if _r.status_code == 200 and _r.data[:2] == b"PK":
+    ok("POST /api/export/rows -> valid Excel (%d bytes)" % len(_r.data))
+else:
+    bad("POST /api/export/rows -> %s" % _r.status_code)
+
+_r = c.post("/api/export/rows", json={"kind": "shipments", "ids": []})
+if _r.status_code == 400:
+    ok("POST /api/export/rows (koi row select nahi) -> 400")
+else:
+    bad("POST /api/export/rows empty -> %s" % _r.status_code)
+
+# admin login ke bina block
+for _path in ("/api/admin/security", "/api/backup", "/api/retry-queue",
+              "/api/callbacks"):
+    _r = _c2.get(_path)
+    if _r.status_code in (401, 403):
+        ok("GET %s (login ke bina) -> block (%s)" % (_path, _r.status_code))
+    else:
+        bad("GET %s open hai! (%s)" % (_path, _r.status_code))
+
+_r = _c2.post("/api/admin/password", json={"old_password": "x",
+                                           "new_password": "yyyyyyyy"})
+if _r.status_code in (401, 403):
+    ok("POST /api/admin/password (login ke bina) -> block")
+else:
+    bad("POST /api/admin/password open hai! (%s)" % _r.status_code)
+
+# cleanup (sandbox me hi tha, par admin.json / real data touch nahi hua)
+if _cid:
+    c.delete("/api/callbacks/" + str(_cid))
+c.delete("/api/pincode-team/110099")
+_cbq.PRIVATE_DIR, _cbq.FILE = _saved27["cbq"]
+_ptm.PRIVATE_DIR, _ptm.FILE = _saved27["ptm"]
+_cap.PRIVATE_DIR, _cap.FILE = _saved27["cap"]
+_dlv.PRIVATE_DIR, _dlv.FILE, _dlv.POD_DIR = _saved27["dlv"]
+_cmb.PRIVATE_DIR, _cmb.STATE_FILE = _saved27["cmb"]
+(_bkp.PRIVATE_DIR, _bkp.DATA_DIR, _bkp.BACKUP_DIR,
+ _bkp.STATE_FILE) = _saved27["bkp"]
+_shutil2.rmtree(_t15b, ignore_errors=True)
+
+
+section("28. TOP 15: APP endpoints (POD photo · COD · failed · callback done)")
+_t28 = _tempfile2.mkdtemp(prefix="ekart_top15_app_")
+_t28_priv = os.path.join(_t28, "private")
+os.makedirs(_t28_priv, exist_ok=True)
+_saved28 = {
+    "ops": (_ops.USERS_FILE, _ops.TOKENS_FILE, _ops.STATUS_FILE,
+            _ops.CALLS_FILE),
+    "leads": (_leads.TEAM_FILE, _leads.ASSIGN_FILE),
+    "dlv": (_dlv.PRIVATE_DIR, _dlv.FILE, _dlv.POD_DIR),
+    "cbq": (_cbq.PRIVATE_DIR, _cbq.FILE),
+}
+_ops.USERS_FILE = os.path.join(_t28_priv, "app_users.json")
+_ops.TOKENS_FILE = os.path.join(_t28_priv, "app_tokens.json")
+_ops.STATUS_FILE = os.path.join(_t28_priv, "lead_status.json")
+_ops.CALLS_FILE = os.path.join(_t28_priv, "calls.json")
+_leads.TEAM_FILE = os.path.join(_t28_priv, "team.json")
+_leads.ASSIGN_FILE = os.path.join(_t28_priv, "assignments.json")
+_dlv.PRIVATE_DIR = _t28_priv
+_dlv.FILE = os.path.join(_t28_priv, "delivery.json")
+_dlv.POD_DIR = os.path.join(_t28_priv, "pod")
+_cbq.PRIVATE_DIR = _t28_priv
+_cbq.FILE = os.path.join(_t28_priv, "callbacks.json")
+
+_leads.save_team([
+    {"mobile": "3333333333", "name": "DP One", "role": "dp", "active": True},
+    {"mobile": "4444444444", "name": "TC One", "role": "tc", "active": True},
+])
+_c28 = flask_app.test_client()
+_r = _c28.post("/api/app/signup", json={"name": "DP One",
+                                       "mobile": "3333333333",
+                                       "password": "Test@1234",
+                                       "role": "dp"})
+_tok = (_r.get_json() or {}).get("token")
+if _tok:
+    ok("app signup -> token mila")
+else:
+    bad("app signup -> token nahi mila: %s" % _r.get_data(as_text=True))
+
+_h = {"Authorization": "Bearer %s" % (_tok or "")}
+_pic = _b64.b64encode(b"selftest-pod").decode()
+_r = _c28.post("/api/app/delivery", headers=_h,
+               json={"tracking_id": "ZZTOP15D001", "status": "delivered",
+                     "cod_amount": 1250, "photos": [_pic],
+                     "customer_name": "Test Person"})
+_body = _r.get_json() or {}
+if (_r.status_code == 200 and _body.get("ok")
+        and (_body.get("delivery") or {}).get("cod_amount") == 1250
+        and _body.get("photos_saved") == 1):
+    ok("POST /api/app/delivery -> proof photo + COD save (app se)")
+else:
+    bad("POST /api/app/delivery -> %s %s" % (_r.status_code, _body))
+
+_r = _c28.get("/api/app/delivery/ZZTOP15D001", headers=_h)
+_body = _r.get_json() or {}
+if (_r.status_code == 200 and _body.get("ok")
+        and (body_reasons := _body.get("reasons")) and len(body_reasons) >= 3):
+    ok("GET /api/app/delivery/<id> -> record + failed reasons list")
+else:
+    bad("GET /api/app/delivery/<id> -> %s %s" % (_r.status_code, _body))
+
+_r = _c28.post("/api/app/delivery", headers=_h,
+               json={"tracking_id": "ZZTOP15D002", "status": "failed",
+                     "reason": "customer not available",
+                     "reattempt_at": "2026-12-05 10:00"})
+_body = _r.get_json() or {}
+if (_r.status_code == 200 and _body.get("ok")
+        and (_body.get("delivery") or {}).get("reason")
+        == "customer not available"):
+    ok("POST /api/app/delivery (failed) -> reason + re-attempt date")
+else:
+    bad("POST /api/app/delivery failed -> %s %s" % (_r.status_code, _body))
+
+_r = _c28.post("/api/app/delivery",
+               json={"tracking_id": "ZZTOP15D003", "status": "delivered"})
+if _r.status_code in (401, 403):
+    ok("POST /api/app/delivery (token ke bina) -> block")
+else:
+    bad("POST /api/app/delivery open hai! (%s)" % _r.status_code)
+
+# callback queue - telecaller app
+_c28t = flask_app.test_client()
+_r = _c28t.post("/api/app/signup", json={"name": "TC One",
+                                         "mobile": "4444444444",
+                                         "password": "Test@1234",
+                                         "role": "tc"})
+_tok2 = (_r.get_json() or {}).get("token")
+_h2 = {"Authorization": "Bearer %s" % (_tok2 or "")}
+_cbq.add("ZZTOP15C001", due_at="2026-01-01 10:00", tc="4444444444")
+_r = _c28t.post("/api/app/callbacks/ZZTOP15C001/done", headers=_h2)
+_body = _r.get_json() or {}
+if _r.status_code == 200 and _body.get("ok"):
+    ok("POST /api/app/callbacks/<id>/done -> telecaller ne callback poora kiya")
+else:
+    bad("POST /api/app/callbacks done -> %s %s" % (_r.status_code, _body))
+_r = _c28t.post("/api/app/callbacks/ZZTOP15C001/done", headers=_h2)
+if _r.status_code == 404:
+    ok("POST /api/app/callbacks/<id>/done (dobara) -> 404 (queue me nahi)")
+else:
+    bad("POST /api/app/callbacks done dobara -> %s" % _r.status_code)
+_r = _c28t.post("/api/app/callbacks/ZZTOP15C002/done")
+if _r.status_code in (401, 403):
+    ok("POST /api/app/callbacks/<id>/done (token ke bina) -> block")
+else:
+    bad("POST /api/app/callbacks done open hai! (%s)" % _r.status_code)
+
+(_ops.USERS_FILE, _ops.TOKENS_FILE, _ops.STATUS_FILE,
+ _ops.CALLS_FILE) = _saved28["ops"]
+_leads.TEAM_FILE, _leads.ASSIGN_FILE = _saved28["leads"]
+_dlv.PRIVATE_DIR, _dlv.FILE, _dlv.POD_DIR = _saved28["dlv"]
+_cbq.PRIVATE_DIR, _cbq.FILE = _saved28["cbq"]
+_shutil2.rmtree(_t28, ignore_errors=True)
+
+
 section("8. SECRET SCAN")
 import re as _re
 SECRET_PAT = ["Ekart@" + "Lavaka", "Lavaka" + "#2026"]

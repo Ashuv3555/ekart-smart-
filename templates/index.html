@@ -71,6 +71,9 @@
       <button class="nav-item" data-view="health">
         <span class="nav-ico">◉</span> Relay Health
       </button>
+      <button class="nav-item" data-view="admin">
+        <span class="nav-ico">⚙</span> Admin & Tools
+      </button>
     </nav>
 
     <div class="side-foot">
@@ -980,6 +983,339 @@
           <p>Live status of the relay tunnel and the VPN laptop worker</p>
         </div>
         <div class="card" id="healthBox"><div class="pad">Loading…</div></div>
+      </section>
+
+      <!-- ─── ADMIN & TOOLS (TOP 15) ─── -->
+      <section class="view hidden" id="view-admin">
+        <div class="page-head">
+          <h1>Admin & Tools</h1>
+          <p>Bulk customer contact · bulk assignment · callback queue ·
+             pincode routing · capacity · backup · sheet mirror · security</p>
+        </div>
+
+        <!-- 1 · bulk customer contact + missing queue -->
+        <div class="card" style="padding:14px 16px;margin-bottom:14px">
+          <div class="card-head"><h2>1 · Customer contact — bulk fetch</h2>
+            <span class="hint" id="cmMissingInfo">checking…</span></div>
+          <p class="hint" style="margin:0 0 11px">
+            Customer contact (name / address / pincode) missing hai un
+            shipments ka data TMS se background me fetch ho jaata hai — aapko
+            ek-ek karke search nahi karna padta.
+          </p>
+          <div class="row-end" style="justify-content:flex-start;gap:10px;
+               flex-wrap:wrap;align-items:center">
+            <button class="btn primary" id="cmFetchMissingBtn">
+              Fetch contact for all missing</button>
+            <button class="btn ghost" id="cmFetchSelectedBtn">
+              Fetch contact for selected rows</button>
+            <button class="btn ghost" id="cmResumeBtn">Resume</button>
+            <button class="btn ghost" id="cmCancelBtn">Stop</button>
+            <span class="hint" id="cmSelectionInfo"></span>
+          </div>
+          <div class="msg" id="cmMsg"></div>
+          <div id="cmProgress" class="hidden" style="margin-top:12px">
+            <div class="bi-bar" id="cmBarWrap"><i id="cmBar"></i></div>
+            <div id="cmStats" class="kpi-row" style="margin-top:11px"></div>
+          </div>
+          <div class="list-tools" data-lstools="cmissing" style="margin-top:13px">
+            <input class="sel ls-q" type="search" autocomplete="off"
+                   placeholder="Search the missing-contact list…">
+            <select class="sel ls-per">
+              <option value="25">25 / page</option>
+              <option value="50" selected>50 / page</option>
+              <option value="100">100 / page</option>
+            </select>
+            <button class="btn sm ghost ls-clear">Clear</button>
+            <span class="hint ls-count"></span>
+          </div>
+          <div class="table-wrap" style="margin-top:11px">
+            <table class="tbl hover" id="cmTbl">
+              <thead><tr><th class="sel"><input type="checkbox" class="ls-all"
+                data-lskey="cmissing"></th>
+                <th>Tracking ID</th><th>Item</th><th>Hub</th>
+                <th>Pincode</th><th>Status</th><th class="num">COD</th></tr></thead>
+              <tbody></tbody></table></div>
+          <div class="pager" data-lspager="cmissing"></div>
+        </div>
+
+        <!-- 2 · bulk assign -->
+        <div class="card" style="padding:14px 16px;margin-bottom:14px">
+          <div class="card-head"><h2>2 · Bulk assignment — delivery boy &
+            telecaller</h2>
+            <span class="hint" id="baSelInfo">no rows selected</span></div>
+          <p class="hint" style="margin:0 0 11px">
+            Shipments list me rows select karo (ya neeche table se), phir ek
+            click me sab par delivery boy / telecaller set karo. Auto mode me
+            hub-wise > pincode-wise delivery boy aur calls equally
+            distribute hoti hain.
+          </p>
+          <div class="row-end" style="justify-content:flex-start;gap:10px;
+               flex-wrap:wrap;align-items:center">
+            <select class="sel" id="baDp" style="max-width:260px">
+              <option value="">Delivery boy — auto</option>
+            </select>
+            <select class="sel" id="baTc" style="max-width:260px">
+              <option value="">Telecaller — auto (equal)</option>
+            </select>
+            <label style="display:flex;align-items:center;gap:6px;font-size:13px;
+                   color:var(--fg2)">
+              <input type="checkbox" id="baKeepTc" checked style="width:auto">
+              Keep the current telecaller
+            </label>
+            <button class="btn primary" id="baAssignBtn">Assign selected</button>
+            <button class="btn ghost" id="baPreviewBtn">Preview changes</button>
+          </div>
+          <div class="msg" id="baMsg"></div>
+        </div>
+
+        <!-- 3 · callback queue -->
+        <div class="card" style="padding:14px 16px;margin-bottom:14px">
+          <div class="card-head"><h2>3 · Callback queue</h2>
+            <span class="hint" id="cbInfo">—</span></div>
+          <p class="hint" style="margin:0 0 11px">
+            "Aaj dobara call karna hai" wali leads. Due time aane par
+            telecaller ke app me wo lead sabse pehle dikhti hai.
+          </p>
+          <div class="row-end" style="justify-content:flex-start;gap:10px;
+               flex-wrap:wrap;align-items:center">
+            <input class="sel" id="cbSid" style="max-width:220px"
+                   placeholder="Tracking ID">
+            <input class="sel" id="cbDue" style="max-width:210px"
+                   placeholder="Due (YYYY-MM-DD HH:MM)">
+            <select class="sel" id="cbTc" style="max-width:220px">
+              <option value="">Telecaller — pick one</option>
+            </select>
+            <input class="sel" id="cbNote" style="flex:1;min-width:170px"
+                   placeholder="Note (optional)">
+            <button class="btn primary" id="cbAddBtn">Add callback</button>
+          </div>
+          <div class="msg" id="cbMsg"></div>
+          <div class="list-tools" data-lstools="callbacks" style="margin-top:12px">
+            <select class="sel ls-filter" data-lsfilter="status">
+              <option value="open">Open</option>
+              <option value="done">Done</option>
+              <option value="">All</option>
+            </select>
+            <label style="display:flex;align-items:center;gap:6px;font-size:13px;
+                   color:var(--fg2)">
+              <input type="checkbox" class="ls-check" data-lsflag="due"
+                     style="width:auto"> Due only
+            </label>
+            <button class="btn sm ghost ls-clear">Clear</button>
+            <span class="hint ls-count"></span>
+          </div>
+          <div class="table-wrap" style="margin-top:11px">
+            <table class="tbl hover" id="cbTbl">
+              <thead><tr><th>Tracking ID</th><th>Due</th><th>Telecaller</th>
+                <th>Note</th><th>Status</th><th></th></tr></thead>
+              <tbody></tbody></table></div>
+          <div class="pager" data-lspager="callbacks"></div>
+        </div>
+
+        <!-- 4 · pincode to team -->
+        <div class="card" style="padding:14px 16px;margin-bottom:14px">
+          <div class="card-head"><h2>4 · Pincode → Team routing</h2>
+            <span class="hint" id="ptInfo">—</span></div>
+          <p class="hint" style="margin:0 0 11px">
+            Har pincode par kaun delivery boy aur kaun telecaller kaam karega.
+            Naye pincode yahan add ho jaate hain — filter dobara chalane ki
+            zaroorat nahi.
+          </p>
+          <div class="row-end" style="justify-content:flex-start;gap:10px;
+               flex-wrap:wrap;align-items:center">
+            <input class="sel" id="ptPin" style="max-width:150px"
+                   placeholder="Pincode">
+            <select class="sel" id="ptDp" style="max-width:240px">
+              <option value="">Delivery boy — pick one</option>
+            </select>
+            <select class="sel" id="ptTc" style="max-width:240px">
+              <option value="">Telecaller — pick one</option>
+            </select>
+            <button class="btn primary" id="ptSaveBtn">Save pincode</button>
+            <button class="btn ghost" id="ptApplyBtn">Apply to current leads</button>
+          </div>
+          <div class="msg" id="ptMsg"></div>
+          <div class="list-tools" data-lstools="pincodes" style="margin-top:12px">
+            <input class="sel ls-q" type="search" autocomplete="off"
+                   placeholder="Search pincode…">
+            <button class="btn sm ghost ls-clear">Clear</button>
+            <span class="hint ls-count"></span>
+          </div>
+          <div class="table-wrap" style="margin-top:11px">
+            <table class="tbl hover" id="ptTbl">
+              <thead><tr><th>Pincode</th><th>Delivery boy</th>
+                <th>Telecaller</th><th class="num">Shipments</th>
+                <th>Hub</th><th>Note</th><th></th></tr></thead>
+              <tbody></tbody></table></div>
+          <div class="pager" data-lspager="pincodes"></div>
+        </div>
+
+        <!-- 5 · delivery boy capacity -->
+        <div class="card" style="padding:14px 16px;margin-bottom:14px">
+          <div class="card-head"><h2>5 · Delivery boy capacity limit</h2>
+            <span class="hint">per day</span></div>
+          <p class="hint" style="margin:0 0 11px">
+            Ek delivery boy par daily parcel ki limit. Limit cross hone par
+            naya parcel route order ke agle delivery boy ko chala jaata hai.
+          </p>
+          <div class="row-end" style="justify-content:flex-start;gap:10px;
+               flex-wrap:wrap;align-items:center">
+            <select class="sel" id="capDp" style="max-width:250px">
+              <option value="">Delivery boy — pick one</option>
+            </select>
+            <input class="sel" id="capVal" type="number" min="0" max="500"
+                   style="max-width:130px" value="50">
+            <button class="btn primary" id="capSaveBtn">Save limit</button>
+            <span class="hint" id="capMsg"></span>
+          </div>
+          <div class="table-wrap" style="margin-top:12px">
+            <table class="tbl hover" id="capTbl">
+              <thead><tr><th>Delivery boy</th><th class="num">Assigned today</th>
+                <th class="num">Limit</th><th>State</th></tr></thead>
+              <tbody></tbody></table></div>
+        </div>
+
+        <!-- 6 · delivery records (POD + COD + failed) -->
+        <div class="card" style="padding:14px 16px;margin-bottom:14px">
+          <div class="card-head"><h2>6 · Delivery records — proof, COD &
+            failed delivery</h2>
+            <span class="hint" id="dlvInfo">—</span></div>
+          <p class="hint" style="margin:0 0 11px">
+            Delivery boy app se aaya hua data: proof-of-delivery photo, collected
+            COD aur failed-delivery reason with the re-attempt date.
+          </p>
+          <div class="row-end" style="justify-content:flex-start;gap:10px;
+               flex-wrap:wrap;align-items:center">
+            <input class="sel" id="dlvDay" type="date" style="max-width:170px">
+            <select class="sel" id="dlvDp" style="max-width:240px">
+              <option value="">All delivery boys</option>
+            </select>
+            <button class="btn ghost" id="dlvReloadBtn">Reload</button>
+            <button class="btn primary" id="dlvExportBtn">Export settlement (Excel)</button>
+          </div>
+          <div class="msg" id="dlvMsg"></div>
+          <div class="table-wrap" style="margin-top:11px">
+            <table class="tbl hover" id="dlvTbl">
+              <thead><tr><th>Tracking ID</th><th>Status</th><th>Delivery boy</th>
+                <th class="num">Expected</th><th class="num">Collected</th>
+                <th>Reason</th><th>Re-attempt</th><th class="num">Photos</th>
+                <th>When</th></tr></thead>
+              <tbody></tbody></table></div>
+        </div>
+
+        <!-- 7 · daily summary -->
+        <div class="card" style="padding:14px 16px;margin-bottom:14px">
+          <div class="card-head"><h2>7 · Daily summary</h2>
+            <span class="hint" id="sumDay">—</span></div>
+          <p class="hint" style="margin:0 0 11px">
+            Roz ka business summary — calls, delivered, confirmed, pending aur
+            COD. Roz raat 8:30 baje apne aap save hota hai. (Message bhejne ke
+            liye private webhook set kiya ja sakta hai.)
+          </p>
+          <div class="row-end" style="justify-content:flex-start;gap:10px;
+               flex-wrap:wrap;align-items:center">
+            <button class="btn primary" id="sumSendBtn">Generate & save now</button>
+            <button class="btn ghost" id="sumReloadBtn">Refresh</button>
+          </div>
+          <div class="msg" id="sumMsg"></div>
+          <pre id="sumText" class="mono" style="white-space:pre-wrap;margin:11px 0 0;
+               font-size:12.5px;color:var(--fg2);background:var(--bg2);
+               border:1px solid var(--line);border-radius:9px;padding:11px"></pre>
+        </div>
+
+        <!-- 8 · backup -->
+        <div class="card" style="padding:14px 16px;margin-bottom:14px">
+          <div class="card-head"><h2>8 · Backup</h2>
+            <span class="hint" id="bakInfo">—</span></div>
+          <p class="hint" style="margin:0 0 11px">
+            Private data (calls, assignments, customer details, POD photos) aur
+            shipment data ka copy. Roz raat 3:00 baje apne aap — 7 din
+            rotation.
+          </p>
+          <div class="row-end" style="justify-content:flex-start;gap:10px;
+               flex-wrap:wrap;align-items:center">
+            <button class="btn primary" id="bakNowBtn">Backup now</button>
+            <button class="btn ghost" id="bakReloadBtn">Refresh</button>
+          </div>
+          <div class="msg" id="bakMsg"></div>
+          <div class="table-wrap" style="margin-top:11px">
+            <table class="tbl hover" id="bakTbl">
+              <thead><tr><th>Backup</th><th class="num">Size (MB)</th>
+                <th>Created</th></tr></thead>
+              <tbody></tbody></table></div>
+        </div>
+
+        <!-- 9 · google sheet mirror -->
+        <div class="card" style="padding:14px 16px;margin-bottom:14px">
+          <div class="card-head"><h2>9 · Google Sheet mirror</h2>
+            <span class="hint" id="shmInfo">—</span></div>
+          <p class="hint" style="margin:0 0 11px">
+            Live data ki copy ek Google Sheet tab me — Excel se seedha dekhne
+            ke liye. Roz raat 4:00 baje refresh hota hai.
+          </p>
+          <div class="row-end" style="justify-content:flex-start;gap:10px;
+               flex-wrap:wrap;align-items:center">
+            <button class="btn primary" id="shmRunBtn">Update the sheet now</button>
+            <button class="btn ghost" id="shmReloadBtn">Refresh</button>
+          </div>
+          <div class="msg" id="shmMsg"></div>
+        </div>
+
+        <!-- 10 · retry queue -->
+        <div class="card" style="padding:14px 16px;margin-bottom:14px">
+          <div class="card-head"><h2>10 · Relay retry queue</h2>
+            <span class="hint" id="rqInfo">—</span></div>
+          <p class="hint" style="margin:0 0 11px">
+            VPN ya relay girne par fail hua work yahan queue hota hai aur app
+            har minute usse wapas try karta hai (1 min, 5 min, 15 min, 1 h).
+          </p>
+          <div class="row-end" style="justify-content:flex-start;gap:10px;
+               flex-wrap:wrap;align-items:center">
+            <button class="btn primary" id="rqPumpBtn">Try the queue now</button>
+            <button class="btn ghost" id="rqClearBtn">Clear finished</button>
+            <button class="btn ghost" id="rqReloadBtn">Refresh</button>
+          </div>
+          <div class="msg" id="rqMsg"></div>
+          <div class="table-wrap" style="margin-top:11px">
+            <table class="tbl hover" id="rqTbl">
+              <thead><tr><th>ID</th><th>Kind</th><th>Note</th>
+                <th class="num">Attempts</th><th>Next try</th>
+                <th>State</th><th>Last error</th></tr></thead>
+              <tbody></tbody></table></div>
+        </div>
+
+        <!-- 11 · security -->
+        <div class="card" style="padding:14px 16px;margin-bottom:14px">
+          <div class="card-head"><h2>11 · Security — password & two-factor</h2>
+            <span class="hint" id="secInfo">—</span></div>
+          <p class="hint" style="margin:0 0 11px">
+            Default admin password badlo aur authenticator app se 2FA on karo.
+            Dono PRIVATE folder me save hote hain — kabhi commit nahi hote.
+          </p>
+          <div class="row-end" style="justify-content:flex-start;gap:10px;
+               flex-wrap:wrap;align-items:center">
+            <input class="sel" id="secOld" type="password" style="max-width:180px"
+                   placeholder="Current password">
+            <input class="sel" id="secNew" type="password" style="max-width:180px"
+                   placeholder="New password (min 8)">
+            <button class="btn primary" id="secPwBtn">Change password</button>
+          </div>
+          <div class="msg" id="secMsg"></div>
+          <div style="margin-top:13px;padding-top:12px;border-top:1px solid var(--line)">
+            <div class="row-end" style="justify-content:flex-start;gap:10px;
+                 flex-wrap:wrap;align-items:center">
+              <button class="btn ghost" id="secSetupBtn">Start 2FA setup</button>
+              <input class="sel" id="secCode" style="max-width:150px"
+                     placeholder="6-digit code">
+              <button class="btn ghost" id="secEnableBtn">Enable 2FA</button>
+              <button class="btn ghost" id="secDisableBtn">Disable 2FA</button>
+            </div>
+            <div class="msg" id="sec2faMsg"></div>
+            <div id="secSecret" class="mono hidden" style="margin-top:9px;
+                 font-size:12.5px;color:var(--fg2);background:var(--bg2);
+                 border:1px solid var(--line);border-radius:9px;padding:11px"></div>
+          </div>
+        </div>
       </section>
 
     </div>
