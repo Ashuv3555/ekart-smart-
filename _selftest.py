@@ -1727,7 +1727,7 @@ if _r.status_code in (401, 403):
     ok("GET /api/app/users -> admin login ke bina block (%s)" % _r.status_code)
 else:
     bad("GET /api/app/users open hai! (%s)" % _r.status_code)
-_r = _c2.post("/api/app/users", json={"mobile": "9999999999", "name": "Hacker",
+_r = _c2.post("/api/app/users", json={"mobile": "2222222222", "name": "Hacker",
                                       "role": "admin", "password": "Test@1234"})
 if _r.status_code in (401, 403):
     ok("POST /api/app/users -> admin login ke bina block (%s)" % _r.status_code)
