@@ -230,10 +230,26 @@ data/private/settings.json     bridge phone + excluded tracking-ID rules
 Both apps talk to the **same** `/api/app/*` API as the web portal, so the
 data in the app and the data in the admin panel are always identical.
 
+### 13.1 The two apps are separate
+
+| App | Folder | Package | Launcher name | Job |
+|---|---|---|---|---|
+| **TeleCaller App** | `Apps/TeleCallerApp` | `com.telecallerapp` | TeleCaller App | call the customer, **confirm** the order, call feedback |
+| **Delivery Boy App** | `Apps/DeliveryBoyApp` | `com.deliveryboyapp` | Delivery Boy App | see **his** parcels, deliver them, update the status |
+
+The two are **not** interchangeable - each one refuses the other's role:
+
+* TeleCaller App + a delivery-boy account -> "Delivery Boy account - please
+  use the EKART SMART Delivery Boy app".
+* Delivery Boy App + a telecaller account -> "Telecaller account - please use
+  the EKART SMART TeleCaller app".
+
+### 13.2 API client
+
 | App | Path | Login mode | What it shows |
 |---|---|---|---|
-| TeleCaller | `Apps/TeleCallerApp` | EKART SMART (API) / DELIVERY PARTNER (Sheets) | telecaller leads, call form, auto next lead |
-| Delivery Boy | `Apps/DeliveryBoyApp/SwadexLogistic` | EKART SMART (API) / PARTNER LOGIN (Sheets) | hub-wise parcels, Delivered / Cancel |
+| TeleCaller | `Apps/TeleCallerApp` | EKART SMART (API) / DELIVERY PARTNER (Sheets) | telecaller leads (route order), call form, auto next lead |
+| Delivery Boy | `Apps/DeliveryBoyApp` | EKART SMART (API) / PARTNER LOGIN (Sheets) | hub + area-pincode + assignment parcels, Delivered / Cancel / Confirm |
 
 Shared client: `src/services/ekartApi.js` in both apps.
 
@@ -241,7 +257,7 @@ Shared client: `src/services/ekartApi.js` in both apps.
 apiLogin / apiSignup / apiLogout / apiMe    account (token in AsyncStorage)
 apiLeads(limit)                             TC leads or DP hub parcels
 apiSubmit(tracking, details)                TC submit -> {next: lead}
-apiSetStatus(tracking, status, note)        DP delivered / cancelled
+apiSetStatus(tracking, status, note)        DP delivered / cancelled / confirmed
 apiHeartbeat(state, current_lead)           HR live / working status
 apiHubs()                                   DP hubs
 apiRowToOrder(row, index)                   API row -> app Order shape
@@ -252,7 +268,17 @@ as a fallback (second tab on the login screen) for the older flow.
 
 The base URL lives in `src/config.js` as `API_BASE`.
 
-### APK build
+### 13.3 The hand-off (telecaller -> delivery boy)
+
+1. The telecaller opens a lead and presses **Confirm**.
+2. The app sends `outcome: "confirmed"` -> the lead status becomes
+   `confirmed` and the call is logged.
+3. The server assigns the parcel to the delivery boy of its **hub**
+   (Routes & Areas card 3) and keeps the telecaller on the lead.
+4. The parcel now appears in the **Delivery Boy App** - no admin action in
+   between.
+
+### 13.4 APK build
 
 ```powershell
 cd Apps\TeleCallerApp\android
@@ -273,6 +299,7 @@ $env:ANDROID_HOME="C:\Users\DELL\AppData\Local\Android\Sdk"
   than the APK already installed on the phones.
 * The app folders contain a Google service-account key: **never push them to
   a public remote** (they have no remote on purpose).
+* Build **one app at a time** - the machine has 4 cores and ~12 GB RAM.
 
 ## 14. PII protection (customer detail)
 

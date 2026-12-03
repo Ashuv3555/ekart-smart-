@@ -1379,6 +1379,9 @@ const APP_FOR_ROLE = {
   both: 'Both apps',
 };
 
+/* Team map - mobile -> {has_account, role, name} (Routes card 1 + card 4) */
+let CU_TEAM = {};
+
 function roleLabel(role) {
   if (role === 'tc') return 'Telecaller';
   if (role === 'dp') return 'Delivery boy';
@@ -1394,6 +1397,10 @@ async function loadCreateUsers() {
     const r = await api('/api/app/users');
     const team = r.team || [];
     const sum = r.summary || {};
+    CU_TEAM = {};
+    team.forEach(t => { CU_TEAM[t.mobile] = t; });
+    // Routes card 1 ki table me bhi "app login" chip update karo
+    if (ROUTES_LAST) renderRouteDps(ROUTES_LAST);
     tb.innerHTML = team.map(t => {
       const app = APP_FOR_ROLE[t.role] || '—';
       return `<tr>
@@ -1632,6 +1639,7 @@ async function loadAdvanceRows() {
 
 /* ── DELIVERY ROUTES (areas · pincodes · hubs · delivery boys) ── */
 let ROUTE_AREAS = [];
+let ROUTES_LAST = null;
 
 function renderAreas() {
   const list = $('#rtAreaList');
@@ -1714,6 +1722,7 @@ async function loadAreas() {
   try {
     const r = await api('/api/routes');
     ROUTE_AREAS = (r.areas && r.areas.areas) || [];
+    ROUTES_LAST = r;
     renderAreas();
     renderRouteDps(r);
   } catch (e) {
@@ -1726,16 +1735,27 @@ function renderRouteDps(data) {
   const tb = $('#rtDpTbl tbody');
   if (!tb) return;
   const areas = (data.areas && data.areas.areas) || [];
-  tb.innerHTML = areas.map((a, i) => `<tr>
+  tb.innerHTML = areas.map((a, i) => {
+    const acc = CU_TEAM[a.mobile] || null;
+    const hasAcc = !!(acc && acc.has_account);
+    return `<tr>
     <td class="num">${i + 1}</td>
     <td>${esc(a.name || '—')}</td>
     <td class="mono dim">${esc(a.mobile || '—')}</td>
     <td class="num">${a.pincode_count || 0}</td>
     <td>${a.active ? '<span class="chip green">active</span>'
                    : '<span class="chip gray">inactive</span>'}</td>
-    <td><button class="btn sm ghost" data-rt-del="${esc(a.mobile || '')}">
+    <td>${hasAcc
+      ? '<span class="chip green">login created</span>'
+      : '<span class="chip gray">no login</span>'}</td>
+    <td><button class="btn sm ${hasAcc ? 'ghost' : 'primary'}"
+      data-rt-login="${esc(a.mobile || '')}"
+      data-rt-name="${esc(a.name || '')}">
+      ${hasAcc ? 'Reset password' : 'Create login'}</button>
+      <button class="btn sm ghost" data-rt-del="${esc(a.mobile || '')}">
       Remove</button></td>
-  </tr>`).join('') || '<tr><td colspan="6" class="dim pad">No delivery boy yet</td></tr>';
+  </tr>`;
+  }).join('') || '<tr><td colspan="7" class="dim pad">No delivery boy yet</td></tr>';
   $$('#rtDpTbl button[data-rt-del]').forEach(b => b.onclick = async () => {
     if (!confirm('Remove this delivery boy? His leads go to the next ' +
       'delivery boy in the route order.')) return;
@@ -1744,7 +1764,29 @@ function renderRouteDps(data) {
         { method: 'DELETE' });
       toast('Delivery boy removed', 'ok');
       loadRoutes();
+      loadCreateUsers();
     } catch (e) { toast('Fail: ' + e.message, 'bad'); }
+  });
+  // "Create login" -> Create user card ka form pre-fill kar do
+  $$('#rtDpTbl button[data-rt-login]').forEach(b => b.onclick = () => {
+    const mob = b.dataset.rtLogin || '';
+    const name = b.dataset.rtName || '';
+    const f = $('#cuName'); const m = $('#cuMobile');
+    const p = $('#cuPass'); const r = $('#cuRole');
+    const msg = $('#cuMsg');
+    if (f) f.value = name;
+    if (m) m.value = mob;
+    if (p) p.value = '';
+    if (r) r.value = 'dp';
+    if (msg) {
+      msg.className = 'msg';
+      msg.textContent = mob
+        ? 'Enter a password for ' + (name || mob) + ' and press Create user.'
+        : '';
+    }
+    const card = $('#cuCreateBtn');
+    if (card) card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    if (p) setTimeout(() => p.focus(), 350);
   });
 }
 
