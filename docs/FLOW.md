@@ -500,4 +500,90 @@ Every report also returns `status_counts` (the KPI cards on top), which now
 includes **Confirmed** - the number of orders waiting with a delivery boy.
 
 
+## 20. Bulk import - 50,000 to 100,000 tracking IDs
+
+The old bulk search stopped at 3,000 IDs (nginx has a 60-second hard
+timeout). The new **Bulk import** card in Smart Search takes a pasted list
+or an uploaded `.txt` / `.csv` file with up to **200,000** IDs
+(`EKART_IMPORT_MAX_IDS`) and runs it as a background job.
+
+| Step | What happens |
+|---|---|
+| 1 | The IDs are cleaned (header rows, short numeric rows and duplicates are dropped). A TSV paste from Excel is read as **first column only**. |
+| 2 | The list is saved in `private/bulk_import_ids.txt` (gitignored). |
+| 3 | The job searches in chunks of **1000** (`multi-track`) and merges every chunk into **All Shipments** as it arrives - the screen updates while the job runs. |
+| 4 | Optional phase: per-ID customer detail (name / address / pincode) for the IDs that were found. |
+| 5 | The page can be closed - the job keeps running on the server and the checkpoint survives the 45-minute app restart. |
+
+* If the relay / TMS does not answer, the import **pauses** (it does not mark
+  the IDs as "not found"). Press **Resume** to continue from the same point.
+* The old customer-detail pull stops automatically while an import is running
+  - the new import gets the relay capacity first.
+* Cancel / Resume / Clear are in the card (`/api/bulk-import/cancel`,
+  `/api/bulk-import/resume`, `/api/bulk-import/clear`).
+
+API: `GET /api/bulk-import`, `POST /api/bulk-import` (`{ids, with_detail}`).
+
+
+## 21. Auto customer contact (single tracking ID)
+
+When a shipment is opened and the customer details are missing, the app
+**fetches them by itself** - no manual search is needed.
+
+* `GET /api/shipments/<id>` answers immediately and reports
+  `contact_pending: true`.
+* A background job pulls the detail from the TMS and stores it in the private
+  `detail_pii.json` (customer name / address / city / state / pincode).
+* The window polls `GET /api/shipments/<id>/contact` and **refreshes itself**
+  when the data arrives.
+* A failed fetch puts a 180-second cooldown in place, so one shipment can
+  never spam the relay.
+
+
+## 22. Bag search fills All Shipments
+
+A single or bulk **bag ID** search now pulls the shipments of those bags as
+well.
+
+* The bag record gives the shipment IDs; the ones that are not in the app yet
+  are fetched in the background (chunks of 1000) and added to **All Shipments**
+  with their status / item / COD / hub / pincode.
+* The "Bag -> Shipments" card in Smart Search shows the progress
+  (`GET /api/bag-follow`), and the bag popup refreshes itself when the data
+  arrives.
+* The job is checkpointed in `private/bag_follow_state.json` and resumes after
+  the app restart.
+
+
+## 23. Pagination, bulk filtering and delete in every list view
+
+Every list (shipments, bags, items, item list, item match, leads, hubs,
+reports, HR, team, routes, app access) has:
+
+* **pagination** - server side, 50 rows per page (max 500),
+* **bulk filtering** - `?q=` free text plus `?f_<field>=` exact match,
+* **delete** - delete the selected rows, or delete by tracking-ID prefix.
+
+Delete by prefix (`POST /api/data/purge`) needs the prefix to be typed again
+as the confirmation, the prefix must be at least 2 characters, and a backup of
+the deleted records is written to `private/purged_<timestamp>.txt` before
+anything is removed. The customer PII, the bridge numbers, the lead statuses,
+the assignments and the call log of the deleted IDs are removed with them.
+
+The same delete works on selected tracking IDs
+(`POST /api/data/delete-ids`) and on selected bags
+(`POST /api/data/delete-bags`), each with a preview endpoint.
+
+
+## 24. Team: add with app login, active / inactive, delete
+
+* **Add a member + app login in one action** - `POST /api/team/connect`
+  (name, mobile, password, role `tc` / `dp` / `both`). The team list, the app
+  account and the route entry are created together.
+* **Active / inactive** - `POST /api/team/active`. An inactive member is
+  hidden from the app login and marked inactive everywhere in the web app.
+* **Delete** - `DELETE /api/team/<mobile>` removes the person, their
+  assignments, their app account and their tokens.
+
+
 
