@@ -1207,6 +1207,51 @@ def api_cancelled():
                     "stats": ops.call_stats()})
 
 
+@app.route("/api/confirmed")
+def api_confirmed():
+    """Confirmed order list - telecaller ne call confirm ki, order delivery
+    boy (hub-wise) ke paas chala gaya."""
+    store.load()
+    sm = ops.status_map()
+    cm = ops.calls_map()
+    a = leads.assignments()
+    mem = {m["mobile"]: m for m in leads.team()}
+    rows = []
+    for sid, rec in sm.items():
+        if rec.get("status") != ops.STATUS_CONFIRMED:
+            continue
+        if store.is_excluded(sid):
+            continue
+        s = store.get(sid) or {}
+        lst = cm.get(sid) or []
+        last = lst[-1] if lst else {}
+        ar = a.get(sid) or {}
+        dp = ar.get("dp") or ""
+        rows.append({
+            "tracking_id": sid,
+            "item": s.get("item_names"),
+            "hub": s.get("delivery_hub"),
+            "pincode": s.get("delivery_pincode"),
+            "cod": s.get("total_price"),
+            "status": s.get("status"),
+            "status_group": s.get("status_group"),
+            "confirmed_by": rec.get("by") or "",
+            "confirmed_by_name": rec.get("name") or "",
+            "at": rec.get("at") or "",
+            "note": rec.get("note") or "",
+            "feedback": last.get("feedback") or "",
+            "calls": len(lst),
+            "dp": dp, "dp_name": (mem.get(dp) or {}).get("name", dp),
+            "tc": ar.get("tc") or "",
+            "tc_name": (mem.get(ar.get("tc") or "") or {}).get(
+                "name", ar.get("tc") or ""),
+        })
+    rows.sort(key=lambda r: str(r.get("tracking_id")))
+    return jsonify({"total": len(rows), "rows": rows,
+                    "status_counts": ops.status_counts(),
+                    "stats": ops.call_stats()})
+
+
 # ── HR SECTION ───────────────────────────────────────────────────────────
 @app.route("/api/hr")
 def api_hr():

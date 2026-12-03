@@ -1735,6 +1735,15 @@ try:
     finally:
         leads.assignments = _saved_asg
         leads.save_assignments = _saved_sasg
+
+    # 6) GET /api/confirmed -> confirmed orders ki list
+    r = c.get("/api/confirmed")
+    _body = r.get_json() or {}
+    if (r.status_code == 200 and isinstance(_body.get("rows"), list)
+            and "confirmed" in (_body.get("status_counts") or {})):
+        ok("GET /api/confirmed -> confirmed report + status counts")
+    else:
+        bad("GET /api/confirmed -> %s %s" % (r.status_code, list(_body)))
 finally:
     for _k, _v in _cf_saved.items():
         setattr(_ops, _k, _v)

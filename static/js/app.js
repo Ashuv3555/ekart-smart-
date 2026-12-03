@@ -2131,6 +2131,20 @@ const REP_TABS = {
       ['item', 'Item', 'wrap'],
     ],
   },
+  confirmed: {
+    url: '/api/confirmed',
+    cols: [
+      ['tracking_id', 'Tracking ID', 'mono'],
+      ['hub', 'Hub', ''],
+      ['pincode', 'Pincode', 'mono'],
+      ['dp_name', 'Delivery boy', ''],
+      ['tc_name', 'Confirmed by', ''],
+      ['at', 'When', ''],
+      ['calls', 'Calls', 'num'],
+      ['feedback', 'Feedback', 'wrap'],
+      ['item', 'Item', 'wrap'],
+    ],
+  },
   delivered: {
     url: '/api/delivered',
     cols: [
@@ -2178,11 +2192,12 @@ async function loadReports(tab) {
         `${(r.stats.per_user || []).length} telecallers` : '');
     const sc = r.status_counts || {};
     const kp = [
+      ['Confirmed', sc.confirmed || 0, 'sent to the delivery boy', 'purple'],
       ['Delivered', sc.delivered || 0, 'marked delivered', 'ok'],
       ['Not Delivered', sc.not_delivered || 0, 'call failed', 'warn'],
       ['Cancelled', sc.cancelled || 0, 'order cancelled', 'bad'],
       ['Called', sc.called || 0, 'call logged', 'info'],
-      ['Calls', (r.stats && r.stats.total_calls) || 0, 'total attempts', 'purple'],
+      ['Calls', (r.stats && r.stats.total_calls) || 0, 'total attempts', ''],
     ];
     $('#repKpis').innerHTML = kp.map(c => `
       <div class="kpi ${c[3]}">
