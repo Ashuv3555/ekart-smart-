@@ -295,8 +295,10 @@ def _run(progress):
                 st["finished"] = _stamp()
             else:
                 st["status"] = "paused"
-                st["error"] = "relay/TMS unavailable - %s pending" \
-                    % st.get("error", "")
+                _err = st.get("error") or ""
+                if not _err.lower().startswith("the relay"):
+                    _err = "relay/TMS unavailable - %s pending" % _err
+                st["error"] = _err
             _write_state(st)
             try:
                 store.reload()
@@ -347,7 +349,18 @@ def _phase_multi(st, ids, progress):
                 found_file.flush()
                 st["multi_found"] = st.get("multi_found", 0) + len(recs)
             else:
-                st["errors"] = st.get("errors", 0) + len(chunk)
+                # Relay / TMS available nahi hai - ruk jao. Warna 1 lakh IDs
+                # ke 100 chunks "not found" mark hote aur list khatam ho jaati.
+                st["status"] = "paused"
+                st["phase"] = "paused"
+                st["error"] = ("the relay / TMS did not answer - the import is "
+                               "paused (your ID list is safe). Press Resume "
+                               "when the VPN is back.")
+                st["updated"] = _stamp()
+                _write_state(st)
+                print("[IMPORT] paused at %d - relay/TMS unavailable"
+                      % cur, flush=True)
+                break
             cur += len(chunk)
             st["cursor_multi"] = cur
             st["multi_done"] = cur

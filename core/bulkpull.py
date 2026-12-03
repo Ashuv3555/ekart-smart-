@@ -319,6 +319,14 @@ def _phase_detail(st, progress):
                 if progress:
                     progress(st.get("detail_done", 0), len(pending),
                              "customer detail")
+                # ── naya bulk import chal raha hai to usko priority do ────
+                # 50k-1 lakh tracking ID ka import relay ke liye bada kaam
+                # hai - purana pull (customer detail) peeche ruk jaata hai.
+                if n_done % 10 == 0 and _import_running():
+                    print("[PULL] paused - a bulk import is running "
+                          "(import has the relay priority)", flush=True)
+                    ex.shutdown(wait=False, cancel_futures=True)
+                    break
                 if n_done % 25 == 0:
                     el = time.time() - t_start
                     rate = n_done / el if el else 0
@@ -366,6 +374,24 @@ def _phase_detail(st, progress):
     st["detail_pending"] = [x for x in pending if x not in done_set]
     st["updated"] = _stamp()
     _write_state(st)
+
+
+def _import_running():
+    """Kya naya bulk import (50k-1 lakh IDs) chal raha hai?
+
+    Agar haan to purana pull ruk jaata hai - relay capacity import ke liye.
+    """
+    try:
+        from core import bulkimport
+    except ImportError:
+        try:
+            from . import bulkimport      # type: ignore
+        except Exception:
+            return False
+    try:
+        return bool(bulkimport.status().get("running"))
+    except Exception:
+        return False
 
 
 def relay_ok(timeout=25):
