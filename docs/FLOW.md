@@ -768,10 +768,12 @@ All four accept the current dashboard filters (`q`, `status`, `group`, `hub`,
 groups) - about 7 seconds on 68k shipments. Now:
 
 * `store.overview()`, `store.facets()` and the item-match groups are cached
-  for **30 seconds** (`store._cache`).
+  for **2 minutes** (`store._cache`).
 * The cache is dropped immediately when the data changes (a TMS import or a
   purge) or when an exclusion rule changes - so the numbers are never wrong,
-  only at most 30 seconds old.
+  only at most 2 minutes old.
+* The cache is also **warmed up at server start** (`serve.py`), so the first
+  user after a restart does not wait for the 8 SQL scans.
 * Every list view (Shipments, Items, Leads, Hubs, Bags) is a SQL
   `LIMIT/OFFSET` query and answers in ~0.2 seconds.
 

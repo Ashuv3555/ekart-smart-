@@ -11,12 +11,31 @@ Environment:
 """
 import os
 import sys
+import threading
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from waitress import serve  # noqa: E402
 
 from app import app  # noqa: E402
+
+
+def _warm_cache():
+    """Dashboard aggregates background me garna (pehla request fast ho).
+
+    Overview + facets + item-match groups me 8-9 SQL scans lagte hain -
+    app restart ke baad pehla user 6 second wait na kare, isliye ye
+    server start hone hi background thread me chal jata hai.
+    """
+    try:
+        from core import store
+        store.load()
+        store.overview()
+        store.facets()
+        store.item_match_summary()
+        print("[SERVE] dashboard cache warm", flush=True)
+    except Exception as e:                       # noqa: BLE001
+        print("[SERVE] cache warm skipped: %s" % e, flush=True)
 
 
 def main():
@@ -27,6 +46,7 @@ def main():
     listen = os.environ.get("EKART_LISTEN", "%s:%d" % (host, port))
     # EKART_UNIX_SOCKET serves on a unix socket (shared hosting proxy setups)
     sock = (os.environ.get("EKART_UNIX_SOCKET") or "").strip()
+    threading.Thread(target=_warm_cache, daemon=True).start()
     if sock:
         print("[SERVE] unix:%s threads=%d" % (sock, threads), flush=True)
         serve(app, unix_socket=sock, unix_socket_perms="666",

@@ -603,9 +603,9 @@ def hub_counts():
 
 # ── short cache (dashboard aggregates) ────────────────────────────────────
 # Overview + facets + item-groups me 8-9 full SQL scans hote hain (68k rows)
-# - har page load pe 5-8 second lag dete the. Ab 30 second ke liye cache
+# - har page load pe 5-8 second lag dete the. Ab 2 minute ke liye cache
 # hota hai (exclusion rules ya data change hone par turant invalid).
-_CACHE_TTL = 30
+_CACHE_TTL = 120
 _cache = {"sig": None, "entries": {}}
 
 
