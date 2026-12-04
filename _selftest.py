@@ -4317,11 +4317,14 @@ from core import bulkbags as _bb42
 from core import advance as _adv42
 
 _saved42 = (_bb42.STATE_FILE, _bb42.IDS_FILE, _bb42.FOUND_FILE,
+            _bb42.MISSING_FILE, _bb42.SHIPMENTS_FILE,
             _bb42.tms.worker_online, _bb42.tms.bag_multi_track,
-            _bb42.tms.secret, _adv42.store.bag_dataset,
-            _adv42.tms.bag_multi_track, _adv42.ingest.merge_bags,
-            _adv42.WORK_DIR)
+            _bb42.tms.secret, _bb42.tms.multi_track, _bb42.ingest.merge_bags,
+            _bb42.ingest.merge_shipments, _bb42.store.clear_cache,
+            _adv42.store.bag_dataset, _adv42.tms.bag_multi_track,
+            _adv42.ingest.merge_bags, _adv42.WORK_DIR)
 _t42 = _tempfile2.mkdtemp(prefix="ekart_bulk42_")
+_real_bmt42 = _bb42.tms.bag_multi_track
 try:
     # ── 1. bag list parsing ───────────────────────────────────────────
     _raw42 = "bag_id\nEAACWNR-937856\nEAACWNR-937857\n\nEAACWNR-937856\n"
@@ -4335,6 +4338,8 @@ try:
     _bb42.STATE_FILE = os.path.join(_t42, "bulk_bags_state.json")
     _bb42.IDS_FILE = os.path.join(_t42, "bulk_bags_ids.txt")
     _bb42.FOUND_FILE = os.path.join(_t42, "bulk_bags_found.txt")
+    _bb42.MISSING_FILE = os.path.join(_t42, "bulk_bags_missing.txt")
+    _bb42.SHIPMENTS_FILE = os.path.join(_t42, "bulk_bags_shipments.txt")
     _bb42.tms.secret = lambda: "x" * 21
     _bb42.tms.worker_online = lambda *a, **k: {"ok": False,
                                                "reason": "worker offline"}
@@ -4349,24 +4354,52 @@ try:
     else:
         bad("bulkbags pause -> %s" % _st42.get("error"))
 
-    # ── 3. bag round (chunk 200 x 6) ─────────────────────────────────
-    _called42 = []
-
-    def _fake_bmt(bags, **kw):
-        _called42.append(len(bags))
-        return {b: {"shipment_ids": ["T%s" % b[-3:]]} for b in bags}
-
-    _bb42.tms.bag_multi_track = _fake_bmt
+    # ── 3. QUEUE: 1000 IDs -> 4 chunks (300/300/300/100) ─────────────
     _bb42.tms.worker_online = lambda *a, **k: {"ok": True}
-    _st42 = {"status": "running", "phase": "multi", "cursor": 0, "total": 2,
-             "done": 0, "found": 0, "errors": 0}
+    _bb42.ingest.merge_bags = lambda *a, **k: {"bags": 0}
+    _bb42.ingest.merge_shipments = lambda *a, **k: {"shipments": 0}
+    _bb42.store.clear_cache = lambda: None
+    _calls42 = []
+
+    def _fake_bmt42(bags, **kw):
+        _calls42.append(len(bags))
+        miss = kw.get("missing")
+        out = {}
+        for b in bags:
+            if b.startswith("BAGBAD"):     # ye ID TMS me exist nahi karti
+                continue
+            out[b] = {"bag_tracking_id": b, "shipment_ids": ["T%s" % b[-4:]]}
+        if miss is not None:
+            for b in bags:
+                if b not in out:
+                    miss.add(b)
+        return out
+
+    _bb42.tms.bag_multi_track = _fake_bmt42
+    _bb42.tms.multi_track = lambda ids, **kw: {
+        s: {"shipment_id": s, "status": "IN_TRANSIT"} for s in ids}
+    _list42 = ["BAGOK-%04d" % i for i in range(1000)] + ["BAGBAD-0001"]
+    _st42 = {"status": "running", "phase": "multi", "cursor": 0, "total": 0,
+             "done": 0, "found": 0, "missing": 0, "errors": 0,
+             "with_shipments": False, "with_detail": False}
     _bb42._write_state(_st42)
-    _bb42._phase_multi(_st42, ["EAACWNR-937856", "EAACWNR-937857"], None)
-    if (_st42.get("status") == "running" and _st42.get("found") == 2
-            and _st42.get("cursor") == 2):
-        ok("bulkbags -> bag round 2 record mila, cursor aage badha")
+    _bb42._phase_multi(_st42, _list42, None)
+    _qs42 = _bb42._queue_stats(_st42.get("queue") or [])
+    if (_st42.get("found") == 1000 and _st42.get("missing") == 1
+            and _qs42.get("done") == 4 and _qs42.get("pending") == 0):
+        ok("bulkbags queue -> 1000 bag / 1 missing / 4 chunks done")
     else:
-        bad("bulkbags round -> %s" % _st42)
+        bad("bulkbags queue -> found=%s missing=%s qs=%s"
+            % (_st42.get("found"), _st42.get("missing"), _qs42))
+    if _bb42.BAG_CHUNK == 300:
+        ok("bulkbags -> 1 TMS call me 300 bag IDs (BAG_CHUNK=300)")
+    else:
+        bad("bulkbags BAG_CHUNK = %s" % _bb42.BAG_CHUNK)
+    _q42 = _st42.get("queue") or []
+    if _q42 and all(c.get("state") == "done" for c in _q42):
+        ok("bulkbags queue -> har chunk 'done' mark hua (resume ke liye ready)")
+    else:
+        bad("bulkbags queue states = %s" % [c.get("state") for c in _q42])
 
     # ── 4. advance: 10k bag list chunked + resumable ─────────────────
     _adv42.WORK_DIR = os.path.join(_t42, "advwork")
@@ -4402,11 +4435,56 @@ try:
         ok("advance -> work checkpoint clear")
     else:
         bad("advance -> work clear nahi hua")
+
+    # ── 5. TMS all-or-nothing fix: 500 'Bags not found' par split ────
+    _tms42 = _bb42.tms
+    _api42 = _tms42._api
+    _exist42 = {"BAGOK-%04d" % i: {"bag_tracking_id": "BAGOK-%04d" % i,
+                                   "shipment_ids": ["S%s" % i]}
+                for i in range(300)}
+    _n42 = []
+
+    def _fake_api42(method, path, body=None, timeout=240, **kw):
+        _ids = (body or {}).get("bag_tracking_ids") or []
+        _n42.append(len(_ids))
+        if any(i not in _exist42 for i in _ids):
+            return {"status_code": 500,
+                    "text": '{"code":"INTERNAL_ERROR","message":"Bags not '
+                            'found!!","errors":null}', "error": ""}
+        _data = [_exist42[i] for i in _ids]
+        return {"status_code": 200,
+                "text": '{"results":[{"data":%s}]}' % _json42.dumps(_data),
+                "error": ""}
+
+    import json as _json42
+    _tms42._api = _fake_api42
+    _tms42.secret = lambda: "x" * 21
+    # asli bag_multi_track (mock wapas original)
+    _tms42.bag_multi_track = _real_bmt42
+    _miss42 = set()
+    _out42 = _tms42.bag_multi_track(
+        ["BAGOK-%04d" % i for i in range(300)] + ["BAD-1"],
+        chunk=300, missing=_miss42)
+    if len(_out42) == 300 and _miss42 == {"BAD-1"}:
+        ok("tms bag_multi_track -> 500 'Bags not found' par split karke "
+           "saare 300 valid bags mile (1 bad alag)")
+    else:
+        bad("tms split -> got=%s missing=%s" % (len(_out42), _miss42))
+    if len(_n42) <= 8:
+        ok("tms bag_multi_track -> split me sirf %d calls (double work nahi)"
+           % len(_n42))
+    else:
+        bad("tms split calls = %d (%s)" % (len(_n42), _n42))
+    _tms42._api = _api42
+    _tms42.bag_multi_track = _fake_bmt42
 except Exception as _e42:
     bad("bulk bag / advance test crash: %s: %s" % (type(_e42).__name__, _e42))
 finally:
     (_bb42.STATE_FILE, _bb42.IDS_FILE, _bb42.FOUND_FILE,
+     _bb42.MISSING_FILE, _bb42.SHIPMENTS_FILE,
      _bb42.tms.worker_online, _bb42.tms.bag_multi_track, _bb42.tms.secret,
+     _bb42.tms.multi_track, _bb42.ingest.merge_bags,
+     _bb42.ingest.merge_shipments, _bb42.store.clear_cache,
      _adv42.store.bag_dataset, _adv42.tms.bag_multi_track,
      _adv42.ingest.merge_bags, _adv42.WORK_DIR) = _saved42
     _shutil2.rmtree(_t42, ignore_errors=True)

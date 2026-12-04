@@ -264,6 +264,36 @@ def download_path(app, filename):
     return real
 
 
+def cleanup_tmp(max_age_hours=6):
+    """Adhoore upload (partial chunks) hata do - purane ho to.
+
+    Agar upload beech me ruk gaya (network drop) to uska `_tmp/<id>`
+    folder disk par reh jata hai. Har naye upload par purane folders
+    clean ho jate hain.
+    """
+    base = os.path.join(UPDATE_DIR, "_tmp")
+    removed = 0
+    now = time.time()
+    try:
+        names = os.listdir(base)
+    except Exception:
+        return 0
+    for n in names:
+        p = os.path.join(base, n)
+        try:
+            age = now - os.path.getmtime(p)
+        except Exception:
+            continue
+        if age < max_age_hours * 3600:
+            continue
+        try:
+            shutil.rmtree(p, ignore_errors=True)
+            removed += 1
+        except Exception:
+            pass
+    return removed
+
+
 def list_local(app=None):
     """Folder me maujooda APK files (admin panel me dikhane ke liye)."""
     out = []

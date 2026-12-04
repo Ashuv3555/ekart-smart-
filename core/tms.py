@@ -34,9 +34,18 @@ RELAY_URL = os.environ.get(
 TMS_BASE = os.environ.get("EKART_TMS_BASE", "http://10.24.1.71")
 PREFER_HOST = os.environ.get("EKART_PREFER_HOST", "DESKTOP-3631OUD")
 MAX_CHUNK = int(os.environ.get("EKART_MAX_CHUNK", "3000"))
-# Bag multi-track: TMS 250 bags tak fast hai (~8s), 300 par 90s me mar
-# jaata hai. 200 safe hai - aur chunks parallel chalti hain.
-BAG_MAX_CHUNK = int(os.environ.get("EKART_BAG_MAX_CHUNK", "200"))
+# Bag multi-track: TMS ek call me 300 bag IDs tak leta hai.
+# ⚠️ TMS ka bag/multi-track ALL-OR-NOTHING hai - batch me ek bhi unknown
+# bag ID ho to poora batch 500 "Bags not found!!" de deta hai. Is liye
+# chunk 300 rakha hai, par chunk fail hone par use AADHE me toda jata hai
+# (dono halves parallel) - ek missing ID poori batch ko duba nahi de.
+BAG_MAX_CHUNK = int(os.environ.get("EKART_BAG_MAX_CHUNK", "300"))
+# chunk split hone par kitne halves parallel chalein
+BAG_SPLIT_WORKERS = int(os.environ.get("EKART_BAG_SPLIT_WORKERS", "6"))
+# kitni split rounds tak jaaye (300 -> 150 -> 75 -> ... 1)
+BAG_MAX_DEPTH = int(os.environ.get("EKART_BAG_MAX_DEPTH", "12"))
+# same shipment multi-track ke liye
+SHIP_MAX_CHUNK = int(os.environ.get("EKART_SHIP_MAX_CHUNK", "3000"))
 CFG_TTL = int(os.environ.get("EKART_CFG_TTL", "240"))
 CSRF_TTL = int(os.environ.get("EKART_CSRF_TTL", "3600"))
 PROXY_WAIT = int(os.environ.get("EKART_PROXY_WAIT", "120"))
@@ -391,67 +400,129 @@ def _api(method, path, body=None, timeout=240, retries=2, allow_refresh=True,
 
 
 # ══ BULK / SINGLE SHIPMENT SEARCH ══════════════════════════════════════
-def multi_track(ids, chunk=None, timeout=300, progress=None):
+def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
+                stats=None, missing=None):
     """Bulk search. Returns dict of shipment_id -> record.
 
-    chunk None -> max chunk (3000) - 1 call me poora batch.
-    Fail ho to half-split karke retry.
+    ⚠️ TMS ka shipment/multi-track bhi ALL-OR-NOTHING hai - batch me
+       ek bhi unknown tracking ID ho to poora batch fail ho jaata hai.
+       Is liye fail hone par chunk aadhe me todo kar dono halves
+       PARALLEL me chalao - ek missing ID poori batch ko na duba de.
+
+    `missing` me woh IDs daale jate hain jo TMS me nahi mile.
     """
     ids = [i.strip() for i in ids if i and i.strip()]
     if not ids or not secret():
         return {}
-    chunk = chunk or MAX_CHUNK
+    chunk = int(chunk or MAX_CHUNK)
     out = {}
-    _LAST_ERR.update({"code": 0, "text": "", "error": ""})
+    miss = set() if missing is None else missing
+    counters = {"calls": 0, "split": 0, "failed": 0, "missing": 0,
+                "auth_retry": 0}
+    if stats is not None:
+        stats.setdefault("calls", 0)
+        stats.setdefault("split", 0)
+        stats.setdefault("failed", 0)
+        stats.setdefault("missing", 0)
+
+    def _bump(k, n=1):
+        counters[k] = counters.get(k, 0) + n
+        if stats is not None:
+            stats[k] = stats.get(k, 0) + n
 
     def call(ch):
         r = _api("POST", "/hub-ops-routes-api/sal-proxy/v1/shipment/multi-track",
                  body=ch, timeout=timeout)
+        _bump("calls")
         d = _json(r)
-        return r.get("status_code") == 200 and isinstance(d.get("shipments"),
-                                                          list), d
+        return r.get("status_code") == 200, d, r
 
-    def go(ch, depth=0):
-        ok, d = call(ch)
+    def collect(d):
+        n = 0
+        for s in (d.get("shipments") or []):
+            sid = s.get("shipment_id")
+            if sid:
+                out[sid] = s
+                n += 1
+        return n
+
+    def solve_one(item):
+        ch, depth, may_split_empty = item
+        if not ch:
+            return []
+        if deadline and time.time() >= deadline:
+            if stats is not None:
+                stats["deadline_hit"] = True
+            return []
+        ok, d, r = call(ch)
         if ok:
-            got = d.get("shipments") or []
-            for s in got:
-                sid = s.get("shipment_id")
-                if sid:
-                    out[sid] = s
-            if progress:
-                progress(len(out))
-            return
-        # auth/server error pe chunk split mat karo - ek hi chunk retry karo
-        # (split karne se 2^n calls ho jaate hain aur time 4x ho jaata hai)
-        code = _LAST_ERR.get("code") or 0
-        if code in (401, 403, 205, 500) and depth == 0:
-            ok2, d2 = call(ch)
-            if ok2:
-                for s in (d2.get("shipments") or []):
-                    sid = s.get("shipment_id")
-                    if sid:
-                        out[sid] = s
+            got = collect(d)
+            if got:
+                for sid in ch:
+                    if sid not in out:
+                        miss.add(sid)
                 if progress:
                     progress(len(out))
-                return
-        if len(ch) == 1:
-            if progress:
-                progress(len(out))
-            return
-        h = len(ch) // 2
-        go(ch[:h], depth + 1)
-        go(ch[h:], depth + 1)
+                return []
+            if len(ch) > 1 and may_split_empty and depth < BAG_MAX_DEPTH:
+                _bump("split")
+                h = len(ch) // 2
+                return [(ch[:h], depth + 1, False), (ch[h:], depth + 1, False)]
+            miss.update(ch)
+            _bump("missing", len(ch))
+            return []
+        code = int(r.get("status_code") or 0)
+        err = (r.get("error") or "")
+        if code == 500 and _not_found_text(
+                r, ("shipments not found", "shipment not found",
+                    "tracking id not found")):
+            if len(ch) > 1 and depth < BAG_MAX_DEPTH:
+                _bump("split")
+                h = len(ch) // 2
+                return [(ch[:h], depth + 1, True), (ch[h:], depth + 1, True)]
+            miss.update(ch)
+            _bump("missing", len(ch))
+            return []
+        if code in (401, 403) and counters.get("auth_retry", 0) < 2:
+            counters["auth_retry"] = counters.get("auth_retry", 0) + 1
+            return [(ch, depth, may_split_empty)]
+        if err == "VPN_OFF":
+            raise TmsSearchError(502, "VPN_OFF", r.get("text") or "")
+        if code == 0:
+            _bump("failed", len(ch))
+            raise TmsSearchError(0, err or "RELAY_FAIL", r.get("text") or "")
+        if len(ch) > 1 and depth < BAG_MAX_DEPTH:
+            _bump("split")
+            h = len(ch) // 2
+            return [(ch[:h], depth + 1, True), (ch[h:], depth + 1, True)]
+        _bump("failed", len(ch))
+        return []
 
-    chunks = [ids[i:i + chunk] for i in range(0, len(ids), chunk)]
-    if len(chunks) > 1:
-        # chunks parallel - worker ek hi cycle me 15 request claim karta hai
-        from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as ex:
-            list(ex.map(go, chunks))
-    else:
-        for ch in chunks:
-            go(ch)
+    items = [(ids[i:i + chunk], 0, True)
+             for i in range(0, len(ids), chunk)]
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    while items:
+        if deadline and time.time() >= deadline:
+            if stats is not None:
+                stats["deadline_hit"] = True
+            break
+        nxt = []
+        workers = min(BAG_SPLIT_WORKERS, len(items))
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = {ex.submit(solve_one, it): it for it in items}
+            for f in as_completed(futs):
+                try:
+                    more = f.result()
+                except TmsSearchError:
+                    raise
+                except Exception:
+                    more = []
+                nxt.extend(more)
+        items = nxt
+    if miss:
+        counters["missing"] = len(miss)
+        if stats is not None:
+            stats["missing"] = len(miss)
     return out
 
 
@@ -471,83 +542,186 @@ def save_result(records, out_dir):
 
 
 # ══ BULK / SINGLE BAG SEARCH ════════════════════════════════════════════
-def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
-                    deadline=None, stats=None):
-    """Bulk bag search. Returns {bag_tracking_id: record}.
+class TmsSearchError(Exception):
+    """TMS call fail hui - caller ko batana hai (pause/retry)."""
 
-    `deadline` (epoch seconds) ke baad naye chunks start nahi hote -
-    nginx front proxy 60s par request maar deta hai, isliye time bache
-    to jo data mil gaya wahi return hota hai (stats["chunks_skipped"]).
+    def __init__(self, code=0, error="", text=""):
+        super().__init__("%s: %s" % (code, error or ""))
+        self.code = int(code or 0)
+        self.error = error or ""
+        self.text = text or ""
+
+
+def _not_found_text(resp, words=("bags not found",)):
+    """TMS ka 'Bags not found!!' / 'Shipments not found!!' message.
+
+    Iska matlab: batch me koi ID exist nahi karta - poora batch doob
+    gaya. Aise batch ko AADHE me todna padta hai.
+    """
+    txt = (resp.get("text") or "").lower()
+    for w in words:
+        if w in txt:
+            return True
+    try:
+        d = json.loads(resp.get("text") or "")
+        m = str(d.get("message") or "").lower()
+        for w in words:
+            if w in m:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
+                    deadline=None, stats=None, missing=None):
+    """Bulk bag search - ROBUST version.
+
+    ⚠️ TMS ka bag/multi-track endpoint ALL-OR-NOTHING hai:
+       batch me ek bhi unknown bag ID ho to poora batch HTTP 500
+       "Bags not found!!" de deta hai aur ek call me KUCH nahi milta.
+
+       Is liye:
+         * chunk (default 300) ek call me bheja jata hai,
+         * 500 "Bags not found" aaye to chunk AADHE me toda jata hai
+           aur dono halves PARALLEL me chalte hain (taaki ek missing ID
+           poori batch ko na duba de),
+         * 200 aaya par data khali hai -> ek level aur toda jata hai
+           (phir us half ko "missing" maan lete hain),
+         * size 1 par bhi fail -> wo ID "missing" list me chala jata hai,
+         * jo bhi data mila wo turant `out` me chala jata hai - kuch bhi
+           lose nahi hota,
+         * VPN OFF / relay down par TmsSearchError uthata hai (job pause
+           ho sake, data na kho jaye).
+
+    `missing` (optional list/set) me wo IDs daale jate hain jo TMS me
+    nahi mile. `stats` me counters aate hain (calls, split, missing...).
     """
     ids = [i.strip() for i in bag_ids if i and i.strip()]
     if not ids or not secret():
         return {}
-    chunk = chunk or BAG_MAX_CHUNK
+    chunk = int(chunk or BAG_MAX_CHUNK)
     out = {}
-    _LAST_ERR.update({"code": 0, "text": "", "error": ""})
+    # `missing` set ko IN-PLACE update hota hai - caller ko pata chal jata
+    # hai ki kaunse IDs TMS me nahi mile (set wapas milta hai).
+    miss = set() if missing is None else missing
+    counters = {"calls": 0, "split": 0, "failed": 0, "missing": 0,
+                "auth_retry": 0}
+    if stats is not None:
+        stats.setdefault("calls", 0)
+        stats.setdefault("split", 0)
+        stats.setdefault("failed", 0)
+        stats.setdefault("missing", 0)
+
+    def _bump(k, n=1):
+        counters[k] = counters.get(k, 0) + n
+        if stats is not None:
+            stats[k] = stats.get(k, 0) + n
 
     def call(ch):
         r = _api("POST", "/hub-ops-routes-api/sal-proxy/v1/"
                  "loadservice/bag/multi-track",
                  body={"bag_tracking_ids": ch}, timeout=timeout)
+        _bump("calls")
         d = _json(r)
-        return r.get("status_code") == 200, d
+        return r.get("status_code") == 200, d, r
 
-    def go(ch, depth=0):
-        ok, d = call(ch)
+    def collect(d):
+        n = 0
+        for grp in (d.get("results") or []):
+            for b in (grp.get("data") or []):
+                bid = b.get("bag_tracking_id")
+                if bid:
+                    out[bid] = b
+                    n += 1
+        return n
+
+    def solve_one(item):
+        """Ek chunk try karo.
+
+        item = (ids, depth, may_split_empty)
+        Return: list of naye items jo phir se try karne hain.
+        """
+        ch, depth, may_split_empty = item
+        if not ch:
+            return []
+        if deadline and time.time() >= deadline:
+            if stats is not None:
+                stats["deadline_hit"] = True
+            return []
+        ok, d, r = call(ch)
         if ok:
-            for grp in (d.get("results") or []):
-                for b in (grp.get("data") or []):
-                    bid = b.get("bag_tracking_id")
-                    if bid:
-                        out[bid] = b
-            if progress:
-                progress(len(out))
-            return
-        # auth/server error pe chunk split mat karo (2^n calls bante hain)
-        code = _LAST_ERR.get("code") or 0
-        if code in (401, 403, 205, 500) and depth == 0:
-            ok2, d2 = call(ch)
-            if ok2:
-                for grp in (d2.get("results") or []):
-                    for b in (grp.get("data") or []):
-                        bid = b.get("bag_tracking_id")
-                        if bid:
-                            out[bid] = b
+            got = collect(d)
+            if got:
+                # partial data - baaki IDs missing hain
+                for bid in ch:
+                    if bid not in out:
+                        miss.add(bid)
                 if progress:
                     progress(len(out))
-                return
-        if len(ch) == 1:
-            if progress:
-                progress(len(out))
-            return
-        h = len(ch) // 2
-        go(ch[:h], depth + 1)
-        go(ch[h:], depth + 1)
+                return []
+            # 200 par data khali - ya sab missing, ya split karo
+            if len(ch) > 1 and may_split_empty and depth < BAG_MAX_DEPTH:
+                _bump("split")
+                h = len(ch) // 2
+                return [(ch[:h], depth + 1, False), (ch[h:], depth + 1, False)]
+            miss.update(ch)
+            _bump("missing", len(ch))
+            return []
+        # ── call fail ────────────────────────────────────────────────
+        code = int(r.get("status_code") or 0)
+        err = (r.get("error") or "")
+        if code == 500 and _not_found_text(r, ("bags not found",)):
+            # batch me koi unknown ID hai - aadhe me todo
+            if len(ch) > 1 and depth < BAG_MAX_DEPTH:
+                _bump("split")
+                h = len(ch) // 2
+                return [(ch[:h], depth + 1, True), (ch[h:], depth + 1, True)]
+            miss.update(ch)
+            _bump("missing", len(ch))
+            return []
+        if code in (401, 403) and counters.get("auth_retry", 0) < 2:
+            counters["auth_retry"] = counters.get("auth_retry", 0) + 1
+            return [(ch, depth, may_split_empty)]
+        if err == "VPN_OFF":
+            raise TmsSearchError(502, "VPN_OFF", r.get("text") or "")
+        if code == 0:
+            _bump("failed", len(ch))
+            raise TmsSearchError(0, err or "RELAY_FAIL", r.get("text") or "")
+        # dusra server error - ek baar split karke try karo
+        if len(ch) > 1 and depth < BAG_MAX_DEPTH:
+            _bump("split")
+            h = len(ch) // 2
+            return [(ch[:h], depth + 1, True), (ch[h:], depth + 1, True)]
+        _bump("failed", len(ch))
+        return []
 
-    chunks = [ids[i:i + chunk] for i in range(0, len(ids), chunk)]
-
-    def run(ch):
-        """Chunk ko chalao - deadline cross ho chuka ho to skip kar do."""
+    # ── top level: chunks parallel, splits bhi parallel ────────────────
+    items = [(ids[i:i + chunk], 0, True)
+             for i in range(0, len(ids), chunk)]
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    while items:
         if deadline and time.time() >= deadline:
-            return False
-        go(ch)
-        return True
-
-    if len(chunks) > 1:
-        # Chunks parallel - worker side bhi parallel execute karta hai, to
-        # 6 chunks ek saath chal sakte hain (batch me 15 ki limit hai).
-        from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=min(6, len(chunks))) as ex:
-            results = list(ex.map(run, chunks))
-    elif chunks:
-        results = [run(chunks[0])]
-    else:
-        results = []
-    if stats is not None:
-        stats["chunks_total"] = len(chunks)
-        stats["chunks_done"] = sum(1 for r in results if r)
-        stats["chunks_skipped"] = sum(1 for r in results if not r)
+            if stats is not None:
+                stats["deadline_hit"] = True
+            break
+        nxt = []
+        workers = min(BAG_SPLIT_WORKERS, len(items))
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = {ex.submit(solve_one, it): it for it in items}
+            for f in as_completed(futs):
+                try:
+                    more = f.result()
+                except TmsSearchError:
+                    raise
+                except Exception:
+                    more = []
+                nxt.extend(more)
+        items = nxt
+    if miss:
+        counters["missing"] = len(miss)
+        if stats is not None:
+            stats["missing"] = len(miss)
     return out
 
 

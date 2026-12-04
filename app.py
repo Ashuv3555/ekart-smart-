@@ -636,10 +636,13 @@ def api_smart_search():
         if mode == "bag_bulk":
             ids = ids[:3000]
             recs = tms.bag_multi_track(ids, deadline=deadline, stats=stats)
-            if stats.get("chunks_skipped"):
+            if stats.get("deadline_hit"):
                 note = ("Time limit reached - showing results for %d of %d bags. "
                         "Search the remaining bags in a second batch."
                         % (len(recs), len(ids)))
+            elif stats.get("missing"):
+                note = ("%d bag ID(s) were not found in TMS - the rest of the "
+                        "data is complete." % int(stats.get("missing") or 0))
             rows = []
             for bid in ids:
                 b = recs.get(bid)
@@ -1303,6 +1306,68 @@ def api_bulk_bags():
                        with_shipments=p.get("with_shipments", True),
                        with_detail=bool(p.get("with_detail")))
     return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+@app.route("/api/bulk-bags/file", methods=["POST"])
+def api_bulk_bags_file():
+    """Bag ID list ki FILE upload (.txt / .csv / .xlsx).
+
+    ⚠️ multipart/form-data front.php (PHP) nahi bhej sakta - is liye
+    file RAW bytes me bheji jati hai (application/octet-stream).
+    Server par hi file padhi jati hai:
+      * .xlsx -> openpyxl se saare cells ka text nikalta hai
+      * baaki -> plain text (csv / txt)
+
+    Query: filename (optional), start=1 (turant job shuru karo)
+    """
+    if request.args.get("filename", "").lower().endswith((".xlsx", ".xlsm")):
+        pass
+    try:
+        request.max_content_length = 40 * 1024 * 1024
+    except Exception:
+        pass
+    data = request.get_data(cache=False) or b""
+    if not data:
+        return jsonify({"ok": False, "error": "the uploaded file was empty"}), 400
+    fname = (request.args.get("filename") or "upload").lower()
+    text = ""
+    if data[:2] == b"PK" and fname.endswith((".xlsx", ".xlsm")):
+        # ── Excel file ──────────────────────────────────────────────────
+        try:
+            import io as _io
+            import openpyxl
+            wb = openpyxl.load_workbook(_io.BytesIO(data), read_only=True,
+                                        data_only=True)
+            vals = []
+            for ws in wb.worksheets:
+                for row in ws.iter_rows(values_only=True):
+                    for v in row:
+                        if v is None:
+                            continue
+                        s = str(v).strip()
+                        if s:
+                            vals.append(s)
+            text = "\n".join(vals)
+        except Exception as e:
+            return jsonify({"ok": False,
+                            "error": "the Excel file could not be read: %s" % e}
+                           ), 400
+    else:
+        try:
+            text = data.decode("utf-8", "replace")
+        except Exception:
+            text = data.decode("latin-1", "replace")
+    bags = bulkbags.parse_bags(text)
+    if not bags:
+        return jsonify({"ok": False,
+                        "error": "No bag IDs found in the file"}), 400
+    if request.args.get("start") in ("1", "true", "yes"):
+        r = bulkbags.start(bags, with_shipments=True, with_detail=False)
+        if not r.get("ok"):
+            return jsonify(r), 400
+        return jsonify({"ok": True, "count": len(bags), "ids": bags,
+                        "started": True, "bags": r.get("bags")})
+    return jsonify({"ok": True, "count": len(bags), "ids": bags})
 
 
 @app.route("/api/bulk-bags/cancel", methods=["POST"])
@@ -2527,6 +2592,7 @@ def api_app_update_upload():
     err = _admin_only()
     if err:
         return err
+    appupdate.cleanup_tmp()
     app_key = (request.args.get("app") or "telecaller").strip().lower()
     if app_key not in appupdate.APPS:
         return jsonify({"ok": False, "error": "unknown app"}), 400
@@ -3942,6 +4008,13 @@ def _auto_resume_pull():
     if os.environ.get("EKART_AUTOPULL", "1") == "0":
         return
     time.sleep(25)
+    try:
+        _n = appupdate.cleanup_tmp()
+        if _n:
+            print("[UPDATE] purane adhoore upload hata diye: %d" % _n,
+                  flush=True)
+    except Exception:
+        pass
     while True:
         try:
             r = bulkpull.resume_if_needed()

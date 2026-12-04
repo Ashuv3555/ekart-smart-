@@ -3769,6 +3769,8 @@ function bbRender(st) {
   const phase = st.phase || 'idle';
   const shipTotal = st.ship_total || 0;
   const shipDone = st.ship_done || 0;
+  const qs = st.queue_stats || {};
+  const sqs = st.ship_queue_stats || {};
   let pct = 0;
   if (total) {
     if (phase === 'follow' || phase === 'detail' || phase === 'done') {
@@ -3800,6 +3802,15 @@ function bbRender(st) {
     ['Shipments', shipDone ? shipDone.toLocaleString('en-IN') +
       ' / ' + shipTotal.toLocaleString('en-IN') : '—',
       'added to All Shipments', 'purple'],
+    ['Not in TMS', (st.missing || 0).toLocaleString('en-IN'),
+      'bag IDs TMS me nahi mile', st.missing ? 'warn' : ''],
+    ['Queue', qs.total ? (qs.done || 0) + ' / ' + qs.total + ' chunks' : '—',
+      (qs.pending || 0) + ' pending' + (qs.failed ?
+        ', ' + qs.failed + ' failed' : ''), qs.failed ? 'warn' : ''],
+    ['Ship queue', sqs.total ? (sqs.done || 0) + ' / ' + sqs.total + ' chunks'
+      : '—', (sqs.pending || 0) + ' pending', ''],
+    ['TMS calls', (st.calls || 0).toLocaleString('en-IN'),
+      (st.split || 0) + ' chunk split(s)', ''],
     ['Errors', (st.errors || 0).toLocaleString('en-IN'),
       'not found / failed', st.errors ? 'warn' : ''],
   ];
@@ -3946,9 +3957,33 @@ async function bbFilePicked(ev) {
   const f = (ev.target.files || [])[0];
   if (!f) return;
   const c = $('#bbCount');
+  const ta = $('#bbIds');
+  const isExcel = /\.(xlsx|xlsm)$/i.test(f.name);
   try {
+    if (isExcel) {
+      // Excel file server par padhi jati hai (front.php multipart nahi
+      // bhej sakta - is liye raw bytes bhejte hain).
+      if (c) c.textContent = 'Reading ' + f.name + '…';
+      const r = await fetch('/api/bulk-bags/file?filename=' +
+        encodeURIComponent(f.name), {
+        method: 'POST',
+        body: f,
+        credentials: 'same-origin',
+        headers: {'Content-Type': 'application/octet-stream'},
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok || j.ok === false) {
+        if (c) c.textContent = 'The file could not be read: ' +
+          (j.error || ('HTTP ' + r.status));
+        return;
+      }
+      if (ta) ta.value = (j.ids || []).join('\n');
+      if (c) c.textContent = f.name + ' — ' +
+        Number(j.count || 0).toLocaleString('en-IN') + ' bag IDs loaded';
+      bbAutoSave();
+      return;
+    }
     const txt = await f.text();
-    const ta = $('#bbIds');
     if (ta) ta.value = txt;
     const n = bbIdsFromText().length;
     if (c) c.textContent = f.name + ' — ' + n.toLocaleString('en-IN') +

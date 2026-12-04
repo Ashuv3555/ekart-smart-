@@ -568,11 +568,11 @@ def tracking_ids_from_bags(bag_ids, progress=None, cursor=0, round_size=None,
                 need_tms.append(bid)
             if progress:
                 progress(len(out), 0, "bags: %s" % bid)
-        # ── 2. bache hue bags TMS se (chunk 200, 6 parallel) ───────────
+        # ── 2. bache hue bags TMS se (chunk 300, parallel) ───────────
         if need_tms:
             try:
                 recs = tms.bag_multi_track(
-                    need_tms, chunk=200, timeout=280,
+                    need_tms, chunk=300, timeout=280,
                     deadline=time.time() + deadline_sec)
             except Exception:
                 recs = {}

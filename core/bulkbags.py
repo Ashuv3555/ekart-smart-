@@ -1,23 +1,37 @@
 """SUPER BULK BAG IDs - 10,000 se 1,00,000 bag IDs background me check karna.
 
-Smart Search ka bulk bag tab chhoti list ke liye hai (3,000 bags tak).
-Ye module badi list ke liye hai:
+QUEUE DESIGN (jo user ne maanga tha)
+------------------------------------
+Poora kaam ek PERSISTENT QUEUE me chalta hai - sirf ek badi list nahi:
 
-  * user bag IDs paste karta hai (ya .txt / .csv upload karta hai)
-  * list PRIVATE folder me ek file me save hoti hai
-  * background job TMS se bag multi-track karta hai
-    (chunk 200 - relay ka batch limit 15 ke andar; 6 chunk ek saath)
-  * har round ke baad bags app data me MERGE hote hain
-  * (optional) us bags ke SAARE shipments bhi laaye jaate hain
-    - wahi "Bag -> Shipments" flow, par 1 lakh bags tak
-  * progress PRIVATE state file me checkpoint hota hai - app har 45 min
-    restart hota hai (host ka 60-min limit), isliye boot par job apne aap
-    resume ho jaata hai
+    private/bulk_bags_state.json      queue (chunks) + counters
+    private/bulk_bags_ids.txt         original bag list (one per line)
+    private/bulk_bags_found.txt       jinke record mil gaye
+    private/bulk_bags_missing.txt     jo TMS me nahi mile (not found)
+    private/bulk_bags_shipments.txt   un bags ke shipment IDs
 
-Files (PRIVATE - gitignored):
-    private/bulk_bags_state.json    checkpoint + counters
-    private/bulk_bags_ids.txt       original bag list (one per line)
-    private/bulk_bags_found.txt     bag IDs jinke record mil gaye
+Queue ka har item = ek CHUNK (300 bag IDs). Worker:
+
+    1. queue se pending chunk uthata hai (6 chunks ek saath),
+    2. TMS se data leta hai,
+    3. result TURANT save karta hai (found / missing / shipments),
+    4. chunk ko "done" mark karta hai aur state file save karta hai,
+    5. next chunk uthata hai - yahi loop 1 lakh tak chalta hai.
+
+Is liye:
+  * app 45 min par restart ho jaye to queue WAHI se aage chalta hai,
+  * ek chunk fail ho to sirf wo chunk retry hota hai - baaki kaam nahi
+    rukta,
+  * VPN laptop offline ho to job PAUSE ho jata hai (data safe) aur wapas
+    aate hi queue aage chalta hai,
+  * user ko pata rehta hai: kitne chunks pending, kitne done, kitne fail,
+    kitne bags TMS me nahi mile.
+
+⚠️ TMS ka bag/multi-track endpoint ALL-OR-NOTHING hai - batch me ek bhi
+   unknown bag ID ho to poora batch 500 "Bags not found!!" de deta hai.
+   Is liye `core/tms.py` ka bag_multi_track fail hone par chunk ko AADHE
+   me todta hai (dono halves parallel) - ek missing ID poori batch ko
+   nahi duba deti.
 """
 import json
 import os
@@ -33,17 +47,23 @@ PRIVATE_DIR = paths.PRIVATE_DIR
 STATE_FILE = os.path.join(PRIVATE_DIR, "bulk_bags_state.json")
 IDS_FILE = os.path.join(PRIVATE_DIR, "bulk_bags_ids.txt")
 FOUND_FILE = os.path.join(PRIVATE_DIR, "bulk_bags_found.txt")
+MISSING_FILE = os.path.join(PRIVATE_DIR, "bulk_bags_missing.txt")
+SHIPMENTS_FILE = os.path.join(PRIVATE_DIR, "bulk_bags_shipments.txt")
 
-# relay ka batch limit 15 hai - isliye ek call me 200 bag IDs
-BAG_CHUNK = int(os.environ.get("EKART_BAGB_CHUNK", "200"))
-# ek round me kitne chunks parallel (worker side bhi parallel hai)
-ROUND_CHUNKS = int(os.environ.get("EKART_BAGB_ROUND_CHUNKS", "6"))
-# shipments ke liye
-SHIP_CHUNK = int(os.environ.get("EKART_BAGB_SHIP_CHUNK", "1000"))
+# 1 TMS call me max 300 bag IDs
+BAG_CHUNK = int(os.environ.get("EKART_BAGB_CHUNK", "300"))
+# queue se kitne chunks ek saath chalein
+QUEUE_PARALLEL = int(os.environ.get("EKART_BAGB_PARALLEL", "6"))
+# ek chunk kitni baar retry ho sakta hai
+MAX_TRIES = int(os.environ.get("EKART_BAGB_MAX_TRIES", "3"))
+# har kitne chunk ke baad bags.json me merge karo (poora file dobara
+# likhna padta hai - har chunk par nahi karna)
+MERGE_EVERY = int(os.environ.get("EKART_BAGB_MERGE_EVERY", "6"))
+# shipments phase: 1 call me kitne tracking IDs
+SHIP_CHUNK = int(os.environ.get("EKART_BAGB_SHIP_CHUNK", "300"))
 DETAIL_WORKERS = int(os.environ.get("EKART_BAGB_WORKERS", "6"))
 DETAIL_BATCH = int(os.environ.get("EKART_BAGB_DETAIL_BATCH", "100"))
 DETAIL_TIMEOUT = int(os.environ.get("EKART_BAGB_DETAIL_TIMEOUT", "90"))
-RELOAD_EVERY = int(os.environ.get("EKART_BAGB_RELOAD_EVERY", "10000"))
 
 MAX_BAGS = int(os.environ.get("EKART_BAGB_MAX_BAGS", "100000"))
 
@@ -109,6 +129,18 @@ def _read_lines(path):
         return []
 
 
+def _append_lines(path, ids):
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("\n".join(ids))
+            if ids:
+                f.write("\n")
+        return True
+    except Exception:
+        return False
+
+
 # ── ID parsing ───────────────────────────────────────────────────────────
 def parse_bags(raw):
     """Raw text / list se clean bag-ID list (unique, order me)."""
@@ -140,6 +172,29 @@ def parse_bags(raw):
     return out
 
 
+# ── queue helpers ────────────────────────────────────────────────────────
+def _build_queue(total, chunk):
+    """Chunks ka list - har item ek TMS call (300 IDs)."""
+    q = []
+    i = 0
+    while i < total:
+        q.append({"i": i, "n": min(chunk, total - i), "tries": 0,
+                  "state": "pending", "found": 0, "missing": 0})
+        i += chunk
+    return q
+
+
+def _queue_stats(q):
+    d = {"total": len(q), "pending": 0, "done": 0, "failed": 0, "skipped": 0}
+    for c in q:
+        s = c.get("state") or "pending"
+        if s in d:
+            d[s] += 1
+        else:
+            d["pending"] += 1
+    return d
+
+
 # ── status ───────────────────────────────────────────────────────────────
 def status():
     """Super bulk bag job ka current state."""
@@ -151,16 +206,23 @@ def status():
     st.setdefault("total", 0)
     st.setdefault("done", 0)
     st.setdefault("found", 0)
+    st.setdefault("missing", 0)
     st.setdefault("errors", 0)
     st.setdefault("ship_total", 0)
     st.setdefault("ship_done", 0)
+    st.setdefault("ship_found", 0)
     st.setdefault("cursor", 0)
     st.setdefault("with_shipments", True)
     st.setdefault("with_detail", False)
     st.setdefault("detail_done", 0)
     st.setdefault("detail_pending", 0)
+    st.setdefault("calls", 0)
+    st.setdefault("split", 0)
     st["state_file"] = STATE_FILE
     st["max_bags"] = MAX_BAGS
+    st["chunk_size"] = BAG_CHUNK
+    st["queue_stats"] = _queue_stats(st.get("queue") or [])
+    st["ship_queue_stats"] = _queue_stats(st.get("ship_queue") or [])
     return st
 
 
@@ -178,14 +240,19 @@ def start(bag_ids=None, with_shipments=True, with_detail=False):
     _cancel.clear()
     _write_lines(IDS_FILE, bags)
     _write_lines(FOUND_FILE, [])
+    _write_lines(MISSING_FILE, [])
+    _write_lines(SHIPMENTS_FILE, [])
     st = {
         "status": "running", "phase": "multi",
         "started": _stamp(), "updated": _stamp(),
-        "total": len(bags), "cursor": 0, "done": 0, "found": 0, "errors": 0,
+        "total": len(bags), "cursor": 0, "done": 0, "found": 0, "missing": 0,
+        "errors": 0, "calls": 0, "split": 0,
         "with_shipments": bool(with_shipments),
         "with_detail": bool(with_detail),
         "ship_total": 0, "ship_done": 0,
         "detail_done": 0, "detail_pending": 0,
+        "queue": _build_queue(len(bags), BAG_CHUNK),
+        "ship_queue": [],
         "finished": "", "error": "",
     }
     _write_state(st)
@@ -207,7 +274,7 @@ def cancel():
 
 
 def resume():
-    """Paused job wapas chalao (list file se)."""
+    """Paused job wapas chalao (queue + list file se)."""
     st = _read_state()
     if not st:
         return {"ok": False, "error": "Nothing to resume"}
@@ -228,7 +295,7 @@ def resume():
 def clear():
     """History + list files hatao (shipment data nahi hatta)."""
     _cancel.set()
-    for p in (STATE_FILE, IDS_FILE, FOUND_FILE):
+    for p in (STATE_FILE, IDS_FILE, FOUND_FILE, MISSING_FILE, SHIPMENTS_FILE):
         try:
             if os.path.exists(p):
                 os.remove(p)
@@ -269,11 +336,12 @@ def _run(progress):
                     st["error"] = "the relay / TMS did not answer - paused"
             _write_state(st)
             try:
-                store.reload()
+                store.clear_cache()
             except Exception:
                 pass
             return {"total": st.get("total"), "done": st.get("done"),
-                    "found": st.get("found"), "errors": st.get("errors"),
+                    "found": st.get("found"), "missing": st.get("missing"),
+                    "errors": st.get("errors"),
                     "ship_total": st.get("ship_total"),
                     "ship_done": st.get("ship_done"),
                     "status": st.get("status")}
@@ -284,90 +352,177 @@ def _run(progress):
             raise
 
 
-def _phase_multi(st, bags, progress):
-    """Bag IDs -> TMS bag records (round by round, checkpoint ke saath)."""
-    cur = int(st.get("cursor") or 0)
-    if cur >= len(bags):
-        st["phase"] = "follow"
+def _worker_check(st):
+    """VPN laptop worker online hai? Nahi to False (job pause)."""
+    w = tms.worker_online()
+    if not w.get("ok"):
+        st["status"] = "paused"
+        st["phase"] = "paused"
+        st["error"] = (
+            "the VPN laptop worker is not available (%s) - the bulk bag "
+            "search is paused and your bag list is safe. It continues "
+            "automatically when the worker is back."
+            % (w.get("reason") or "offline"))
         _write_state(st)
-        return
+        print("[BULKBAGS] paused - %s" % st["error"], flush=True)
+        return False
+    return True
+
+
+def _phase_multi(st, bags, progress):
+    """Bag IDs -> TMS bag records (QUEUE se, chunk by chunk)."""
+    queue = st.get("queue") or []
+    if not queue:
+        queue = _build_queue(len(bags), BAG_CHUNK)
+        st["queue"] = queue
+        _write_state(st)
     st["phase"] = "multi"
     _write_state(st)
-    found_file = open(FOUND_FILE, "a", encoding="utf-8")
-    round_size = BAG_CHUNK * ROUND_CHUNKS
-    try:
-        while cur < len(bags):
-            if _cancel.is_set():
-                return
-            w = tms.worker_online()
-            if not w.get("ok"):
-                st["status"] = "paused"
-                st["phase"] = "paused"
-                st["error"] = (
-                    "the VPN laptop worker is not available (%s) - the bulk bag "
-                    "search is paused and your bag list is safe. It continues "
-                    "automatically when the worker is back."
-                    % (w.get("reason") or "offline"))
-                _write_state(st)
-                print("[BULKBAGS] paused at %d - %s" % (cur, st["error"]),
-                      flush=True)
-                return
-            chunk = bags[cur:cur + round_size]
-            try:
-                recs = tms.bag_multi_track(chunk, chunk=BAG_CHUNK, timeout=280)
-            except Exception as e:
-                st["errors"] = st.get("errors", 0) + len(chunk)
-                st["error"] = "%s: %s" % (type(e).__name__, e)
-                _write_state(st)
-                print("[BULKBAGS] round failed at %d: %s" % (cur, e), flush=True)
-                return
+    known_missing = set(_read_lines(MISSING_FILE))
+    pending_merge = {}
+    merged = 0
+
+    while True:
+        if _cancel.is_set():
+            return
+        pend = [c for c in queue if (c.get("state") or "pending") == "pending"]
+        if not pend:
+            break
+        if not _worker_check(st):
+            return
+        batch = pend[:QUEUE_PARALLEL]
+        results, fatal = _run_chunks(batch, bags, tms.bag_multi_track,
+                                     BAG_CHUNK, known_missing)
+        for c, recs, miss, stats in results:
+            c["state"] = "done"
+            c["found"] = len(recs)
+            c["missing"] = len(miss)
             if recs:
-                try:
-                    ingest.merge_bags(recs, store.DATA_DIR)
-                except Exception:
-                    pass
-                found_file.write("\n".join(sorted(recs.keys())))
-                found_file.write("\n")
-                found_file.flush()
+                pending_merge.update(recs)
+                found_ids = sorted(recs.keys())
+                _append_lines(FOUND_FILE, found_ids)
                 st["found"] = (st.get("found") or 0) + len(recs)
-            else:
-                st["status"] = "paused"
-                st["phase"] = "paused"
-                st["error"] = ("the relay / TMS did not answer - the bulk bag "
-                               "search is paused (your bag list is safe).")
-                _write_state(st)
-                print("[BULKBAGS] paused at %d - relay unavailable" % cur,
-                      flush=True)
-                return
-            cur += len(chunk)
-            st["cursor"] = cur
-            st["done"] = cur
-            st["error"] = ""
-            _write_state(st)
+                # bag ke shipment IDs bhi collect karo (follow phase ke liye)
+                sids = []
+                for b in recs.values():
+                    sids.extend(b.get("shipment_ids") or [])
+                if sids:
+                    _append_lines(SHIPMENTS_FILE, sorted(set(sids)))
+            if miss:
+                known_missing.update(miss)
+                _append_lines(MISSING_FILE, sorted(miss))
+                st["missing"] = (st.get("missing") or 0) + len(miss)
+            st["calls"] = (st.get("calls") or 0) + int(stats.get("calls") or 0)
+            st["split"] = (st.get("split") or 0) + int(stats.get("split") or 0)
+            merged += 1
+        # queue ka hissa update
+        st["queue"] = queue
+        st["done"] = sum(c.get("n") or 0 for c in queue
+                         if (c.get("state") or "pending") == "done")
+        st["cursor"] = st["done"]
+        st["error"] = ""
+        _write_state(st)
+        # bags.json me merge (poora file dobara likhna padta hai - batch me)
+        if len(pending_merge) >= 1 and (merged >= MERGE_EVERY or
+                                        len(pend) <= QUEUE_PARALLEL):
             try:
-                store.reload()
+                ingest.merge_bags(pending_merge, store.DATA_DIR)
+            except Exception as e:
+                print("[BULKBAGS] merge failed: %s" % e, flush=True)
+            pending_merge = {}
+            merged = 0
+            try:
+                store.clear_cache()
             except Exception:
                 pass
-            if progress:
-                progress(cur, len(bags), "bag records")
-            print("[BULKBAGS] bags %d/%d (found %d)"
-                  % (cur, len(bags), st.get("found") or 0), flush=True)
-    finally:
+        if progress:
+            progress(st["done"], st.get("total") or 0, "bag records")
+        print("[BULKBAGS] bags %s/%s (found %s, missing %s)"
+              % (st["done"], st.get("total"), st.get("found"),
+                 st.get("missing")), flush=True)
+        # ── fatal error (VPN off / relay down) → job pause ─────────────
+        if fatal is not None:
+            st["status"] = "paused"
+            st["phase"] = "paused"
+            if fatal.error == "VPN_OFF":
+                st["error"] = ("the VPN laptop cannot reach the TMS (VPN OFF) - "
+                               "the bulk bag search is paused and your bag list "
+                               "is safe.")
+            else:
+                st["error"] = ("the relay / TMS did not answer (%s) - the bulk "
+                               "bag search is paused and your bag list is safe."
+                               % (fatal.error or fatal.code))
+            _write_state(st)
+            print("[BULKBAGS] paused - %s" % st["error"], flush=True)
+            return
+
+    if pending_merge:
         try:
-            found_file.close()
+            ingest.merge_bags(pending_merge, store.DATA_DIR)
         except Exception:
             pass
+        try:
+            store.clear_cache()
+        except Exception:
+            pass
+    st["queue"] = queue
     st["phase"] = "follow"
     _write_state(st)
-    try:
-        paths.trim_memory()
-    except Exception:
-        pass
+
+
+def _run_chunks(batch, source, fetch, chunk_size, known_missing):
+    """Queue ke chunks ko parallel chalao.
+
+    `fetch` = tms.bag_multi_track / tms.multi_track (missing set ko
+    in-place update karta hai - wapas yahi set padha jata hai).
+
+    Returns (results, fatal_error):
+      results = [(chunk, records, missing, stats), ...]
+      fatal   = pehla fatal error (VPN off / relay down) - None agar sab
+                theek chala
+    ⚠️ Ek chunk fail hone par BAaki chunks ka data ZAYA nahi jata - jo
+       chunks success hue unka data turant save hota hai.
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    out = []
+    fatal = None
+    workers = min(QUEUE_PARALLEL, len(batch))
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = {}
+        for c in batch:
+            ids = source[c["i"]:c["i"] + c.get("n") or 0]
+            if not ids:
+                c["state"] = "done"
+                c["found"] = 0
+                c["missing"] = 0
+                continue
+            miss_set = set(known_missing)
+            st_chunk = {}
+            futs[ex.submit(fetch, ids, chunk=chunk_size,
+                           missing=miss_set, stats=st_chunk)] = (
+                c, ids, miss_set, st_chunk)
+        for f in as_completed(futs):
+            c, ids, miss_set, st_chunk = futs[f]
+            try:
+                recs = f.result() or {}
+            except tms.TmsSearchError as e:
+                # VPN off / relay down - chunk pending rahega (retry hoga)
+                fatal = fatal or e
+                c["tries"] = c.get("tries", 0) + 1
+                continue
+            except Exception:
+                recs = {}
+            new_miss = miss_set - set(known_missing)
+            out.append((c, recs, new_miss, st_chunk))
+    return out, fatal
 
 
 def _shipment_ids_of(bag_ids):
-    """In bags ke shipment IDs (unique, order me)."""
-    bags_data, index = store.bag_dataset()
+    """Fallback - in bags ke shipment IDs (purane data se)."""
+    try:
+        bags_data, index = store.bag_dataset()
+    except Exception:
+        return []
     want = set(str(b).upper() for b in (bag_ids or []))
     out = []
     seen = set()
@@ -388,68 +543,97 @@ def _shipment_ids_of(bag_ids):
 
 
 def _phase_shipments(st, progress):
-    """Us bags ke SAARE shipments -> All Shipments."""
+    """Us bags ke SAARE shipments -> All Shipments (QUEUE se)."""
     st["phase"] = "follow"
     _write_state(st)
-    found_bags = _read_lines(FOUND_FILE)
-    ids = _shipment_ids_of(found_bags)
-    st["ship_total"] = len(ids)
-    _write_state(st)
+    ids = _read_lines(SHIPMENTS_FILE)
     if not ids:
-        st["phase"] = "done"
+        # fallback - found bags se nikaalo
+        ids = _shipment_ids_of(_read_lines(FOUND_FILE))
+        if ids:
+            _write_lines(SHIPMENTS_FILE, ids)
+    # unique, order me
+    seen = set()
+    uniq = []
+    for i in ids:
+        if i not in seen:
+            seen.add(i)
+            uniq.append(i)
+    ids = uniq
+    st["ship_total"] = len(ids)
+    queue = st.get("ship_queue") or []
+    if not queue:
+        queue = _build_queue(len(ids), SHIP_CHUNK)
+        st["ship_queue"] = queue
         _write_state(st)
-        return
-    cur = int(st.get("ship_done") or 0)
-    while cur < len(ids):
+    known_missing = set(_read_lines(os.path.join(PRIVATE_DIR,
+                                                  "bulk_bags_missing.txt")))
+    pending_merge = {}
+    merged = 0
+    while True:
         if _cancel.is_set():
             return
-        w = tms.worker_online()
-        if not w.get("ok"):
-            st["status"] = "paused"
-            st["phase"] = "paused"
-            st["error"] = ("the VPN laptop worker is not available (%s) - "
-                           "paused." % (w.get("reason") or "offline"))
-            _write_state(st)
+        pend = [c for c in queue if (c.get("state") or "pending") == "pending"]
+        if not pend:
+            break
+        if not _worker_check(st):
             return
-        chunk = ids[cur:cur + SHIP_CHUNK]
-        try:
-            recs = tms.multi_track(chunk, chunk=SHIP_CHUNK, timeout=280)
-        except Exception as e:
-            st["errors"] = st.get("errors", 0) + len(chunk)
-            st["error"] = "%s: %s" % (type(e).__name__, e)
-            _write_state(st)
-            return
-        if recs:
-            try:
-                ingest.merge_shipments(recs, store.DATA_DIR)
-                st["found"] = (st.get("found") or 0) + len(recs)
-            except Exception:
-                pass
-        else:
-            st["status"] = "paused"
-            st["phase"] = "paused"
-            st["error"] = "the relay / TMS did not answer - paused"
-            _write_state(st)
-            return
-        cur += len(chunk)
-        st["ship_done"] = cur
+        batch = pend[:QUEUE_PARALLEL]
+        results, fatal = _run_chunks(batch, ids, tms.multi_track,
+                                     SHIP_CHUNK, known_missing)
+        for c, recs, miss, stats in results:
+            c["state"] = "done"
+            c["found"] = len(recs)
+            if recs:
+                pending_merge.update(recs)
+                st["ship_found"] = (st.get("ship_found") or 0) + len(recs)
+            st["calls"] = (st.get("calls") or 0) + int(stats.get("calls") or 0)
+            st["split"] = (st.get("split") or 0) + int(stats.get("split") or 0)
+            merged += 1
+        st["ship_queue"] = queue
+        st["ship_done"] = sum(c.get("n") or 0 for c in queue
+                               if (c.get("state") or "pending") == "done")
         st["error"] = ""
         _write_state(st)
+        if pending_merge and (merged >= MERGE_EVERY or len(pend) <= QUEUE_PARALLEL):
+            try:
+                ingest.merge_shipments(pending_merge, store.DATA_DIR)
+            except Exception:
+                pass
+            pending_merge = {}
+            merged = 0
+            try:
+                store.clear_cache()
+            except Exception:
+                pass
+        if progress:
+            progress(st["ship_done"], st.get("ship_total") or 0, "shipments")
+        print("[BULKBAGS] shipments %s/%s"
+              % (st["ship_done"], st.get("ship_total")), flush=True)
+        if fatal is not None:
+            st["status"] = "paused"
+            st["phase"] = "paused"
+            st["error"] = ("the relay / TMS did not answer (%s) - paused, "
+                           "your data is safe."
+                           % (fatal.error or fatal.code))
+            _write_state(st)
+            return
+    if pending_merge:
         try:
-            store.reload()
+            ingest.merge_shipments(pending_merge, store.DATA_DIR)
         except Exception:
             pass
-        if progress:
-            progress(cur, len(ids), "shipments")
-        print("[BULKBAGS] shipments %d/%d" % (cur, len(ids)), flush=True)
+    try:
+        store.clear_cache()
+    except Exception:
+        pass
     st["phase"] = "done" if not st.get("with_detail") else "detail"
     _write_state(st)
 
 
 def _phase_detail(st, progress):
     """Optional phase - customer contact (PII), bahut slow."""
-    found_bags = _read_lines(FOUND_FILE)
-    ids = _shipment_ids_of(found_bags)
+    ids = _read_lines(SHIPMENTS_FILE)
     if not ids:
         st["phase"] = "done"
         _write_state(st)

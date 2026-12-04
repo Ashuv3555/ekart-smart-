@@ -311,21 +311,24 @@
             <span class="hint" id="bbAutoHint">Auto-save: on</span></div>
           <p class="hint" style="margin:0 0 11px">
             Paste <b>10,000 or more bag IDs</b> (up to 1,00,000). The bags are
-            checked in the background — 200 bags per relay call, 6 calls at a
-            time. Every round is saved, so the job keeps running in the
-            background even if the page is closed or the app restarts.
+            checked in the background — <b>300 bags per relay call</b>, 6 calls
+            at a time. The work runs in a <b>queue</b>: every chunk is saved
+            after it finishes, so the job keeps going even if the page is
+            closed or the app restarts. If TMS does not know one bag ID, only
+            that ID is set aside — the rest of the batch still comes through.
             The list is also saved automatically, so you never have to paste
             it twice.
           </p>
           <div class="field">
             <label for="bbIds">Bag IDs (one per line, or upload a
-              .txt / .csv file)</label>
+              .txt / .csv / .xlsx file)</label>
             <textarea id="bbIds" class="ta" rows="7"
               placeholder="EAACWNR-937856&#10;EAACWNR-937857"></textarea>
           </div>
           <div class="row-end" style="justify-content:flex-start;align-items:center;
                gap:14px;flex-wrap:wrap">
-            <input type="file" id="bbFile" accept=".txt,.csv,text/plain,text/csv"
+            <input type="file" id="bbFile"
+                   accept=".txt,.csv,.xlsx,.xlsm,text/plain,text/csv"
                    style="max-width:280px;font-size:12px">
             <label style="display:flex;align-items:center;gap:7px;font-size:13px;
                    color:var(--fg2)">
