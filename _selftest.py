@@ -4216,6 +4216,22 @@ try:
         ok("app update -> uploaded file bytes sahi hain")
     else:
         bad("app update -> uploaded file bytes galat")
+    # block-checksum manifest (download self-repair ke liye)
+    _r40 = _c40.get("/api/app/update/manifest/telecaller")
+    _m40 = _r40.get_json() or {}
+    if (_r40.status_code == 200 and _m40.get("ok")
+            and _m40.get("block_size") == 65536
+            and len(_m40.get("blocks") or []) == 1):
+        ok("GET /api/app/update/manifest -> block hashes mile")
+    else:
+        bad("GET /api/app/update/manifest -> %s %s"
+            % (_r40.status_code, _m40.get("error")))
+    import hashlib as _h40
+    if (_m40.get("blocks") or []) and _m40["blocks"][0] == _h40.sha256(
+            b"AAAABBBB").hexdigest():
+        ok("app update manifest -> block ka hash sahi hai")
+    else:
+        bad("app update manifest -> block ka hash galat hai")
     _r40 = _c40.post("/api/app/update/remove", json={"app": "telecaller"})
     if _r40.status_code == 200:
         ok("POST /api/app/update/remove -> upload test bhi hata")

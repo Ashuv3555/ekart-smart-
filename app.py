@@ -2525,6 +2525,18 @@ def api_app_update():
     return jsonify(appupdate.check(app_key, current))
 
 
+@app.route("/api/app/update/manifest/<app_key>")
+def api_app_update_manifest(app_key):
+    """APK ke per-block SHA-256 (64 KB blocks).
+
+    App har block ka hash verify karta hai - jis block ka hash match nahi
+    hua, sirf wahi dobara maanga jata hai. Isiliye beech me kat hua ya
+    corrupt hua download apne aap theek ho jaata hai (poora file dobara
+    download karne ki zaroorat nahi).
+    """
+    return jsonify(appupdate.manifest(app_key))
+
+
 @app.route("/api/app/update/download/<app_key>/<path:filename>")
 def api_app_update_download(app_key, filename):
     """Published APK download (app khud naya APK yahin se leta hai)."""

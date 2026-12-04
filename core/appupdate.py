@@ -18,6 +18,7 @@ Files (PRIVATE - gitignored):
     private/app_updates.json          published update metadata
     private/updates/<app>/<file>.apk   the APK files
 """
+import hashlib
 import json
 import os
 import shutil
@@ -41,11 +42,35 @@ DEFAULT_APP = "telecaller"
 
 MAX_APK_BYTES = 200 * 1024 * 1024        # 200 MB
 
+# Per-block checksum granularity (64 KB).
+#
+# Kyun? Mobile network par ek bada response beech me kat sakta hai
+# (ya thoda corrupt). Sirf poori file ka SHA dekhne se pata nahi chalta
+# ki KAUNSA hissa kharab hai - poora file dobara download karna padta
+# hai. Har chhote block ka hash bhejne se app ko pata chalta hai ki
+# exactly kaunsa block dobara maangna hai (baaki sahi rehte hain).
+BLOCK_SIZE = 64 * 1024
+
 _lock = threading.Lock()
 
 
 def _stamp():
     return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _block_hashes(path, block_size=BLOCK_SIZE):
+    """Har block ka SHA-256 (64 KB blocks) - list of hex strings."""
+    out = []
+    try:
+        with open(path, "rb") as f:
+            while True:
+                b = f.read(block_size)
+                if not b:
+                    break
+                out.append(hashlib.sha256(b).hexdigest())
+    except Exception:
+        return []
+    return out
 
 
 def _read(path, default):
@@ -126,6 +151,7 @@ def _public(rec):
     """Client ko bhejne wala safe part."""
     if not rec:
         return {}
+    app_key = rec.get("app") or DEFAULT_APP
     return {
         "version_code": rec.get("version_code") or 0,
         "version_name": rec.get("version_name") or "",
@@ -135,6 +161,9 @@ def _public(rec):
         "size": rec.get("size") or 0,
         "sha256": rec.get("sha256") or "",
         "file": rec.get("file_name") or "",
+        "block_size": rec.get("block_size") or 0,
+        "block_count": rec.get("block_count") or 0,
+        "manifest_url": "/api/app/update/manifest/%s" % app_key,
     }
 
 
@@ -165,7 +194,41 @@ def check(app, current_code=0):
     if update:
         out["download_url"] = "/api/app/update/download/%s/%s" % (
             app, rec.get("file_name") or "")
+        out["manifest_url"] = "/api/app/update/manifest/%s" % app
     return out
+
+
+def manifest(app):
+    """Download ke liye block checksum manifest.
+
+    App har 64 KB block ka SHA-256 verify karta hai - jis block ka hash
+    match nahi hua, sirf wahi dobara maanga jata hai. Isiliye beech me
+    cut hua ya corrupt hua download apne aap theek ho jaata hai.
+    """
+    app = _safe_app(app)
+    rec = get(app)
+    blocks = list(rec.get("blocks") or [])
+    if not blocks:
+        # purana publish (blocks nahi the) - abhi bana do
+        p = rec.get("file")
+        if p and os.path.exists(p):
+            blocks = _block_hashes(p)
+            rec["blocks"] = blocks
+            rec["block_size"] = BLOCK_SIZE
+            rec["block_count"] = len(blocks)
+            d = _index()
+            d.setdefault("apps", {})
+            d["apps"][app] = rec
+            _write_index(d)
+    return {
+        "ok": True,
+        "app": app,
+        "size": rec.get("size") or 0,
+        "sha256": rec.get("sha256") or "",
+        "block_size": rec.get("block_size") or BLOCK_SIZE,
+        "block_count": len(blocks),
+        "blocks": blocks,
+    }
 
 
 def publish(app, src_path, filename=None, version_code=None, version_name=None,
@@ -209,6 +272,7 @@ def publish(app, src_path, filename=None, version_code=None, version_name=None,
                 shutil.copyfile(src_path, dest)
         except Exception as e:
             return {"ok": False, "error": "could not store the APK: %s" % e}
+        blocks = _block_hashes(dest)
         rec = {
             "app": app,
             "version_code": vc,
@@ -219,6 +283,9 @@ def publish(app, src_path, filename=None, version_code=None, version_name=None,
             "file_name": name,
             "size": size,
             "sha256": sha,
+            "block_size": BLOCK_SIZE,
+            "block_count": len(blocks),
+            "blocks": blocks,
             "package": detected.get("package") or APPS[app]["package"],
             "published": _stamp(),
         }
