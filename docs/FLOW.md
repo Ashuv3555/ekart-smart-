@@ -1267,8 +1267,18 @@ back with a few bytes missing (the emulator's own NAT stack - a real
 phone uses a normal TCP stack, which is reliable). 64 KB blocks keep the
 repair requests small and cheap.
 
-Self-test section **40** covers the manifest endpoint and the block hash
-(`PASS=462, FAIL=0`).
+**The proxy must keep Range alive.** The repair works with HTTP range
+requests (`Range: bytes=a-b` -> `206 Partial Content`). The PHP proxy in
+front of the app (`front.php`) used to drop the upstream `Content-Length`,
+so the web server (LiteSpeed) no longer knew the response length, ignored
+the client's `Range` and sent the **whole APK** for every block request -
+the app then failed every block hash. `front.php` now forwards the
+upstream `Content-Length` (only when it matches the body length), so the
+range reaches the app and the client gets a correct `206` with
+`Content-Range`.
+
+Self-test section **40** covers the manifest endpoint, the block hash and
+the range request (`PASS=464, FAIL=0`).
 
 
 ## 36. TeleCaller app - one lead at a time (single-lead queue)

@@ -4232,6 +4232,24 @@ try:
         ok("app update manifest -> block ka hash sahi hai")
     else:
         bad("app update manifest -> block ka hash galat hai")
+    # Range request - app ke block-repair download ke liye zaroori hai
+    # (corrupt block dobara range se maanga jata hai). Ye tab kaam karta
+    # hai jab response ka Content-Length aage bheja jaaye (front.php).
+    _r40 = _c40.get("/api/app/update/download/telecaller/chunk.apk",
+                    headers={"Range": "bytes=4-7"})
+    if (_r40.status_code == 206 and (_r40.data or b"") == b"BBBB"):
+        ok("GET /api/app/update/download -> Range (206) sahi bytes deta hai")
+    else:
+        bad("GET /api/app/update/download Range -> %s %r"
+            % (_r40.status_code, (_r40.data or b"")[:12]))
+    _r40 = _c40.get("/api/app/update/download/telecaller/chunk.apk")
+    if (_r40.status_code == 200 and (_r40.data or b"") == b"AAAABBBB"
+            and (_r40.headers.get("Accept-Ranges") or "") == "bytes"):
+        ok("GET /api/app/update/download -> poora file + Accept-Ranges")
+    else:
+        bad("GET /api/app/update/download full -> %s %r accept-ranges=%s"
+            % (_r40.status_code, (_r40.data or b"")[:12],
+               _r40.headers.get("Accept-Ranges")))
     _r40 = _c40.post("/api/app/update/remove", json={"app": "telecaller"})
     if _r40.status_code == 200:
         ok("POST /api/app/update/remove -> upload test bhi hata")
