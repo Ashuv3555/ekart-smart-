@@ -847,5 +847,150 @@ GET /api/item-list?kw=shoe,black,sandal
 * `store.item_groups(keywords=[…])` does the matching; `q=` (simple text
   filter) still works for the API.
 
+## 31. Mobile app stability (TeleCaller App + Delivery Boy App)
+
+Both mobile apps were hardened so that a network problem or a JavaScript
+error can never look like a "crashed app" again.
+
+### 31.1 Network timeout (20 seconds)
+
+`src/services/ekartApi.js` used a plain `fetch()` with **no timeout**. On
+weak mobile data (or a blocked network) the request never returned, so the
+app stayed on **"Loading orders…"** forever - users saw it as a crash.
+
+Now every request uses an `AbortController`:
+
+```js
+const controller = new AbortController();
+const timer = setTimeout(() => controller.abort(), 20000);
+res = await fetch(API_BASE + path, {...rest, headers, signal: controller.signal});
+```
+
+* Timeout -> `The server did not respond. Check your internet connection
+  and try again.`
+* Other network error -> `No connection to the server. Check your internet
+  and try again.`
+
+### 31.2 Error message + Try again (instead of an endless spinner)
+
+`loadData()` no longer swallows the error (`catch (e) {}`). The error text
+is stored in `loadError` and a clear screen is shown:
+
+```
+Could not load your work
+<error text>
+[ Try again ]
+```
+
+### 31.3 Global Error Boundary (no more white screens)
+
+`index.js` now wraps the app in an `ErrorBoundary`:
+
+* any JavaScript error shows **"Something went wrong" + the error text +
+  a "Try again" button** instead of a blank screen,
+* the error is reported to the server.
+
+### 31.4 Crash reports reach the server
+
+| Source | Endpoint | What is sent |
+|---|---|---|
+| JavaScript error (ErrorBoundary) | `POST /api/app/crash` | app, mobile, role, where, message, stack |
+| Network / load error | `POST /api/app/crash` | same, `where = load-data` |
+| **Native crash** (Kotlin/Java) | `POST /api/app/crash` | `where = native-crash`, full stack trace |
+
+The native handler is installed in `MainApplication.kt`
+(`Thread.setDefaultUncaughtExceptionHandler`) - it sends the stack trace
+and then lets the system close the app as usual.
+
+Reports are stored in the **private** file `private/app_crashes.json`
+(last 200) and shown in the web app:
+
+```
+Admin & Tools -> 12 · Mobile app crash reports
+```
+
+with a filter (TeleCaller App / Delivery Boy App) and a *Clear all*
+button. The endpoint needs an admin session:
+
+```
+GET  /api/app/crashes?limit=100&app=telecaller
+POST /api/app/crashes/clear
+```
+
+This is the fastest way to see the **exact** reason of the next crash
+instead of guessing from the phone.
+
+### 31.5 The two real crash causes (found on the emulator)
+
+Both apps were tested on an Android emulator and the **real** crash
+reasons were found and fixed:
+
+#### A. Delivery Boy App - app name mismatch (crash right at launch)
+
+```
+Invariant Violation: "eKartDelivery" has not been registered
+FATAL EXCEPTION: mqt_v_native
+com.facebook.react.common.JavascriptException
+```
+
+React Native needs **one and the same name** on both sides:
+
+| Side | File | Value before | Value now |
+|---|---|---|---|
+| Native | `MainActivity.getMainComponentName()` | `eKartDelivery` | `DeliveryBoyApp` |
+| JS | `app.json` -> `name` | `DeliveryBoyApp` | `DeliveryBoyApp` |
+
+If they differ, the native side asks for a component that the JS bundle
+never registered -> the app closes immediately after the splash screen.
+
+**Fix** (`Apps/DeliveryBoyApp/android/app/src/main/java/com/deliveryboyapp/MainActivity.kt`):
+
+```kotlin
+override fun getMainComponentName(): String = "DeliveryBoyApp"
+```
+
+**Safety net** (`Apps/DeliveryBoyApp/index.js`): the old name is also
+registered, so a name mismatch can never crash the app again:
+
+```js
+AppRegistry.registerComponent(appName, () => AppRoot);
+if (appName !== 'eKartDelivery') {
+  AppRegistry.registerComponent('eKartDelivery', () => AppRoot);
+}
+```
+
+#### B. TeleCaller App - `null` order on every render
+
+```
+TypeError: Cannot read property 'tracking_id' of null
+```
+
+The detail screen was built **on every render**, even when no order was
+selected:
+
+```tsx
+// BEFORE - crashed as soon as selectedOrder was null
+<TCOrderDetail key={sf(selectedOrder!.tracking_id)} order={selectedOrder!} ... />
+
+// AFTER - the detail screen is only built when an order is selected
+const orderDetailComponent = selectedOrder ? (
+  <TCOrderDetail key={sf(selectedOrder.tracking_id)} order={selectedOrder} ... />
+) : null;
+```
+
+The same fix was applied to the Delivery Boy App
+(`Apps/DeliveryBoyApp/App.tsx`).
+
+### 31.6 Test result after the fixes
+
+| App | Before | After |
+|---|---|---|
+| TeleCaller App | crash on the dashboard (`tracking_id` of null) | **0 crashes**, dashboard + orders + profile OK |
+| Delivery Boy App | crash at launch (`eKartDelivery` not registered) | **launches normally**, all screens OK |
+
+Both apps were built for `x86_64` (emulator), installed, logged in and
+every screen was opened while watching `adb logcat` - no
+`FATAL EXCEPTION` and no `ReactNativeJS` error was left.
+
 
 
