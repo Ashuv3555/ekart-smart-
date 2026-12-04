@@ -3717,6 +3717,10 @@ function bbIdsFromText() {
   for (const l of parts) {
     const t = l.split(',')[0].split('\t')[0].trim().replace(/^["']|["']$/g, '');
     if (!t || seen.has(t)) continue;
+    // header row (bag_id / id / tracking_id) count me nahi aani chahiye
+    const low = t.toLowerCase();
+    if (low === 'bag_id' || low === 'bagid' || low === 'bag_tracking_id' ||
+        low === 'bag' || low === 'id' || low === 'tracking_id') continue;
     seen.add(t);
     out.push(t);
   }
@@ -3803,7 +3807,7 @@ function bbRender(st) {
       ' / ' + shipTotal.toLocaleString('en-IN') : '—',
       'added to All Shipments', 'purple'],
     ['Not in TMS', (st.missing || 0).toLocaleString('en-IN'),
-      'bag IDs TMS me nahi mile', st.missing ? 'warn' : ''],
+      'bag IDs TMS me nahi mile (download button se list lo)', st.missing ? 'warn' : ''],
     ['Queue', qs.total ? (qs.done || 0) + ' / ' + qs.total + ' chunks' : '—',
       (qs.pending || 0) + ' pending' + (qs.failed ?
         ', ' + qs.failed + ' failed' : ''), qs.failed ? 'warn' : ''],

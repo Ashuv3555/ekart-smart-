@@ -1229,3 +1229,101 @@ data with the old Google-Sheets data - the app now always reads the
 Ekart Smart API in API mode.
 
 Self-test section **41** covers the queue rules (`PASS=438, FAIL=0`).
+
+
+## 37. Bulk bags - QUEUE engine + TMS "all-or-nothing" fix
+
+### 37.1 The real problem (TMS ka behaviour)
+
+TMS ka `bag/multi-track` endpoint **all-or-nothing** hai. Live relay
+store se proof (988 bag IDs, 4 calls):
+
+```
+sent=300  -> 200, got=16
+sent=300  -> 200, got=69
+sent=300  -> 200, got=52
+sent=88   -> 200, got=11
+```
+
+Aur kabhi kabhi:
+
+```
+sent=1..5 -> 500 {"code":"INTERNAL_ERROR","message":"Bags not found!!"}
+```
+
+Matlab: batch me ek bhi unknown bag ID ho to poora batch fail ho
+sakta hai (500), ya TMS sirf existing bags wapas deta hai (200 with
+partial data). Purana code 500 par **same chunk dobara retry** karta
+tha aur phir **sequentially aadhe me todta** tha - 2^n calls, bahut
+slow, aur 45 second ki deadline khatam hone par sirf 30-40 bags hi
+dikhte the.
+
+### 37.2 The fix (core/tms.py)
+
+`bag_multi_track()` (aur `multi_track()`) ab:
+
+* **300 IDs per call** (TMS ka max) - pehle 200 tha,
+* 500 + "Bags not found" aaye to chunk **aadhe me todo** aur dono
+  halves **parallel** me chalao (ek missing ID poori batch ko nahi
+  duba deti),
+* 200 par partial data aaye to jo mila wo rakho, baaki ko
+  **missing** report karo (double work nahi),
+* size 1 par bhi fail -> wo ID "missing" list me,
+* **VPN OFF / relay down** par `TmsSearchError` - job PAUSE ho jata
+  hai, data safe rehta hai.
+
+### 37.3 The QUEUE (core/bulkbags.py)
+
+Poora kaam ek persistent queue me chalta hai:
+
+```
+private/bulk_bags_state.json      queue (chunks) + counters
+private/bulk_bags_ids.txt         original bag list
+private/bulk_bags_found.txt       jinke record mil gaye
+private/bulk_bags_missing.txt     jo TMS me nahi mile
+private/bulk_bags_shipments.txt   un bags ke shipment IDs
+```
+
+Queue ka har item = ek chunk (300 bag IDs). Worker 6 chunks ek saath
+chalaata hai, har chunk ke baad:
+
+1. result turant save (found / missing / shipments),
+2. chunk `done` mark + state file save,
+3. next chunk uthata hai.
+
+Is liye:
+
+* app 45 min par restart ho jaye to queue **wahi se** aage chalta hai,
+* ek chunk fail ho to sirf wo chunk pending rehta hai - baaki kaam
+  nahi rukta,
+* VPN laptop offline ho to job PAUSE (message clear) - wapas aate hi
+  queue aage chalta hai,
+* `bags.json` sirf har 6 chunk me dobara likha jata hai (poora file
+  rewrite bahut mehnga hota 1 lakh bags par).
+
+UI par queue live dikhta hai: pending / done / failed chunks, TMS calls,
+split count aur "not in TMS" count. Missing IDs ki list
+**Download not-found IDs** button se nikal sakti hai.
+
+### 37.4 Excel upload
+
+`.xlsx` / `.xlsm` file bhi seedha upload ho sakti hai - server par
+`openpyxl` se saare cells ka text nikal kar bag IDs parse hote hain.
+(file RAW bytes me jaati hai - `multipart/form-data` front.php (PHP)
+nahi bhej sakta.)
+
+### 37.5 Live test (2026-12-04)
+
+User ke 988 bag IDs (`bulk bags ids.xlsx`) ka live test:
+
+```
+upload (xlsx)      -> 988 IDs parsed
+4 chunks (300/300/300/88) -> 20 TMS calls, 0 split
+bags found         -> 148      (baaki 840 sach me TMS me nahi hain)
+shipments          -> 4,683 added to All Shipments
+errors             -> 0
+shipments total    -> 69,487 -> 73,773 (+4,286)
+```
+
+Self-test section **42** cover karta hai: queue (4 chunks), missing
+reporting, worker-offline pause aur 500-par-split ka fix.

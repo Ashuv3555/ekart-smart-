@@ -1370,6 +1370,25 @@ def api_bulk_bags_file():
     return jsonify({"ok": True, "count": len(bags), "ids": bags})
 
 
+@app.route("/api/bulk-bags/missing")
+def api_bulk_bags_missing():
+    """Wo bag IDs jo TMS me nahi mile (download karne ke liye).
+
+    ?format=text  -> plain list (download)
+    ?format=json  -> {count, ids}
+    """
+    ids = bulkbags._read_lines(bulkbags.MISSING_FILE)
+    fmt = (request.args.get("format") or "text").lower()
+    if fmt == "json":
+        return jsonify({"ok": True, "count": len(ids), "ids": ids})
+    body = "\n".join(ids)
+    if not body:
+        body = ""
+    return Response(body, mimetype="text/plain; charset=utf-8",
+                    headers={"Content-Disposition":
+                             'attachment; filename="bulk-bags-not-in-tms.txt"'})
+
+
 @app.route("/api/bulk-bags/cancel", methods=["POST"])
 def api_bulk_bags_cancel():
     """Chalu bulk bag search rok do (jo save ho chuka hai wahi rahega)."""
