@@ -4477,6 +4477,67 @@ try:
         bad("tms split calls = %d (%s)" % (len(_n42), _n42))
     _tms42._api = _api42
     _tms42.bag_multi_track = _fake_bmt42
+
+    # ── 6. TMS PARTIAL data (200 par kam bags) → missing NAHI ─────────
+    #    Live proof: sent=300 -> got=16. Un IDs ko missing bolna galat
+    #    hota hai - wo chhote chunk me dobara check hone chahiye.
+    def _fake_api_partial42(method, path, body=None, timeout=240, **kw):
+        _ids = (body or {}).get("bag_tracking_ids") or []
+        _n42.append(len(_ids))
+        if len(_ids) <= 5:
+            data = [{"bag_tracking_id": i, "shipment_ids": ["S" + i]}
+                    for i in _ids]
+        else:
+            data = [{"bag_tracking_id": i, "shipment_ids": ["S" + i]}
+                    for i in _ids[:5]]
+        return {"status_code": 200,
+                "text": '{"results":[{"data":%s}]}' % _json42.dumps(data),
+                "error": ""}
+
+    _tms42._api = _fake_api_partial42
+    _tms42.bag_multi_track = _real_bmt42        # asli function (mock nahi)
+    _miss42b = set()
+    _part42b = set()
+    _out42b = _tms42.bag_multi_track(
+        ["PART-%03d" % i for i in range(20)], chunk=20,
+        missing=_miss42b, partial=_part42b)
+    if len(_out42b) == 20:
+        ok("tms bag_multi_track -> partial response ke baad chhote chunk me "
+           "re-check karke saare 20 bags mile")
+    else:
+        bad("tms partial re-check -> %d/20 (calls=%s)"
+            % (len(_out42b), [len(c) for c in _n42[-8:]]))
+    if not _miss42b:
+        ok("tms bag_multi_track -> partial IDs 'missing' NAHI mark hue")
+    else:
+        bad("tms partial -> %d IDs missing mark hue" % len(_miss42b))
+    if not _part42b:
+        ok("tms bag_multi_track -> confirm ke baad partial set khaali")
+    else:
+        bad("tms partial set stale -> %s" % sorted(_part42b)[:4])
+
+    # ── 7. transient TMS 500 → ID 'missing' nahi (unconfirmed) ────────
+    def _fake_api_err42(method, path, body=None, timeout=240, **kw):
+        return {"status_code": 500,
+                "text": '{"code":"INTERNAL_ERROR","message":"Error while '
+                        'getting tracking details of the bags 500"}',
+                "error": ""}
+
+    _tms42._api = _fake_api_err42
+    _tms42.bag_multi_track = _real_bmt42        # asli function (mock nahi)
+    _miss42c = set()
+    _part42c = set()
+    _out42c = _tms42.bag_multi_track(
+        ["ERR-%03d" % i for i in range(5)], chunk=5,
+        missing=_miss42c, partial=_part42c)
+    if (not _miss42c and not _out42c and len(_part42c) == 5):
+        ok("tms bag_multi_track -> transient 500 par koi ID 'missing' nahi "
+           "(unconfirmed - queue retry karegi)")
+    else:
+        bad("tms transient -> got=%s missing=%s part=%s"
+            % (len(_out42c), _miss42c, len(_part42c)))
+    _tms42._api = _api42
+    _tms42.bag_multi_track = _fake_bmt42
 except Exception as _e42:
     bad("bulk bag / advance test crash: %s: %s" % (type(_e42).__name__, _e42))
 finally:

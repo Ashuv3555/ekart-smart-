@@ -640,6 +640,11 @@ def api_smart_search():
                 note = ("Time limit reached - showing results for %d of %d bags. "
                         "Search the remaining bags in a second batch."
                         % (len(recs), len(ids)))
+            elif stats.get("partial"):
+                note = ("%d bag ID(s) did not come back in the TMS response - "
+                        "they are not confirmed as missing. Use the Super Bulk "
+                        "Bag search to finish them in the background."
+                        % int(stats.get("partial") or 0))
             elif stats.get("missing"):
                 note = ("%d bag ID(s) were not found in TMS - the rest of the "
                         "data is complete." % int(stats.get("missing") or 0))

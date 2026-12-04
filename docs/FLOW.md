@@ -1327,3 +1327,72 @@ shipments total    -> 69,487 -> 73,773 (+4,286)
 
 Self-test section **42** cover karta hai: queue (4 chunks), missing
 reporting, worker-offline pause aur 500-par-split ka fix.
+
+### 37.6 TMS ka PARTIAL data - asli reason (partial = missing nahi)
+
+Live relay store + direct probes se pata chala ki TMS **200 (success) par
+sirf PARTIAL data** deta hai - request me poore 300 bag IDs bheje, par
+response me sirf 16 / 52 / 69 bags aaye:
+
+```
+sent=300  -> 200, got=16
+sent=300  -> 200, got=69
+sent=300  -> 200, got=52
+sent=88   -> 200, got=11
+sent=10   -> 200, got=10   (chhota batch = poora data)
+```
+
+Relay DB me raw response dekha to confirm kiya:
+
+```json
+{"status":"success","count":1,"results":[{"data":[ ...16 items... ]}]}
+```
+
+Yani problem "all-or-nothing 500" hi nahi - TMS bade batch me **data
+chhota kar deta hai** (bahut bade bags / timeout / internal limit).
+
+Is liye pehle ka code galat report kar raha tha: jo IDs response me nahi
+aaye unhe "missing" (not in TMS) maan liya jata tha. Live 988-ID test
+me 840 IDs "missing" mark hue, jabki unme se kai (jaise
+`EBMLDEL-130127`) TMS me EXIST karte hain - wo sirf 10-ID ke chhote
+batch me dikhte hain.
+
+**Fix (core/tms.py):**
+
+| situation | pehle | ab |
+|---|---|---|
+| 200 + sab IDs mila | ok | ok |
+| 200 + kuch IDs nahi mile | "missing" ❌ | `partial` (unconfirmed) ✅ |
+| 200 + single ID nahi mila | missing | missing (confirmed) ✅ |
+| 500 "Bags not found" | split | split ✅ |
+| 500 (TMS internal error) | split → "failed" | `partial` (retry) ✅ |
+| VPN OFF / relay down | pause | pause ✅ |
+
+`partial` IDs chhote chunk me **dobara check** hote hain (ladder):
+
+```
+300  ->  75  ->  15  ->  5  ->  1
+```
+
+size 1 par bhi data nahi aaya = ID confirmed "not in TMS".
+
+**Queue me re-check (core/bulkbags.py):**
+
+Job ka queue ab 3 cheezein track karta hai:
+
+* `queue` - asli chunks (300 IDs each),
+* `queue` me **re-check items** (`ids` + `step`) - jinke liye TMS ne
+  data nahi diya; ye chhote chunk me wapas queue me daal diye jaate
+  hain,
+* `missing` file - sirf wo IDs jinke liye TMS ne SUCCESS diya aur
+  single-ID probe par bhi data nahi mila.
+
+Is liye job **kabhi data kho nahi deta** - jo confirm nahi hua wo
+pending re-check ke roop me queue me rehta hai, app restart par bhi
+(state file me saved), aur chhote chunk me dobara try hota hai.
+
+UI par naya KPI: **Re-check** (kitne IDs abhi dobara check ho rahe
+hain) + Queue / Ship queue / Not in TMS / TMS calls.
+
+Self-test section 42 me 3 naye checks: partial re-check, partial IDs
+missing nahi, transient 500 par missing nahi.

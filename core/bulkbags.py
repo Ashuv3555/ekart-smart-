@@ -52,6 +52,13 @@ SHIPMENTS_FILE = os.path.join(PRIVATE_DIR, "bulk_bags_shipments.txt")
 
 # 1 TMS call me max 300 bag IDs
 BAG_CHUNK = int(os.environ.get("EKART_BAGB_CHUNK", "300"))
+# ⚠️ TMS bade batch me PARTIAL data deta hai (200 par kam bags) - jinke
+#    liye data nahi aaya unhe chhote chunk me DOBARA check karte hain.
+#    Ye ladder hai: 300 -> 75 -> 15 -> 1 (sab confirm ho tab "not found").
+BAG_SIZES = tuple(int(x) for x in os.environ.get(
+    "EKART_BAGB_SIZES", "300,75,15,1").split(",") if str(x).strip())
+SHIP_SIZES = tuple(int(x) for x in os.environ.get(
+    "EKART_BAGB_SHIP_SIZES", "300,75,15,1").split(",") if str(x).strip())
 # queue se kitne chunks ek saath chalein
 QUEUE_PARALLEL = int(os.environ.get("EKART_BAGB_PARALLEL", "6"))
 # ek chunk kitni baar retry ho sakta hai
@@ -174,25 +181,51 @@ def parse_bags(raw):
 
 # ── queue helpers ────────────────────────────────────────────────────────
 def _build_queue(total, chunk):
-    """Chunks ka list - har item ek TMS call (300 IDs)."""
+    """Chunks ka list - har item ek TMS call (300 IDs).
+
+    item = {"i": start index, "n": count, "step": size level, ...}
+    step 0 = 300 IDs, step 1 = 75, step 2 = 15, step 3 = 1
+    """
     q = []
     i = 0
     while i < total:
-        q.append({"i": i, "n": min(chunk, total - i), "tries": 0,
+        q.append({"i": i, "n": min(chunk, total - i), "step": 0, "tries": 0,
                   "state": "pending", "found": 0, "missing": 0})
         i += chunk
     return q
 
 
 def _queue_stats(q):
-    d = {"total": len(q), "pending": 0, "done": 0, "failed": 0, "skipped": 0}
+    d = {"total": len(q), "pending": 0, "done": 0, "failed": 0, "skipped": 0,
+         "recheck": 0, "recheck_ids": 0}
     for c in q:
         s = c.get("state") or "pending"
         if s in d:
             d[s] += 1
         else:
             d["pending"] += 1
+        if c.get("ids") is not None and s == "pending":
+            d["recheck"] += 1
+            d["recheck_ids"] += len(c.get("ids") or [])
     return d
+
+
+def _size_for(item, sizes):
+    """Item ke liye chunk size (step ke hisaab se)."""
+    step = int(item.get("step") or 0)
+    if not sizes:
+        return BAG_CHUNK
+    step = max(0, min(step, len(sizes) - 1))
+    return int(sizes[step])
+
+
+def _item_ids(item, source):
+    """Item ke bag/shipment IDs (range ya explicit list)."""
+    if item.get("ids") is not None:
+        return list(item.get("ids") or [])
+    i = int(item.get("i") or 0)
+    n = int(item.get("n") or 0)
+    return list(source[i:i + n]) if n else []
 
 
 # ── status ───────────────────────────────────────────────────────────────
@@ -220,7 +253,8 @@ def status():
     st.setdefault("split", 0)
     st["state_file"] = STATE_FILE
     st["max_bags"] = MAX_BAGS
-    st["chunk_size"] = BAG_CHUNK
+    st["chunk_size"] = BAG_SIZES[0] if BAG_SIZES else BAG_CHUNK
+    st["sizes"] = list(BAG_SIZES)
     st["queue_stats"] = _queue_stats(st.get("queue") or [])
     st["ship_queue_stats"] = _queue_stats(st.get("ship_queue") or [])
     return st
@@ -379,6 +413,7 @@ def _phase_multi(st, bags, progress):
     st["phase"] = "multi"
     _write_state(st)
     known_missing = set(_read_lines(MISSING_FILE))
+    known_found = set(_read_lines(FOUND_FILE))
     pending_merge = {}
     merged = 0
 
@@ -392,15 +427,17 @@ def _phase_multi(st, bags, progress):
             return
         batch = pend[:QUEUE_PARALLEL]
         results, fatal = _run_chunks(batch, bags, tms.bag_multi_track,
-                                     BAG_CHUNK, known_missing)
-        for c, recs, miss, stats in results:
-            c["state"] = "done"
+                                     BAG_SIZES, known_missing)
+        for c, recs, miss, part, stats in results:
             c["found"] = len(recs)
             c["missing"] = len(miss)
             if recs:
                 pending_merge.update(recs)
-                found_ids = sorted(recs.keys())
-                _append_lines(FOUND_FILE, found_ids)
+                found_ids = sorted(x for x in recs.keys()
+                                   if x not in known_found)
+                if found_ids:
+                    known_found.update(found_ids)
+                    _append_lines(FOUND_FILE, found_ids)
                 st["found"] = (st.get("found") or 0) + len(recs)
                 # bag ke shipment IDs bhi collect karo (follow phase ke liye)
                 sids = []
@@ -412,13 +449,34 @@ def _phase_multi(st, bags, progress):
                 known_missing.update(miss)
                 _append_lines(MISSING_FILE, sorted(miss))
                 st["missing"] = (st.get("missing") or 0) + len(miss)
+            # ── PARTIAL: inke liye data nahi aaya - chhote chunk me ────
+            #    dobara check karenge (queue me hi - kaam chalta rahe)
+            if part:
+                step = int(c.get("step") or 0)
+                nxt = step + 1
+                if nxt < len(BAG_SIZES):
+                    size = BAG_SIZES[nxt]
+                    pl = sorted(part)
+                    for i in range(0, len(pl), size):
+                        queue.append({"ids": pl[i:i + size], "step": nxt,
+                                      "state": "pending", "found": 0,
+                                      "missing": 0, "tries": 0})
+                    c["state"] = "done"
+                else:
+                    # sab chhote chunks try ho gaye par confirm nahi hua -
+                    # chunk pending rahega (baad me retry)
+                    c["state"] = "pending"
+                    c["tries"] = c.get("tries", 0) + 1
+            else:
+                c["state"] = "done"
             st["calls"] = (st.get("calls") or 0) + int(stats.get("calls") or 0)
             st["split"] = (st.get("split") or 0) + int(stats.get("split") or 0)
             merged += 1
         # queue ka hissa update
         st["queue"] = queue
-        st["done"] = sum(c.get("n") or 0 for c in queue
-                         if (c.get("state") or "pending") == "done")
+        # done = jinke liye result confirm ho gaya (found + not found)
+        st["done"] = min(int(st.get("total") or 0),
+                         int(st.get("found") or 0) + int(st.get("missing") or 0))
         st["cursor"] = st["done"]
         st["error"] = ""
         _write_state(st)
@@ -470,14 +528,14 @@ def _phase_multi(st, bags, progress):
     _write_state(st)
 
 
-def _run_chunks(batch, source, fetch, chunk_size, known_missing):
+def _run_chunks(batch, source, fetch, sizes, known_missing):
     """Queue ke chunks ko parallel chalao.
 
-    `fetch` = tms.bag_multi_track / tms.multi_track (missing set ko
-    in-place update karta hai - wapas yahi set padha jata hai).
+    `fetch` = tms.bag_multi_track / tms.multi_track (missing + partial
+    sets ko in-place update karta hai - wapas yahi set padha jata hai).
 
     Returns (results, fatal_error):
-      results = [(chunk, records, missing, stats), ...]
+      results = [(chunk, records, missing, partial, stats), ...]
       fatal   = pehla fatal error (VPN off / relay down) - None agar sab
                 theek chala
     ⚠️ Ek chunk fail hone par BAaki chunks ka data ZAYA nahi jata - jo
@@ -490,19 +548,22 @@ def _run_chunks(batch, source, fetch, chunk_size, known_missing):
     with ThreadPoolExecutor(max_workers=workers) as ex:
         futs = {}
         for c in batch:
-            ids = source[c["i"]:c["i"] + c.get("n") or 0]
+            ids = _item_ids(c, source)
             if not ids:
                 c["state"] = "done"
                 c["found"] = 0
                 c["missing"] = 0
                 continue
+            size = _size_for(c, sizes)
             miss_set = set(known_missing)
+            part_set = set()
             st_chunk = {}
-            futs[ex.submit(fetch, ids, chunk=chunk_size,
-                           missing=miss_set, stats=st_chunk)] = (
-                c, ids, miss_set, st_chunk)
+            futs[ex.submit(fetch, ids, chunk=size,
+                           missing=miss_set, partial=part_set,
+                           stats=st_chunk)] = (
+                c, ids, miss_set, part_set, st_chunk)
         for f in as_completed(futs):
-            c, ids, miss_set, st_chunk = futs[f]
+            c, ids, miss_set, part_set, st_chunk = futs[f]
             try:
                 recs = f.result() or {}
             except tms.TmsSearchError as e:
@@ -513,7 +574,9 @@ def _run_chunks(batch, source, fetch, chunk_size, known_missing):
             except Exception:
                 recs = {}
             new_miss = miss_set - set(known_missing)
-            out.append((c, recs, new_miss, st_chunk))
+            # partial = jinke liye TMS ne data nahi diya (confirm bhi nahi)
+            new_part = part_set - set(recs.keys()) - new_miss
+            out.append((c, recs, new_miss, new_part, st_chunk))
     return out, fatal
 
 
@@ -580,19 +643,35 @@ def _phase_shipments(st, progress):
             return
         batch = pend[:QUEUE_PARALLEL]
         results, fatal = _run_chunks(batch, ids, tms.multi_track,
-                                     SHIP_CHUNK, known_missing)
-        for c, recs, miss, stats in results:
-            c["state"] = "done"
+                                     SHIP_SIZES, known_missing)
+        for c, recs, miss, part, stats in results:
             c["found"] = len(recs)
             if recs:
                 pending_merge.update(recs)
                 st["ship_found"] = (st.get("ship_found") or 0) + len(recs)
+            if part:
+                # partial data - chhote chunk me dobara check
+                step = int(c.get("step") or 0)
+                nxt = step + 1
+                if nxt < len(SHIP_SIZES):
+                    size = SHIP_SIZES[nxt]
+                    pl = sorted(part)
+                    for i in range(0, len(pl), size):
+                        queue.append({"ids": pl[i:i + size], "step": nxt,
+                                      "state": "pending", "found": 0,
+                                      "missing": 0, "tries": 0})
+                    c["state"] = "done"
+                else:
+                    c["state"] = "pending"
+                    c["tries"] = c.get("tries", 0) + 1
+            else:
+                c["state"] = "done"
             st["calls"] = (st.get("calls") or 0) + int(stats.get("calls") or 0)
             st["split"] = (st.get("split") or 0) + int(stats.get("split") or 0)
             merged += 1
         st["ship_queue"] = queue
-        st["ship_done"] = sum(c.get("n") or 0 for c in queue
-                               if (c.get("state") or "pending") == "done")
+        st["ship_done"] = min(int(st.get("ship_total") or 0),
+                              int(st.get("ship_found") or 0))
         st["error"] = ""
         _write_state(st)
         if pending_merge and (merged >= MERGE_EVERY or len(pend) <= QUEUE_PARALLEL):

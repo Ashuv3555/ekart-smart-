@@ -44,6 +44,17 @@ BAG_MAX_CHUNK = int(os.environ.get("EKART_BAG_MAX_CHUNK", "300"))
 BAG_SPLIT_WORKERS = int(os.environ.get("EKART_BAG_SPLIT_WORKERS", "6"))
 # kitni split rounds tak jaaye (300 -> 150 -> 75 -> ... 1)
 BAG_MAX_DEPTH = int(os.environ.get("EKART_BAG_MAX_DEPTH", "12"))
+# ⚠️ TMS bade batch me PARTIAL data deta hai - 200 (success) aata hai par
+#    sirf kuch hi bag/shipment IDs ka data hota hai (baaki chupke se drop).
+#    Live proof (988 bag IDs, 4 calls): sent=300 -> got=16 / 69 / 52.
+#    Is liye jo IDs response me nahi aaye unhe "missing" NAHI maante - wo
+#    UNCONFIRMED hain: unhe chhote chunk me dobara check karte hain.
+#    (chunk size -> chhota: 300 -> 75 -> 15 -> 5 -> 1)
+BAG_SHRINK = (300, 75, 15, 5, 1)
+# ek call-round me max kitne TMS calls (budget khatam par leftover queue
+# me chala jata hai - background job usse baad me chhote chunk me check
+# karta hai)
+CALL_BUDGET = int(os.environ.get("EKART_TMS_CALL_BUDGET", "60"))
 # same shipment multi-track ke liye
 SHIP_MAX_CHUNK = int(os.environ.get("EKART_SHIP_MAX_CHUNK", "3000"))
 CFG_TTL = int(os.environ.get("EKART_CFG_TTL", "240"))
@@ -399,9 +410,17 @@ def _api(method, path, body=None, timeout=240, retries=2, allow_refresh=True,
     return last
 
 
+def _next_size(n):
+    """Chunk size `n` se CHHOTA next size (shrink ladder)."""
+    for s in BAG_SHRINK:
+        if s < n:
+            return s
+    return 0
+
+
 # ══ BULK / SINGLE SHIPMENT SEARCH ══════════════════════════════════════
 def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
-                stats=None, missing=None):
+                stats=None, missing=None, partial=None):
     """Bulk search. Returns dict of shipment_id -> record.
 
     ⚠️ TMS ka shipment/multi-track bhi ALL-OR-NOTHING hai - batch me
@@ -409,7 +428,13 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
        Is liye fail hone par chunk aadhe me todo kar dono halves
        PARALLEL me chalao - ek missing ID poori batch ko na duba de.
 
-    `missing` me woh IDs daale jate hain jo TMS me nahi mile.
+    ⚠️ 200 (success) par bhi TMS PARTIAL data deta hai - sirf kuch IDs
+       ka data aata hai. Un IDs ko "missing" nahi maante - `partial`
+       set me daale hain (wahi set IN-PLACE update hota hai) aur unhe
+       chhote chunk me dobara check karte hain.
+
+    `missing` me woh IDs daale jate hain jo TMS me nahi mile (confirmed).
+    `partial` me woh IDs jo is call me confirm nahi ho paye.
     """
     ids = [i.strip() for i in ids if i and i.strip()]
     if not ids or not secret():
@@ -417,13 +442,15 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
     chunk = int(chunk or MAX_CHUNK)
     out = {}
     miss = set() if missing is None else missing
+    part = set() if partial is None else partial
     counters = {"calls": 0, "split": 0, "failed": 0, "missing": 0,
-                "auth_retry": 0}
+                "partial": 0, "auth_retry": 0}
     if stats is not None:
         stats.setdefault("calls", 0)
         stats.setdefault("split", 0)
         stats.setdefault("failed", 0)
         stats.setdefault("missing", 0)
+        stats.setdefault("partial", 0)
 
     def _bump(k, n=1):
         counters[k] = counters.get(k, 0) + n
@@ -457,19 +484,27 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
         ok, d, r = call(ch)
         if ok:
             got = collect(d)
-            if got:
-                for sid in ch:
-                    if sid not in out:
-                        miss.add(sid)
+            leftover = [s for s in ch if s not in out]
+            if not leftover:
                 if progress:
                     progress(len(out))
                 return []
-            if len(ch) > 1 and may_split_empty and depth < BAG_MAX_DEPTH:
+            if len(ch) == 1:
+                # single ID + successful response + data nahi -> confirmed
+                miss.add(ch[0])
+                _bump("missing", 1)
+                return []
+            # ── PARTIAL: TMS ne sirf kuch IDs ka data diya ─────────────
+            # leftover "missing" NAHI hai - wo abhi confirm nahi hua.
+            _bump("partial", len(leftover))
+            part.update(leftover)
+            if counters.get("calls", 0) >= CALL_BUDGET or depth >= BAG_MAX_DEPTH:
+                return []
+            nxt = _next_size(len(ch))
+            if nxt and nxt < len(ch):
                 _bump("split")
-                h = len(ch) // 2
-                return [(ch[:h], depth + 1, False), (ch[h:], depth + 1, False)]
-            miss.update(ch)
-            _bump("missing", len(ch))
+                return [(leftover[i:i + nxt], depth + 1, True)
+                        for i in range(0, len(leftover), nxt)]
             return []
         code = int(r.get("status_code") or 0)
         err = (r.get("error") or "")
@@ -491,11 +526,14 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
         if code == 0:
             _bump("failed", len(ch))
             raise TmsSearchError(0, err or "RELAY_FAIL", r.get("text") or "")
+        # dusra server error - TRANSIENT: "missing" mat bolo, unconfirmed
+        # rakho (queue dobara try karegi) - doosre chunks ka data safe.
+        _bump("failed", len(ch))
+        part.update(ch)
         if len(ch) > 1 and depth < BAG_MAX_DEPTH:
             _bump("split")
             h = len(ch) // 2
             return [(ch[:h], depth + 1, True), (ch[h:], depth + 1, True)]
-        _bump("failed", len(ch))
         return []
 
     items = [(ids[i:i + chunk], 0, True)
@@ -523,6 +561,13 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
         counters["missing"] = len(miss)
         if stats is not None:
             stats["missing"] = len(miss)
+    # jo IDs ab confirm ho gaye (found / missing) wo partial se hatao
+    if part:
+        part.difference_update(out.keys())
+        part.difference_update(miss)
+        counters["partial"] = len(part)
+        if stats is not None:
+            stats["partial"] = len(part)
     return out
 
 
@@ -574,28 +619,38 @@ def _not_found_text(resp, words=("bags not found",)):
 
 
 def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
-                    deadline=None, stats=None, missing=None):
+                    deadline=None, stats=None, missing=None, partial=None):
     """Bulk bag search - ROBUST version.
 
     ⚠️ TMS ka bag/multi-track endpoint ALL-OR-NOTHING hai:
        batch me ek bhi unknown bag ID ho to poora batch HTTP 500
        "Bags not found!!" de deta hai aur ek call me KUCH nahi milta.
 
-       Is liye:
-         * chunk (default 300) ek call me bheja jata hai,
-         * 500 "Bags not found" aaye to chunk AADHE me toda jata hai
-           aur dono halves PARALLEL me chalte hain (taaki ek missing ID
-           poori batch ko na duba de),
-         * 200 aaya par data khali hai -> ek level aur toda jata hai
-           (phir us half ko "missing" maan lete hain),
-         * size 1 par bhi fail -> wo ID "missing" list me chala jata hai,
-         * jo bhi data mila wo turant `out` me chala jata hai - kuch bhi
-           lose nahi hota,
-         * VPN OFF / relay down par TmsSearchError uthata hai (job pause
-           ho sake, data na kho jaye).
+    ⚠️ 200 (success) par bhi TMS PARTIAL data deta hai - sirf kuch bag
+       IDs ka data aata hai (live proof: sent=300 -> got=16 / 69 / 52).
+       Is liye response me nahi aaye IDs ko "missing" NAHI maante -
+       wo UNCONFIRMED hain: `partial` set me daale hain aur unhe
+       chhote chunk me dobara check karte hain (300 -> 75 -> 15 -> 5 -> 1).
+
+       Sirf tab "missing" hota hai jab TMS ne SUCCESS diya aur us
+       SINGLE ID ka data nahi mila (size 1 probe) - ya jab 500 "Bags
+       not found" binary split ke bottom par pahunch gaya.
+
+    Is liye:
+      * chunk (default 300) ek call me bheja jata hai,
+      * 500 "Bags not found" aaye to chunk AADHE me toda jata hai
+        aur dono halves PARALLEL me chalte hain (taaki ek missing ID
+        poori batch ko na duba de),
+      * 200 + PARTIAL data -> leftover chhote chunk me dobara check,
+      * size 1 par bhi data nahi -> wo ID "missing" list me chala jata hai,
+      * jo bhi data mila wo turant `out` me chala jata hai - kuch bhi
+        lose nahi hota,
+      * VPN OFF / relay down par TmsSearchError uthata hai (job pause
+        ho sake, data na kho jaye).
 
     `missing` (optional list/set) me wo IDs daale jate hain jo TMS me
-    nahi mile. `stats` me counters aate hain (calls, split, missing...).
+    nahi mile. `partial` me wo IDs jo is call me confirm nahi ho paye.
+    `stats` me counters aate hain (calls, split, missing, partial...).
     """
     ids = [i.strip() for i in bag_ids if i and i.strip()]
     if not ids or not secret():
@@ -605,13 +660,17 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
     # `missing` set ko IN-PLACE update hota hai - caller ko pata chal jata
     # hai ki kaunse IDs TMS me nahi mile (set wapas milta hai).
     miss = set() if missing is None else missing
+    # `partial` set - un IDs ke liye jinke liye TMS ne data nahi diya
+    # par confirm bhi nahi kiya ki wo exist nahi karte (partial response).
+    part = set() if partial is None else partial
     counters = {"calls": 0, "split": 0, "failed": 0, "missing": 0,
-                "auth_retry": 0}
+                "partial": 0, "auth_retry": 0}
     if stats is not None:
         stats.setdefault("calls", 0)
         stats.setdefault("split", 0)
         stats.setdefault("failed", 0)
         stats.setdefault("missing", 0)
+        stats.setdefault("partial", 0)
 
     def _bump(k, n=1):
         counters[k] = counters.get(k, 0) + n
@@ -652,21 +711,28 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
         ok, d, r = call(ch)
         if ok:
             got = collect(d)
-            if got:
-                # partial data - baaki IDs missing hain
-                for bid in ch:
-                    if bid not in out:
-                        miss.add(bid)
+            leftover = [b for b in ch if b not in out]
+            if not leftover:
+                # poora data mil gaya
                 if progress:
                     progress(len(out))
                 return []
-            # 200 par data khali - ya sab missing, ya split karo
-            if len(ch) > 1 and may_split_empty and depth < BAG_MAX_DEPTH:
+            if len(ch) == 1:
+                # single ID + successful response + data nahi -> confirmed
+                miss.add(ch[0])
+                _bump("missing", 1)
+                return []
+            # ── PARTIAL: TMS ne sirf kuch bags ka data diya ─────────────
+            # leftover "missing" NAHI hai - abhi confirm nahi hua.
+            _bump("partial", len(leftover))
+            part.update(leftover)
+            if counters.get("calls", 0) >= CALL_BUDGET or depth >= BAG_MAX_DEPTH:
+                return []
+            nxt = _next_size(len(ch))
+            if nxt and nxt < len(ch):
                 _bump("split")
-                h = len(ch) // 2
-                return [(ch[:h], depth + 1, False), (ch[h:], depth + 1, False)]
-            miss.update(ch)
-            _bump("missing", len(ch))
+                return [(leftover[i:i + nxt], depth + 1, True)
+                        for i in range(0, len(leftover), nxt)]
             return []
         # ── call fail ────────────────────────────────────────────────
         code = int(r.get("status_code") or 0)
@@ -688,12 +754,18 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
         if code == 0:
             _bump("failed", len(ch))
             raise TmsSearchError(0, err or "RELAY_FAIL", r.get("text") or "")
-        # dusra server error - ek baar split karke try karo
-        if len(ch) > 1 and depth < BAG_MAX_DEPTH:
+        # dusra server error (TMS 500 / timeout) - ye TRANSIENT hai, ID ko
+        # "missing" mat bolo - unconfirmed rakho taaki queue use dobara
+        # try kare (aur doosre chunks ka data na kho jaye).
+        _bump("failed", len(ch))
+        part.update(ch)
+        if counters.get("calls", 0) >= CALL_BUDGET or depth >= BAG_MAX_DEPTH:
+            return []
+        nxt = _next_size(len(ch))
+        if nxt and nxt < len(ch):
             _bump("split")
             h = len(ch) // 2
             return [(ch[:h], depth + 1, True), (ch[h:], depth + 1, True)]
-        _bump("failed", len(ch))
         return []
 
     # ── top level: chunks parallel, splits bhi parallel ────────────────
@@ -722,6 +794,13 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
         counters["missing"] = len(miss)
         if stats is not None:
             stats["missing"] = len(miss)
+    # jo IDs ab confirm ho gaye (found / missing) wo partial se hatao
+    if part:
+        part.difference_update(out.keys())
+        part.difference_update(miss)
+        counters["partial"] = len(part)
+        if stats is not None:
+            stats["partial"] = len(part)
     return out
 
 

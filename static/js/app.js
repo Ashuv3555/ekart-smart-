@@ -3808,6 +3808,9 @@ function bbRender(st) {
       'added to All Shipments', 'purple'],
     ['Not in TMS', (st.missing || 0).toLocaleString('en-IN'),
       'bag IDs TMS me nahi mile (download button se list lo)', st.missing ? 'warn' : ''],
+    ['Re-check', (qs.recheck_ids || 0).toLocaleString('en-IN'),
+      (qs.recheck || 0) + ' small chunk(s) - dobara check ho rahe hain',
+      qs.recheck ? 'info' : ''],
     ['Queue', qs.total ? (qs.done || 0) + ' / ' + qs.total + ' chunks' : '—',
       (qs.pending || 0) + ' pending' + (qs.failed ?
         ', ' + qs.failed + ' failed' : ''), qs.failed ? 'warn' : ''],
