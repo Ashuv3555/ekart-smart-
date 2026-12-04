@@ -435,7 +435,21 @@ function ekart_call_app(string $socket, string $uri, string $method, array $head
             continue;
         }
         $lname = strtolower(substr($line, 0, $pos));
-        if (in_array($lname, ['transfer-encoding', 'content-length', 'connection'], true)) {
+        if (in_array($lname, ['transfer-encoding', 'connection'], true)) {
+            continue;
+        }
+        // Content-Length aage bhejo (sirf tab jab wo body ke length se
+        // match karta ho). Ye zaroori hai: web server (LiteSpeed) Range
+        // request (206) me tabhi sahi range bhejta hai jab response ka
+        // length pata ho. Pehle Content-Length hata diya jata tha, is
+        // liye poora APK hi bhej diya jata tha aur app ka block-repair
+        // download (sirf kharab block dobara mangwana) kaam hi nahi
+        // karta tha.
+        if ($lname === 'content-length') {
+            if ((int)trim(substr($line, $pos + 1)) !== strlen($rawBody)) {
+                continue;
+            }
+            $outHeaders[] = $line;
             continue;
         }
         $outHeaders[] = $line;
