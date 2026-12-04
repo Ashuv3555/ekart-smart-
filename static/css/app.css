@@ -28,10 +28,10 @@ a{color:var(--acc2);text-decoration:none}
 .sidebar{
   width:244px;flex:0 0 244px;background:var(--bg2);
   border-right:1px solid var(--line);display:flex;flex-direction:column;
-  position:sticky;top:0;height:100vh;
+  position:sticky;top:0;height:100vh;max-height:100vh;overflow:hidden;
 }
 .brand{display:flex;gap:11px;align-items:center;padding:18px 18px 16px;
-  border-bottom:1px solid var(--line)}
+  border-bottom:1px solid var(--line);flex:0 0 auto}
 .brand-mark{width:38px;height:38px;border-radius:11px;flex:0 0 38px;
   background:linear-gradient(135deg,var(--acc),var(--purple));
   display:grid;place-items:center;font-weight:800;letter-spacing:.5px;
@@ -40,15 +40,21 @@ a{color:var(--acc2);text-decoration:none}
 .brand-sub{font-size:11px;color:var(--fg3);text-transform:uppercase;
   letter-spacing:.9px;margin-top:1px}
 
-.nav{padding:12px 10px;display:flex;flex-direction:column;gap:2px;flex:1}
+/* NAV LIST - apne aap scroll hota hai (brand aur footer hamesha dikhte
+   rehte hain). Bina iske menu ke neeche ke items screen se bahar chale
+   jate the - koi unhe scroll karke nahi dekh paata tha. */
+.nav{padding:12px 10px;display:flex;flex-direction:column;gap:2px;
+  flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;
+  overscroll-behavior:contain;-webkit-overflow-scrolling:touch;
+  scrollbar-width:thin;scrollbar-color:var(--line2) transparent}
 .nav-group{font-size:10px;font-weight:800;letter-spacing:1.1px;
   text-transform:uppercase;color:var(--fg3);opacity:.72;
-  padding:14px 12px 5px;margin-top:2px}
+  padding:14px 12px 5px;margin-top:2px;flex:0 0 auto}
 .nav-group:first-child{padding-top:4px;margin-top:0}
 .nav-item{display:flex;align-items:center;gap:10px;width:100%;
   background:transparent;border:0;color:var(--fg2);padding:10px 12px;
   border-radius:9px;cursor:pointer;text-align:left;font-weight:500;
-  transition:.14s}
+  transition:.14s;flex:0 0 auto}
 .nav-item:hover{background:var(--card);color:var(--fg)}
 .nav-item.active{background:linear-gradient(90deg,rgba(37,99,235,.13),
   rgba(37,99,235,.03));color:var(--acc);box-shadow:inset 2px 0 0 var(--acc)}
@@ -60,7 +66,7 @@ a{color:var(--acc2);text-decoration:none}
   border-color:rgba(37,99,235,.28)}
 
 .side-foot{padding:14px;border-top:1px solid var(--line);display:flex;
-  flex-direction:column;gap:9px}
+  flex-direction:column;gap:9px;flex:0 0 auto;background:var(--bg2)}
 .side-stat{display:flex;justify-content:space-between;font-size:12px;
   color:var(--fg3)}
 .side-stat b{color:var(--fg);font-weight:600;font-size:12px;
@@ -69,6 +75,17 @@ a{color:var(--acc2);text-decoration:none}
   border-radius:8px;text-align:center;color:var(--fg2);background:var(--card);
   display:block;width:100%;font-family:inherit;cursor:pointer}
 .side-link:hover{border-color:var(--acc);color:var(--acc);background:var(--card2)}
+
+/* Mobile menu ka dark backdrop (sidebar ke peeche) */
+.nav-backdrop{display:none}
+
+@media(max-width:860px){
+  body.nav-open{overflow:hidden}
+  .nav-backdrop{display:block;position:fixed;inset:0;
+    background:rgba(15,23,42,.45);z-index:85;opacity:0;pointer-events:none;
+    transition:opacity .22s}
+  body.nav-open .nav-backdrop{opacity:1;pointer-events:auto}
+}
 
 /* ── MAIN ── */
 .main{flex:1;min-width:0;display:flex;flex-direction:column}
@@ -393,13 +410,18 @@ tbody tr.nf td:first-child{box-shadow:inset 3px 0 0 var(--bad)}
 /* ── RESPONSIVE ── */
 @media(max-width:860px){
   .sidebar{position:fixed;left:-260px;z-index:90;transition:left .22s;
-    box-shadow:var(--sh)}
+    box-shadow:var(--sh);top:0;height:100vh;height:100dvh;
+    max-height:100vh;max-height:100dvh}
   .sidebar.open{left:0}
   .only-mobile{display:grid}
   .content{padding:14px}
   .donut-wrap{flex-direction:column;align-items:stretch}
   .donut{margin:0 auto}
   .table-wrap.tall{max-height:none}
+  /* mobile par menu khud scroll hota hai - touch se smooth */
+  .nav{-webkit-overflow-scrolling:touch;overscroll-behavior:contain}
+  .nav-item,.nav-group{padding-left:14px;padding-right:14px}
+  .nav-item{font-size:15px;padding-top:12px;padding-bottom:12px}
 }
 ::-webkit-scrollbar{width:9px;height:9px}
 ::-webkit-scrollbar-track{background:var(--card2)}

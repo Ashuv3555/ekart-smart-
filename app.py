@@ -31,7 +31,7 @@ from flask import (Flask, Response, jsonify, redirect, render_template, request,
                    send_file, session, url_for)
 
 from core import (advance, adminsec, auth, backup, bagfollow, bulkassign,
-                   bulkimport, bulkpull, callbacks, capacity, contact,
+                   bulkdraft, bulkimport, bulkpull, callbacks, capacity, contact,
                    contact_bulk, crashes, dailysummary, delivery, dpareas,
                    exporter, export_job, ingest, jobs, leads, ops, pincodes,
                    purge, retryq, settings, sheets_mirror, sq, store, tms)
@@ -1219,6 +1219,52 @@ def api_bulk_import_resume():
 def api_bulk_import_clear():
     """Import ka history + list file hatao (shipment data nahi hatta)."""
     return jsonify(bulkimport.clear())
+
+
+# ── BULK LIST DRAFTS (50k-100k list save - auto + named) ────────────────
+@app.route("/api/bulk-draft", methods=["GET"])
+def api_bulk_draft():
+    """Saved bulk lists ka overview (auto draft + named lists)."""
+    return jsonify(bulkdraft.overview())
+
+
+@app.route("/api/bulk-draft/auto", methods=["GET", "POST", "DELETE"])
+def api_bulk_draft_auto():
+    """Auto-saved draft of the big ID list.
+
+    GET    -> the saved list (restored in the textarea)
+    POST   -> save now  Body: {"ids": "<text or list>", "mode": "tracking"}
+    DELETE -> forget the auto draft
+    """
+    if request.method == "GET":
+        return jsonify(bulkdraft.auto_text())
+    if request.method == "DELETE":
+        return jsonify(bulkdraft.clear_auto())
+    p = request.get_json(silent=True) or {}
+    raw = p.get("ids")
+    if raw is None:
+        raw = p.get("text")
+    return jsonify(bulkdraft.save_auto(raw, mode=p.get("mode") or "tracking"))
+
+
+@app.route("/api/bulk-draft/list", methods=["POST"])
+def api_bulk_draft_list_save():
+    """Naam dekar list save karo. Body: {"name": "...", "ids": "..."}"""
+    p = request.get_json(silent=True) or {}
+    raw = p.get("ids")
+    if raw is None:
+        raw = p.get("text")
+    r = bulkdraft.save_named(p.get("name"), raw, mode=p.get("mode") or "tracking")
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+@app.route("/api/bulk-draft/list/<path:lid>", methods=["GET", "DELETE"])
+def api_bulk_draft_list(lid):
+    """Saved list load karo (GET) ya delete karo (DELETE)."""
+    if request.method == "DELETE":
+        return jsonify(bulkdraft.delete_named(lid))
+    r = bulkdraft.named_text(lid)
+    return jsonify(r) if r.get("ok") else (jsonify(r), 404)
 
 
 # ── BAG FOLLOW-UP (bag ke shipments -> All Shipments) ────────────────────

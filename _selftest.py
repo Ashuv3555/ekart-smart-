@@ -4005,6 +4005,115 @@ finally:
     _shutil2.rmtree(_t38, ignore_errors=True)
 
 
+section("39. BULK LIST DRAFTS (50k-100k list auto-save + named lists)")
+# 50k-1 lakh ki tracking-ID list bahut badi hoti hai. List ko PRIVATE
+# storage me auto-save kiya jaata hai + user naam dekar bhi save kar
+# sakta hai - dono ka API test.
+from core import bulkdraft as _bd39
+
+_saved39 = (_bd39.INDEX_FILE, _bd39.AUTO_FILE, _bd39.DRAFT_DIR)
+_t39 = _tempfile2.mkdtemp(prefix="ekart_draft39_")
+_bd39.INDEX_FILE = os.path.join(_t39, "bulk_drafts.json")
+_bd39.AUTO_FILE = os.path.join(_t39, "bulk_drafts", "auto.txt")
+_bd39.DRAFT_DIR = os.path.join(_t39, "bulk_drafts")
+try:
+    _ids39 = ["CMDC00064350%03d" % i for i in range(300)]
+    _ids39 += ["EAIRDED-54651%03d" % i for i in range(120)]
+    _r39 = _bd39.save_auto(_ids39, mode="tracking")
+    if _r39.get("ok") and _r39.get("count") == 420:
+        ok("bulk draft -> auto-save 420 IDs")
+    else:
+        bad("bulk draft -> auto-save galat: %s" % _r39)
+    _t39txt = _bd39.auto_text()
+    if _t39txt.get("count") == 420 and \
+            len((_t39txt.get("text") or "").splitlines()) == 420:
+        ok("bulk draft -> auto-saved list wapas mili")
+    else:
+        bad("bulk draft -> auto list wapas nahi mili: %s" % _t39txt.get("count"))
+    # duplicate + junk lines
+    _r39 = _bd39.save_auto(_ids39 + _ids39[:10] + ["", "x"], mode="tracking")
+    if _r39.get("count") == 420:
+        ok("bulk draft -> duplicate / junk lines hat gayi")
+    else:
+        bad("bulk draft -> duplicate lines nahi hati: %s" % _r39.get("count"))
+    # named list
+    _r39 = _bd39.save_named("North 50k", _ids39, mode="tracking")
+    _lid39 = (_r39.get("list") or {}).get("id")
+    if _r39.get("ok") and _lid39 and \
+            (_r39.get("list") or {}).get("count") == 420:
+        ok("bulk draft -> naam dekar list save hui")
+    else:
+        bad("bulk draft -> named list save nahi hui: %s" % _r39)
+    _g39 = _bd39.named_text(_lid39) if _lid39 else {}
+    if _g39.get("ok") and _g39.get("count") == 420:
+        ok("bulk draft -> saved list load ho gayi")
+    else:
+        bad("bulk draft -> saved list load nahi hui")
+    if len(_bd39.list_named()) == 1:
+        ok("bulk draft -> named list overview me dikhi")
+    else:
+        bad("bulk draft -> named list overview me nahi dikhi")
+    _bd39.delete_named(_lid39)
+    if _bd39.list_named() == []:
+        ok("bulk draft -> named list delete hui")
+    else:
+        bad("bulk draft -> named list delete nahi hui")
+    _bd39.clear_auto()
+    if _bd39.auto_info().get("count") == 0:
+        ok("bulk draft -> auto draft forget hui")
+    else:
+        bad("bulk draft -> auto draft forget nahi hui")
+    # API level
+    _c39 = flask_app.test_client()
+    if _admin_id and _admin_pwd:
+        _c39.post("/api/login", json={"uid": _admin_id, "pwd": _admin_pwd})
+    _r39 = _c39.post("/api/bulk-draft/auto", json={"ids": _ids39})
+    if _r39.status_code == 200 and (_r39.get_json() or {}).get("count") == 420:
+        ok("POST /api/bulk-draft/auto -> 200 + 420 IDs")
+    else:
+        bad("POST /api/bulk-draft/auto -> %s" % _r39.status_code)
+    _r39 = _c39.get("/api/bulk-draft/auto")
+    if _r39.status_code == 200 and \
+            len(((_r39.get_json() or {}).get("text") or "").splitlines()) == 420:
+        ok("GET /api/bulk-draft/auto -> list wapas mili")
+    else:
+        bad("GET /api/bulk-draft/auto -> %s" % _r39.status_code)
+    _r39 = _c39.post("/api/bulk-draft/list",
+                     json={"name": "Selftest list", "ids": _ids39})
+    _lid39 = ((_r39.get_json() or {}).get("list") or {}).get("id")
+    if _r39.status_code == 200 and _lid39:
+        ok("POST /api/bulk-draft/list -> 200")
+    else:
+        bad("POST /api/bulk-draft/list -> %s" % _r39.status_code)
+    _r39 = _c39.get("/api/bulk-draft")
+    _j39 = _r39.get_json() or {}
+    if _r39.status_code == 200 and len(_j39.get("lists") or []) >= 1:
+        ok("GET /api/bulk-draft -> %s named list(s)" % len(_j39.get("lists") or []))
+    else:
+        bad("GET /api/bulk-draft -> %s" % _r39.status_code)
+    if _lid39:
+        _r39 = _c39.delete("/api/bulk-draft/list/" + _lid39)
+        if _r39.status_code == 200 and (_r39.get_json() or {}).get("deleted"):
+            ok("DELETE /api/bulk-draft/list -> deleted")
+        else:
+            bad("DELETE /api/bulk-draft/list -> %s" % _r39.status_code)
+    _r39 = _c39.delete("/api/bulk-draft/auto")
+    if _r39.status_code == 200:
+        ok("DELETE /api/bulk-draft/auto -> 200")
+    else:
+        bad("DELETE /api/bulk-draft/auto -> %s" % _r39.status_code)
+    # draft private storage me hona chahiye (public repo me nahi)
+    if not os.path.exists(os.path.join(ROOT, "data", "bulk_drafts.json")):
+        ok("bulk draft -> list public data folder me nahi gayi")
+    else:
+        bad("bulk draft -> list public data folder me aa gayi")
+except Exception as _e39:
+    bad("bulk draft test crash: %s: %s" % (type(_e39).__name__, _e39))
+finally:
+    _bd39.INDEX_FILE, _bd39.AUTO_FILE, _bd39.DRAFT_DIR = _saved39
+    _shutil2.rmtree(_t39, ignore_errors=True)
+
+
 section("8. SECRET SCAN")
 import re as _re
 SECRET_PAT = ["Ekart@" + "Lavaka", "Lavaka" + "#2026"]

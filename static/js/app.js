@@ -3238,23 +3238,23 @@ async function biPoll() {
     if (msg) {
       if (st.status === 'running') {
         msg.className = 'msg show';
-        msg.textContent = 'Import chal raha hai — All Shipments me data ' +
-          'chunk by chunk add ho raha hai. Is page ko band karne se kaam ' +
-          'nahi rukega (background job hai).';
+        msg.textContent = 'Bulk search is running — data is added to ' +
+          'All Shipments chunk by chunk. Closing this page does not stop ' +
+          'it (it is a background job).';
       } else if (st.status === 'done') {
         msg.className = 'msg ok show';
-        msg.textContent = 'Import complete — ' +
+        msg.textContent = 'Bulk search complete — ' +
           (st.multi_found || 0).toLocaleString('en-IN') +
-          ' shipment(s) All Shipments me add ho gaye.';
+          ' shipment(s) added to All Shipments.';
         stopBiPoll();
       } else if (st.status === 'paused') {
         msg.className = 'msg warn show';
-        msg.textContent = (st.error || 'Import paused') +
-          ' — Relay/VPN theek hone par Resume dabao.';
+        msg.textContent = (st.error || 'Bulk search paused') +
+          ' — press Resume when the relay / VPN is back.';
         stopBiPoll();
       } else if (st.status === 'error') {
         msg.className = 'msg bad show';
-        msg.textContent = st.error || 'Import failed';
+        msg.textContent = st.error || 'Bulk search failed';
         stopBiPoll();
       }
     }
@@ -3277,12 +3277,12 @@ async function biStart() {
   const ids = biIdsFromText();
   if (!ids.length) {
     msg.className = 'msg bad show';
-    msg.textContent = 'Tracking ID list khaali hai — paste karo ya file upload karo.';
+    msg.textContent = 'The tracking ID list is empty — paste the IDs or upload a file.';
     return;
   }
   btn.disabled = true;
   msg.className = 'msg show';
-  msg.textContent = 'List bhej rahe hain (' + ids.length.toLocaleString('en-IN') +
+  msg.textContent = 'Sending the list (' + ids.length.toLocaleString('en-IN') +
     ' IDs)…';
   try {
     const r = await api('/api/bulk-import', {
@@ -3291,13 +3291,13 @@ async function biStart() {
     });
     if (!r.ok) {
       msg.className = 'msg bad show';
-      msg.textContent = r.error || 'Import start nahi hua';
+      msg.textContent = r.error || 'The bulk search could not be started';
       btn.disabled = false;
       return;
     }
     msg.className = 'msg ok show';
-    msg.textContent = 'Import shuru — ' + (r.total || ids.length).toLocaleString('en-IN') +
-      ' IDs background me search honge.';
+    msg.textContent = 'Bulk search started — ' + (r.total || ids.length).toLocaleString('en-IN') +
+      ' IDs will be searched in the background.';
     biRender(r.import || {});
     startBiPoll();
     setTimeout(() => { btn.disabled = false; }, 2000);
@@ -3314,7 +3314,7 @@ async function biCancel() {
     const r = await api('/api/bulk-import/cancel', { method: 'POST' });
     biRender(r.import || {});
     msg.className = 'msg warn show';
-    msg.textContent = 'Import rok diya. Jo data save ho chuka hai wahi rahega.';
+    msg.textContent = 'Bulk search stopped. Everything already saved stays in All Shipments.';
   } catch (e) {
     msg.className = 'msg bad show'; msg.textContent = e.message;
   }
@@ -3326,11 +3326,11 @@ async function biResume() {
     const r = await api('/api/bulk-import/resume', { method: 'POST' });
     if (!r.ok) {
       msg.className = 'msg bad show';
-      msg.textContent = r.error || 'Resume nahi hua';
+      msg.textContent = r.error || 'The bulk search could not be resumed';
       return;
     }
     msg.className = 'msg show';
-    msg.textContent = 'Import wapas chal raha hai…';
+    msg.textContent = 'Bulk search is running again…';
     biRender(r.import || {});
     startBiPoll();
   } catch (e) {
@@ -3347,7 +3347,7 @@ async function biClear() {
     const c = $('#biCount');
     if (c) c.textContent = '';
     msg.className = 'msg ok show';
-    msg.textContent = 'Import history clear ho gayi.';
+    msg.textContent = 'Bulk search history cleared.';
   } catch (e) {
     msg.className = 'msg bad show'; msg.textContent = e.message;
   }
@@ -3363,8 +3363,191 @@ async function biFilePicked(ev) {
     if (ta) ta.value = txt;
     const n = biIdsFromText().length;
     if (c) c.textContent = f.name + ' — ' + n.toLocaleString('en-IN') + ' IDs loaded';
+    biAutoSave();               // file upload = auto-save bhi
   } catch (e) {
-    if (c) c.textContent = 'File read nahi hua: ' + e.message;
+    if (c) c.textContent = 'The file could not be read: ' + e.message;
+  }
+}
+
+/* ══ BULK LIST: AUTO-SAVE + SAVED LISTS ═══════════════════════════════
+   50k-1 lakh ki list bahut badi hoti hai - dobara paste karna mushkil
+   hota hai. Isliye list server par apne aap save hoti hai (private
+   storage) aur page kholte hi wapas aa jaati hai. User chahe to naam
+   dekar bhi save kar sakta hai.                                     */
+let BI_SAVE_TIMER = null;
+let BI_LAST_SAVED = '';
+
+function biAutoSave() {
+  const ta = $('#biIds');
+  if (!ta) return;
+  const text = ta.value || '';
+  if (!text.trim()) return;
+  if (BI_SAVE_TIMER) clearTimeout(BI_SAVE_TIMER);
+  BI_SAVE_TIMER = setTimeout(async () => {
+    const ids = biIdsFromText();
+    if (!ids.length) return;
+    const key = ids.length + ':' + ids[0] + ':' + ids[ids.length - 1];
+    if (key === BI_LAST_SAVED) return;
+    try {
+      const r = await api('/api/bulk-draft/auto', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: ids, mode: 'tracking' }),
+      });
+      BI_LAST_SAVED = key;
+      const hint = $('#biAutoHint');
+      if (hint) {
+        hint.textContent = 'Auto-saved · ' +
+          (r.count || ids.length).toLocaleString('en-IN') + ' IDs · ' +
+          (r.updated || '');
+      }
+      const c = $('#biCount');
+      if (c && !c.textContent) {
+        c.textContent = ids.length.toLocaleString('en-IN') + ' IDs in the list';
+      }
+    } catch (e) { /* save fail hua to agli baar try hoga */ }
+  }, 2500);
+}
+
+function blMsg(text, cls) {
+  const m = $('#blMsg');
+  if (!m) return;
+  m.className = 'msg ' + (cls || 'show');
+  m.textContent = text;
+}
+
+function blRenderLists(lists) {
+  const tb = $('#blTbl');
+  const hint = $('#blHint');
+  if (hint) {
+    hint.textContent = lists.length
+      ? lists.length + ' saved list(s)'
+      : 'No named list yet';
+  }
+  if (!tb) return;
+  tb.querySelector('tbody').innerHTML = (lists || []).map(x => `
+    <tr>
+      <td><b>${esc(x.name || '')}</b></td>
+      <td class="num">${esc((x.count || 0).toLocaleString('en-IN'))}</td>
+      <td class="dim">${esc(x.created || '')}</td>
+      <td class="row-end" style="justify-content:flex-end;gap:7px">
+        <button class="btn ghost sm" data-bl-load="${esc(x.id || '')}">Load</button>
+        <button class="btn ghost sm" data-bl-del="${esc(x.id || '')}">Delete</button>
+      </td>
+    </tr>`).join('') || '<tr><td colspan="4" class="muted">No named list yet — ' +
+    'paste your IDs above and press “Save this list”.</td></tr>';
+  tb.querySelectorAll('[data-bl-load]').forEach(b => {
+    b.onclick = () => blLoad(b.getAttribute('data-bl-load'));
+  });
+  tb.querySelectorAll('[data-bl-del]').forEach(b => {
+    b.onclick = () => blDelete(b.getAttribute('data-bl-del'));
+  });
+}
+
+async function loadBulkSection() {
+  // 1) auto-saved list wapas lao (agar textarea khaali hai)
+  const ta = $('#biIds');
+  try {
+    const r = await api('/api/bulk-draft');
+    const auto = r.auto || {};
+    blRenderLists(r.lists || []);
+    const hint = $('#biAutoHint');
+    if (hint) {
+      hint.textContent = auto.count
+        ? 'Auto-saved · ' + Number(auto.count).toLocaleString('en-IN') +
+          ' IDs · ' + (auto.updated || '')
+        : 'Auto-save: on (nothing saved yet)';
+    }
+    if (ta && !ta.value.trim() && auto.count) {
+      const t = await api('/api/bulk-draft/auto');
+      if (t && t.text) {
+        ta.value = t.text;
+        const c = $('#biCount');
+        if (c) c.textContent = Number(t.count || 0).toLocaleString('en-IN') +
+          ' IDs restored from auto-save';
+      }
+    }
+  } catch (e) { /* ignore */ }
+  // 2) chal raha hua import ka progress dikhao
+  try {
+    const r = await api('/api/bulk-import');
+    const st = r.import || {};
+    if (st.status && st.status !== 'idle') {
+      biRender(st);
+      if (st.status === 'running') startBiPoll();
+    }
+  } catch (e) { /* ignore */ }
+}
+
+async function blSave() {
+  const ta = $('#biIds');
+  const nameEl = $('#blName');
+  const ids = biIdsFromText();
+  if (!ids.length) {
+    blMsg('There is no list to save — paste the tracking IDs first.', 'bad show');
+    return;
+  }
+  const name = (nameEl && nameEl.value || '').trim() ||
+    ('List · ' + new Date().toLocaleString('en-IN'));
+  try {
+    const r = await api('/api/bulk-draft/list', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: name, ids: ids, mode: 'tracking' }),
+    });
+    if (!r.ok) {
+      blMsg(r.error || 'Could not save the list', 'bad show');
+      return;
+    }
+    if (nameEl) nameEl.value = '';
+    blMsg('Saved “' + (r.list && r.list.name) + '” — ' +
+      Number(r.list.count || 0).toLocaleString('en-IN') +
+      ' IDs. You can load it any time.', 'ok show');
+    await loadBulkSection();
+  } catch (e) {
+    blMsg(e.message, 'bad show');
+  }
+}
+
+async function blLoad(id) {
+  try {
+    const r = await api('/api/bulk-draft/list/' + encodeURIComponent(id));
+    if (!r.ok) {
+      blMsg(r.error || 'Could not load the list', 'bad show');
+      return;
+    }
+    const ta = $('#biIds');
+    if (ta) ta.value = r.text || '';
+    const c = $('#biCount');
+    if (c) c.textContent = Number(r.count || 0).toLocaleString('en-IN') +
+      ' IDs loaded — press “Start bulk search” to run it';
+    blMsg('Loaded “' + (r.name || '') + '”.', 'ok show');
+  } catch (e) {
+    blMsg(e.message, 'bad show');
+  }
+}
+
+async function blDelete(id) {
+  if (!confirm('Delete this saved list? The shipments already searched stay.'))
+    return;
+  try {
+    await api('/api/bulk-draft/list/' + encodeURIComponent(id),
+      { method: 'DELETE' });
+    blMsg('Saved list deleted.', 'ok show');
+    await loadBulkSection();
+  } catch (e) {
+    blMsg(e.message, 'bad show');
+  }
+}
+
+async function blForget() {
+  if (!confirm('Forget the auto-saved list? (The shipments already searched '
+    + 'stay in All Shipments.)')) return;
+  try {
+    await api('/api/bulk-draft/auto', { method: 'DELETE' });
+    BI_LAST_SAVED = '';
+    blMsg('Auto-saved list forgotten.', 'ok show');
+    await loadBulkSection();
+  } catch (e) {
+    blMsg(e.message, 'bad show');
   }
 }
 
@@ -4408,9 +4591,11 @@ function showView(v) {
   $$('.nav-item').forEach(b => b.classList.toggle('active',
     b.dataset.view === v));
   $('#sidebar').classList.remove('open');
+  document.body.classList.remove('nav-open');
   if (v === 'bags') loadBags();
   if (v === 'items') loadItems();
   if (v === 'itemlist') loadItemList();
+  if (v === 'bulk') loadBulkSection();
   if (v === 'leads') loadLeads();
   if (v === 'team') loadTeamSection();
   if (v === 'routes') { loadRoutes(); loadCreateUsers(); }
@@ -4426,7 +4611,18 @@ function showView(v) {
 /* ── EVENTS ── */
 function init() {
   $$('.nav-item').forEach(b => b.onclick = () => showView(b.dataset.view));
-  $('#menuBtn').onclick = () => $('#sidebar').classList.toggle('open');
+  $('#menuBtn').onclick = () => {
+    const open = $('#sidebar').classList.toggle('open');
+    document.body.classList.toggle('nav-open', open);
+  };
+  // Mobile: menu ke bahar tap karne par menu band ho jata hai
+  const navBackdrop = $('#navBackdrop');
+  if (navBackdrop) {
+    navBackdrop.onclick = () => {
+      $('#sidebar').classList.remove('open');
+      document.body.classList.remove('nav-open');
+    };
+  }
   $('#refreshBtn').onclick = () => showView('search');
   $('#searchRun').onclick = runSmartSearch;
   $('#searchSingle').onkeydown = e => { if (e.key === 'Enter') runSmartSearch(); };
@@ -4460,6 +4656,18 @@ function init() {
   const biFile = $('#biFile');
   if (biFile) biFile.onchange = biFilePicked;
   biPoll();
+
+  /* ── BULK LIST: auto-save + saved lists ── */
+  const biIdsTa = $('#biIds');
+  if (biIdsTa) {
+    biIdsTa.addEventListener('input', biAutoSave);
+    biIdsTa.addEventListener('paste', () => setTimeout(biAutoSave, 100));
+    biIdsTa.addEventListener('blur', biAutoSave);
+  }
+  const blSaveBtn = $('#blSave');
+  if (blSaveBtn) blSaveBtn.onclick = blSave;
+  const blForgetBtn = $('#blForget');
+  if (blForgetBtn) blForgetBtn.onclick = blForget;
 
   /* ── DELETE BY PREFIX (modal) ── */
   const pgPrev = $('#pgPreview');

@@ -29,6 +29,9 @@
       <button class="nav-item" data-view="search">
         <span class="nav-ico">⌕</span> Smart Search
       </button>
+      <button class="nav-item" data-view="bulk">
+        <span class="nav-ico">⛁</span> Bulk Search 50K–100K
+      </button>
       <button class="nav-item" data-view="shipments">
         <span class="nav-ico">☰</span> Shipments
         <span class="nav-badge" id="badgeShip">0</span>
@@ -100,6 +103,9 @@
               style="cursor:pointer;border:1px solid var(--line2)">Logout ⏻</button>
     </div>
   </aside>
+
+  <!-- Mobile: menu ke peeche ka dark layer (tap karne par menu band) -->
+  <div class="nav-backdrop" id="navBackdrop"></div>
 
   <!-- ══ MAIN ══ -->
   <main class="main">
@@ -183,44 +189,7 @@
         </div>
 
         <!-- ── BULK IMPORT (50k - 1 lakh tracking IDs, background) ── -->
-        <div class="card" style="padding:16px 18px;margin-top:14px">
-          <div class="card-head"><h2>Bulk import — big tracking ID list</h2>
-            <span class="hint">50,000 se 1,00,000 tracking IDs · background me
-              chalta hai</span></div>
-          <p class="hint" style="margin:0 0 11px">
-            Smart Search ka bulk tab 3,000 IDs tak hai (nginx ka 60&nbsp;s
-            timeout). Badi list ke liye ye card use karo — list background me
-            chunk by chunk search hoti hai aur har chunk ke turant baad
-            <b>All Shipments</b> me dikhne lagti hai. App restart ho jaaye to
-            bhi kaam apne aap wahi se continue hota hai.
-          </p>
-          <div class="field">
-            <label for="biIds">Tracking IDs (one per line, ya .txt / .csv file
-              upload karo)</label>
-            <textarea id="biIds" class="ta" rows="7"
-              placeholder="CMDC0006435087&#10;CMDC0006435088&#10;EAIRDED-546515"></textarea>
-          </div>
-          <div class="row-end" style="justify-content:flex-start;align-items:center;
-               gap:14px;flex-wrap:wrap">
-            <input type="file" id="biFile" accept=".txt,.csv,text/plain,text/csv"
-                   style="max-width:280px;font-size:12px">
-            <label style="display:flex;align-items:center;gap:7px;font-size:13px;
-                   color:var(--fg2)">
-              <input type="checkbox" id="biDetail" style="width:auto">
-              Also fetch customer details (name / address / pincode) — slow
-            </label>
-            <button class="btn primary" id="biStart">Start bulk import</button>
-            <button class="btn ghost" id="biCancel">Stop</button>
-            <button class="btn ghost" id="biResume">Resume</button>
-            <button class="btn ghost" id="biClear">Clear history</button>
-            <span class="hint" id="biCount"></span>
-          </div>
-          <div id="biMsg" class="msg"></div>
-          <div id="biProgress" class="hidden" style="margin-top:12px">
-            <div class="bi-bar" id="biBarWrap"><i id="biBar"></i></div>
-            <div id="biStats" class="kpi-row" style="margin-top:11px"></div>
-          </div>
-        </div>
+        <!-- NOTE: ye card ab apne alag section me hai (Bulk Search 50K-100K) -->
 
         <!-- ── BAG FOLLOW-UP (bag ke shipments -> All Shipments) ── -->
         <div class="card" style="padding:16px 18px;margin-top:14px">
@@ -257,6 +226,84 @@
         </div>
 
         <div id="searchResults"></div>
+      </section>
+
+      <!-- ═══ BULK SEARCH 50K - 100K (separate section) ═══ -->
+      <section class="view hidden" id="view-bulk">
+        <div class="page-head">
+          <h1>Bulk Search — 50,000 to 1,00,000 Tracking IDs</h1>
+          <p>Big tracking-ID list. The list is searched in the background
+             chunk by chunk and every chunk appears in
+             <b>All Shipments</b> right away. It keeps running even if the
+             app restarts.</p>
+        </div>
+
+        <!-- 1 · the big list -->
+        <div class="card" style="padding:16px 18px;margin-bottom:14px">
+          <div class="card-head"><h2>1 · Tracking ID list</h2>
+            <span class="hint" id="biAutoHint">Auto-save: on</span></div>
+          <p class="hint" style="margin:0 0 11px">
+            Smart Search handles up to 3,000 IDs per request (the proxy has a
+            60&nbsp;second limit). This section is for the big lists —
+            50,000 to 1,00,000 IDs. Everything you paste here is
+            <b>saved on the server automatically</b> (private storage), so
+            the list is still here the next time you open the page — even
+            if the browser closed or the phone lost signal.
+          </p>
+          <div class="field">
+            <label for="biIds">Tracking IDs (one per line, or upload a
+              .txt / .csv file)</label>
+            <textarea id="biIds" class="ta" rows="7"
+              placeholder="CMDC0006435087&#10;CMDC0006435088&#10;EAIRDED-546515"></textarea>
+          </div>
+          <div class="row-end" style="justify-content:flex-start;align-items:center;
+               gap:14px;flex-wrap:wrap">
+            <input type="file" id="biFile" accept=".txt,.csv,text/plain,text/csv"
+                   style="max-width:280px;font-size:12px">
+            <label style="display:flex;align-items:center;gap:7px;font-size:13px;
+                   color:var(--fg2)">
+              <input type="checkbox" id="biDetail" style="width:auto">
+              Also fetch customer details (name / address / pincode) — slow
+            </label>
+            <button class="btn primary" id="biStart">Start bulk search</button>
+            <button class="btn ghost" id="biCancel">Stop</button>
+            <button class="btn ghost" id="biResume">Resume</button>
+            <button class="btn ghost" id="biClear">Clear history</button>
+            <span class="hint" id="biCount"></span>
+          </div>
+          <div id="biMsg" class="msg"></div>
+          <div id="biProgress" class="hidden" style="margin-top:12px">
+            <div class="bi-bar" id="biBarWrap"><i id="biBar"></i></div>
+            <div id="biStats" class="kpi-row" style="margin-top:11px"></div>
+          </div>
+        </div>
+
+        <!-- 2 · saved lists -->
+        <div class="card" style="padding:16px 18px;margin-bottom:14px">
+          <div class="card-head"><h2>2 · Saved lists</h2>
+            <span class="hint" id="blHint">—</span></div>
+          <p class="hint" style="margin:0 0 11px">
+            The pasted list is saved automatically. You can also give it a
+            name and keep it here — then load it any time and run the same
+            search again without pasting anything.
+          </p>
+          <div class="row-end" style="justify-content:flex-start;align-items:center;
+               gap:10px;flex-wrap:wrap">
+            <input id="blName" type="text" autocomplete="off"
+                   placeholder="Name this list, e.g. Northeast 50k - 04 Dec"
+                   style="flex:1;min-width:240px;padding:9px 11px;
+                          border:1px solid var(--line2);border-radius:9px;
+                          background:var(--card2);color:var(--fg)">
+            <button class="btn primary" id="blSave">Save this list</button>
+            <button class="btn ghost" id="blForget">Forget auto-saved list</button>
+          </div>
+          <div id="blMsg" class="msg"></div>
+          <div class="table-wrap" style="margin-top:11px">
+            <table class="tbl hover" id="blTbl">
+              <thead><tr><th>Name</th><th>IDs</th><th>Saved</th>
+                <th></th></tr></thead>
+              <tbody></tbody></table></div>
+        </div>
       </section>
 
       <!-- ─── DASHBOARD ─── -->
