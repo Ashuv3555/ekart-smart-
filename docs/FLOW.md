@@ -1227,6 +1227,49 @@ single dropped chunk kills the whole download.
 `src/services/appUpdate.js` calls the native downloader first and keeps
 RNFS only as a fallback (old phones without the module).
 
+### 35.4 Block checksums - the download that repairs itself
+
+The native downloader above could still only say **"the whole file is
+wrong"**. It could not say *which* part was wrong, so the only repair was
+to throw the file away and download all 41 MB again. On a flaky mobile
+connection that loop never ends.
+
+The server now publishes a **SHA-256 for every 64 KB block** of the APK:
+
+```
+GET /api/app/update/manifest/telecaller
+-> {"ok":true,"size":41848112,"block_size":65536,"block_count":639,
+    "blocks":["<sha1>","<sha2>",...]}
+```
+
+The hashes are computed when the APK is published (`core/appupdate.py`,
+`BLOCK_SIZE = 64 * 1024`) and stored with the update record.
+
+The app (`AppUpdaterModule.download(url, dest, sha256, manifestJson)`):
+
+1. fetches the manifest (JS side - `fetchManifest()` in
+   `src/services/appUpdate.js`),
+2. downloads the file in **256 KB windows**,
+3. verifies **every 64 KB block** against the manifest while writing it,
+4. a block whose hash does not match is fetched **again on its own**
+   (a 64 KB range - small requests arrive intact far more often),
+   up to 6 tries,
+5. after the last block the **whole-file SHA-256** is verified as well
+   (plus the APK/ZIP sanity check).
+
+So a cut or corrupted transfer heals itself: only the damaged block is
+re-fetched, the rest of the file is kept. If the server has no manifest
+(published by an older version) the app falls back to the single-stream
+downloader of **35.3**.
+
+Why 64 KB: measured on an Android emulator, transfers above ~1 MB came
+back with a few bytes missing (the emulator's own NAT stack - a real
+phone uses a normal TCP stack, which is reliable). 64 KB blocks keep the
+repair requests small and cheap.
+
+Self-test section **40** covers the manifest endpoint and the block hash
+(`PASS=462, FAIL=0`).
+
 
 ## 36. TeleCaller app - one lead at a time (single-lead queue)
 
