@@ -1197,6 +1197,36 @@ the new version.
 Self-test section **40** covers publish / check / download / remove and
 the path-traversal guard.
 
+### 35.3 Big APK download - the native downloader (why RNFS failed)
+
+The first live test on the phone failed with **"unexpected end of
+stream"**: the app wrote 41,847,408 bytes of a 41,847,440 byte file -
+32 bytes lost in the middle of the stream. RNFS 2.20 on Android uses a
+plain `HttpURLConnection` (`Downloader.java`, 8 KB buffer) and has **no
+Range/resume support** (`resumable` is not implemented there), so a
+single dropped chunk kills the whole download.
+
+`AppUpdaterModule.kt` now does the download itself
+(`download(url, dest, sha256)`):
+
+1. `Accept-Encoding: identity` - the byte count stays exact,
+2. a short read is **resumed** with `Range: bytes=<written>-`
+   (`Content-Range` start is checked - a wrong range restarts the file),
+3. **SHA-256 is verified** against the hash the server published
+   (`latest.sha256`). A mismatch deletes the file and downloads again -
+   this catches the "stale file from an older download got mixed in"
+   case, where the size was right but the content was not,
+4. a file left over from an earlier download is **deleted** before the
+   first attempt (it may belong to a different APK version),
+5. `HTTP 416` (range not satisfiable) is handled: if the file is
+   complete it is verified, otherwise it is deleted and re-downloaded,
+6. last check: the file must be a real APK (ZIP header `PK` + End-Of-
+   Central-Directory),
+7. 6 attempts, then the error is shown in the update modal.
+
+`src/services/appUpdate.js` calls the native downloader first and keeps
+RNFS only as a fallback (old phones without the module).
+
 
 ## 36. TeleCaller app - one lead at a time (single-lead queue)
 

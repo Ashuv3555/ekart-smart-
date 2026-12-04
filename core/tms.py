@@ -578,7 +578,7 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
 
     items = [(ids[i:i + chunk], 0, True)
              for i in range(0, len(ids), chunk)]
-    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from core.pool import get_pool
     while items:
         if deadline and time.time() >= deadline:
             if stats is not None:
@@ -586,16 +586,30 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
             break
         nxt = []
         workers = min(BAG_SPLIT_WORKERS, len(items))
-        with ThreadPoolExecutor(max_workers=workers) as ex:
+        ex = get_pool("tms", BAG_SPLIT_WORKERS)
+        try:
             futs = {ex.submit(solve_one, it): it for it in items}
-            for f in as_completed(futs):
+        except RuntimeError:
+            # Hostinger thread limit - sequential chalao (data safe)
+            _bump("no_threads")
+            for it in items:
                 try:
-                    more = f.result()
+                    nxt.extend(solve_one(it))
                 except TmsSearchError:
                     raise
                 except Exception:
-                    more = []
-                nxt.extend(more)
+                    pass
+            items = nxt
+            continue
+        from concurrent.futures import as_completed
+        for f in as_completed(futs):
+            try:
+                more = f.result()
+            except TmsSearchError:
+                raise
+            except Exception:
+                more = []
+            nxt.extend(more)
         items = nxt
     if miss:
         counters["missing"] = len(miss)
@@ -819,7 +833,8 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
     # ── top level: chunks parallel, splits bhi parallel ────────────────
     items = [(ids[i:i + chunk], 0, True)
              for i in range(0, len(ids), chunk)]
-    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from core.pool import get_pool
+    from concurrent.futures import as_completed
     while items:
         if deadline and time.time() >= deadline:
             if stats is not None:
@@ -827,16 +842,29 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
             break
         nxt = []
         workers = min(BAG_SPLIT_WORKERS, len(items))
-        with ThreadPoolExecutor(max_workers=workers) as ex:
+        ex = get_pool("tms", BAG_SPLIT_WORKERS)
+        try:
             futs = {ex.submit(solve_one, it): it for it in items}
-            for f in as_completed(futs):
+        except RuntimeError:
+            # Hostinger thread limit - sequential chalao (data safe)
+            _bump("no_threads")
+            for it in items:
                 try:
-                    more = f.result()
+                    nxt.extend(solve_one(it))
                 except TmsSearchError:
                     raise
                 except Exception:
-                    more = []
-                nxt.extend(more)
+                    pass
+            items = nxt
+            continue
+        for f in as_completed(futs):
+            try:
+                more = f.result()
+            except TmsSearchError:
+                raise
+            except Exception:
+                more = []
+            nxt.extend(more)
         items = nxt
     if miss:
         counters["missing"] = len(miss)

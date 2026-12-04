@@ -140,6 +140,16 @@ export EKART_PRIVATE_DIR="$DOM/private"
 export EKART_RELAY_FALLBACKS="${EKART_RELAY_FALLBACKS:-https://humanrightswing.in/api/relay.php}"
 export PYTHONUNBUFFERED=1
 
+# ── glibc malloc arenas (CRITICAL on Hostinger) ───────────────────────────
+# Hostinger machine par 64 cores hain. glibc default me 8 * NCORES = 512
+# malloc arenas banata hai aur har arena 64 MB ka address space RESERVE
+# karta hai -> 4 GB+ virtual memory. Process ka "Max address space" limit
+# 4 GB hai, so VmSize cap tak pahunch gaya -> naya thread banna IMPOSSIBLE
+# ("RuntimeError: can't start new thread") aur bulk bag job pause ho jata.
+#
+# MALLOC_ARENA_MAX=2 se arenas sirf 2 rehti hain -> VmSize ~200 MB.
+export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
+
 setsid "$PY" "$APP/serve.py" >> "$LOG" 2>&1 < /dev/null &
 echo $! > "$PIDF"
 date +%s > "$STARTED"

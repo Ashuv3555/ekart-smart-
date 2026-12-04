@@ -2532,12 +2532,15 @@ def api_app_update_download(app_key, filename):
     if not p:
         return jsonify({"ok": False,
                         "error": "the update file was not found"}), 404
+    # ⚠️ Content-Length MANUALLY set mat karo!
+    # Flask/Werkzeug `send_file` Range request (206) ko khud handle karta
+    # hai aur sahi Content-Length + Content-Range deta hai. Agar hum yahan
+    # full file size set kar dete hain to 206 response me length galat ho
+    # jata hai (client ko "unexpected end of stream" milta hai aur resume
+    # bhi gadbad hota hai).
     resp = send_file(p, mimetype="application/vnd.android.package-archive",
-                     as_attachment=True, download_name=os.path.basename(p))
-    try:
-        resp.headers["Content-Length"] = str(os.path.getsize(p))
-    except Exception:
-        pass
+                     as_attachment=True, download_name=os.path.basename(p),
+                     conditional=True)
     resp.headers["Cache-Control"] = "no-store"
     return resp
 

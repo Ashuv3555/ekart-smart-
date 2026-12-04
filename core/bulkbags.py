@@ -541,12 +541,31 @@ def _run_chunks(batch, source, fetch, sizes, known_missing):
     ⚠️ Ek chunk fail hone par BAaki chunks ka data ZAYA nahi jata - jo
        chunks success hue unka data turant save hota hai.
     """
-    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from concurrent.futures import as_completed
+    from core.pool import get_pool
     out = []
     fatal = None
     workers = min(QUEUE_PARALLEL, len(batch))
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        futs = {}
+    ex = get_pool("bulkbags", max(QUEUE_PARALLEL, 2))
+
+    def _run_one(c):
+        """Ek queue item ko chalao - (c, ids, miss_set, part_set, stats)."""
+        ids = _item_ids(c, source)
+        if not ids:
+            c["state"] = "done"
+            c["found"] = 0
+            c["missing"] = 0
+            return c, [], set(), set(), {}
+        size = _size_for(c, sizes)
+        miss_set = set(known_missing)
+        part_set = set()
+        st_chunk = {}
+        recs = fetch(ids, chunk=size, missing=miss_set, partial=part_set,
+                     stats=st_chunk)
+        return c, ids, miss_set, part_set, st_chunk, recs
+
+    futs = {}
+    try:
         for c in batch:
             ids = _item_ids(c, source)
             if not ids:
@@ -562,21 +581,38 @@ def _run_chunks(batch, source, fetch, sizes, known_missing):
                            missing=miss_set, partial=part_set,
                            stats=st_chunk)] = (
                 c, ids, miss_set, part_set, st_chunk)
-        for f in as_completed(futs):
-            c, ids, miss_set, part_set, st_chunk = futs[f]
+    except RuntimeError:
+        # Hostinger thread limit - sequential chalao (data safe)
+        futs = {}
+        for c in batch:
             try:
-                recs = f.result() or {}
+                c2, ids, miss_set, part_set, st_chunk, recs = _run_one(c)
             except tms.TmsSearchError as e:
-                # VPN off / relay down - chunk pending rahega (retry hoga)
                 fatal = fatal or e
                 c["tries"] = c.get("tries", 0) + 1
                 continue
             except Exception:
-                recs = {}
-            new_miss = miss_set - set(known_missing)
-            # partial = jinke liye TMS ne data nahi diya (confirm bhi nahi)
-            new_part = part_set - set(recs.keys()) - new_miss
-            out.append((c, recs, new_miss, new_part, st_chunk))
+                continue
+            c["state"] = "done"
+            c["found"] = len(recs or {})
+            c["missing"] = len(miss_set)
+            out.append((c, recs or {}, miss_set, part_set, st_chunk))
+        return out, fatal
+    for f in as_completed(futs):
+        c, ids, miss_set, part_set, st_chunk = futs[f]
+        try:
+            recs = f.result() or {}
+        except tms.TmsSearchError as e:
+            # VPN off / relay down - chunk pending rahega (retry hoga)
+            fatal = fatal or e
+            c["tries"] = c.get("tries", 0) + 1
+            continue
+        except Exception:
+            recs = {}
+        new_miss = miss_set - set(known_missing)
+        # partial = jinke liye TMS ne data nahi diya (confirm bhi nahi)
+        new_part = part_set - set(recs.keys()) - new_miss
+        out.append((c, recs, new_miss, new_part, st_chunk))
     return out, fatal
 
 

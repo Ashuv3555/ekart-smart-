@@ -15,6 +15,23 @@ import threading
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+# ── glibc malloc arenas (Hostinger: 64 cores) ──────────────────────────────
+# 64 cores par glibc 8*64 = 512 arenas banata hai (har ek 64 MB ka address
+# space reserve karta hai) -> virtual memory 4 GB cap tak pahunch jata hai
+# -> naya thread banna impossible ("RuntimeError: can't start new thread")
+# aur bulk bag job pause ho jata hai.
+#
+# ⚠️ Ye env START pe hi padha jaata hai (glibc malloc init), isliye runtime
+# me os.environ set karna kaam nahi karta. Isliye agar set nahi hai to
+# process ko khud hi re-exec karte hain env ke saath (ek baar, safe).
+if not os.environ.get("MALLOC_ARENA_MAX"):
+    _env = dict(os.environ)
+    _env["MALLOC_ARENA_MAX"] = "2"
+    try:
+        os.execve(sys.executable, [sys.executable] + sys.argv, _env)
+    except Exception as e:                       # noqa: BLE001
+        print("[SERVE] malloc arena restart skipped: %s" % e, flush=True)
+
 from waitress import serve  # noqa: E402
 
 from app import app  # noqa: E402

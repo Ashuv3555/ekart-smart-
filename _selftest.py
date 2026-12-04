@@ -4599,6 +4599,46 @@ try:
         bad("tms 205 -> got=%s missing=%s" % (len(_out42d), _miss42d))
     _tms42._api = _api42
     _tms42.bag_multi_track = _fake_bmt42
+
+    # ── 10. thread nahi bana (Hostinger limit) -> SEQUENTIAL chalao ───
+    #     Live par "RuntimeError: can't start new thread" aaya tha -
+    #     job pause ho jata tha. Ab data sequential chalta hai.
+    class _NoThreadPool(object):
+        def submit(self, *a, **kw):
+            raise RuntimeError("can't start new thread")
+
+    def _fake_api_all42(method, path, body=None, timeout=240, **kw):
+        _ids = (body or {}).get("bag_tracking_ids") or []
+        _data = [{"bag_tracking_id": i, "shipment_ids": ["S" + i]}
+                 for i in _ids]
+        return {"status_code": 200,
+                "text": '{"results":[{"data":%s}]}' % _json42.dumps(_data),
+                "error": ""}
+
+    _pool42 = None
+    try:
+        from core import pool as _poolmod42
+        _pool42 = _poolmod42.get_pool
+        _poolmod42.get_pool = lambda name="default", workers=6: _NoThreadPool()
+        _tms42._api = _fake_api_all42
+        _tms42.bag_multi_track = _real_bmt42
+        _miss42e = set()
+        _part42e = set()
+        _out42e = _tms42.bag_multi_track(["THR-%03d" % i for i in range(20)],
+                                         chunk=20, missing=_miss42e,
+                                         partial=_part42e)
+        if len(_out42e) == 20 and not _miss42e:
+            ok("tms bag_multi_track -> thread na bane par bhi data mila "
+               "(sequential fallback, 20/20)")
+        else:
+            bad("tms thread fallback -> got=%s missing=%s"
+                % (len(_out42e), _miss42e))
+    finally:
+        if _pool42 is not None:
+            from core import pool as _poolmod42
+            _poolmod42.get_pool = _pool42
+        _tms42._api = _api42
+        _tms42.bag_multi_track = _fake_bmt42
 except Exception as _e42:
     bad("bulk bag / advance test crash: %s: %s" % (type(_e42).__name__, _e42))
 finally:
