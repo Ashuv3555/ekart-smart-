@@ -304,6 +304,68 @@
                 <th></th></tr></thead>
               <tbody></tbody></table></div>
         </div>
+
+        <!-- 3 · super bulk bag IDs (10,000+) -->
+        <div class="card" style="padding:16px 18px;margin-bottom:14px">
+          <div class="card-head"><h2>3 · Super bulk bag IDs (10,000 and more)</h2>
+            <span class="hint" id="bbAutoHint">Auto-save: on</span></div>
+          <p class="hint" style="margin:0 0 11px">
+            Paste <b>10,000 or more bag IDs</b> (up to 1,00,000). The bags are
+            checked in the background — 200 bags per relay call, 6 calls at a
+            time. Every round is saved, so the job keeps running in the
+            background even if the page is closed or the app restarts.
+            The list is also saved automatically, so you never have to paste
+            it twice.
+          </p>
+          <div class="field">
+            <label for="bbIds">Bag IDs (one per line, or upload a
+              .txt / .csv file)</label>
+            <textarea id="bbIds" class="ta" rows="7"
+              placeholder="EAACWNR-937856&#10;EAACWNR-937857"></textarea>
+          </div>
+          <div class="row-end" style="justify-content:flex-start;align-items:center;
+               gap:14px;flex-wrap:wrap">
+            <input type="file" id="bbFile" accept=".txt,.csv,text/plain,text/csv"
+                   style="max-width:280px;font-size:12px">
+            <label style="display:flex;align-items:center;gap:7px;font-size:13px;
+                   color:var(--fg2)">
+              <input type="checkbox" id="bbShip" checked style="width:auto">
+              Also fetch the shipments of these bags into All Shipments
+            </label>
+            <label style="display:flex;align-items:center;gap:7px;font-size:13px;
+                   color:var(--fg2)">
+              <input type="checkbox" id="bbDetail" style="width:auto">
+              Also fetch customer details (name / address / pincode) — slow
+            </label>
+            <button class="btn primary" id="bbStart">Start bulk bag search</button>
+            <button class="btn ghost" id="bbCancel">Stop</button>
+            <button class="btn ghost" id="bbResume">Resume</button>
+            <button class="btn ghost" id="bbClear">Clear history</button>
+            <span class="hint" id="bbCount"></span>
+          </div>
+          <div id="bbMsg" class="msg"></div>
+          <div id="bbProgress" class="hidden" style="margin-top:12px">
+            <div class="bi-bar" id="bbBarWrap"><i id="bbBar"></i></div>
+            <div id="bbStats" class="kpi-row" style="margin-top:11px"></div>
+          </div>
+
+          <div class="row-end" style="justify-content:flex-start;align-items:center;
+               gap:10px;flex-wrap:wrap;margin-top:14px">
+            <input id="bbName" type="text" autocomplete="off"
+                   placeholder="Name this bag list, e.g. Northeast bags - 04 Dec"
+                   style="flex:1;min-width:240px;padding:9px 11px;
+                          border:1px solid var(--line2);border-radius:9px;
+                          background:var(--card2);color:var(--fg)">
+            <button class="btn primary" id="bbSave">Save this bag list</button>
+            <button class="btn ghost" id="bbForget">Forget auto-saved list</button>
+          </div>
+          <div id="bbListsMsg" class="msg"></div>
+          <div class="table-wrap" style="margin-top:11px">
+            <table class="tbl hover" id="bbTbl">
+              <thead><tr><th>Name</th><th>Bag IDs</th><th>Saved</th>
+                <th></th></tr></thead>
+              <tbody></tbody></table></div>
+        </div>
       </section>
 
       <!-- ─── DASHBOARD ─── -->
@@ -864,15 +926,24 @@
 
         <div class="card" style="padding:14px 16px;margin-bottom:14px">
           <div class="card-head"><h2>1 · Bag IDs</h2>
-            <span class="hint">One bag ID per line</span></div>
+            <span class="hint" id="advBagsHint">One bag ID per line</span></div>
+          <p class="hint" style="margin:0 0 9px">
+            <b>10,000+ bag IDs supported.</b> The list is read in rounds
+            (1,200 bags per round), every round is saved, and the run
+            continues in the background even if the app restarts. The pasted
+            list is auto-saved too, so you never paste it twice.
+          </p>
           <textarea id="advBags" class="ta" rows="4"
             placeholder="EAACWNR-937856&#10;EAACWNR-937857"></textarea>
           <div style="display:flex;gap:9px;align-items:center;flex-wrap:wrap;
                margin-top:11px">
             <button class="btn primary" id="advRunBtn">Run Advance Filter</button>
             <button class="btn ghost" id="advStopBtn" disabled>Stop</button>
+            <button class="btn ghost" id="advLoadList">Load saved bag list</button>
+            <button class="btn ghost" id="advForgetList">Forget auto-saved list</button>
             <span class="hint" id="advProgress">No run yet</span>
           </div>
+          <div id="advBagsMsg" class="msg"></div>
         </div>
 
         <div class="card" style="padding:14px 16px;margin-bottom:14px">
@@ -1449,6 +1520,45 @@
               <thead><tr><th>When</th><th>App</th><th>Person</th>
                 <th>Where</th><th>Error</th></tr></thead>
               <tbody></tbody></table></div>
+        </div>
+
+        <!-- 13 · mobile app auto-update -->
+        <div class="card" style="padding:14px 16px;margin-bottom:14px">
+          <div class="card-head"><h2>13 · Mobile app auto-update</h2>
+            <span class="hint" id="updInfo">—</span></div>
+          <p class="hint" style="margin:0 0 11px">
+            Naya APK yahan upload karo. TeleCaller App aur Delivery Boy App
+            har start par check karte hain ki naya version hai ya nahi —
+            mila to app <b>khud download karke install karne ka prompt
+            dikhata hai</b>. Phone par manually APK bhejne ki zaroorat nahi.
+          </p>
+          <div class="table-wrap" style="margin-bottom:12px">
+            <table class="tbl hover" id="updTbl">
+              <thead><tr><th>App</th><th>Published version</th><th>Size</th>
+                <th>Published</th><th>Notes</th><th></th></tr></thead>
+              <tbody></tbody></table></div>
+          <div class="row-end" style="justify-content:flex-start;gap:10px;
+               flex-wrap:wrap;align-items:center">
+            <select class="sel" id="updApp">
+              <option value="telecaller">TeleCaller App</option>
+              <option value="deliveryboy">Delivery Boy App</option>
+            </select>
+            <input type="file" id="updFile" accept=".apk"
+                   style="max-width:260px;font-size:12px">
+            <button class="btn primary" id="updPublishBtn">Publish update</button>
+            <button class="btn ghost" id="updRefreshBtn">Refresh</button>
+          </div>
+          <div class="field" style="margin-top:11px">
+            <label for="updNotes">What is new in this version (shown in the app)</label>
+            <textarea id="updNotes" class="ta" rows="3"
+              placeholder="Fixed the crash on the home screen&#10;Faster order list"></textarea>
+          </div>
+          <label style="display:flex;align-items:center;gap:7px;font-size:13px;
+                 color:var(--fg2);margin-top:8px">
+            <input type="checkbox" id="updMandatory" style="width:auto">
+            Force update (app me “Later” ka option nahi milega)
+          </label>
+          <div class="msg" id="updMsg"></div>
         </div>
       </section>
 

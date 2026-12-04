@@ -15,9 +15,12 @@ public repo):
                    (e.g. "Northeast 50k - 04 Dec") and load it later.
 
 Files (PRIVATE - gitignored):
-    private/bulk_drafts.json       index (auto draft + named lists)
-    private/bulk_drafts/auto.txt   auto draft - one ID per line
+    private/bulk_drafts.json       index (auto drafts + named lists)
+    private/bulk_drafts/auto_<mode>.txt   auto draft - one ID per line
     private/bulk_drafts/<id>.txt   named list - one ID per line
+
+Modes: "tracking" (tracking IDs) and "bag" (bag IDs) - dono ke auto
+draft alag-alag rehte hain, taaki ek doosre ko overwrite na kare.
 """
 import json
 import os
@@ -33,12 +36,24 @@ except ImportError:                     # direct module import
 PRIVATE_DIR = paths.PRIVATE_DIR
 DRAFT_DIR = os.path.join(PRIVATE_DIR, "bulk_drafts")
 INDEX_FILE = os.path.join(PRIVATE_DIR, "bulk_drafts.json")
-AUTO_FILE = os.path.join(DRAFT_DIR, "auto.txt")
+
+MODES = ("tracking", "bag", "advbag")
+DEFAULT_MODE = "tracking"
 
 MAX_IDS = int(os.environ.get("EKART_DRAFT_MAX_IDS", "200000"))
 MAX_LISTS = 30                     # named lists (purane delete ho jaate hain)
 
 _lock = threading.Lock()
+
+
+def auto_file(mode=DEFAULT_MODE):
+    mode = _mode(mode)
+    return os.path.join(DRAFT_DIR, "auto_%s.txt" % mode)
+
+
+def _mode(mode):
+    m = str(mode or DEFAULT_MODE).strip().lower()
+    return m if m in MODES else DEFAULT_MODE
 
 
 def _stamp():
@@ -133,51 +148,69 @@ def clean_ids(raw):
 
 
 # ── AUTO DRAFT ───────────────────────────────────────────────────────────
-def save_auto(raw, mode="tracking"):
+def save_auto(raw, mode=DEFAULT_MODE):
     """List apne aap save karo (user ke kuch karne ki zaroorat nahi)."""
+    mode = _mode(mode)
     ids = clean_ids(raw)
     with _lock:
         if not ids:
             # khaali list save mat karo - purani draft bach jayegi
-            return {"ok": True, "saved": 0, "count": 0}
-        _write_lines(AUTO_FILE, ids)
+            return {"ok": True, "saved": 0, "count": 0, "mode": mode}
+        path = auto_file(mode)
+        _write_lines(path, ids)
         d = _index()
-        d["auto"] = {"count": len(ids), "mode": mode or "tracking",
-                     "updated": _stamp()}
+        autos = d.get("auto")
+        if not isinstance(autos, dict):
+            autos = {}
+        autos[mode] = {"count": len(ids), "mode": mode, "updated": _stamp()}
+        d["auto"] = autos
         _write_index(d)
     return {"ok": True, "saved": len(ids), "count": len(ids),
-            "mode": mode or "tracking", "updated": _stamp()}
+            "mode": mode, "updated": _stamp()}
 
 
-def auto_info():
+def auto_info(mode=DEFAULT_MODE):
     """Auto draft ki info (IDs ke bina)."""
+    mode = _mode(mode)
     d = _index()
-    a = d.get("auto") or {}
+    autos = d.get("auto")
+    if not isinstance(autos, dict):
+        autos = {}
+    a = autos.get(mode) or {}
     if not a.get("count"):
-        return {"count": 0, "mode": "tracking", "updated": "",
-                "file": AUTO_FILE if os.path.exists(AUTO_FILE) else ""}
-    return {"count": a.get("count") or 0, "mode": a.get("mode") or "tracking",
-            "updated": a.get("updated") or "", "file": AUTO_FILE}
+        return {"count": 0, "mode": mode, "updated": "", "file": ""}
+    return {"count": a.get("count") or 0, "mode": mode,
+            "updated": a.get("updated") or "", "file": auto_file(mode)}
 
 
-def auto_text():
+def auto_text(mode=DEFAULT_MODE):
     """Auto draft ki poori list (textarea me bharne ke liye)."""
-    ids = _read_lines(AUTO_FILE)
-    info = auto_info()
+    mode = _mode(mode)
+    ids = _read_lines(auto_file(mode))
+    info = auto_info(mode)
     info["text"] = "\n".join(ids)
     info["ok"] = True
     return info
 
 
-def clear_auto():
+def clear_auto(mode=None):
+    """Auto draft forget karo (mode None = sab)."""
+    modes = MODES if not mode else (_mode(mode),)
     with _lock:
-        try:
-            if os.path.exists(AUTO_FILE):
-                os.remove(AUTO_FILE)
-        except Exception:
-            pass
+        for m in modes:
+            path = auto_file(m)
+            try:
+                if os.path.exists(path):
+                    os.remove(path)
+            except Exception:
+                pass
         d = _index()
-        d["auto"] = {}
+        autos = d.get("auto")
+        if not isinstance(autos, dict):
+            autos = {}
+        for m in modes:
+            autos.pop(m, None)
+        d["auto"] = autos
         _write_index(d)
     return {"ok": True}
 
@@ -269,4 +302,8 @@ def delete_named(lid):
 
 def overview():
     """Dono cheezon ka summary (list/UI ke liye)."""
-    return {"ok": True, "auto": auto_info(), "lists": list_named()}
+    return {"ok": True,
+            "auto": auto_info(DEFAULT_MODE),
+            "auto_bag": auto_info("bag"),
+            "auto_advbag": auto_info("advbag"),
+            "lists": list_named()}

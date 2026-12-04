@@ -4011,10 +4011,9 @@ section("39. BULK LIST DRAFTS (50k-100k list auto-save + named lists)")
 # sakta hai - dono ka API test.
 from core import bulkdraft as _bd39
 
-_saved39 = (_bd39.INDEX_FILE, _bd39.AUTO_FILE, _bd39.DRAFT_DIR)
+_saved39 = (_bd39.INDEX_FILE, _bd39.DRAFT_DIR)
 _t39 = _tempfile2.mkdtemp(prefix="ekart_draft39_")
 _bd39.INDEX_FILE = os.path.join(_t39, "bulk_drafts.json")
-_bd39.AUTO_FILE = os.path.join(_t39, "bulk_drafts", "auto.txt")
 _bd39.DRAFT_DIR = os.path.join(_t39, "bulk_drafts")
 try:
     _ids39 = ["CMDC00064350%03d" % i for i in range(300)]
@@ -4110,8 +4109,278 @@ try:
 except Exception as _e39:
     bad("bulk draft test crash: %s: %s" % (type(_e39).__name__, _e39))
 finally:
-    _bd39.INDEX_FILE, _bd39.AUTO_FILE, _bd39.DRAFT_DIR = _saved39
+    _bd39.INDEX_FILE, _bd39.DRAFT_DIR = _saved39
     _shutil2.rmtree(_t39, ignore_errors=True)
+
+
+section("40. MOBILE APP AUTO-UPDATE (APK publish + in-app update check)")
+# Admin naya APK publish karta hai -> app startup par check karke khud
+# download + install karta hai. Files PRIVATE storage me rehti hain.
+from core import appupdate as _au40
+
+_saved40 = (_au40.INDEX_FILE, _au40.UPDATE_DIR)
+_t40 = _tempfile2.mkdtemp(prefix="ekart_update40_")
+_au40.INDEX_FILE = os.path.join(_t40, "app_updates.json")
+_au40.UPDATE_DIR = os.path.join(_t40, "updates")
+try:
+    # ek chhota fake APK (asli APK ka structure zaruri nahi - sirf file)
+    _apk40 = os.path.join(_t40, "test.apk")
+    with open(_apk40, "wb") as _f:
+        _f.write(b"PK\x03\x04" + b"0" * 2048)
+    _r40 = _au40.publish("telecaller", _apk40, filename="test.apk",
+                         version_code=42, version_name="1.42",
+                         notes="Test update", mandatory=False)
+    if _r40.get("ok") and (_r40.get("update") or {}).get("version_code") == 42:
+        ok("app update -> APK publish hua (version 42)")
+    else:
+        bad("app update -> publish fail: %s" % _r40)
+    _p40 = _au40.download_path("telecaller", "test.apk")
+    if _p40 and os.path.exists(_p40):
+        ok("app update -> APK file private storage me mili")
+    else:
+        bad("app update -> APK file nahi mili")
+    if not _au40.download_path("telecaller", "../../../etc/passwd"):
+        ok("app update -> path traversal block")
+    else:
+        bad("app update -> path traversal allow ho gaya")
+    _c40 = _au40.check("telecaller", 41)
+    if _c40.get("update") and _c40.get("download_url"):
+        ok("app update -> purane version ko naya mila")
+    else:
+        bad("app update -> naya version nahi mila: %s" % _c40)
+    _c40 = _au40.check("telecaller", 42)
+    if not _c40.get("update"):
+        ok("app update -> same version par update nahi mila")
+    else:
+        bad("app update -> same version par bhi update mila")
+    _c40 = _au40.check("deliveryboy", 41)
+    if not _c40.get("update"):
+        ok("app update -> dusre app ka update mix nahi hua")
+    else:
+        bad("app update -> dusre app ka update mix ho gaya")
+    # API level
+    _c40 = flask_app.test_client()
+    _r40 = _c40.get("/api/app/update?app=telecaller&version_code=41")
+    if _r40.status_code == 200 and (_r40.get_json() or {}).get("update"):
+        ok("GET /api/app/update -> update mila")
+    else:
+        bad("GET /api/app/update -> %s" % _r40.status_code)
+    _r40 = _c40.get("/api/app/update/download/telecaller/test.apk")
+    if _r40.status_code == 200 and len(_r40.get_data()) > 100:
+        ok("GET /api/app/update/download -> APK download hui")
+    else:
+        bad("GET /api/app/update/download -> %s" % _r40.status_code)
+    _r40 = _c40.get("/api/app/updates")
+    if _r40.status_code == 403:
+        ok("GET /api/app/updates -> admin login ke bina block")
+    else:
+        bad("GET /api/app/updates -> %s (403 hona chahiye)" % _r40.status_code)
+    if _admin_id and _admin_pwd:
+        _c40.post("/api/login", json={"uid": _admin_id, "pwd": _admin_pwd})
+    _r40 = _c40.get("/api/app/updates")
+    if _r40.status_code == 200:
+        ok("GET /api/app/updates -> admin ko list mili")
+    else:
+        bad("GET /api/app/updates -> %s" % _r40.status_code)
+    _r40 = _c40.post("/api/app/update/remove", json={"app": "telecaller"})
+    if _r40.status_code == 200:
+        ok("POST /api/app/update/remove -> update hata")
+    else:
+        bad("POST /api/app/update/remove -> %s" % _r40.status_code)
+    _r40 = _c40.get("/api/app/update?app=telecaller&version_code=41")
+    if not (_r40.get_json() or {}).get("update"):
+        ok("app update -> remove ke baad update nahi mila")
+    else:
+        bad("app update -> remove ke baad bhi update mila")
+except Exception as _e40:
+    bad("app update test crash: %s: %s" % (type(_e40).__name__, _e40))
+finally:
+    _au40.INDEX_FILE, _au40.UPDATE_DIR = _saved40
+    _shutil2.rmtree(_t40, ignore_errors=True)
+
+
+section("41. TELECALLER SINGLE-LEAD QUEUE (ek lead ek baar + next lead)")
+# Telecaller app me ek time par SIRF ek lead dikhta hai. Status change ke
+# baad agla lead apne aap aata hai aur wahi lead dobara nahi dikhta.
+from core import ops as _ops41, leads as _leads41, callbacks as _cb41
+from core import advance as _adv41
+
+_saved41 = (_leads41.assignments, _ops41.status_map, _ops41.calls_map,
+            _ops41.current_user, _cb41.due_for_tc, _ops41.log_call,
+            _ops41.set_status, _ops41.touch, _adv41.on_status_changed)
+try:
+    _ids41 = ["BB0000000001", "BB0000000002", "BB0000000003"]
+    _leads41.assignments = lambda: {
+        i: {"tc": "3333333333", "dp": "1111111111"} for i in _ids41}
+    _smap41 = {}
+    _ops41.status_map = lambda: _smap41
+    _ops41.calls_map = lambda: {}
+    _cb41.due_for_tc = lambda mob, limit=500: []
+    _ops41.current_user = lambda: {"mobile": "3333333333", "name": "TC One",
+                                   "role": "tc", "active": True}
+    _ops41.log_call = lambda *a, **k: {}
+    _ops41.set_status = lambda *a, **k: None
+    _ops41.touch = lambda *a, **k: None
+    _adv41.on_status_changed = lambda *a, **k: {"ok": True, "queued": 0}
+
+    _r41 = c.get("/api/app/leads?limit=50&fresh=1")
+    _b41 = _r41.get_json() or {}
+    _fresh41 = [x.get("tracking_id") for x in (_b41.get("rows") or [])]
+    if (_r41.status_code == 200 and len(_fresh41) == 3
+            and _b41.get("fresh") == 3):
+        ok("GET /api/app/leads?fresh=1 -> 3 fresh lead(s)")
+    else:
+        bad("GET /api/app/leads?fresh=1 -> %s %s" % (_r41.status_code, _fresh41))
+
+    _r41 = c.post("/api/app/submit",
+                  json={"tracking_id": "BB0000000001",
+                        "outcome": "not_delivered", "feedback": "test"})
+    _b41 = _r41.get_json() or {}
+    _next41 = (_b41.get("next") or {}).get("tracking_id")
+    if (_r41.status_code == 200 and _next41
+            and _next41 != "BB0000000001"):
+        ok("POST /api/app/submit -> status change ke baad NEXT lead aaya "
+           "(%s)" % _next41)
+    else:
+        bad("POST /api/app/submit -> next lead galat: %s" % _b41)
+
+    # ab lead par status set hai -> fresh queue se hat jaani chahiye
+    _smap41 = {"BB0000000001": {"status": "called", "at": "now"}}
+    _r41 = c.get("/api/app/leads?limit=50&fresh=1")
+    _b41 = _r41.get_json() or {}
+    _fresh41 = [x.get("tracking_id") for x in (_b41.get("rows") or [])]
+    if ("BB0000000001" not in _fresh41 and len(_fresh41) == 2
+            and _b41.get("fresh") == 2):
+        ok("status change ke baad wahi lead dobara nahi dikhti")
+    else:
+        bad("fresh queue me purani lead bachi: %s" % _fresh41)
+
+    # poora list (history) me lead abhi bhi hai
+    _r41 = c.get("/api/app/leads?limit=50")
+    _b41 = _r41.get_json() or {}
+    _all41 = [x.get("tracking_id") for x in (_b41.get("rows") or [])]
+    if "BB0000000001" in _all41 and _b41.get("total") == 3:
+        ok("GET /api/app/leads -> purani lead history list me bani hui hai")
+    else:
+        bad("GET /api/app/leads -> history me lead nahi mili: %s" % _all41)
+
+    # callback due lead dobara dikhni chahiye
+    _cb41.due_for_tc = lambda mob, limit=500: [
+        {"tracking_id": "BB0000000001", "due_at": "2026-12-04 10:00:00"}]
+    _r41 = c.get("/api/app/leads?limit=50&fresh=1")
+    _b41 = _r41.get_json() or {}
+    _fresh41 = [x.get("tracking_id") for x in (_b41.get("rows") or [])]
+    if (_fresh41 and _fresh41[0] == "BB0000000001"
+            and (_b41.get("rows") or [])[0].get("callback_due")):
+        ok("callback due lead sabse pehle dikhti hai (dobara call ke liye)")
+    else:
+        bad("callback due lead pehle nahi dikhi: %s" % _fresh41)
+except Exception as _e41:
+    bad("single lead queue test crash: %s: %s" % (type(_e41).__name__, _e41))
+finally:
+    (_leads41.assignments, _ops41.status_map, _ops41.calls_map,
+     _ops41.current_user, _cb41.due_for_tc, _ops41.log_call,
+     _ops41.set_status, _ops41.touch, _adv41.on_status_changed) = _saved41
+
+
+section("42. SUPER BULK BAG IDs (10k+ background) + ADVANCE BIG LIST RESUME")
+from core import bulkbags as _bb42
+from core import advance as _adv42
+
+_saved42 = (_bb42.STATE_FILE, _bb42.IDS_FILE, _bb42.FOUND_FILE,
+            _bb42.tms.worker_online, _bb42.tms.bag_multi_track,
+            _bb42.tms.secret, _adv42.store.bag_dataset,
+            _adv42.tms.bag_multi_track, _adv42.ingest.merge_bags,
+            _adv42.WORK_DIR)
+_t42 = _tempfile2.mkdtemp(prefix="ekart_bulk42_")
+try:
+    # ── 1. bag list parsing ───────────────────────────────────────────
+    _raw42 = "bag_id\nEAACWNR-937856\nEAACWNR-937857\n\nEAACWNR-937856\n"
+    _ids42 = _bb42.parse_bags(_raw42)
+    if _ids42 == ["EAACWNR-937856", "EAACWNR-937857"]:
+        ok("bulkbags -> list parse (header hata, duplicate hata)")
+    else:
+        bad("bulkbags parse -> %s" % _ids42)
+
+    # ── 2. worker offline par job pause ho jati hai (data safe) ───────
+    _bb42.STATE_FILE = os.path.join(_t42, "bulk_bags_state.json")
+    _bb42.IDS_FILE = os.path.join(_t42, "bulk_bags_ids.txt")
+    _bb42.FOUND_FILE = os.path.join(_t42, "bulk_bags_found.txt")
+    _bb42.tms.secret = lambda: "x" * 21
+    _bb42.tms.worker_online = lambda *a, **k: {"ok": False,
+                                               "reason": "worker offline"}
+    _st42 = {"status": "running", "phase": "multi", "cursor": 0,
+             "total": 2, "done": 0, "found": 0, "errors": 0}
+    _bb42._write_state(_st42)
+    _bb42._write_lines(_bb42.IDS_FILE, ["EAACWNR-937856", "EAACWNR-937857"])
+    _bb42._phase_multi(_st42, ["EAACWNR-937856", "EAACWNR-937857"], None)
+    if (_st42.get("status") == "paused" and "worker" in
+            (_st42.get("error") or "").lower()):
+        ok("bulkbags -> worker offline par pause (list safe, message clear)")
+    else:
+        bad("bulkbags pause -> %s" % _st42.get("error"))
+
+    # ── 3. bag round (chunk 200 x 6) ─────────────────────────────────
+    _called42 = []
+
+    def _fake_bmt(bags, **kw):
+        _called42.append(len(bags))
+        return {b: {"shipment_ids": ["T%s" % b[-3:]]} for b in bags}
+
+    _bb42.tms.bag_multi_track = _fake_bmt
+    _bb42.tms.worker_online = lambda *a, **k: {"ok": True}
+    _st42 = {"status": "running", "phase": "multi", "cursor": 0, "total": 2,
+             "done": 0, "found": 0, "errors": 0}
+    _bb42._write_state(_st42)
+    _bb42._phase_multi(_st42, ["EAACWNR-937856", "EAACWNR-937857"], None)
+    if (_st42.get("status") == "running" and _st42.get("found") == 2
+            and _st42.get("cursor") == 2):
+        ok("bulkbags -> bag round 2 record mila, cursor aage badha")
+    else:
+        bad("bulkbags round -> %s" % _st42)
+
+    # ── 4. advance: 10k bag list chunked + resumable ─────────────────
+    _adv42.WORK_DIR = os.path.join(_t42, "advwork")
+    _adv42.store.bag_dataset = lambda: ([], {})
+    _adv42.tms.bag_multi_track = lambda bags, **kw: {
+        b: {"shipment_ids": ["TC%s" % str(b)]} for b in bags}
+    _adv42.ingest.merge_bags = lambda *a, **k: None
+    _bags42 = ["BAG%05d" % i for i in range(500)]
+    _ids_out42, _missing42, _cur42 = _adv42.tracking_ids_from_bags(
+        _bags42, round_size=200)
+    if (len(_ids_out42) == 500 and _cur42 == 500 and not _missing42):
+        ok("advance -> 500 bag list chunk me process hui (resume cursor ready)")
+    else:
+        bad("advance chunk -> ids=%s cur=%s" % (len(_ids_out42), _cur42))
+    # resume: cursor aage se, pehle wale ids ke saath
+    _ids2_42, _miss2_42, _cur2_42 = _adv42.tracking_ids_from_bags(
+        _bags42, cursor=200, accum_ids=_ids_out42[:200],
+        seen=set(_ids_out42[:200]), round_size=200)
+    if (len(_ids2_42) == 500 and _cur2_42 == 500):
+        ok("advance -> resume ke baad poori list mili (duplicate nahi)")
+    else:
+        bad("advance resume -> ids=%s cur=%s" % (len(_ids2_42), _cur2_42))
+    # work file save / load / clear
+    _run42 = "adv_test_42"
+    _adv42.save_work(_run42, {"cursor": 123, "kept": ["TC1"]})
+    _w42 = _adv42.load_work(_run42)
+    if _w42.get("cursor") == 123:
+        ok("advance -> work checkpoint save/load")
+    else:
+        bad("advance work -> %s" % _w42)
+    _adv42.clear_work(_run42)
+    if not _adv42.load_work(_run42):
+        ok("advance -> work checkpoint clear")
+    else:
+        bad("advance -> work clear nahi hua")
+except Exception as _e42:
+    bad("bulk bag / advance test crash: %s: %s" % (type(_e42).__name__, _e42))
+finally:
+    (_bb42.STATE_FILE, _bb42.IDS_FILE, _bb42.FOUND_FILE,
+     _bb42.tms.worker_online, _bb42.tms.bag_multi_track, _bb42.tms.secret,
+     _adv42.store.bag_dataset, _adv42.tms.bag_multi_track,
+     _adv42.ingest.merge_bags, _adv42.WORK_DIR) = _saved42
+    _shutil2.rmtree(_t42, ignore_errors=True)
 
 
 section("8. SECRET SCAN")

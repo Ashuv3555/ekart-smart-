@@ -39,6 +39,7 @@ except ImportError:                     # direct module import
 PRIVATE_DIR = paths.PRIVATE_DIR
 ADVANCE_DIR = os.path.join(PRIVATE_DIR, "advance")
 ASSET_DIR = os.path.join(ADVANCE_DIR, "assets")
+WORK_DIR = os.path.join(ADVANCE_DIR, "work")
 STATE_FILE = os.path.join(PRIVATE_DIR, "advance.json")
 BRIDGE_FILE = os.path.join(PRIVATE_DIR, "bridge_sides.json")
 
@@ -224,10 +225,52 @@ def asset_path(run_id):
     return os.path.join(ASSET_DIR, "%s.json" % run_id)
 
 
+def asset_dir(run_id):
+    """Bade run ke liye records ke part files (RAM me na aayein)."""
+    return os.path.join(ASSET_DIR, "%s.d" % run_id)
+
+
 def save_asset(run_id, payload):
     os.makedirs(ASSET_DIR, exist_ok=True)
     _write(asset_path(run_id), payload, compact=True)
     return asset_path(run_id)
+
+
+def save_asset_part(run_id, idx, recs):
+    """Ek bulk-search chunk ka record part file me (resume ke liye)."""
+    d = asset_dir(run_id)
+    os.makedirs(d, exist_ok=True)
+    _write(os.path.join(d, "rec_%05d.json" % int(idx)), recs or {},
+           compact=True)
+    return d
+
+
+def save_asset_manifest(run_id, payload):
+    """Chunked asset ka manifest (records part files me rehte hain)."""
+    payload = dict(payload or {})
+    payload["chunked"] = True
+    payload.setdefault("records", {})
+    payload["records_file"] = asset_dir(run_id)
+    return save_asset(run_id, payload)
+
+
+def asset_records(run_id):
+    """Saare parts merge karke records (chhoti run - manifest se)."""
+    asset = load_asset(run_id) or {}
+    if not asset.get("chunked"):
+        return asset.get("records") or {}
+    out = {}
+    d = asset.get("records_file") or asset_dir(run_id)
+    try:
+        names = sorted(os.listdir(d))
+    except Exception:
+        return {}
+    for n in names:
+        if not n.startswith("rec_"):
+            continue
+        part = _read(os.path.join(d, n), {}) or {}
+        out.update(part)
+    return out
 
 
 def load_asset(run_id):
@@ -236,6 +279,54 @@ def load_asset(run_id):
 
 def asset_exists(run_id):
     return os.path.exists(asset_path(run_id))
+
+
+# ── WORK / CHECKPOINT (bade run ka resume) ───────────────────────────────
+def work_path(run_id):
+    return os.path.join(WORK_DIR, "%s.json" % run_id)
+
+
+def load_work(run_id):
+    """Checkpoint - private/advance/work/<run_id>.json"""
+    return _read(work_path(run_id), {}) or {}
+
+
+def save_work(run_id, data):
+    os.makedirs(WORK_DIR, exist_ok=True)
+    _write(work_path(run_id), data or {}, compact=True)
+    return work_path(run_id)
+
+
+def clear_work(run_id):
+    try:
+        p = work_path(run_id)
+        if os.path.exists(p):
+            os.remove(p)
+    except Exception:
+        pass
+
+
+# ── BAG LIST FILE (bade list run record me nahi - JSON chhota rahe) ──────
+BAGS_INLINE_MAX = 500
+
+
+def bags_file_path(run_id):
+    return os.path.join(WORK_DIR, "%s_bags.txt" % run_id)
+
+
+def write_bags_file(run_id, bags):
+    os.makedirs(WORK_DIR, exist_ok=True)
+    with open(bags_file_path(run_id), "w", encoding="utf-8") as f:
+        f.write("\n".join(str(b) for b in (bags or [])))
+    return bags_file_path(run_id)
+
+
+def read_bags_file(run_id):
+    try:
+        with open(bags_file_path(run_id), encoding="utf-8") as f:
+            return [x.strip() for x in f if x.strip()]
+    except Exception:
+        return []
 
 
 # ── BRIDGE SIDES (telecaller / delivery boy) ─────────────────────────────
@@ -423,52 +514,98 @@ def dp_route_order():
 
 
 # ── BAG -> TRACKING IDs ──────────────────────────────────────────────────
-def tracking_ids_from_bags(bag_ids, progress=None):
-    """Bag IDs se tracking IDs (local store pehle, phir TMS)."""
-    bags, index = store.bag_dataset()
+# Ek relay call me poora bag list nahi jaata - nginx 60 s par request
+# maar deta hai. Isliye badi list (10k+) chhoti rounds me jaati hai aur
+# har round ke baad cursor save hota hai (resume ke liye).
+BAG_ROUND = int(os.environ.get("EKART_ADV_BAG_ROUND", "1200"))
+BAG_DEADLINE = int(os.environ.get("EKART_ADV_BAG_DEADLINE", "40"))
+
+
+def tracking_ids_from_bags(bag_ids, progress=None, cursor=0, round_size=None,
+                            deadline_sec=None, on_round=None, accum_ids=None,
+                            seen=None):
+    """Bag IDs se tracking IDs (local store pehle, phir TMS).
+
+    Returns (ids, missing, next_cursor).
+
+    `cursor`       - kahan se shuru karna hai (resume ke liye)
+    `round_size`   - ek relay call me kitne bag IDs (default BAG_ROUND)
+    `deadline_sec` - ek call me max kitne second (nginx 60 s limit)
+    `on_round`     - har round ke baad callback(done, total, ids, missing)
+    `accum_ids`    - pehle se mili hui IDs (resume ke liye)
+    `seen`         - pehle se dekhi hui IDs ka set (resume ke liye)
+    """
+    round_size = int(round_size or BAG_ROUND)
+    deadline_sec = int(deadline_sec or BAG_DEADLINE)
+    bags_data, index = store.bag_dataset()
     local = {}
-    for b in bags:
+    for b in bags_data:
         bid = (b.get("bag_tracking_id") or b.get("bag_id") or "").strip()
         if bid:
             local[bid.upper()] = b.get("shipment_ids") or []
     for sid, ids in (index or {}).items():
         local.setdefault(str(sid).upper(), list(ids or []))
 
-    out = []
-    seen = set()
+    out = list(accum_ids or [])
+    seen = set(seen) if seen is not None else set(out)
     missing = []
-    for bid in bag_ids:
-        key = str(bid or "").strip().upper()
-        ids = local.get(key)
-        if ids:
-            for s in ids:
-                if s and s not in seen:
-                    seen.add(s)
-                    out.append(s)
-        else:
-            missing.append(str(bid or "").strip())
-        if progress:
-            progress(len(out), 0, "bags: %s" % bid)
-
-    # local store me nahi jo bags -> TMS se
-    if missing:
-        try:
-            recs = tms.bag_multi_track(missing, chunk=200, timeout=280)
-        except Exception:
-            recs = {}
-        for bid, rec in (recs or {}).items():
-            ids = (rec or {}).get("shipment_ids") or []
-            for s in ids:
-                if s and s not in seen:
-                    seen.add(s)
-                    out.append(s)
-        try:
-            if recs:
-                ingest.merge_bags(recs, store.DATA_DIR)
-                store.reload()
-        except Exception:
-            pass
-    return out, missing
+    bag_ids = [str(b or "").strip() for b in (bag_ids or [])]
+    cur = int(cursor or 0)
+    total = len(bag_ids)
+    while cur < total:
+        round_bags = bag_ids[cur:cur + round_size]
+        # ── 1. local store me jo bags hain unke tracking IDs ──────────
+        need_tms = []
+        for bid in round_bags:
+            key = bid.upper()
+            ids = local.get(key)
+            if ids:
+                for s in ids:
+                    if s and s not in seen:
+                        seen.add(s)
+                        out.append(s)
+            else:
+                need_tms.append(bid)
+            if progress:
+                progress(len(out), 0, "bags: %s" % bid)
+        # ── 2. bache hue bags TMS se (chunk 200, 6 parallel) ───────────
+        if need_tms:
+            try:
+                recs = tms.bag_multi_track(
+                    need_tms, chunk=200, timeout=280,
+                    deadline=time.time() + deadline_sec)
+            except Exception:
+                recs = {}
+            for bid, rec in (recs or {}).items():
+                ids = (rec or {}).get("shipment_ids") or []
+                for s in ids:
+                    if s and s not in seen:
+                        seen.add(s)
+                        out.append(s)
+            try:
+                if recs:
+                    ingest.merge_bags(recs, store.DATA_DIR)
+                    store.clear_cache()
+                    bags_data, index = store.bag_dataset()
+                    for b in bags_data:
+                        bid = (b.get("bag_tracking_id")
+                               or b.get("bag_id") or "").strip()
+                        if bid:
+                            local[bid.upper()] = b.get("shipment_ids") or []
+            except Exception:
+                pass
+            # jo bag TMS se bhi nahi mila
+            got = set(str(k).upper() for k in (recs or {}).keys())
+            for bid in need_tms:
+                if bid.upper() not in got and bid not in missing:
+                    missing.append(bid)
+        cur += len(round_bags)
+        if on_round:
+            try:
+                on_round(cur, total, out, missing)
+            except Exception:
+                pass
+    return out, missing, cur
 
 
 # ── AUTO PINCODE-WISE DP ASSIGNMENT ──────────────────────────────────────
@@ -961,10 +1098,16 @@ def start(bag_ids, cfg=None, run_id=None):
     cfg = cfg or config()
     rid = run_id or ("adv_" + time.strftime("%Y%m%d_%H%M%S") +
                      "_" + os.urandom(2).hex())
+    # badi bag list run record me nahi - file me (JSON chhota rehta hai,
+    # warna har update par 2 MB ka JSON rewrite hota)
+    bags_inline = len(bags) <= BAGS_INLINE_MAX
+    if not bags_inline:
+        write_bags_file(rid, bags)
     rec = {
         "id": rid, "created": _stamp(), "created_ts": time.time(),
         "status": "running", "phase": "starting", "step": "",
-        "bags": bags, "bags_total": len(bags),
+        "bags": (bags if bags_inline else []), "bags_total": len(bags),
+        "bags_file": (not bags_inline),
         "tracking_ids": 0, "excluded": 0, "found": 0,
         "working_count": 0, "assigned": 0,
         "bridge_tc": 0, "bridge_dp": 0, "error": "", "log": [],
@@ -990,18 +1133,56 @@ def _pipeline(run_id, bags, cfg, progress):
             def progress(done=0, total=0, message=""):
                 return None
         try:
-            # ── 1. bag IDs -> tracking IDs ──────────────────────────
+            work = load_work(run_id) or {}
+            # ── 1. bag IDs -> tracking IDs (chunked + checkpoint) ─────
             update_run(run_id, phase="extracting", step="Reading bag IDs")
-            _log(run_id, "extracting tracking IDs from %d bag(s)" % len(bags))
-            ids, missing = tracking_ids_from_bags(
-                bags, progress=lambda d, t, m: progress(d, 0, m))
+            ids = list(work.get("ids") or [])
+            seen = set(ids)
+            missing_prev = list(work.get("missing") or [])
+            cursor = int(work.get("bag_cursor") or 0)
+            if cursor < len(bags):
+                _log(run_id, "extracting tracking IDs from %d bag(s) "
+                             "(starting at %d)" % (len(bags), cursor))
+
+                def _save_round(done, total, got, miss):
+                    work["ids"] = got
+                    work["missing"] = miss
+                    work["bag_cursor"] = done
+                    work["updated"] = _stamp()
+                    save_work(run_id, work)
+                    update_run(run_id, tracking_ids=len(got),
+                               step="Reading bag IDs (%d/%d)" % (done, total))
+                    progress(done, total, "reading bags %d/%d" % (done, total))
+
+                ids, missing_new, cursor = tracking_ids_from_bags(
+                    bags, progress=lambda d, t, m: progress(d, 0, m),
+                    cursor=cursor, accum_ids=ids, seen=seen,
+                    on_round=_save_round)
+                missing = list(dict.fromkeys(missing_prev + missing_new))
+                work["ids"] = ids
+                work["missing"] = missing
+                work["bag_cursor"] = cursor
+                work["updated"] = _stamp()
+                save_work(run_id, work)
+            else:
+                missing = missing_prev
             _log(run_id, "%d tracking IDs found (%d bag(s) not in the store)"
                  % (len(ids), len(missing)))
-            update_run(run_id, tracking_ids=len(ids), missing_bags=missing)
+            update_run(run_id, tracking_ids=len(ids),
+                       missing_bags=len(missing),
+                       missing_bags_list=(missing if len(missing) <= 500
+                                          else []))
 
             # ── 2. prefix exclusion ─────────────────────────────────
             update_run(run_id, phase="filtering", step="Applying prefix filter")
-            kept, hidden = filter_tracking_ids(ids, cfg)
+            kept = list(work.get("kept") or [])
+            hidden = int(work.get("hidden") or 0)
+            if not kept and ids:
+                kept, hidden = filter_tracking_ids(ids, cfg)
+                work["kept"] = kept
+                work["hidden"] = hidden
+                work["updated"] = _stamp()
+                save_work(run_id, work)
             _log(run_id, "prefix filter: %d kept, %d hidden" % (len(kept), hidden))
             update_run(run_id, excluded=hidden, phase="bulk-search",
                        step="Bulk search")
@@ -1010,43 +1191,69 @@ def _pipeline(run_id, bags, cfg, progress):
             if not kept:
                 raise RuntimeError("every tracking ID was filtered out")
             chunk = int(cfg.get("chunk") or 1000)
-            recs = {}
             chunks = [kept[i:i + chunk] for i in range(0, len(kept), chunk)]
-            for i, ch in enumerate(chunks):
-                progress(i, len(chunks), "bulk search chunk %d/%d"
+            search_done = int(work.get("search_done") or 0)
+            found = int(work.get("found") or 0)
+            pins = working_pincodes(cfg)
+            rows = list(work.get("rows") or [])
+            row_pins = dict(work.get("row_pins") or {})
+            for i in range(search_done, len(chunks)):
+                ch = chunks[i]
+                try:
+                    got = tms.multi_track(ch, chunk=chunk, timeout=280)
+                except Exception as e:
+                    got = {}
+                    _log(run_id, "bulk search chunk %d failed: %s"
+                         % (i + 1, e))
+                if got:
+                    try:
+                        ingest.merge_shipments(got, store.DATA_DIR)
+                    except Exception as e:
+                        _log(run_id, "store merge skipped: %s" % e)
+                    # records part file me (RAM me 1 lakh record nahi aate)
+                    save_asset_part(run_id, i, got)
+                    found += len(got)
+                    try:
+                        store.clear_cache()
+                    except Exception:
+                        pass
+                # ── 4. pincode-wise filter (chunk by chunk) ──────────
+                # Records ek chunk me hi RAM me rehte hain - 1 lakh
+                # shipment ka pura data kabhi memory me nahi aata.
+                for sid in ch:
+                    pin = _pin_for(sid, (got or {}).get(sid) or {})
+                    if cfg.get("use_pincode_filter") and pins and pin not in pins:
+                        continue
+                    rows.append({"shipment_id": sid, "pincode": pin})
+                    row_pins[sid] = pin
+                work["rows"] = rows
+                work["row_pins"] = row_pins
+                work["search_done"] = i + 1
+                work["found"] = found
+                work["updated"] = _stamp()
+                save_work(run_id, work)
+                update_run(run_id, found=found, working_count=len(rows),
+                           step="Bulk search chunk %d/%d" % (i + 1, len(chunks)))
+                progress(i + 1, len(chunks), "bulk search chunk %d/%d"
                          % (i + 1, len(chunks)))
-                got = tms.multi_track(ch, chunk=chunk, timeout=280)
-                recs.update(got or {})
-                _log(run_id, "bulk search chunk %d/%d -> %d record(s)"
-                     % (i + 1, len(chunks), len(got or {})))
-            _log(run_id, "bulk search done - %d record(s)" % len(recs))
+                _log(run_id, "bulk search chunk %d/%d -> %d record(s), "
+                             "%d working row(s)"
+                     % (i + 1, len(chunks), len(got or {}), len(rows)))
+            _log(run_id, "bulk search done - %d record(s)" % found)
 
-            # permanent data asset
-            save_asset(run_id, {
+            # permanent data asset (records part files me - RAM safe)
+            save_asset_manifest(run_id, {
                 "run_id": run_id, "created": _stamp(),
-                "bags": bags, "tracking_ids": kept,
-                "records": recs, "count": len(recs),
+                "bags": (bags if len(bags) <= 5000 else []),
+                "bags_total": len(bags),
+                "tracking_ids": kept,
+                "records": {}, "count": found,
                 "excluded": hidden,
             })
-            _log(run_id, "data asset saved (%d record(s))" % len(recs))
-            update_run(run_id, found=len(recs), asset=asset_path(run_id))
+            _log(run_id, "data asset saved (%d record(s))" % found)
+            update_run(run_id, found=found, asset=asset_path(run_id))
 
-            try:
-                if recs:
-                    ingest.merge_shipments(recs, store.DATA_DIR)
-                    store.reload()
-            except Exception as e:
-                _log(run_id, "store merge skipped: %s" % e)
-
-            # ── 4. pincode-wise filter = working data ───────────────
-            update_run(run_id, phase="pincode", step="Pincode-wise filter")
-            pins = working_pincodes(cfg)
-            rows = []
-            for sid in kept:
-                pin = _pin_for(sid, recs.get(sid) or {})
-                if cfg.get("use_pincode_filter") and pins and pin not in pins:
-                    continue
-                rows.append({"shipment_id": sid, "pincode": pin})
+            # ── 4b. working data summary ────────────────────────────
             _log(run_id, "pincode filter -> %d working row(s) (%d serve pincode(s))"
                  % (len(rows), len(pins)))
             update_run(run_id, working_count=len(rows))
@@ -1054,6 +1261,7 @@ def _pipeline(run_id, bags, cfg, progress):
             if not rows:
                 _log(run_id, "no rows left after the pincode filter")
                 update_run(run_id, status="done", phase="done", step="done")
+                clear_work(run_id)
                 return {"run_id": run_id, "working": 0}
 
             # ── 5. single search (full customer record) ─────────────
@@ -1072,19 +1280,18 @@ def _pipeline(run_id, bags, cfg, progress):
                 if recs2:
                     try:
                         ingest.merge_shipments(recs2, store.DATA_DIR)
-                        store.reload()
+                        store.clear_cache()
                     except Exception as e:
                         _log(run_id, "single search merge skipped: %s" % e)
                 _log(run_id, "single search done - %d record(s)" % len(recs2))
                 # customer pincode se working rows dobara filter
                 refined = []
                 for r in rows:
-                    pin = _pin_for(r["shipment_id"], recs.get(r["shipment_id"])
-                                   or {})
+                    sid = r["shipment_id"]
+                    pin = _pin_for(sid, {"delivery_pincode": row_pins.get(sid)})
                     if cfg.get("use_pincode_filter") and pins and pin not in pins:
                         continue
-                    refined.append({"shipment_id": r["shipment_id"],
-                                    "pincode": pin})
+                    refined.append({"shipment_id": sid, "pincode": pin})
                 if refined:
                     rows = refined
                     update_run(run_id, working_count=len(rows))
@@ -1124,17 +1331,53 @@ def _pipeline(run_id, bags, cfg, progress):
 
             update_run(run_id, status="done", phase="done", step="done")
             _log(run_id, "run finished")
+            clear_work(run_id)
             try:
                 paths.trim_memory()
             except Exception:
                 pass
             return {"run_id": run_id, "working": len(rows),
-                    "found": len(recs), "asset": asset_path(run_id)}
+                    "found": found, "asset": asset_path(run_id)}
         except Exception as e:
             msg = "%s: %s" % (type(e).__name__, e)
             _log(run_id, "FAILED - " + msg)
             update_run(run_id, status="error", phase="error", error=msg)
             raise
+
+
+# ── RESUME (app restart ke baad adhoora run) ─────────────────────────────
+def resume_if_needed():
+    """App restart (45 min) ke baad adhoora run checkpoint se continue karo.
+
+    Bade bag lists (10k+) me run bahut lamba chalta hai - bina resume ke
+    har restart par kaam shuru se hota.
+    """
+    rs = runs()
+    pending = [(rid, rec) for rid, rec in rs.items()
+               if (rec.get("status") or "") == "running"]
+    if not pending:
+        return {"ok": True, "skipped": True, "runs": 0}
+    if _run_lock.locked():
+        return {"ok": True, "already": True}
+    pending.sort(key=lambda kv: -(kv[1].get("created_ts") or 0))
+    rid, rec = pending[0]
+    bags = list(rec.get("bags") or [])
+    if not bags:
+        bags = read_bags_file(rid)
+    if not bags:
+        update_run(rid, status="paused", error="the bag ID list is missing")
+        return {"ok": True, "skipped": True, "reason": "no bag list"}
+    cfg = config()
+
+    def work(progress):
+        return _pipeline(rid, bags, cfg, progress)
+
+    job_id = jobs.start(work, kind="advance", meta={"run_id": rid,
+                                                    "bags": len(bags),
+                                                    "resumed": True})
+    update_run(rid, job_id=job_id, status="running")
+    _log(rid, "run resumed after restart (checkpoint se continue)")
+    return {"ok": True, "job_id": job_id, "run_id": rid, "bags": len(bags)}
 
 
 def _run_bridges(run_id, rows, cfg, sides=("tc", "dp")):

@@ -30,11 +30,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from flask import (Flask, Response, jsonify, redirect, render_template, request,
                    send_file, session, url_for)
 
-from core import (advance, adminsec, auth, backup, bagfollow, bulkassign,
-                   bulkdraft, bulkimport, bulkpull, callbacks, capacity, contact,
-                   contact_bulk, crashes, dailysummary, delivery, dpareas,
-                   exporter, export_job, ingest, jobs, leads, ops, pincodes,
-                   purge, retryq, settings, sheets_mirror, sq, store, tms)
+from core import (advance, adminsec, appupdate, auth, backup, bagfollow,
+                   bulkassign, bulkbags, bulkdraft, bulkimport, bulkpull,
+                   callbacks, capacity, contact, contact_bulk, crashes,
+                   dailysummary, delivery, dpareas, exporter, export_job,
+                   ingest, jobs, leads, ops, pincodes, purge, retryq,
+                   settings, sheets_mirror, sq, store, tms)
 
 # Hostinger ke nginx front proxy ka hard timeout 60 second hai (uske
 # baad 504/307 milta hai). Isliye har search ko usse pehle complete karna
@@ -43,6 +44,8 @@ SEARCH_BUDGET_SEC = int(os.environ.get("EKART_SEARCH_BUDGET_SEC", "45"))
 
 app = Flask(__name__, template_folder="templates", static_folder="static")
 app.config["JSON_SORT_KEYS"] = False
+# 8 MB - normal API calls ke liye. App update ka APK upload bade hota hai
+# (~25 MB) - uske liye limit route par badha diya gaya hai.
 app.config["MAX_CONTENT_LENGTH"] = 8 * 1024 * 1024
 # Static files are cached by the browser for a week, so a deployment would
 # keep serving the old CSS / JS. The templates append a file-based version
@@ -1233,18 +1236,20 @@ def api_bulk_draft_auto():
     """Auto-saved draft of the big ID list.
 
     GET    -> the saved list (restored in the textarea)
+              ?mode=tracking|bag
     POST   -> save now  Body: {"ids": "<text or list>", "mode": "tracking"}
     DELETE -> forget the auto draft
     """
+    mode = request.args.get("mode") or "tracking"
     if request.method == "GET":
-        return jsonify(bulkdraft.auto_text())
+        return jsonify(bulkdraft.auto_text(mode))
     if request.method == "DELETE":
-        return jsonify(bulkdraft.clear_auto())
+        return jsonify(bulkdraft.clear_auto(mode))
     p = request.get_json(silent=True) or {}
     raw = p.get("ids")
     if raw is None:
         raw = p.get("text")
-    return jsonify(bulkdraft.save_auto(raw, mode=p.get("mode") or "tracking"))
+    return jsonify(bulkdraft.save_auto(raw, mode=p.get("mode") or mode))
 
 
 @app.route("/api/bulk-draft/list", methods=["POST"])
@@ -1265,6 +1270,56 @@ def api_bulk_draft_list(lid):
         return jsonify(bulkdraft.delete_named(lid))
     r = bulkdraft.named_text(lid)
     return jsonify(r) if r.get("ok") else (jsonify(r), 404)
+
+
+# ── SUPER BULK BAG IDs (10,000+ bag IDs, background) ─────────────────────
+@app.route("/api/bulk-bags", methods=["GET", "POST"])
+def api_bulk_bags():
+    """Super bulk bag search - 10,000 se 1,00,000 bag IDs.
+
+    GET  -> current progress
+    POST -> start
+      Body: {"bag_ids": "<text or list>", "with_shipments": true,
+             "with_detail": false}
+
+    Background job hai - 6 chunk ek saath, har round ke baad checkpoint,
+    app restart ho jaaye to apne aap wahi se continue hota hai.
+    """
+    if request.method == "GET":
+        return jsonify({"ok": True, "bags": bulkbags.status()})
+    p = request.get_json(silent=True) or {}
+    raw = p.get("bag_ids")
+    if raw is None:
+        raw = p.get("ids")
+    if raw is None:
+        raw = p.get("text")
+    bags = bulkbags.parse_bags(raw)
+    if not bags:
+        return jsonify({"ok": False,
+                        "error": "No bag IDs found in the list"}), 400
+    r = bulkbags.start(bags,
+                       with_shipments=p.get("with_shipments", True),
+                       with_detail=bool(p.get("with_detail")))
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+@app.route("/api/bulk-bags/cancel", methods=["POST"])
+def api_bulk_bags_cancel():
+    """Chalu bulk bag search rok do (jo save ho chuka hai wahi rahega)."""
+    return jsonify(bulkbags.cancel())
+
+
+@app.route("/api/bulk-bags/resume", methods=["POST"])
+def api_bulk_bags_resume():
+    """Paused bulk bag search wapas chalao."""
+    r = bulkbags.resume()
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+@app.route("/api/bulk-bags/clear", methods=["POST"])
+def api_bulk_bags_clear():
+    """Bulk bag search ka history + list file hatao."""
+    return jsonify(bulkbags.clear())
 
 
 # ── BAG FOLLOW-UP (bag ke shipments -> All Shipments) ────────────────────
@@ -2146,6 +2201,16 @@ def api_advance_asset(run_id):
     """Permanent data asset download (JSON)."""
     if not advance.asset_exists(run_id):
         return jsonify({"ok": False, "error": "asset not found"}), 404
+    asset = advance.load_asset(run_id) or {}
+    if asset.get("chunked"):
+        # bade run ke records part files me hain - download ke liye join
+        asset["records"] = advance.asset_records(run_id)
+        body = json.dumps(asset, ensure_ascii=False, indent=1)
+        resp = app.response_class(
+            body, mimetype="application/json",
+            headers={"Content-Disposition":
+                     "attachment; filename=advance_%s.json" % run_id})
+        return resp
     return send_file(advance.asset_path(run_id), mimetype="application/json",
                      as_attachment=True,
                      download_name="advance_%s.json" % run_id)
@@ -2351,6 +2416,177 @@ def api_app_crashes_clear():
     return jsonify(crashes.clear())
 
 
+# ── MOBILE APP AUTO-UPDATE ───────────────────────────────────────────────
+@app.route("/api/app/update", methods=["GET"])
+def api_app_update():
+    """App startup par update check.
+
+    GET /api/app/update?app=telecaller&version_code=25
+
+    Login zaruri nahi - app user login se pehle bhi update check kar
+    sakta hai (naya version turant milega).
+    """
+    app_key = (request.args.get("app") or "telecaller").strip().lower()
+    try:
+        current = int(request.args.get("version_code") or 0)
+    except Exception:
+        current = 0
+    return jsonify(appupdate.check(app_key, current))
+
+
+@app.route("/api/app/update/download/<app_key>/<path:filename>")
+def api_app_update_download(app_key, filename):
+    """Published APK download (app khud naya APK yahin se leta hai)."""
+    p = appupdate.download_path(app_key, filename)
+    if not p:
+        return jsonify({"ok": False,
+                        "error": "the update file was not found"}), 404
+    resp = send_file(p, mimetype="application/vnd.android.package-archive",
+                     as_attachment=True, download_name=os.path.basename(p))
+    try:
+        resp.headers["Content-Length"] = str(os.path.getsize(p))
+    except Exception:
+        pass
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.route("/api/app/updates", methods=["GET"])
+def api_app_updates_admin():
+    """Admin: published app updates (version + file info)."""
+    err = _admin_only()
+    if err:
+        return err
+    return jsonify({"ok": True, "updates": appupdate.all_updates()})
+
+
+@app.route("/api/app/update/publish", methods=["POST"])
+def api_app_update_publish():
+    """Admin: naya APK publish karo (app me hi download + install hoga).
+
+    Form-data: app, file (APK), notes, mandatory, version_code,
+    version_name (version code/name khud APK se detect ho jate hain).
+    """
+    err = _admin_only()
+    if err:
+        return err
+    # APK ~25 MB hota hai - is request par body limit badi (global 8 MB hai)
+    try:
+        request.max_content_length = 220 * 1024 * 1024
+    except Exception:
+        pass
+    app_key = (request.form.get("app") or "telecaller").strip().lower()
+    if app_key not in appupdate.APPS:
+        return jsonify({"ok": False, "error": "unknown app"}), 400
+    f = request.files.get("file")
+    if not f or not f.filename:
+        return jsonify({"ok": False,
+                        "error": "choose the APK file to upload"}), 400
+    notes = request.form.get("notes") or ""
+    mandatory = str(request.form.get("mandatory") or "").lower() in (
+        "1", "true", "yes", "on")
+    vc = request.form.get("version_code") or None
+    vn = request.form.get("version_name") or None
+    tmp_dir = os.path.join(appupdate.UPDATE_DIR, "_tmp")
+    os.makedirs(tmp_dir, exist_ok=True)
+    tmp = os.path.join(tmp_dir, "%s_%s" % (os.getpid(), os.urandom(3).hex()))
+    try:
+        f.save(tmp)
+        r = appupdate.publish(app_key, tmp, filename=f.filename,
+                              version_code=vc, version_name=vn,
+                              notes=notes, mandatory=mandatory)
+    except Exception as e:                       # noqa: BLE001
+        r = {"ok": False, "error": "could not store the APK: %s" % e}
+    finally:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+    if not r.get("ok"):
+        return jsonify(r), 400
+    return jsonify({"ok": True, "update": r.get("update"),
+                    "updates": appupdate.all_updates()})
+
+
+@app.route("/api/app/update/remove", methods=["POST"])
+def api_app_update_remove():
+    """Admin: published update hata do (app ko update nahi milega)."""
+    err = _admin_only()
+    if err:
+        return err
+    p = request.get_json(silent=True) or {}
+    app_key = (p.get("app") or "telecaller").strip().lower()
+    if app_key not in appupdate.APPS:
+        return jsonify({"ok": False, "error": "unknown app"}), 400
+    r = appupdate.remove(app_key)
+    r["updates"] = appupdate.all_updates()
+    return jsonify(r)
+
+
+def _tc_lead_is_fresh(row, sm):
+    """Lead pehle se call / status ho chuki hai?
+
+    Telecaller ke flow me har lead SIRF EK baar dikhni chahiye. Jaise hi
+    status change hota hai, lead queue se hat jaati hai aur agla lead
+    aata hai. Sirf callback-due leads dobara dikhti hain (customer ne
+    bola hai ki dobara call karo).
+    """
+    if row.get("callback_due"):
+        return True
+    sid = row.get("tracking_id") or ""
+    stt = (sm.get(sid) or {}).get("status") or ""
+    return (not stt) or stt == ops.STATUS_PENDING
+
+
+def _tc_lead_rows(mobile, status_map=None, calls_map=None, fresh_only=False):
+    """Telecaller ke leads - calling order me.
+
+    Order: callback due pehle, phir jis lead par pehle call nahi hua,
+    phir route order (drag & drop), phir pincode, phir tracking ID.
+
+    Returns: (rows, total_all, callbacks_due)
+    """
+    a = leads.assignments()
+    sm = status_map if status_map is not None else ops.status_map()
+    cm = calls_map if calls_map is not None else ops.calls_map()
+    mem = {m["mobile"]: m for m in leads.team()}
+    bm = ingest.read_bridge(store.DATA_DIR)
+    due_cb = {}
+    try:
+        for cb in callbacks.due_for_tc(mobile, limit=500):
+            due_cb[cb.get("tracking_id")] = cb
+    except Exception:
+        due_cb = {}
+    rows = []
+    for sid, rec in a.items():
+        if rec.get("tc") != mobile:
+            continue
+        if store.is_excluded(sid):
+            continue
+        stt = (sm.get(sid) or {}).get("status") or ""
+        if stt in (ops.STATUS_DELIVERED, ops.STATUS_CANCELLED):
+            continue
+        row = _lead_row(sid, None, rec, mem, sm, cm, bm)
+        cb = due_cb.get(sid)
+        if cb:
+            # callback due - sabse pehle call karo
+            row["callback_due"] = True
+            row["callback_due_at"] = cb.get("due_at") or ""
+            row["callback_note"] = cb.get("note") or ""
+        rows.append(row)
+    route = {m: i for i, m in enumerate(dpareas.dp_order())}
+    rows.sort(key=lambda r: (0 if r.get("callback_due") else 1,
+                             r["calls"],
+                             route.get(r.get("dp") or "", 9999),
+                             str(r.get("pincode") or ""),
+                             str(r["tracking_id"])))
+    total_all = len(rows)
+    if fresh_only:
+        rows = [r for r in rows if _tc_lead_is_fresh(r, sm)]
+    return rows, total_all, len(due_cb)
+
+
 @app.route("/api/app/leads")
 def api_app_leads():
     """Telecaller ke next leads ya delivery boy ke hub-wise parcels."""
@@ -2409,39 +2645,14 @@ def api_app_leads():
                             "total": len(rows), "rows": rows[:limit]})
 
     if role in ("tc", "both"):
-        rows = []
-        due_cb = {}
-        try:
-            for cb in callbacks.due_for_tc(mob, limit=500):
-                due_cb[cb.get("tracking_id")] = cb
-        except Exception:
-            due_cb = {}
-        for sid, rec in a.items():
-            if rec.get("tc") != mob:
-                continue
-            if store.is_excluded(sid):
-                continue
-            stt = (sm.get(sid) or {}).get("status") or ""
-            if stt in (ops.STATUS_DELIVERED, ops.STATUS_CANCELLED):
-                continue
-            _row = _lead_row(sid, None, rec, mem, sm, cm, bm)
-            _cb = due_cb.get(sid)
-            if _cb:
-                # callback due - sabse pehle call karo
-                _row["callback_due"] = True
-                _row["callback_due_at"] = _cb.get("due_at") or ""
-                _row["callback_note"] = _cb.get("note") or ""
-            rows.append(_row)
-        # calling order: jis delivery boy ka route drag & drop me pehle hai,
-        # uske leads pehle call karne hain (phir doosre ka, phir teesra)
-        route = {m: i for i, m in enumerate(dpareas.dp_order())}
-        rows.sort(key=lambda r: (0 if r.get("callback_due") else 1,
-                                 r["calls"],
-                                 route.get(r.get("dp") or "", 9999),
-                                 str(r.get("pincode") or ""),
-                                 str(r["tracking_id"])))
-        return jsonify({"ok": True, "role": "tc", "total": len(rows),
-                        "callbacks_due": len(due_cb),
+        # ?fresh=1 -> sirf wo leads jo abhi tak call/status nahi hue.
+        #   (har lead sirf EK baar dikhna chahiye - status change ke baad
+        #    agla lead aata hai, wahi lead dobara nahi.)
+        fresh_only = str(request.args.get("fresh") or "").lower() in (
+            "1", "true", "yes")
+        rows, total_all, n_cb = _tc_lead_rows(mob, sm, cm, fresh_only=fresh_only)
+        return jsonify({"ok": True, "role": "tc", "total": total_all,
+                        "fresh": len(rows), "callbacks_due": n_cb,
                         "rows": rows[:limit]})
 
     return jsonify({"ok": True, "role": role, "total": 0, "rows": []})
@@ -2484,27 +2695,23 @@ def api_app_submit():
     # delivered hua to pincode-wise DP assignment + bridge numbers
     advance.on_status_changed([sid], status, by=u.get("mobile") or "tc")
 
-    # next lead auto-load
+    # next lead auto-load (sirf fresh lead - jis par status nahi badla)
     a = leads.assignments()
     sm = ops.status_map()
     cm = ops.calls_map()
     mem = {m["mobile"]: m for m in leads.team()}
     bm = ingest.read_bridge(store.DATA_DIR)
     nxt = None
-    for tid, rec in a.items():
-        if rec.get("tc") != u.get("mobile"):
+    _rows, _total, _ncb = _tc_lead_rows(u.get("mobile"), sm, cm,
+                                        fresh_only=True)
+    for _r in _rows:
+        if _r.get("tracking_id") == sid:
             continue
-        if store.is_excluded(tid):
-            continue
-        stt = (sm.get(tid) or {}).get("status") or ""
-        if stt in (ops.STATUS_DELIVERED, ops.STATUS_CANCELLED):
-            continue
-        if tid == sid:
-            continue
-        nxt = _lead_row(tid, None, rec, mem, sm, cm, bm)
+        nxt = _r
         break
     return jsonify({"ok": True, "tracking_id": sid, "status": status,
-                    "outcome": outcome, "next": nxt})
+                    "outcome": outcome, "next": nxt,
+                    "remaining": len(_rows)})
 
 
 @app.route("/api/app/status", methods=["POST"])
@@ -3658,6 +3865,18 @@ def _auto_resume_pull():
             print("[CONTACT] auto-resume -> %s" % rc, flush=True)
         except Exception as e:
             print("[CONTACT] auto-resume failed: %s: %s"
+                  % (type(e).__name__, e), flush=True)
+        try:
+            rb = bulkbags.resume_if_needed()
+            print("[BULKBAGS] auto-resume -> %s" % rb, flush=True)
+        except Exception as e:
+            print("[BULKBAGS] auto-resume failed: %s: %s"
+                  % (type(e).__name__, e), flush=True)
+        try:
+            ra = advance.resume_if_needed()
+            print("[ADVANCE] auto-resume -> %s" % ra, flush=True)
+        except Exception as e:
+            print("[ADVANCE] auto-resume failed: %s: %s"
                   % (type(e).__name__, e), flush=True)
         # 5 min baad phir try (relay wapas aaye to pull chal padega)
         time.sleep(300)

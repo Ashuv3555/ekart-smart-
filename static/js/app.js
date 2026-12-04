@@ -2023,6 +2023,7 @@ async function createUserProfile() {
 async function loadAdvance() {
   const tb = $('#advTbl tbody');
   tb.innerHTML = '<tr><td colspan="11" class="dim pad">Loading…</td></tr>';
+  advRestoreAuto();
   try {
     const r = await api('/api/advance');
     const a = r.advance || {};
@@ -2727,6 +2728,142 @@ async function runAdvance() {
   } catch (e) { toast('Fail: ' + e.message, 'bad'); }
 }
 
+/* ── ADVANCE FILTER: bag list auto-save + saved lists ─────────────────── */
+let ADV_SAVE_TIMER = null;
+let ADV_LAST_SAVED = '';
+
+function advBagIds() {
+  const raw = ($('#advBags') || {}).value || '';
+  const parts = raw.split(/\r?\n/);
+  const seen = new Set();
+  const out = [];
+  for (const l of parts) {
+    const t = l.split(',')[0].split('\t')[0].trim().replace(/^["']|["']$/g, '');
+    if (!t || seen.has(t)) continue;
+    seen.add(t);
+    out.push(t);
+  }
+  return out;
+}
+
+function advBagsMsg(text, cls) {
+  const m = $('#advBagsMsg');
+  if (!m) return;
+  m.className = 'msg ' + (cls || 'show');
+  m.textContent = text;
+}
+
+/** Advance Filter ka auto-saved bag list wapas box me bhar do. */
+async function advRestoreAuto() {
+  const ta = $('#advBags');
+  if (!ta) return;
+  try {
+    const r = await api('/api/bulk-draft/auto?mode=advbag');
+    const n = Number(r.count || 0);
+    if (!n) return;
+    if (!String(ta.value || '').trim()) {
+      ta.value = r.text || '';
+      const hint = $('#advBagsHint');
+      if (hint) {
+        hint.textContent = n.toLocaleString('en-IN') +
+          ' bag IDs · restored from auto-save';
+      }
+    } else if (String(ta.value || '').trim().split(/\r?\n/).length !== n) {
+      const hint = $('#advBagsHint');
+      if (hint) {
+        hint.textContent = String(ta.value || '').trim().split(/\r?\n/).length
+          .toLocaleString('en-IN') + ' bag IDs in the box';
+      }
+    }
+  } catch (e) { /* ignore */ }
+}
+
+function advAutoSave() {
+  const ta = $('#advBags');
+  if (!ta) return;
+  if (!String(ta.value || '').trim()) return;
+  if (ADV_SAVE_TIMER) clearTimeout(ADV_SAVE_TIMER);
+  ADV_SAVE_TIMER = setTimeout(async () => {
+    const ids = advBagIds();
+    if (!ids.length) return;
+    const key = ids.length + ':' + ids[0] + ':' + ids[ids.length - 1];
+    if (key === ADV_LAST_SAVED) return;
+    try {
+      const r = await api('/api/bulk-draft/auto', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: ids, mode: 'advbag' }),
+      });
+      ADV_LAST_SAVED = key;
+      const hint = $('#advBagsHint');
+      if (hint) {
+        hint.textContent = Number(r.count || ids.length).toLocaleString('en-IN') +
+          ' bag IDs · auto-saved ' + (r.updated || '');
+      }
+    } catch (e) { /* save fail hua to agli baar try hoga */ }
+  }, 2500);
+}
+
+async function advLoadSavedList() {
+  try {
+    const r = await api('/api/bulk-draft');
+    const lists = (r.lists || []).filter(x => (x.mode || '') === 'bag');
+    const auto = r.auto_bag || {};
+    const autoAdv = r.auto_advbag || {};
+    if (!lists.length && !auto.count && !autoAdv.count) {
+      advBagsMsg('No saved bag list yet — save one from the Bulk Search section.',
+        'warn show');
+      return;
+    }
+    const names = lists.map(x => x.name + ' (' +
+      Number(x.count || 0).toLocaleString('en-IN') + ')');
+    if (autoAdv.count) {
+      names.unshift('Auto-saved list (Advance Filter) (' +
+        Number(autoAdv.count).toLocaleString('en-IN') + ')');
+    }
+    if (auto.count) {
+      names.unshift('Auto-saved list (' +
+        Number(auto.count).toLocaleString('en-IN') + ')');
+    }
+    const pick = prompt('Which bag list should be loaded?\n\n' +
+      names.join('\n') + '\n\nType the number:',
+      auto.count ? '1' : '1');
+    const idx = parseInt(pick, 10) - 1;
+    let text = '';
+    if (lists.length && idx >= 0 && idx < lists.length) {
+      const t = await api('/api/bulk-draft/list/' +
+        encodeURIComponent(lists[idx].id));
+      text = t.text || '';
+    } else if (auto.count) {
+      const t = await api('/api/bulk-draft/auto?mode=bag');
+      text = t.text || '';
+    } else if (autoAdv.count) {
+      const t = await api('/api/bulk-draft/auto?mode=advbag');
+      text = t.text || '';
+    }
+    if (!text) { advBagsMsg('That list could not be loaded.', 'bad show'); return; }
+    const ta = $('#advBags');
+    if (ta) ta.value = text;
+    advBagsMsg('Loaded ' + text.split('\n').filter(Boolean).length.toLocaleString('en-IN') +
+      ' bag IDs into the box.', 'ok show');
+    advAutoSave();
+  } catch (e) {
+    advBagsMsg(e.message, 'bad show');
+  }
+}
+
+async function advForgetSavedList() {
+  if (!confirm('Forget the auto-saved bag list?')) return;
+  try {
+    await api('/api/bulk-draft/auto?mode=advbag', { method: 'DELETE' });
+    ADV_LAST_SAVED = '';
+    advBagsMsg('Auto-saved bag list forgotten.', 'ok show');
+    const hint = $('#advBagsHint');
+    if (hint) hint.textContent = 'One bag ID per line';
+  } catch (e) {
+    advBagsMsg(e.message, 'bad show');
+  }
+}
+
 function pollAdvanceJob() {
   if (ADV_TIMER) clearTimeout(ADV_TIMER);
   ADV_TIMER = setTimeout(async () => {
@@ -3415,16 +3552,18 @@ function blMsg(text, cls) {
   m.textContent = text;
 }
 
-function blRenderLists(lists) {
-  const tb = $('#blTbl');
-  const hint = $('#blHint');
+function blRenderLists(lists, mode, tableId, hintId) {
+  const tb = $(tableId || '#blTbl');
+  const hint = $(hintId || '#blHint');
+  const rows = (lists || []).filter(x => !mode || (x.mode || 'tracking') === mode);
   if (hint) {
-    hint.textContent = lists.length
-      ? lists.length + ' saved list(s)'
+    hint.textContent = rows.length
+      ? rows.length + ' saved list(s)'
       : 'No named list yet';
   }
   if (!tb) return;
-  tb.querySelector('tbody').innerHTML = (lists || []).map(x => `
+  const what = mode === 'bag' ? 'bag IDs' : 'IDs';
+  tb.querySelector('tbody').innerHTML = rows.map(x => `
     <tr>
       <td><b>${esc(x.name || '')}</b></td>
       <td class="num">${esc((x.count || 0).toLocaleString('en-IN'))}</td>
@@ -3434,9 +3573,9 @@ function blRenderLists(lists) {
         <button class="btn ghost sm" data-bl-del="${esc(x.id || '')}">Delete</button>
       </td>
     </tr>`).join('') || '<tr><td colspan="4" class="muted">No named list yet — ' +
-    'paste your IDs above and press “Save this list”.</td></tr>';
+    'paste your ' + what + ' above and press “Save”.</td></tr>';
   tb.querySelectorAll('[data-bl-load]').forEach(b => {
-    b.onclick = () => blLoad(b.getAttribute('data-bl-load'));
+    b.onclick = () => blLoad(b.getAttribute('data-bl-load'), mode);
   });
   tb.querySelectorAll('[data-bl-del]').forEach(b => {
     b.onclick = () => blDelete(b.getAttribute('data-bl-del'));
@@ -3449,7 +3588,8 @@ async function loadBulkSection() {
   try {
     const r = await api('/api/bulk-draft');
     const auto = r.auto || {};
-    blRenderLists(r.lists || []);
+    blRenderLists(r.lists || [], 'tracking', '#blTbl', '#blHint');
+    blRenderLists(r.lists || [], 'bag', '#bbTbl', '#bbListsHint');
     const hint = $('#biAutoHint');
     if (hint) {
       hint.textContent = auto.count
@@ -3476,6 +3616,8 @@ async function loadBulkSection() {
       if (st.status === 'running') startBiPoll();
     }
   } catch (e) { /* ignore */ }
+  // 3) super bulk bag IDs - auto draft + chal raha hua job
+  await loadBulkBags();
 }
 
 async function blSave() {
@@ -3507,21 +3649,26 @@ async function blSave() {
   }
 }
 
-async function blLoad(id) {
+async function blLoad(id, mode) {
+  const isBag = mode === 'bag';
   try {
     const r = await api('/api/bulk-draft/list/' + encodeURIComponent(id));
     if (!r.ok) {
-      blMsg(r.error || 'Could not load the list', 'bad show');
+      (isBag ? bbListsMsg : blMsg)((r.error || 'Could not load the list'),
+        'bad show');
       return;
     }
-    const ta = $('#biIds');
+    const ta = $(isBag ? '#bbIds' : '#biIds');
     if (ta) ta.value = r.text || '';
-    const c = $('#biCount');
+    const c = $(isBag ? '#bbCount' : '#biCount');
     if (c) c.textContent = Number(r.count || 0).toLocaleString('en-IN') +
-      ' IDs loaded — press “Start bulk search” to run it';
-    blMsg('Loaded “' + (r.name || '') + '”.', 'ok show');
+      (isBag ? ' bag IDs loaded — press “Start bulk bag search” to run it'
+        : ' IDs loaded — press “Start bulk search” to run it');
+    (isBag ? bbListsMsg : blMsg)('Loaded “' + (r.name || '') + '”.', 'ok show');
+    if (isBag) bbAutoSave();
+    else biAutoSave();
   } catch (e) {
-    blMsg(e.message, 'bad show');
+    (isBag ? bbListsMsg : blMsg)(e.message, 'bad show');
   }
 }
 
@@ -3549,6 +3696,339 @@ async function blForget() {
   } catch (e) {
     blMsg(e.message, 'bad show');
   }
+}
+
+/* ══ SUPER BULK BAG IDs (10,000+, background job) ══════════════════════ */
+let BB_TIMER = null;
+let BB_SAVE_TIMER = null;
+let BB_LAST_SAVED = '';
+
+function bbIdsFromText() {
+  const raw = ($('#bbIds') || {}).value || '';
+  let parts;
+  if (raw.indexOf('\n') === -1 && raw.indexOf('\r') === -1 &&
+      raw.indexOf('\t') !== -1) {
+    parts = raw.split('\t');
+  } else {
+    parts = raw.split(/\r?\n/);
+  }
+  const seen = new Set();
+  const out = [];
+  for (const l of parts) {
+    const t = l.split(',')[0].split('\t')[0].trim().replace(/^["']|["']$/g, '');
+    if (!t || seen.has(t)) continue;
+    seen.add(t);
+    out.push(t);
+  }
+  return out;
+}
+
+function bbAutoSave() {
+  const ta = $('#bbIds');
+  if (!ta) return;
+  const text = ta.value || '';
+  if (!text.trim()) return;
+  if (BB_SAVE_TIMER) clearTimeout(BB_SAVE_TIMER);
+  BB_SAVE_TIMER = setTimeout(async () => {
+    const ids = bbIdsFromText();
+    if (!ids.length) return;
+    const key = ids.length + ':' + ids[0] + ':' + ids[ids.length - 1];
+    if (key === BB_LAST_SAVED) return;
+    try {
+      const r = await api('/api/bulk-draft/auto', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: ids, mode: 'bag' }),
+      });
+      BB_LAST_SAVED = key;
+      const hint = $('#bbAutoHint');
+      if (hint) {
+        hint.textContent = 'Auto-saved · ' +
+          (r.count || ids.length).toLocaleString('en-IN') +
+          ' bag IDs · ' + (r.updated || '');
+      }
+      const c = $('#bbCount');
+      if (c && !c.textContent) {
+        c.textContent = ids.length.toLocaleString('en-IN') + ' bag IDs in the list';
+      }
+    } catch (e) { /* save fail hua to agli baar try hoga */ }
+  }, 2500);
+}
+
+function bbListsMsg(text, cls) {
+  const m = $('#bbListsMsg');
+  if (!m) return;
+  m.className = 'msg ' + (cls || 'show');
+  m.textContent = text;
+}
+
+function bbRender(st) {
+  const wrap = $('#bbProgress');
+  if (!wrap) return;
+  const total = st.total || 0;
+  const done = st.done || 0;
+  const phase = st.phase || 'idle';
+  const shipTotal = st.ship_total || 0;
+  const shipDone = st.ship_done || 0;
+  let pct = 0;
+  if (total) {
+    if (phase === 'follow' || phase === 'detail' || phase === 'done') {
+      pct = 80 + (shipTotal ? 20 * Math.min(1, shipDone / shipTotal) : 20);
+    } else {
+      pct = 80 * Math.min(1, done / total);
+    }
+  }
+  if (st.status === 'done') pct = 100;
+  wrap.classList.remove('hidden');
+  const bar = $('#bbBar');
+  if (bar) bar.style.width = pct.toFixed(1) + '%';
+  const bw = $('#bbBarWrap');
+  if (bw) {
+    bw.classList.toggle('done', st.status === 'done');
+    bw.classList.toggle('paused', st.status === 'paused' || st.status === 'error');
+  }
+  const kp = [
+    ['Status', st.status || 'idle', phase === 'multi'
+      ? 'checking bag IDs' : phase === 'follow'
+        ? 'bag shipments' : phase === 'detail'
+          ? 'customer detail' : '', st.status === 'done' ? 'ok'
+      : st.status === 'running' ? 'info' : st.status === 'paused' ? 'warn' : ''],
+    ['Bag IDs', total.toLocaleString('en-IN'), 'in the list', ''],
+    ['Checked', done.toLocaleString('en-IN'),
+      pct.toFixed(0) + '% complete', 'info'],
+    ['Bags found', (st.found || 0).toLocaleString('en-IN'),
+      'saved to the bag list', 'ok'],
+    ['Shipments', shipDone ? shipDone.toLocaleString('en-IN') +
+      ' / ' + shipTotal.toLocaleString('en-IN') : '—',
+      'added to All Shipments', 'purple'],
+    ['Errors', (st.errors || 0).toLocaleString('en-IN'),
+      'not found / failed', st.errors ? 'warn' : ''],
+  ];
+  const box = $('#bbStats');
+  if (box) {
+    box.innerHTML = kp.map(c => `
+      <div class="kpi ${c[3]}">
+        <div class="kpi-label">${esc(c[0])}</div>
+        <div class="kpi-val">${esc(c[1])}</div>
+        <div class="kpi-sub">${esc(c[2])}</div>
+      </div>`).join('');
+  }
+}
+
+async function bbPoll() {
+  try {
+    const r = await api('/api/bulk-bags');
+    const st = r.bags || {};
+    bbRender(st);
+    const msg = $('#bbMsg');
+    if (msg) {
+      if (st.status === 'running') {
+        msg.className = 'msg show';
+        msg.textContent = 'The bulk bag search is running in the background — ' +
+          'you can close this page, it keeps going. Saved bags appear in ' +
+          'Bags and their shipments in All Shipments.';
+      } else if (st.status === 'done') {
+        msg.className = 'msg ok show';
+        msg.textContent = 'Bulk bag search complete — ' +
+          (st.found || 0).toLocaleString('en-IN') + ' bag(s) checked.';
+        stopBbPoll();
+      } else if (st.status === 'paused') {
+        msg.className = 'msg warn show';
+        msg.textContent = (st.error || 'Bulk bag search paused') +
+          ' — press Resume when the relay / VPN is back.';
+        stopBbPoll();
+      } else if (st.status === 'error') {
+        msg.className = 'msg bad show';
+        msg.textContent = st.error || 'Bulk bag search failed';
+        stopBbPoll();
+      }
+    }
+  } catch (e) { /* poll fail - agli baar try hogi */ }
+}
+
+function startBbPoll() {
+  stopBbPoll();
+  bbPoll();
+  BB_TIMER = setInterval(bbPoll, 6000);
+}
+
+function stopBbPoll() {
+  if (BB_TIMER) { clearInterval(BB_TIMER); BB_TIMER = null; }
+}
+
+async function bbStart() {
+  const msg = $('#bbMsg');
+  const btn = $('#bbStart');
+  const ids = bbIdsFromText();
+  if (!ids.length) {
+    msg.className = 'msg bad show';
+    msg.textContent = 'The bag ID list is empty — paste the bag IDs or upload a file.';
+    return;
+  }
+  btn.disabled = true;
+  msg.className = 'msg show';
+  msg.textContent = 'Sending the bag list (' + ids.length.toLocaleString('en-IN') +
+    ' bag IDs)…';
+  try {
+    const r = await api('/api/bulk-bags', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        bag_ids: ids,
+        with_shipments: ($('#bbShip') || {}).checked !== false,
+        with_detail: !!($('#bbDetail') || {}).checked,
+      }),
+    });
+    if (!r.ok) {
+      msg.className = 'msg bad show';
+      msg.textContent = r.error || 'The bulk bag search could not be started';
+      btn.disabled = false;
+      return;
+    }
+    msg.className = 'msg ok show';
+    msg.textContent = 'Bulk bag search started — ' +
+      (r.total || ids.length).toLocaleString('en-IN') +
+      ' bag IDs will be checked in the background.';
+    bbRender(r.bags || {});
+    startBbPoll();
+    setTimeout(() => { btn.disabled = false; }, 2000);
+  } catch (e) {
+    msg.className = 'msg bad show';
+    msg.textContent = e.message;
+    btn.disabled = false;
+  }
+}
+
+async function bbCancel() {
+  const msg = $('#bbMsg');
+  try {
+    const r = await api('/api/bulk-bags/cancel', { method: 'POST' });
+    bbRender(r.bags || {});
+    msg.className = 'msg warn show';
+    msg.textContent = 'Bulk bag search stopped. Everything already saved stays.';
+  } catch (e) {
+    msg.className = 'msg bad show'; msg.textContent = e.message;
+  }
+}
+
+async function bbResume() {
+  const msg = $('#bbMsg');
+  try {
+    const r = await api('/api/bulk-bags/resume', { method: 'POST' });
+    if (!r.ok) {
+      msg.className = 'msg bad show';
+      msg.textContent = r.error || 'The bulk bag search could not be resumed';
+      return;
+    }
+    msg.className = 'msg show';
+    msg.textContent = 'Bulk bag search is running again…';
+    bbRender(r.bags || {});
+    startBbPoll();
+  } catch (e) {
+    msg.className = 'msg bad show'; msg.textContent = e.message;
+  }
+}
+
+async function bbClear() {
+  const msg = $('#bbMsg');
+  try {
+    await api('/api/bulk-bags/clear', { method: 'POST' });
+    const p = $('#bbProgress');
+    if (p) p.classList.add('hidden');
+    const c = $('#bbCount');
+    if (c) c.textContent = '';
+    msg.className = 'msg ok show';
+    msg.textContent = 'Bulk bag search history cleared.';
+  } catch (e) {
+    msg.className = 'msg bad show'; msg.textContent = e.message;
+  }
+}
+
+async function bbFilePicked(ev) {
+  const f = (ev.target.files || [])[0];
+  if (!f) return;
+  const c = $('#bbCount');
+  try {
+    const txt = await f.text();
+    const ta = $('#bbIds');
+    if (ta) ta.value = txt;
+    const n = bbIdsFromText().length;
+    if (c) c.textContent = f.name + ' — ' + n.toLocaleString('en-IN') +
+      ' bag IDs loaded';
+    bbAutoSave();
+  } catch (e) {
+    if (c) c.textContent = 'The file could not be read: ' + e.message;
+  }
+}
+
+async function bbSaveList() {
+  const nameEl = $('#bbName');
+  const ids = bbIdsFromText();
+  if (!ids.length) {
+    bbListsMsg('There is no list to save — paste the bag IDs first.', 'bad show');
+    return;
+  }
+  const name = (nameEl && nameEl.value || '').trim() ||
+    ('Bag list · ' + new Date().toLocaleString('en-IN'));
+  try {
+    const r = await api('/api/bulk-draft/list', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: name, ids: ids, mode: 'bag' }),
+    });
+    if (!r.ok) {
+      bbListsMsg(r.error || 'Could not save the bag list', 'bad show');
+      return;
+    }
+    if (nameEl) nameEl.value = '';
+    bbListsMsg('Saved “' + (r.list && r.list.name) + '” — ' +
+      Number(r.list.count || 0).toLocaleString('en-IN') +
+      ' bag IDs. You can load it any time.', 'ok show');
+    await loadBulkSection();
+  } catch (e) {
+    bbListsMsg(e.message, 'bad show');
+  }
+}
+
+async function bbForget() {
+  if (!confirm('Forget the auto-saved bag list?')) return;
+  try {
+    await api('/api/bulk-draft/auto?mode=bag', { method: 'DELETE' });
+    BB_LAST_SAVED = '';
+    bbListsMsg('Auto-saved bag list forgotten.', 'ok show');
+    await loadBulkSection();
+  } catch (e) {
+    bbListsMsg(e.message, 'bad show');
+  }
+}
+
+async function loadBulkBags() {
+  const ta = $('#bbIds');
+  try {
+    const r = await api('/api/bulk-draft');
+    const auto = r.auto_bag || {};
+    const hint = $('#bbAutoHint');
+    if (hint) {
+      hint.textContent = auto.count
+        ? 'Auto-saved · ' + Number(auto.count).toLocaleString('en-IN') +
+          ' bag IDs · ' + (auto.updated || '')
+        : 'Auto-save: on (nothing saved yet)';
+    }
+    if (ta && !ta.value.trim() && auto.count) {
+      const t = await api('/api/bulk-draft/auto?mode=bag');
+      if (t && t.text) {
+        ta.value = t.text;
+        const c = $('#bbCount');
+        if (c) c.textContent = Number(t.count || 0).toLocaleString('en-IN') +
+          ' bag IDs restored from auto-save';
+      }
+    }
+  } catch (e) { /* ignore */ }
+  try {
+    const r = await api('/api/bulk-bags');
+    const st = r.bags || {};
+    if (st.status && st.status !== 'idle') {
+      bbRender(st);
+      if (st.status === 'running') startBbPoll();
+    }
+  } catch (e) { /* ignore */ }
 }
 
 /* ══ DELETE DATA BY PREFIX (har list view se open hota hai) ═══════════ */
@@ -4486,6 +4966,103 @@ async function crashClear() {
   } catch (e) { adminMsg('crashMsg', e.message, 'bad show'); }
 }
 
+/* ── MOBILE APP AUTO-UPDATE (APK publish) ─────────────────────────────── */
+async function loadAppUpdates() {
+  const tb = $('#updTbl');
+  if (!tb) return;
+  try {
+    const r = await api('/api/app/updates');
+    const ups = r.updates || {};
+    const rows = Object.keys(ups).map(k => ups[k]).filter(x => x && x.app);
+    const info = $('#updInfo');
+    if (info) {
+      const live = rows.filter(x => x.file_exists).length;
+      info.textContent = live
+        ? live + ' app(s) have a published update'
+        : 'No update published yet';
+    }
+    tb.querySelector('tbody').innerHTML = rows.map(x => `
+      <tr>
+        <td><span class="chip ${x.app === 'deliveryboy' ? 'purple' : 'info'}">
+          ${esc(x.label || x.app)}</span>
+          <div class="dim" style="font-size:11px">${esc(x.package || '')}</div></td>
+        <td>${x.file_exists
+          ? `<b>${esc(x.version_name || '')}</b>
+             <span class="dim">(code ${esc(x.version_code || 0)})</span>`
+          : '<span class="dim">—</span>'}</td>
+        <td class="num dim">${x.size
+          ? (x.size / 1048576).toFixed(1) + ' MB' : '—'}</td>
+        <td class="mono dim">${esc(x.published || '—')}</td>
+        <td>${esc((x.notes || '').slice(0, 80) || '—')}</td>
+        <td class="row-end" style="justify-content:flex-end;gap:7px">
+          ${x.file_exists ? `<button class="btn ghost sm" data-upd-del="${esc(x.app)}">Remove</button>` : ''}
+        </td>
+      </tr>`).join('') || '<tr><td colspan="6" class="muted">Nothing published yet.</td></tr>';
+    tb.querySelectorAll('[data-upd-del]').forEach(b => {
+      b.onclick = () => removeAppUpdate(b.getAttribute('data-upd-del'));
+    });
+  } catch (e) { /* ignore */ }
+}
+
+async function publishAppUpdate() {
+  const fileEl = $('#updFile');
+  const appEl = $('#updApp');
+  const notesEl = $('#updNotes');
+  const mandEl = $('#updMandatory');
+  const btn = $('#updPublishBtn');
+  if (!fileEl || !fileEl.files || !fileEl.files.length) {
+    adminMsg('updMsg', 'Choose the APK file first.', 'bad show');
+    return;
+  }
+  const f = fileEl.files[0];
+  if (!/\.apk$/i.test(f.name)) {
+    adminMsg('updMsg', 'Only .apk files can be published.', 'bad show');
+    return;
+  }
+  const fd = new FormData();
+  fd.append('app', appEl ? appEl.value : 'telecaller');
+  fd.append('file', f);
+  fd.append('notes', notesEl ? notesEl.value : '');
+  fd.append('mandatory', mandEl && mandEl.checked ? '1' : '0');
+  btn.disabled = true;
+  adminMsg('updMsg', 'Uploading the APK (' +
+    (f.size / 1048576).toFixed(1) + ' MB)… please wait.', 'show');
+  try {
+    const r = await fetch('/api/app/update/publish', {
+      method: 'POST', body: fd, credentials: 'same-origin',
+    });
+    const j = await r.json();
+    if (!j.ok) {
+      adminMsg('updMsg', j.error || 'Could not publish the update.', 'bad show');
+      btn.disabled = false;
+      return;
+    }
+    const u = j.update || {};
+    adminMsg('updMsg', 'Published — version ' + (u.version_name || u.version_code) +
+      '. The app will offer this update the next time it starts.', 'ok show');
+    fileEl.value = '';
+    if (notesEl) notesEl.value = '';
+    btn.disabled = false;
+    loadAppUpdates();
+  } catch (e) {
+    adminMsg('updMsg', 'Upload failed: ' + e.message, 'bad show');
+    btn.disabled = false;
+  }
+}
+
+async function removeAppUpdate(appName) {
+  if (!confirm('Remove the published update for this app? The app will ' +
+    'not be offered an update until a new APK is published.')) return;
+  try {
+    await api('/api/app/update/remove', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({app: appName}),
+    });
+    adminMsg('updMsg', 'The published update was removed.', 'ok show');
+    loadAppUpdates();
+  } catch (e) { adminMsg('updMsg', e.message, 'bad show'); }
+}
+
 async function tmsSessionRefresh() {
   adminMsg('rqMsg', 'Asking the VPN laptop for a new TMS session…', 'show');
   try {
@@ -4669,6 +5246,28 @@ function init() {
   const blForgetBtn = $('#blForget');
   if (blForgetBtn) blForgetBtn.onclick = blForget;
 
+  /* ── SUPER BULK BAG IDs (10,000+, background) ── */
+  const bbStartBtn = $('#bbStart');
+  if (bbStartBtn) bbStartBtn.onclick = bbStart;
+  const bbCancelBtn = $('#bbCancel');
+  if (bbCancelBtn) bbCancelBtn.onclick = bbCancel;
+  const bbResumeBtn = $('#bbResume');
+  if (bbResumeBtn) bbResumeBtn.onclick = bbResume;
+  const bbClearBtn = $('#bbClear');
+  if (bbClearBtn) bbClearBtn.onclick = bbClear;
+  const bbFile = $('#bbFile');
+  if (bbFile) bbFile.onchange = bbFilePicked;
+  const bbIdsTa = $('#bbIds');
+  if (bbIdsTa) {
+    bbIdsTa.addEventListener('input', bbAutoSave);
+    bbIdsTa.addEventListener('paste', () => setTimeout(bbAutoSave, 100));
+    bbIdsTa.addEventListener('blur', bbAutoSave);
+  }
+  const bbSaveBtn = $('#bbSave');
+  if (bbSaveBtn) bbSaveBtn.onclick = bbSaveList;
+  const bbForgetBtn = $('#bbForget');
+  if (bbForgetBtn) bbForgetBtn.onclick = bbForget;
+
   /* ── DELETE BY PREFIX (modal) ── */
   const pgPrev = $('#pgPreview');
   if (pgPrev) pgPrev.onclick = pgPreview;
@@ -4712,6 +5311,9 @@ function init() {
   on('crashClearBtn', crashClear);
   const crashApp = $('#crashApp');
   if (crashApp) crashApp.onchange = loadAppCrashes;
+  on('updPublishBtn', publishAppUpdate);
+  on('updRefreshBtn', loadAppUpdates);
+  loadAppUpdates();
   on('secPwBtn', secChangePw);
   on('secSetupBtn', secSetup);
   on('secEnableBtn', secEnable);
@@ -4808,6 +5410,16 @@ function init() {
   if (advCfg) advCfg.onclick = saveAdvanceConfig;
   const advPre = $('#advSavePrefixBtn');
   if (advPre) advPre.onclick = saveAdvancePrefixes;
+  const advBagsTa = $('#advBags');
+  if (advBagsTa) {
+    advBagsTa.addEventListener('input', advAutoSave);
+    advBagsTa.addEventListener('paste', () => setTimeout(advAutoSave, 100));
+    advBagsTa.addEventListener('blur', advAutoSave);
+  }
+  const advLoadListBtn = $('#advLoadList');
+  if (advLoadListBtn) advLoadListBtn.onclick = advLoadSavedList;
+  const advForgetListBtn = $('#advForgetList');
+  if (advForgetListBtn) advForgetListBtn.onclick = advForgetSavedList;
   const advAreaSave = $('#rtAreaSaveBtn');
   if (advAreaSave) advAreaSave.onclick = saveAreas;
   const advAreaReload = $('#rtAreaReloadBtn');

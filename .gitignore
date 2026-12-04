@@ -21,6 +21,7 @@ data/shipments.json
 data/items.json
 data/bags.json
 data/meta.json
+data/*.lock
 
 # ── SQLite data layer (runtime data - kabhi commit nahi) ──
 data/*.db

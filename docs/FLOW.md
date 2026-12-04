@@ -1075,3 +1075,157 @@ Self-test section **39** covers the module and all endpoints
 (`PASS=421, FAIL=0`).
 
 
+## 34. Super Bulk Bag IDs (10,000+ bags, background) + Advance Filter big lists
+
+### 34.1 The bag version of the big background search
+
+The **Bulk Search 50K-100K** section has a third card now:
+
+```
+1 - Tracking ID list      (50k-100k tracking IDs, background)
+2 - Saved lists           (auto draft + named lists)
+3 - Super bulk bag IDs    (10,000 - 1,00,000 bag IDs, background)
+```
+
+Card 3 works like card 1 but for **bag IDs**:
+
+* paste the bag IDs (or upload `.txt` / `.csv`),
+* the list is auto-saved (mode `bag`) - a reload does not lose it,
+* **Start bulk bag search** runs a background job,
+* optional: also pull the shipments of those bags into *All Shipments*,
+* optional: also fetch the customer contact (PII) for those shipments.
+
+Module: `core/bulkbags.py`. Phases: `multi` (bag records) -> `follow`
+(shipments of those bags) -> `detail` (customer contact).
+
+### 34.2 Why it is safe for 1 lakh bags
+
+| Concern | How it is handled |
+|---|---|
+| nginx 60 s limit | the job runs in a background thread - the browser only polls |
+| relay batch limit 15 | one call = 200 bag IDs (`BAG_CHUNK`), 6 chunks in parallel (`ROUND_CHUNKS`) |
+| host kills background processes after 60 min | the checkpoint file is written after every round; the job resumes on boot |
+| worker (VPN laptop) offline | the job pauses with a clear message and resumes automatically when the worker is back |
+
+Checkpoint files (PRIVATE):
+
+```
+private/bulk_bags_state.json    status + counters + cursor
+private/bulk_bags_ids.txt       the original bag list
+private/bulk_bags_found.txt     bag IDs whose record was found
+```
+
+### 34.3 API
+
+```
+GET    /api/bulk-bags           -> status (phase, done, found, cursor...)
+POST   /api/bulk-bags           -> start   {"bag_ids": "...", "with_shipments": true}
+POST   /api/bulk-bags/cancel    -> stop (data stays)
+POST   /api/bulk-bags/resume    -> continue from the checkpoint
+POST   /api/bulk-bags/clear     -> forget the history (shipment data stays)
+```
+
+### 34.4 Advance Filter also works with 10k+ bags
+
+The Advance Filter used to load every bag into RAM and died on a big
+list. It is now chunked and resumable:
+
+* `tracking_ids_from_bags()` works in rounds (`BAG_ROUND = 1200`) with a
+  deadline (`BAG_DEADLINE = 40 s`) so no HTTP request runs into the
+  nginx timeout,
+* the run keeps a checkpoint in `private/advance/work/<run_id>.json`
+  (bag cursor, kept IDs, search chunk index, found counter),
+* the asset is written as parts (`private/advance/assets/<run_id>.d/`)
+  so a 1 lakh-record asset never sits in RAM,
+* the bag list itself is stored in a file when it is bigger than 500
+  bags (`private/advance/assets/<run_id>.bags.txt`),
+* `advance.resume_if_needed()` continues an interrupted run after the
+  app restarts.
+
+The Advance Filter bag box also auto-saves now (mode `advbag`) and can
+load a bag list saved in the Bulk Search section.
+
+Self-test section **42** covers the bulk-bag engine and the chunked /
+resumable Advance Filter (`PASS=445, FAIL=0`).
+
+
+## 35. Mobile app auto-update (download + install from inside the app)
+
+### 35.1 Server side
+
+Module: `core/appupdate.py`. The APK files live in **private** storage
+(`private/updates/<app>/`) and are never in the public repo.
+
+```
+GET  /api/app/update?app=telecaller&version_code=26
+       -> {ok, update: true/false, latest: {version_code, version_name,
+          notes, mandatory, size, sha256}, download_url}
+
+GET  /api/app/update/download/<app>/<file>   -> the APK file
+GET  /api/app/updates                         -> admin: published updates
+POST /api/app/update/publish                  -> admin: upload a new APK
+POST /api/app/update/remove                   -> admin: withdraw an update
+```
+
+The **version code and version name are read from the APK itself**
+(`tools/apk_version.py` parses the binary `AndroidManifest.xml`), so
+nothing has to be typed by hand. The admin form still allows an
+override.
+
+The web panel gets a new card: **Admin & Tools -> 13 - Mobile app
+auto-update**. Select the app, choose the `.apk`, write what is new,
+press **Publish update**. From the next app start the phone is offered
+the new version.
+
+### 35.2 App side (both apps)
+
+* native module `AppUpdaterModule.kt` - `getVersionInfo()`,
+  `canInstall()`, `openInstallPermission()`, `install(path)`,
+* `src/services/appUpdate.js` - check + download (`react-native-fs`,
+  with a progress bar) + install,
+* `src/UpdatePrompt.tsx` - the modal: *Update available -> Download &
+  install -> Installing…*,
+* `REQUEST_INSTALL_PACKAGES` permission + a **FileProvider**
+  (authority `<package>.updatefileprovider` - the RN WebView provider
+  already owns `<package>.fileprovider`, a duplicate authority would
+  break the install),
+* Profile screen shows the installed version and a **CHECK FOR
+  UPDATES** button,
+* the check also runs 2.5 s after the app starts - on the login screen
+  as well, so a forced update is shown before the user logs in.
+
+Self-test section **40** covers publish / check / download / remove and
+the path-traversal guard.
+
+
+## 36. TeleCaller app - one lead at a time (single-lead queue)
+
+The telecaller used to see a long list. Now the app works as a queue:
+
+* the dashboard has a big **START CALLING** button (and the bottom nav
+  **Leads** tab opens the same thing),
+* only **one lead** is on the screen at a time,
+* after the status is changed the **next lead loads automatically**
+  (the server returns it in the submit response),
+* a lead is shown **only once** - as soon as its status is set it leaves
+  the queue (a callback-due lead comes back on purpose),
+* the full list is still available (the **ALL** button in the header and
+  *View All* on the dashboard) for searching and filtering.
+
+Server side:
+
+```
+GET  /api/app/leads?fresh=1     -> only the leads that were never called
+POST /api/app/submit             -> response contains the next lead
+```
+
+The fresh rule (`core/lead_status`): a lead is fresh when no status was
+set yet (`pending`); `called`, `confirmed`, `not_delivered`, `rto`,
+`delivered` and `cancelled` leaves leave the queue. Callbacks are the
+only exception.
+
+Bug fixed along the way: the 5-second poll used to replace the API
+data with the old Google-Sheets data - the app now always reads the
+Ekart Smart API in API mode.
+
+Self-test section **41** covers the queue rules (`PASS=438, FAIL=0`).
