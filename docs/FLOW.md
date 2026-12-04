@@ -993,4 +993,85 @@ every screen was opened while watching `adb logcat` - no
 `FATAL EXCEPTION` and no `ReactNativeJS` error was left.
 
 
+## 32. Sidebar menu scrolling (fixed)
+
+The sidebar menu did not scroll. The nav list was a flex child without
+`overflow-y:auto`, so on a short screen (or on a phone) the items below
+the fold - **Shipments, Team Members, Admin & Tools** - were cut off and
+could not be reached at all.
+
+**Fix** (`static/css/app.css`):
+
+```css
+.sidebar{ ... height:100vh; max-height:100vh; overflow:hidden; }
+.nav{ flex:1 1 auto; min-height:0; overflow-y:auto; overflow-x:hidden;
+      overscroll-behavior:contain; -webkit-overflow-scrolling:touch; }
+```
+
+The brand (top) and the footer (Download Excel / Logout) stay fixed -
+only the menu list scrolls.
+
+On a phone the drawer now also has:
+
+* a dark backdrop (`#navBackdrop`) - tapping outside closes the menu,
+* `body.nav-open{overflow:hidden}` so the page behind does not scroll,
+* `height:100dvh` so the drawer fits the real phone viewport.
+
+Tested: on a 700 px window the nav list (798 px of items) scrolls and the
+last item **Admin & Tools** becomes fully visible.
+
+
+## 33. Bulk Search 50K-100K (separate section) + list auto-save
+
+### 33.1 The big search has its own section
+
+The 50,000 - 1,00,000 tracking-ID search was a card inside **Smart
+Search**. It is now its own navigation entry:
+
+```
+OPERATIONS
+  Dashboard
+  Smart Search          <- up to 3,000 IDs per request
+  Bulk Search 50K-100K  <- the big list, background job
+  Shipments / Bags / Leads
+```
+
+The section has two cards:
+
+1. **Tracking ID list** - paste the IDs or upload a `.txt` / `.csv`,
+   start / stop / resume the background search, progress bar.
+2. **Saved lists** - the auto-saved list plus the named lists.
+
+### 33.2 The list is saved automatically
+
+Pasting 100,000 IDs and losing them to a reload is painful. The list is
+now saved on the server in **private** storage - the user does not have
+to do anything:
+
+| What | How | Where |
+|---|---|---|
+| **Auto draft** | saved ~2.5 s after the user stops typing / pasting | `private/bulk_drafts/auto.txt` |
+| **Named list** | "Save this list" button (gives it a name) | `private/bulk_drafts/<id>.txt` |
+
+The auto draft is restored into the text box the next time the page is
+opened - even after a browser restart or a dropped connection.
+
+### 33.3 API
+
+```
+GET    /api/bulk-draft            -> overview (auto info + named lists)
+GET    /api/bulk-draft/auto       -> the auto-saved list (text)
+POST   /api/bulk-draft/auto       -> save now   {"ids": "...", "mode": "tracking"}
+DELETE /api/bulk-draft/auto       -> forget the auto draft
+POST   /api/bulk-draft/list       -> save with a name {"name": "...", "ids": "..."}
+GET    /api/bulk-draft/list/<id>  -> load a named list
+DELETE /api/bulk-draft/list/<id>  -> delete a named list
+```
+
+Module: `core/bulkdraft.py`. Index file: `private/bulk_drafts.json`
+(PRIVATE - never in the public repo).
+
+Self-test section **39** covers the module and all endpoints
+(`PASS=421, FAIL=0`).
+
 
