@@ -19,8 +19,10 @@ API:
   POST /api/refresh           - bulk search (multi-track) via relay
 """
 import io
+import json
 import os
 import re
+import shutil
 import sys
 import threading
 import time
@@ -2501,6 +2503,105 @@ def api_app_update_publish():
         try:
             if os.path.exists(tmp):
                 os.remove(tmp)
+        except Exception:
+            pass
+    if not r.get("ok"):
+        return jsonify(r), 400
+    return jsonify({"ok": True, "update": r.get("update"),
+                    "updates": appupdate.all_updates()})
+
+
+@app.route("/api/app/update/upload", methods=["POST"])
+def api_app_update_upload():
+    """Admin: APK upload - raw bytes (chunks me).
+
+    multipart/form-data ka body front.php (PHP) nahi bhej sakta
+    (php://input multipart ke liye khaali hota hai) - is liye APK ko
+    raw bytes me, 4 MB ke chunks me bheja jaata hai. Last chunk par
+    app file jod kar publish kar deta hai.
+
+    Query: app, upload, index, total, filename, notes, mandatory,
+            version_code, version_name
+    Body: the raw bytes of one chunk.
+    """
+    err = _admin_only()
+    if err:
+        return err
+    app_key = (request.args.get("app") or "telecaller").strip().lower()
+    if app_key not in appupdate.APPS:
+        return jsonify({"ok": False, "error": "unknown app"}), 400
+    upload_id = re.sub(r"[^A-Za-z0-9_-]", "", request.args.get("upload") or "")
+    if not upload_id or len(upload_id) > 64:
+        upload_id = "%d_%s" % (int(time.time()), os.urandom(4).hex())
+    try:
+        index = max(0, int(request.args.get("index") or 0))
+        total = max(1, int(request.args.get("total") or 1))
+    except Exception:
+        return jsonify({"ok": False, "error": "invalid chunk index"}), 400
+    if index >= total:
+        return jsonify({"ok": False, "error": "invalid chunk index"}), 400
+    # body limit - ek chunk 4 MB hai, par 32 MB safe headroom
+    try:
+        request.max_content_length = 32 * 1024 * 1024
+    except Exception:
+        pass
+    data = request.get_data(cache=False) or b""
+    if not data:
+        return jsonify({"ok": False, "error": "the chunk was empty"}), 400
+    part_dir = os.path.join(appupdate.UPDATE_DIR, "_tmp", upload_id)
+    try:
+        os.makedirs(part_dir, exist_ok=True)
+        with open(os.path.join(part_dir, "part_%05d" % index), "wb") as f:
+            f.write(data)
+        meta = {
+            "app": app_key,
+            "upload": upload_id,
+            "index": index,
+            "total": total,
+            "filename": (request.args.get("filename") or "update.apk")[:120],
+            "notes": (request.args.get("notes") or "")[:2000],
+            "mandatory": str(request.args.get("mandatory") or "").lower() in
+                         ("1", "true", "yes", "on"),
+            "version_code": request.args.get("version_code") or "",
+            "version_name": request.args.get("version_name") or "",
+            "received": index + 1,
+            "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        with open(os.path.join(part_dir, "meta.json"), "w",
+                  encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False, indent=1)
+    except Exception as e:                       # noqa: BLE001
+        return jsonify({"ok": False,
+                        "error": "could not store the chunk: %s" % e}), 500
+    if index + 1 < total:
+        return jsonify({"ok": True, "received": index + 1, "total": total,
+                        "upload": upload_id})
+    # ── last chunk: jodo aur publish karo ───────────────────────────────
+    apk_path = os.path.join(part_dir, "upload.apk")
+    try:
+        with open(apk_path, "wb") as out:
+            for i in range(total):
+                part = os.path.join(part_dir, "part_%05d" % i)
+                if not os.path.exists(part):
+                    return jsonify({"ok": False,
+                                    "error": "chunk %d is missing" % i}), 400
+                with open(part, "rb") as f:
+                    while True:
+                        b = f.read(1024 * 1024)
+                        if not b:
+                            break
+                        out.write(b)
+    except Exception as e:                       # noqa: BLE001
+        return jsonify({"ok": False,
+                        "error": "could not join the file: %s" % e}), 500
+    try:
+        r = appupdate.publish(app_key, apk_path, filename=meta["filename"],
+                              version_code=meta["version_code"] or None,
+                              version_name=meta["version_name"] or None,
+                              notes=meta["notes"], mandatory=meta["mandatory"])
+    finally:
+        try:
+            shutil.rmtree(part_dir, ignore_errors=True)
         except Exception:
             pass
     if not r.get("ok"):

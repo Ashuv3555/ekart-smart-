@@ -4192,6 +4192,35 @@ try:
         ok("app update -> remove ke baad update nahi mila")
     else:
         bad("app update -> remove ke baad bhi update mila")
+    # raw-chunk upload (multipart front.php par kaam nahi karta)
+    _r40 = _c40.post("/api/app/update/upload?app=telecaller&upload=t40&"
+                     "index=0&total=2&filename=chunk.apk&version_code=55",
+                     data=b"AAAA", content_type="application/octet-stream")
+    if (_r40.status_code == 200 and (_r40.get_json() or {}).get("received") == 1):
+        ok("POST /api/app/update/upload -> chunk 1 receive hua")
+    else:
+        bad("POST /api/app/update/upload chunk1 -> %s %s"
+            % (_r40.status_code, (_r40.get_json() or {}).get("error")))
+    _r40 = _c40.post("/api/app/update/upload?app=telecaller&upload=t40&"
+                     "index=1&total=2&filename=chunk.apk&version_code=55",
+                     data=b"BBBB", content_type="application/octet-stream")
+    _b40 = _r40.get_json() or {}
+    if (_r40.status_code == 200 and _b40.get("ok")
+            and (_b40.get("update") or {}).get("version_code") == 55):
+        ok("POST /api/app/update/upload -> last chunk par file jodi + publish")
+    else:
+        bad("POST /api/app/update/upload chunk2 -> %s %s"
+            % (_r40.status_code, _b40.get("error")))
+    _p40 = _au40.download_path("telecaller", "chunk.apk")
+    if _p40 and open(_p40, "rb").read() == b"AAAABBBB":
+        ok("app update -> uploaded file bytes sahi hain")
+    else:
+        bad("app update -> uploaded file bytes galat")
+    _r40 = _c40.post("/api/app/update/remove", json={"app": "telecaller"})
+    if _r40.status_code == 200:
+        ok("POST /api/app/update/remove -> upload test bhi hata")
+    else:
+        bad("POST /api/app/update/remove -> %s" % _r40.status_code)
 except Exception as _e40:
     bad("app update test crash: %s: %s" % (type(_e40).__name__, _e40))
 finally:

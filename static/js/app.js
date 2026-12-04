@@ -5019,33 +5019,55 @@ async function publishAppUpdate() {
     adminMsg('updMsg', 'Only .apk files can be published.', 'bad show');
     return;
   }
-  const fd = new FormData();
-  fd.append('app', appEl ? appEl.value : 'telecaller');
-  fd.append('file', f);
-  fd.append('notes', notesEl ? notesEl.value : '');
-  fd.append('mandatory', mandEl && mandEl.checked ? '1' : '0');
+  // multipart body front.php (PHP) nahi bhej sakta - is liye APK ko
+  // raw bytes me, 4 MB ke chunks me upload karte hain.
+  const CHUNK = 4 * 1024 * 1024;
+  const total = Math.max(1, Math.ceil(f.size / CHUNK));
+  const upload = 'u' + Date.now().toString(36) + Math.random()
+    .toString(36).slice(2, 8);
   btn.disabled = true;
   adminMsg('updMsg', 'Uploading the APK (' +
-    (f.size / 1048576).toFixed(1) + ' MB)… please wait.', 'show');
+    (f.size / 1048576).toFixed(1) + ' MB, ' + total + ' part(s))…',
+    'show');
   try {
-    const r = await fetch('/api/app/update/publish', {
-      method: 'POST', body: fd, credentials: 'same-origin',
-    });
-    const j = await r.json();
-    if (!j.ok) {
-      adminMsg('updMsg', j.error || 'Could not publish the update.', 'bad show');
-      btn.disabled = false;
-      return;
+    for (let i = 0; i < total; i++) {
+      const start = i * CHUNK;
+      const end = Math.min(f.size, start + CHUNK);
+      const part = await f.slice(start, end).arrayBuffer();
+      const qs = new URLSearchParams({
+        app: appEl ? appEl.value : 'telecaller',
+        upload: upload,
+        index: String(i),
+        total: String(total),
+        filename: f.name,
+        notes: notesEl ? notesEl.value : '',
+        mandatory: (mandEl && mandEl.checked) ? '1' : '0',
+      });
+      const r = await fetch('/api/app/update/upload?' + qs.toString(), {
+        method: 'POST',
+        body: part,
+        credentials: 'same-origin',
+        headers: {'Content-Type': 'application/octet-stream'},
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok || j.ok === false) {
+        throw new Error(j.error || ('upload failed (HTTP ' + r.status + ')'));
+      }
+      adminMsg('updMsg', 'Uploading… ' + Math.round(((i + 1) / total) * 100) +
+        '% (' + (i + 1) + '/' + total + ')', 'show');
     }
-    const u = j.update || {};
-    adminMsg('updMsg', 'Published — version ' + (u.version_name || u.version_code) +
+    const j = await (await fetch('/api/app/updates',
+      {credentials: 'same-origin'})).json();
+    const up = (j.updates || {})[(appEl ? appEl.value : 'telecaller')] || {};
+    adminMsg('updMsg', 'Published — version ' +
+      (up.version_name || up.version_code || '?') +
       '. The app will offer this update the next time it starts.', 'ok show');
     fileEl.value = '';
     if (notesEl) notesEl.value = '';
     btn.disabled = false;
     loadAppUpdates();
   } catch (e) {
-    adminMsg('updMsg', 'Upload failed: ' + e.message, 'bad show');
+    adminMsg('updMsg', 'Upload failed: ' + (e.message || e), 'bad show');
     btn.disabled = false;
   }
 }
