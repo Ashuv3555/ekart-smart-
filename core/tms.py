@@ -358,7 +358,17 @@ def _json(resp):
 
 def _api(method, path, body=None, timeout=240, retries=2, allow_refresh=True,
          poll_sleep=None):
-    """Central TMS call - session/cookie/csrf manage + 401 pe auto refresh.
+    """Central TMS call - session/cookie/csrf manage + auto refresh.
+
+    ⚠️ POST (multi-track) par TMS 205 `EBADCSRFTOKEN` ("invalid csrf
+       token") deta hai jab:
+         * page ka csrf-token stale ho gaya (1 ghante se zyada purana), ya
+         * relay ka session (JWT) expire ho gaya.
+       Yahi asli wajah thi ki 200-300 bag wale calls "error" dete the aur
+       sirf 30-40 bags aate the. Ab:
+         1. 205 aaye to naya csrf-token scrape karke dobara try,
+         2. phir bhi 205 -> naya SESSION (VPN laptop se refresh),
+         3. session JWT expire ho chuka ho to POST se pehle hi refresh.
 
     allow_refresh=False -> 401/500 par session refresh mat karo (detail
     endpoint 500 deta hai jabki multi-track chalta hai - extra refresh
@@ -367,8 +377,16 @@ def _api(method, path, body=None, timeout=240, retries=2, allow_refresh=True,
     url = TMS_BASE + path
     wait = min(int(timeout), PROXY_WAIT)
     last = {"status_code": 0, "text": "", "error": "NO_CALL"}
+    is_post = method.upper() == "POST"
     for attempt in range(retries):
         cfg = live_config(force=(attempt > 0))
+        # expired session par POST turant 205 deta hai - pehle hi refresh
+        if is_post and attempt == 0 and allow_refresh and session_expired(cfg):
+            try:
+                refresh_session()
+                cfg = live_config(force=True)
+            except Exception:
+                pass
         csrf = csrf_token(cfg)
         hdrs = _headers(cfg, csrf)
         payload = json.dumps(body).encode() if body is not None else None
@@ -386,6 +404,32 @@ def _api(method, path, body=None, timeout=240, retries=2, allow_refresh=True,
                 return last
             refresh_session()
             continue
+        if code == 205 and "csrf" in (last.get("text") or "").lower():
+            # ── stale CSRF token ──────────────────────────────────────
+            # 1) naya token page se scrape karke ek baar aur try
+            _CFG["csrf"] = ""
+            _CFG["csrf_at"] = 0.0
+            try:
+                meta = csrf_token(cfg)
+            except Exception:
+                meta = ""
+            if meta:
+                hdrs = _headers(cfg, meta)
+                last = _proxy(method, url, headers=hdrs, body=payload,
+                              timeout=wait, poll_sleep=poll_sleep)
+                _LAST_ERR.update({"code": last.get("status_code") or 0,
+                                  "text": (last.get("text") or "")[:300],
+                                  "error": last.get("error") or ""})
+                if last.get("status_code") == 200:
+                    return last
+            # 2) token se kaam nahi bana -> naya session (JWT) le lo
+            if attempt < retries - 1 and allow_refresh:
+                try:
+                    refresh_session()
+                except Exception:
+                    pass
+                continue
+            return last
         if code == 500 and attempt < retries - 1:
             # TMS expired session pe 500 bhi deta hai - ek baar refresh karo
             body_txt = (last.get("text") or "").lower()
@@ -394,16 +438,6 @@ def _api(method, path, body=None, timeout=240, retries=2, allow_refresh=True,
                                                     "expired", "unauthor", "null"))):
                 refresh_session()
                 continue
-        if code == 205 and "csrf" in (last.get("text") or "").lower():
-            _CFG["csrf"] = ""
-            meta = csrf_token(cfg)
-            if meta:
-                hdrs = _headers(cfg, meta)
-                last = _proxy(method, url, headers=hdrs, body=payload,
-                              timeout=wait, poll_sleep=poll_sleep)
-                _LAST_ERR.update({"code": last.get("status_code") or 0,
-                                  "text": (last.get("text") or "")[:300],
-                                  "error": last.get("error") or ""})
         # 401 ke alawa koi error ho to retry mat karo (time waste)
         if code in (200, 205, 404) or attempt >= retries - 1:
             return last
@@ -521,6 +555,10 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
         if code in (401, 403) and counters.get("auth_retry", 0) < 2:
             counters["auth_retry"] = counters.get("auth_retry", 0) + 1
             return [(ch, depth, may_split_empty)]
+        if (code == 205 and "csrf" in (r.get("text") or "").lower()
+                and counters.get("auth_retry", 0) < 3):
+            counters["auth_retry"] = counters.get("auth_retry", 0) + 1
+            return [(ch, depth, False)]
         if err == "VPN_OFF":
             raise TmsSearchError(502, "VPN_OFF", r.get("text") or "")
         if code == 0:
@@ -530,6 +568,8 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
         # rakho (queue dobara try karegi) - doosre chunks ka data safe.
         _bump("failed", len(ch))
         part.update(ch)
+        if not may_split_empty:
+            return []
         if len(ch) > 1 and depth < BAG_MAX_DEPTH:
             _bump("split")
             h = len(ch) // 2
@@ -749,6 +789,12 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
         if code in (401, 403) and counters.get("auth_retry", 0) < 2:
             counters["auth_retry"] = counters.get("auth_retry", 0) + 1
             return [(ch, depth, may_split_empty)]
+        if (code == 205 and "csrf" in (r.get("text") or "").lower()
+                and counters.get("auth_retry", 0) < 3):
+            # stale CSRF / session - chunk TODA MAT (wahi chunk dobara
+            # try karo), warna calls 2x ho jate hain
+            counters["auth_retry"] = counters.get("auth_retry", 0) + 1
+            return [(ch, depth, False)]
         if err == "VPN_OFF":
             raise TmsSearchError(502, "VPN_OFF", r.get("text") or "")
         if code == 0:
@@ -759,6 +805,8 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
         # try kare (aur doosre chunks ka data na kho jaye).
         _bump("failed", len(ch))
         part.update(ch)
+        if not may_split_empty:
+            return []
         if counters.get("calls", 0) >= CALL_BUDGET or depth >= BAG_MAX_DEPTH:
             return []
         nxt = _next_size(len(ch))

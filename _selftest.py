@@ -4538,6 +4538,67 @@ try:
             % (len(_out42c), _miss42c, len(_part42c)))
     _tms42._api = _api42
     _tms42.bag_multi_track = _fake_bmt42
+
+    # ── 8. CSRF 205 (invalid csrf token) → naya token + retry ────────
+    #    Ye live ka asli blocker tha - bag/multi-track 205 EBADCSRFTOKEN
+    #    deta tha aur batches "error" ho jate the.
+    _proxy42 = _tms42._proxy
+    _cfg42 = _tms42.live_config
+    _tok42 = _tms42.csrf_token
+    _ref42 = _tms42.refresh_session
+    _proxy_calls42 = []
+
+    def _fake_proxy42(method, url, headers=None, body=None, timeout=180,
+                      poll_sleep=None):
+        _proxy_calls42.append(len(headers or {}))
+        if len(_proxy_calls42) == 1:
+            return {"status_code": 205,
+                    "text": '{"csrfError":{"message":"invalid csrf token",'
+                            '"code":"EBADCSRFTOKEN"}}', "error": ""}
+        return {"status_code": 200, "text": '{"results":[{"data":[]}]}',
+                "error": ""}
+
+    try:
+        _tms42._proxy = _fake_proxy42
+        _tms42.live_config = lambda force=False: {"session": "s", "csrf": "c"}
+        _tms42.csrf_token = lambda cfg=None: "newtoken123"
+        _tms42.refresh_session = lambda *a, **k: {}
+        _r42 = _tms42._api("POST", "/hub-ops-routes-api/sal-proxy/v1/"
+                           "loadservice/bag/multi-track",
+                           body={"bag_tracking_ids": ["CSRF-1"]}, timeout=30,
+                           retries=2)
+        if _r42.get("status_code") == 200 and len(_proxy_calls42) == 2:
+            ok("tms _api -> 205 'invalid csrf token' par naya token leke "
+               "dobara try kiya (call chala)")
+        else:
+            bad("tms csrf retry -> code=%s calls=%s"
+                % (_r42.get("status_code"), len(_proxy_calls42)))
+    finally:
+        _tms42._proxy = _proxy42
+        _tms42.live_config = _cfg42
+        _tms42.csrf_token = _tok42
+        _tms42.refresh_session = _ref42
+
+    # ── 9. 205 par koi ID 'missing' nahi hona chahiye ────────────────
+    def _fake_api20542(method, path, body=None, timeout=240, **kw):
+        return {"status_code": 205,
+                "text": '{"csrfError":{"message":"invalid csrf token"}}',
+                "error": ""}
+
+    _tms42._api = _fake_api20542
+    _tms42.bag_multi_track = _real_bmt42
+    _miss42d = set()
+    _part42d = set()
+    _out42d = _tms42.bag_multi_track(["CSRF-%03d" % i for i in range(20)],
+                                     chunk=20, missing=_miss42d,
+                                     partial=_part42d)
+    if not _miss42d and len(_out42d) == 0:
+        ok("tms bag_multi_track -> 205 par koi ID 'missing' nahi hua "
+           "(sirf unconfirmed)")
+    else:
+        bad("tms 205 -> got=%s missing=%s" % (len(_out42d), _miss42d))
+    _tms42._api = _api42
+    _tms42.bag_multi_track = _fake_bmt42
 except Exception as _e42:
     bad("bulk bag / advance test crash: %s: %s" % (type(_e42).__name__, _e42))
 finally:

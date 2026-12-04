@@ -1396,3 +1396,38 @@ hain) + Queue / Ship queue / Not in TMS / TMS calls.
 
 Self-test section 42 me 3 naye checks: partial re-check, partial IDs
 missing nahi, transient 500 par missing nahi.
+
+### 37.7 CSRF token - asli blocker (205 EBADCSRFTOKEN)
+
+Live relay store me raw responses dekh kar pata chala ki jo bade
+`bag/multi-track` calls "error" de rahe the, wo asal me **HTTP 205**
+the:
+
+```json
+{"csrfError":{"message":"invalid csrf token","code":"EBADCSRFTOKEN"}}
+```
+
+Yani TMS POST (multi-track) ko **36-char page csrf-token** chahiye
+(config me jo 24-char `csrfSecret` hai wo kaam nahi karta). Token 1
+ghante me stale ho jata hai aur relay ka session JWT bhi expire ho
+sakta hai - tab har batch POST 205 pe fail hota tha (isiliye user ko
+"30-40 bags hi aate" wala behaviour dikhta tha).
+
+**Fix (`core/tms.py::_api`):**
+
+1. POST se pehle session JWT expire hua hai to **pehle hi** naya
+   session le lo (VPN laptop se `SESSION REFRESH`).
+2. 205 + "csrf" aaye to: cached token clear -> page se naya token
+   scrape -> **ek baar dobara try**.
+3. phir bhi 205 -> naya SESSION (JWT) le lo aur next attempt.
+4. 205/401/403 par chunk **split nahi** hota (wahi chunk dobara
+   try hota hai) - warna calls 2x ho jate the.
+5. 205 par koi ID "missing" nahi hota - sirf "unconfirmed" (queue
+   usse baad me dobara check karegi).
+
+Isi waqt same time ke shipment **track** (GET) calls 200 de rahe
+the - matlab TMS chala tha, sirf POST ka token stale tha.
+
+User side: Accops HySecure ka session VPN laptop
+(`DESKTOP-3631OUD`) par login hona chahiye; sirf worker heartbeat
+ka aana kaafi nahi - Accops session + VPN tunnel dono chahiye.
