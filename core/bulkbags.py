@@ -437,6 +437,7 @@ def _start(bag_ids=None, with_shipments=True, with_detail=False,
         "queue": _build_queue(len(bags), BAG_CHUNK),
         "ship_queue": [],
         "finished": "", "error": "",
+        "admin_stopped": False,
     }
     _write_state(st)
     job_id = jobs.start(_run, kind="bulk-bags",
@@ -447,13 +448,24 @@ def _start(bag_ids=None, with_shipments=True, with_detail=False,
 
 
 def cancel():
-    """Chalu job rok do (jo data save ho chuka hai wahi rahega)."""
+    """Chalu job rok do (jo data save ho chuka hai wahi rahega).
+
+    ⚠️ `admin_stopped` flag DURABLE hai - isko koi bhi phase ka
+       `st["error"] = ""` wipe NAHI kar sakta. Isse auto-resume /
+       watchdog job ko dobara nahi chala sakta jab tak admin khud
+       Resume na dabaye.
+    """
     _cancel.set()
     st = _read_state()
+    st["admin_stopped"] = True
     if st.get("status") == "running":
         st["status"] = "paused"
         st["error"] = "cancelled by admin"
-        _write_state(st)
+    _write_state(st)
+    try:
+        tms.release_priority(LANE)
+    except Exception:
+        pass
     return {"ok": True, "bags": status()}
 
 
@@ -469,6 +481,7 @@ def resume():
     st = dict(st)
     st["status"] = "running"
     st["error"] = ""
+    st["admin_stopped"] = False        # admin ne khud resume bola -> OK
     _write_state(st)
     _cancel.clear()
     job_id = jobs.start(_run, kind="bulk-bags",
@@ -726,7 +739,8 @@ def _phase_multi(st, bags, progress):
         st["done"] = min(int(st.get("total") or 0),
                          int(st.get("found") or 0) + int(st.get("missing") or 0))
         st["cursor"] = st["done"]
-        st["error"] = ""
+        if not st.get("admin_stopped"):
+            st["error"] = ""
         _write_state(st)
         # bags.json me merge (poora file dobara likhna padta hai - batch me)
         if len(pending_merge) >= 1 and (merged >= MERGE_EVERY or
@@ -1046,7 +1060,8 @@ def _phase_shipments(st, progress):
         st["ship_queue"] = queue
         st["ship_done"] = min(int(st.get("ship_total") or 0),
                               int(st.get("ship_found") or 0))
-        st["error"] = ""
+        if not st.get("admin_stopped"):
+            st["error"] = ""
         _write_state(st)
         if pending_merge and (merged >= MERGE_EVERY or len(pend) <= QUEUE_PARALLEL):
             try:
@@ -1150,15 +1165,20 @@ def _phase_detail(st, progress):
 
 # ── boot resume ──────────────────────────────────────────────────────────
 def resume_if_needed():
-    """App boot par chal raha bulk bag job resume karo."""
+    """App boot par chal raha bulk bag job resume karo.
+
+    ⚠️ admin ne Stop dabaya hai to job BILKUL restart nahi hona chahiye
+       (durable `admin_stopped` flag check karo - `error` field kisi
+       phase me wipe ho jata hai, isliye wo reliable nahi hai).
+    """
     st = _read_state()
     if st.get("status") not in ("running", "paused"):
         return {"ok": True, "skipped": True, "bags": status()}
     if _run_lock.locked():
         return {"ok": True, "already": True}
+    if st.get("admin_stopped") or st.get("error") == "cancelled by admin":
+        return {"ok": True, "skipped": True, "reason": "cancelled"}
     if st.get("status") == "paused":
-        if st.get("error") == "cancelled by admin":
-            return {"ok": True, "skipped": True, "reason": "cancelled"}
         try:
             r = tms.relay("ping", timeout=25)
             if not (r or {}).get("ok"):

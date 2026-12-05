@@ -37,6 +37,8 @@ DETAIL_WORKERS = int(os.environ.get("EKART_BAGF_WORKERS", "6"))
 DETAIL_BATCH = int(os.environ.get("EKART_BAGF_BATCH", "50"))
 DETAIL_TIMEOUT = int(os.environ.get("EKART_BAGF_DETAIL_TIMEOUT", "90"))
 RELOAD_EVERY = int(os.environ.get("EKART_BAGF_RELOAD_EVERY", "10000"))
+# Relay priority lane ka naam (admin Stop ke baad release karte hain)
+LANE = "bag-follow"
 
 _lock = threading.Lock()
 _run_lock = threading.Lock()
@@ -175,13 +177,23 @@ def start(bag_ids=None, with_detail=False, refresh=False):
 
 
 def cancel():
-    """Chalu job rok do (data jo save ho chuka hai wahi rahega)."""
+    """Chalu job rok do (data jo save ho chuka hai wahi rahega).
+
+    ⚠️ `admin_stopped` flag DURABLE hai - isko koi bhi phase ka
+       `st["error"] = ""` wipe NAHI kar sakta (warna auto-resume job ko
+       dobara chala deta hai aur admin ka Stop bekaar ho jata hai).
+    """
     _cancel.set()
     st = _read_state()
+    st["admin_stopped"] = True
     if st.get("status") == "running":
         st["status"] = "paused"
         st["error"] = "cancelled by admin"
-        _write_state(st)
+    _write_state(st)
+    try:
+        tms.release_priority(LANE)
+    except Exception:
+        pass
     return {"ok": True, "follow": status()}
 
 
@@ -195,6 +207,7 @@ def resume():
     _cancel.clear()
     st["status"] = "running"
     st["error"] = ""
+    st["admin_stopped"] = False        # admin ne khud resume bola -> OK
     _write_state(st)
     job_id = jobs.start(_run, kind="bag-follow", meta={"resume": True})
     return {"ok": True, "job_id": job_id, "follow": status()}
@@ -378,7 +391,7 @@ def resume_if_needed():
     if _run_lock.locked():
         return {"ok": True, "already": True}
     # admin ne stop kiya hai - auto-resume NAHI (Resume button se chalega)
-    if st.get("error") == "cancelled by admin":
+    if st.get("admin_stopped") or st.get("error") == "cancelled by admin":
         return {"ok": True, "skipped": True, "reason": "cancelled",
                 "follow": status()}
     return resume()

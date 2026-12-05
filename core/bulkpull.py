@@ -41,6 +41,8 @@ RELOAD_EVERY = int(os.environ.get("EKART_PULL_RELOAD_EVERY", "2000"))
 # poll se relay saturate ho jata tha aur fetch fail hote the. 1.5s safe hai
 # (worker 2s me claim karta hai).
 POLL_SLEEP = float(os.environ.get("EKART_PULL_POLL_SLEEP", "1.5"))
+# Relay priority lane ka naam (admin Stop ke baad release karte hain)
+LANE = "bulk-pull"
 DETAIL_TIMEOUT = int(os.environ.get("EKART_PULL_DETAIL_TIMEOUT", "90"))
 
 _lock = threading.Lock()
@@ -131,14 +133,25 @@ def status():
 
 # ── job ───────────────────────────────────────────────────────────────────
 def cancel():
-    """Admin ne pull queue stop ki - job rukega, data safe rahega."""
+    """Admin ne pull queue stop ki - job rukega, data safe rahega.
+
+    ⚠️ `admin_stopped` flag DURABLE hai - isko koi bhi phase ka
+       `st["error"] = ""` wipe NAHI kar sakta. Isse auto-resume /
+       watchdog job ko dobara nahi chala sakta jab tak admin khud
+       Resume na dabaye.
+    """
     _cancel.set()
     st = _read_state()
     st["status"] = "paused"
     st["phase"] = "paused"
     st["error"] = "cancelled by admin"
+    st["admin_stopped"] = True
     st["updated"] = _stamp()
     _write_state(st)
+    try:
+        tms.release_priority(LANE)
+    except Exception:
+        pass
     print("[PULL] stop requested by the admin", flush=True)
     return {"ok": True, "pull": status()}
 
@@ -156,6 +169,9 @@ def resume():
         st["error"] = ""
         st["status"] = "running"
         _write_state(st)
+    st = _read_state()
+    st["admin_stopped"] = False        # admin ne khud resume bola -> OK
+    _write_state(st)
     job_id = jobs.start(_run, kind="bulk-pull", meta={})
     return {"ok": True, "job_id": job_id, "pull": status()}
 
@@ -500,7 +516,8 @@ def resume_if_needed():
     if _run_lock.locked():
         return {"ok": True, "already": True}
     # admin ne stop kiya hai - auto-resume NAHI karna (Resume button se chalega)
-    if st.get("error") == "cancelled by admin":
+    # ⚠️ durable flag check karo - `error` field kisi phase me wipe ho jata hai
+    if st.get("admin_stopped") or st.get("error") == "cancelled by admin":
         return {"ok": True, "skipped": True, "reason": "cancelled",
                 "pull": status()}
     if st.get("status") == "paused":

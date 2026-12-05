@@ -37,6 +37,8 @@ POLL_SLEEP = float(os.environ.get("EKART_CONTACT_POLL_SLEEP", "1.5"))
 MAX_ATTEMPTS = int(os.environ.get("EKART_CONTACT_ATTEMPTS", "3"))
 # Har N batch ke baad VPN laptop worker online hai ya nahi - check karo
 WORKER_CHECK_EVERY = int(os.environ.get("EKART_CONTACT_CHECK_EVERY", "4"))
+# Relay priority lane ka naam (admin Stop ke baad release karte hain)
+LANE = "contact-bulk"
 
 _lock = threading.Lock()
 _run_lock = threading.Lock()
@@ -232,7 +234,7 @@ def start(ids=None, with_missing=False):
     st = {"status": "running", "phase": "detail", "started": _stamp(),
           "total": len(todo), "pending": list(todo), "done": 0, "found": 0,
           "errors": 0, "finished": "", "error": "",
-          "all_missing": bool(with_missing)}
+          "all_missing": bool(with_missing), "admin_stopped": False}
     _save_state(st)
     _cancel.clear()
     job_id = jobs.start(_run, kind="contact-bulk",
@@ -241,12 +243,18 @@ def start(ids=None, with_missing=False):
 
 
 def cancel():
+    """Job rok do - durable `admin_stopped` flag (auto-resume na chalaye)."""
     _cancel.set()
     st = _state()
+    st["admin_stopped"] = True
     if st.get("status") == "running":
         st["status"] = "paused"
         st["error"] = "cancelled by admin"
-        _save_state(st)
+    _save_state(st)
+    try:
+        tms.release_priority(LANE)
+    except Exception:
+        pass
     return {"ok": True, "follow": status()}
 
 
@@ -259,6 +267,7 @@ def resume():
     _cancel.clear()
     st["status"] = "running"
     st["error"] = ""
+    st["admin_stopped"] = False        # admin ne khud resume bola -> OK
     _save_state(st)
     job_id = jobs.start(_run, kind="contact-bulk", meta={"resume": True})
     return {"ok": True, "job_id": job_id, "follow": status()}
@@ -275,7 +284,7 @@ def resume_if_needed():
         return {"ok": True, "skipped": True, "follow": status()}
     if _run_lock.locked():
         return {"ok": True, "already": True}
-    if st.get("error") == "cancelled by admin":
+    if st.get("admin_stopped") or st.get("error") == "cancelled by admin":
         return {"ok": True, "skipped": True, "reason": "cancelled"}
     if not (st.get("pending") or []):
         return {"ok": True, "skipped": True, "reason": "nothing pending"}

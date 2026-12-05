@@ -40,6 +40,8 @@ FOUND_FILE = os.path.join(PRIVATE_DIR, "bulk_import_found.txt")
 
 # 1000 IDs ek multi-track call me - relay ka batch limit 15 ke andar hai
 MULTI_CHUNK = int(os.environ.get("EKART_IMPORT_CHUNK", "1000"))
+# Relay priority lane ka naam (admin Stop ke baad release karte hain)
+LANE = "bulk-import"
 DETAIL_WORKERS = int(os.environ.get("EKART_IMPORT_WORKERS", "6"))
 DETAIL_BATCH = int(os.environ.get("EKART_IMPORT_BATCH", "100"))
 DETAIL_TIMEOUT = int(os.environ.get("EKART_IMPORT_DETAIL_TIMEOUT", "90"))
@@ -230,13 +232,23 @@ def start(ids, with_detail=False, replace=False):
 
 
 def cancel():
-    """Chalu job ko rok do (state 'paused' ho jayega)."""
+    """Chalu job ko rok do (state 'paused' ho jayega).
+
+    ⚠️ `admin_stopped` flag DURABLE hai - isko koi bhi phase ka
+       `st["error"] = ""` wipe NAHI kar sakta (warna auto-resume job ko
+       dobara chala deta hai aur admin ka Stop bekaar ho jata hai).
+    """
     _cancel.set()
     st = _read_state()
+    st["admin_stopped"] = True
     if st.get("status") == "running":
         st["status"] = "paused"
         st["error"] = "cancelled by admin"
-        _write_state(st)
+    _write_state(st)
+    try:
+        tms.release_priority(LANE)
+    except Exception:
+        pass
     return {"ok": True, "import": status()}
 
 
@@ -257,6 +269,7 @@ def resume():
     st = dict(st)
     st["status"] = "running"
     st["error"] = ""
+    st["admin_stopped"] = False        # admin ne khud resume bola -> OK
     _write_state(st)
     _cancel.clear()
     job_id = jobs.start(_run, kind="bulk-import",
@@ -525,7 +538,7 @@ def resume_if_needed():
     if _run_lock.locked():
         return {"ok": True, "already": True}
     if st.get("status") == "paused":
-        if st.get("error") == "cancelled by admin":
+        if st.get("admin_stopped") or st.get("error") == "cancelled by admin":
             return {"ok": True, "skipped": True, "reason": "cancelled"}
         # relay down hai to mat chalao (wapas try karenge)
         try:

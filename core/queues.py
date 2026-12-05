@@ -167,6 +167,16 @@ def stop_all():
             stopped.append(row["kind"])
         else:
             failed.append("%s: %s" % (row["kind"], r.get("error")))
+    # sab band hone ke baad relay lane release karo - interactive searches
+    # turant chal sake (background job ka lane pakad ke na rahe).
+    # ⚠️ owner "" match nahi karta - file se current owner padh ke clear karo.
+    try:
+        from core import tms
+        owner = tms.priority_owner()
+        if owner:
+            tms.release_priority(owner)
+    except Exception:
+        pass
     return {"ok": True, "stopped": stopped, "failed": failed,
             "queues": list_queues()}
 
