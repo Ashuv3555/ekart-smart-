@@ -891,15 +891,34 @@ try:
 finally:
     _tms_offline.secret = lambda: ""
 
-# 7. VPN gate - stale "VPN OFF" note par live canary chalti hai
+# 7. VPN gate - stale "VPN OFF" note par live canary chalti hai,
+#    FRESH note par canary skip (fast fail - web search 39s nahi lage)
 _cs_saved = _tms_offline.client_status
 _can_saved = _tms_offline.vpn_canary
 try:
+    # ── 7a. FRESH "VPN OFF" note -> turant block, canary nahi ─────────
+    _tms_offline.client_status = lambda timeout=25: {
+        "ok": True, "devices": [{
+            "host": "DESKTOP-3631OUD", "vpn": "VPN OFF (tunnel DOWN)",
+            "last_seen": time.strftime("%Y-%m-%d %H:%M:%S",
+                                       time.gmtime())}]}
+    _called = []
+    _tms_offline.vpn_canary = lambda timeout=9: _called.append(1) or \
+        {"ok": True, "code": 200}
+    _vr0 = _tms_offline.vpn_ready()
+    if (not _vr0.get("ok")) and _vr0.get("reason") and not _called:
+        ok("vpn_ready -> fresh VPN OFF note par turant block (canary skip, fast)")
+    else:
+        bad("vpn_ready fresh OFF -> ok=%s reason=%s canary=%s"
+            % (_vr0.get("ok"), _vr0.get("reason"), len(_called)))
+
+    # ── 7b. STALE "VPN OFF" note -> live canary (note stale ho sakta hai)
+    _old42 = time.strftime("%Y-%m-%d %H:%M:%S",
+                            time.gmtime(time.time() - 30 * 60))
     _tms_offline.client_status = lambda timeout=25: {
         "ok": True, "devices": [{
             "host": "DESKTOP-3631OUD", "vpn": "VPN OFF (connection timeout)",
-            "last_seen": time.strftime("%Y-%m-%d %H:%M:%S",
-                                       time.gmtime())}]}
+            "last_seen": _old42}]}
     _tms_offline.vpn_canary = lambda timeout=9: {"ok": True, "code": 200}
     _vr = _tms_offline.vpn_ready()
     if _vr.get("ok"):

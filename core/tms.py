@@ -1448,7 +1448,7 @@ def worker_online(timeout=25, target=None, stale_minutes=10):
     return {"ok": True, "host": tgt, "reason": "", "unknown": True}
 
 
-def vpn_ready(target=None, stale_minutes=12):
+def vpn_ready(target=None, stale_minutes=12, timeout=12):
     """VPN laptop ka live status - search se pehle check (2-3 second).
 
     VPN OFF hua to TMS tak request pahunchegi hi nahi (relay pe job
@@ -1456,9 +1456,12 @@ def vpn_ready(target=None, stale_minutes=12):
 
     ⚠️ Heartbeat note akela bharosa nahi - note "VPN OFF" bole to ek
     live canary chalti hai (8-10s). Canary pass = tunnel UP.
+    ⚠️ LEKIN: heartbeat FRESH ho (2 min se naya) to wo note reliable
+       hota hai - canary ki 9s mat lo. Pehle web search VPN-OFF me
+       39s lag raha tha (client_status 25s + canary 9s) - ab ~10s.
     """
     tgt = (target or PREFER_HOST).lower()
-    st = client_status()
+    st = client_status(timeout=timeout)
     devs = st.get("devices") or []
     for d in devs:
         if str(d.get("host") or "").lower() != tgt:
@@ -1475,8 +1478,15 @@ def vpn_ready(target=None, stale_minutes=12):
         ok = (not off)
         reason = ""
         if off:
+            fresh = (age_min is not None and age_min <= 2)
+            if fresh:
+                # naya heartbeat = reliable note -> canary mat chalao
+                return {"ok": False, "host": d.get("host"), "vpn": vpn,
+                        "last_seen": d.get("last_seen"), "age_min": age_min,
+                        "degraded": False,
+                        "reason": "%s reports the VPN is OFF" % d.get("host")}
             # NOTE stale ho sakta hai - asli test karo (canary)
-            cn = vpn_canary(timeout=9)
+            cn = vpn_canary(timeout=6)
             if cn.get("ok"):
                 return {"ok": True, "host": d.get("host"), "vpn": vpn,
                         "last_seen": d.get("last_seen"), "age_min": age_min,
