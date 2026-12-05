@@ -151,6 +151,11 @@ def resume():
         return {"ok": False, "error": "Pull already finished", "pull": status()}
     if _run_lock.locked():
         return {"ok": True, "already": True, "pull": status()}
+    # purana "cancelled by admin" message hatao - job ab chal raha hai
+    if st.get("error") == "cancelled by admin":
+        st["error"] = ""
+        st["status"] = "running"
+        _write_state(st)
     job_id = jobs.start(_run, kind="bulk-pull", meta={})
     return {"ok": True, "job_id": job_id, "pull": status()}
 
