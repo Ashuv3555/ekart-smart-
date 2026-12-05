@@ -1635,3 +1635,84 @@ Ab (`core/bulkbags.py::archive_current`):
 Self-test section 42 me naya check: "nayi list par purani list archive
 (missing list wipe nahi hoti)".
 
+## 39. Queue Stop ka durable marker + "Status" tab live TMS sync (05-Dec-2026)
+
+### 39.1 BUG FIX - admin ka Stop undo ho raha tha
+
+Website se **Stop all queues** dabane ke baad bhi `bulk-bags`, `bulk-pull`
+aur `contact-bulk` **apne aap restart** ho jaate the. Woh background job
+relay ka lane pakad lete the - isliye interactive search (aur sheet sync)
+500s+ tak atak jaate the.
+
+**Root cause:** engines admin-stop ko sirf `st["error"] = "cancelled by
+admin"` me store karte the. Par har phase me `st["error"] = ""` likha jata
+tha (progress update ke time) - **marker wipe** ho jata tha. Auto-resume
+(`resume_if_needed()`) aur worker watchdog usi field ko dekh kar job dobara
+chala dete the.
+
+**Fix:** naya **durable** flag `admin_stopped` state me - koi bhi phase ise
+wipe NAHI kar sakta:
+
+| engine | change |
+|---|---|
+| `core/bulkbags.py` | `cancel()` flag set + lane release; `_phase_multi` / `_phase_shipments` `error` wipe nahi karte; `resume_if_needed()` flag check |
+| `core/bulkpull.py` | same (`cancel()` / `resume()` / `resume_if_needed()`) |
+| `core/bulkimport.py` | same |
+| `core/contact_bulk.py` | same |
+| `core/bagfollow.py` | same |
+| `core/queues.py` | `stop_all()` ke baad relay lane owner clear |
+
+Flag sirf **admin ke Resume** par clear hota hai (`resume()` me
+`admin_stopped = False`). `cancel()` par `tms.release_priority(LANE)` bhi
+chalta hai - lane turant free ho jata hai.
+
+Live verify (deploy ke baad): `POST /api/queues/stop-all` -> 3 queues
+stopped; 8 second baad re-check me **koi queue restart nahi hui**.
+
+Commit `ab22d8f` (pushed + deployed). Self-test: PASS=484 FAIL=0.
+
+### 39.2 "Status" tab - live TMS data (Google Sheet project)
+
+Root folder me naya project: **`google sheet project/`** (repo ke bahar -
+credentials / relay secret kabhi GitHub pe nahi jaate).
+
+Flow: `tracking_ids` tab (column A) -> **fresh read every run** -> TMS se
+live data (relay -> VPN laptop -> TMS) -> `Status` tab (1 tracking ID = 1 row).
+
+```
+google sheet project/
+├── sheet_status_sync.py   main script
+├── run_daily.bat          daily runner (+ log)
+├── install_task.bat       Task Scheduler me daily schedule register
+├── README.md              usage + options + safety
+├── data/records.json      local mirror (safe cache - crash se data nahi jaata)
+├── data/last_run.json     last run summary
+└── logs/                  run logs
+```
+
+Data source **LIVE TMS** hai - dashboard / website ka data use nahi hota.
+Script `core/tms.py` ka relay client reuse karta hai (session, CSRF, challenge
+solve, VPN detection - sab already tested code).
+
+**Status tab - 39 columns:** tracking_id, status, status_group, is_delivered,
+tier_type, shipment_type, total_price, delivery_pincode, delivery_hub,
+current_hub, first_assigned_hub, first_receive_time, last_receive_time,
+latest_update_time, customer_promise_date, logistics_promise_date,
+promise_met, hours_to_promise, days_in_transit, hours_since_update,
+number_of_attempts, bag_id, bag_status, items_count, item_names, item_ids,
+cs_notes, hub_notes, on_hold_by_ops_reason, reverse_shipment_id,
+forward_reverse_type, pay_state, pay_mode, pay_vendor, pay_channel,
+pay_txn_status, pay_amount, fetched_at, source.
+
+(Payment transaction ID aur customer PII nahi likhe jaate.)
+
+**Safety:** har chunk ke baad mirror save (crash safe), relay fail par
+4-retry + backoff + circuit-breaker reset, VPN/relay down par ruk jata hai
+(kuch wipe nahi), TMS me na mile ID delete nahi hoti - agle run me retry.
+
+**Speed (live):** chunk 1000 = ~20-25 s per 1000 IDs; chunk 500 = ~600 s
+(bahut slow) - isliye default 1000. Full sheet (31,959 IDs) = ~10-15 min.
+
+**Daily:** `install_task.bat` se Windows Task Scheduler me register
+(`SheetStatusSync`, daily 04:00 AM).
+
