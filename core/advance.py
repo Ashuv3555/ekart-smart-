@@ -784,6 +784,16 @@ def assign_rows(rows, by="advance", tc=None, dp_by_pincode=True,
         cap = capacity.enforce(rows, by=by)
     except Exception:
         cap = {}
+    # ── AUDIT: auto assignment bhi log me (B3) ──────────────────────────
+    # Har delivery boy ke liye ek event (kitne IDs us par gaye).
+    try:
+        for _dp, _cnt in (dp_split or {}).items():
+            if _dp:
+                leads.log_assignment("assign", [], dp=_dp, tc="", by=by,
+                                     note="auto assign", source="auto",
+                                     count=_cnt)
+    except Exception:
+        pass
     return {"assigned": n, "capacity": cap, "dp_used": len(set(
         r.get("dp") for r in rows if r.get("dp"))),
         "pincode_hits": hits, "missing_pincode": miss,

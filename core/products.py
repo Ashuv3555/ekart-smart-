@@ -174,37 +174,80 @@ def _sheet_client():
     return leads._sheet()
 
 
+def _read_tab(ws):
+    """products tab padho - robust (Google API 503 deta hai).
+
+    Pehle poora range, phir chhote chunks (25 rows) + retry. Jo chunks
+    fail ho jaayein unhe SKIP kar dete hain - pura data khatam nahi hota.
+
+    Returns (rows, warn, partial) - `partial` True ka matlab kuch chunks
+    fail hue (list adhoori hai - UI me warning dikhana chahiye).
+    """
+    last_err = ""
+    # 1) ek hi bada range
+    for rng in ("A1:F1100", "A1:D1100"):
+        try:
+            v = ws.get_values(rng)
+            if v:
+                return v, "", False
+        except Exception as e:
+            last_err = "%s: %s" % (type(e).__name__, str(e)[:80])
+    # 2) chunked fallback
+    rows = []
+    got_any = False
+    failed_chunks = 0
+    total_chunks = 0
+    for a in range(1, 1101, 25):
+        total_chunks += 1
+        rng = "A%d:F%d" % (a, min(a + 24, 1100))
+        v = None
+        for attempt in range(3):
+            try:
+                v = ws.get_values(rng)
+                break
+            except Exception as e:
+                last_err = "%s: %s" % (type(e).__name__, str(e)[:80])
+                time.sleep(1.5 * (attempt + 1))
+        if v:
+            got_any = True
+            rows.extend(v)
+            if len(v) < 25:
+                break
+        else:
+            failed_chunks += 1
+    if got_any:
+        return rows, last_err, bool(failed_chunks)
+    return [], last_err, True
+
+
 def refresh(timeout=90):
     """products tab padho + cache update karo.
 
     Returns {"ok":bool, "count":int, "error":str}.
     """
+    if str(os.environ.get("EKART_PRODUCTS_OFFLINE") or "").lower() in (
+            "1", "true", "yes"):
+        # offline mode (selftest / no-network) - sheet ko chhoo mat
+        return {"ok": False, "count": 0, "error": "offline mode"}
     try:
         sh = _sheet_client()
         ws = sh.worksheet(TAB_NAME)
-        rows = []
-        # chunked read (bade range me sheet API 503 deta hai)
-        for a in range(1, 1100, 50):
-            rng = "A%d:F%d" % (a, min(a + 49, 1100))
-            try:
-                v = ws.get_values(rng)
-            except Exception:
-                continue
-            rows.extend(v)
-            if len(v) < 50:
-                break
+        rows, warn, partial = _read_tab(ws)
         items = _parse_rows(rows)
         if not items:
             return {"ok": False, "count": 0,
-                    "error": "products tab empty ya padha nahi ja sake"}
+                    "error": "products tab empty ya padha nahi ja sake "
+                             "(%s)" % (warn or "no rows")}
         data = {"items": items, "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
-                "at": time.time(), "rows": len(rows)}
+                "at": time.time(), "rows": len(rows),
+                "partial": bool(partial)}
         _write_cache(data)
         with _lock:
             _mem["items"] = items
             _mem["at"] = time.time()
             _mem["error"] = ""
-        return {"ok": True, "count": len(items), "error": ""}
+        return {"ok": True, "count": len(items), "error": "",
+                "partial": bool(partial)}
     except Exception as e:
         err = "%s: %s" % (type(e).__name__, str(e)[:160])
         with _lock:
@@ -213,8 +256,37 @@ def refresh(timeout=90):
 
 
 # ── public API ───────────────────────────────────────────────────────────
+_refreshing = {"busy": False}
+
+
+def refresh_async():
+    """Background me refresh (request block NAHI hota)."""
+    with _lock:
+        if _refreshing.get("busy"):
+            return False
+        _refreshing["busy"] = True
+
+    def _run():
+        try:
+            refresh()
+        except Exception:
+            pass
+        finally:
+            with _lock:
+                _refreshing["busy"] = False
+
+    t = threading.Thread(target=_run, daemon=True)
+    t.start()
+    return True
+
+
 def products(max_age=None):
-    """Product list (cache se). Stale ho to ek baar refresh try karo."""
+    """Product list - SIRF cache se (koi network call nahi).
+
+    ⚠️ Web request me sheet read BLOCK nahi karna (nginx 60s timeout).
+       Cache khaali/stale ho to background me refresh chalu hota hai;
+       admin ke button (/api/products/refresh) se turant refresh hota hai.
+    """
     with _lock:
         items = _mem.get("items")
         at = float(_mem.get("at") or 0)
@@ -226,14 +298,9 @@ def products(max_age=None):
             _mem["items"] = items or None
             _mem["at"] = at
     ttl = int(max_age if max_age is not None else TTL)
-    if not items:
-        refresh()
-        with _lock:
-            items = _mem.get("items") or []
-    elif ttl and (time.time() - at) > ttl:
-        # stale - background me refresh (request block nahi hota)
-        t = threading.Thread(target=refresh, daemon=True)
-        t.start()
+    stale = (not items) or (ttl and (time.time() - at) > ttl)
+    if stale:
+        refresh_async()          # background - request turant return
     return list(items or [])
 
 
@@ -247,6 +314,7 @@ def status():
             "updated": d.get("updated") or "",
             "age_min": round(age / 60.0, 1) if age else None,
             "stale": bool(age and age > TTL),
+            "partial": bool(d.get("partial")),
             "available": sum(1 for p in items if p.get("available") is True),
             "not_available": sum(1 for p in items if p.get("available") is False),
             "unknown": sum(1 for p in items if p.get("available") is None),
@@ -311,9 +379,14 @@ def availability(item_text, items=None):
     return {"available": av, "products": ms, "qty": q, "label": label}
 
 
-def annotate(rows, key="item_names"):
-    """Rows list me availability columns add karo (in-place)."""
-    its = products()
+def annotate(rows, items=None, key="item_names"):
+    """Rows list me availability columns add karo (in-place).
+
+    rows   : list of dict (har row me item_names/item hota hai)
+    items  : product list (None = cache se)
+    key    : row ka field jisme item names hain
+    """
+    its = items if items is not None else products()
     for r in rows:
         try:
             a = availability(r.get(key) or r.get("item") or "", its)
@@ -324,16 +397,19 @@ def annotate(rows, key="item_names"):
                 p.get("keyword") or "" for p in a["products"])[:300]
             r["stock_qty"] = a["qty"] if a["qty"] is not None else ""
         except Exception:
-            r["stock_status"] = ""
-            r["stock_available"] = ""
-            r["stock_products"] = ""
-            r["stock_qty"] = ""
+            try:
+                r["stock_status"] = ""
+                r["stock_available"] = ""
+                r["stock_products"] = ""
+                r["stock_qty"] = ""
+            except Exception:
+                pass
     return rows
 
 
-def only_available(rows, key="item_names"):
+def only_available(rows, items=None, key="item_names"):
     """Sirf wahi rows jinke saare products available hain."""
-    its = products()
+    its = items if items is not None else products()
     out = []
     for r in rows:
         a = availability(r.get(key) or r.get("item") or "", its)

@@ -1130,12 +1130,14 @@ def api_products():
 
 @app.route("/api/products/refresh", methods=["POST"])
 def api_products_refresh():
-    """products tab dobara padho (cache update)."""
-    r = products_mod.refresh()
-    if not r.get("ok"):
-        return jsonify({"ok": False, "error": r.get("error") or "refresh fail",
-                        "status": products_mod.status()}), 200
-    return jsonify({"ok": True, "count": r.get("count"),
+    """products tab dobara padho (cache update).
+
+    ⚠️ Sheet read slow/503 deta hai - is liye BACKGROUND me chalta hai
+       (web request 60s timeout pe fail ho jaati hai). UI polling karta
+       hai aur jaise hi cache bhar jaaye update ho jaata hai.
+    """
+    started = products_mod.refresh_async()
+    return jsonify({"ok": True, "started": bool(started),
                     "status": products_mod.status()})
 
 
@@ -3358,8 +3360,32 @@ def api_unassign():
     ids = p.get("ids") or []
     if isinstance(ids, str):
         ids = [x.strip() for x in ids.replace(",", "\n").split("\n") if x.strip()]
-    n = leads.unassign([str(i).strip() for i in ids if str(i).strip()])
+    n = leads.unassign([str(i).strip() for i in ids if str(i).strip()],
+                        by=(auth.session.get("admin_id") or "admin"),
+                        note=p.get("note") or "", source="manual")
     return jsonify({"ok": True, "removed": n})
+
+
+@app.route("/api/assignment-audit")
+def api_assignment_audit():
+    """Assignment AUDIT - 'sahi assignment hui ya nahi' verify karo.
+
+    Har assign/unassign ka event log hota hai (private/assign_log.json):
+    kaun, kab, kis delivery boy / telecaller par, kitne IDs, manual ya auto.
+    """
+    store.load()
+    try:
+        days = int(request.args.get("days") or 7)
+    except Exception:
+        days = 7
+    try:
+        limit = int(request.args.get("limit") or 100)
+    except Exception:
+        limit = 100
+    aud = leads.assignment_audit(days=days)
+    aud["events"] = leads.assignment_log(limit=limit)
+    aud["log_file"] = os.path.basename(leads.ASSIGN_LOG_FILE)
+    return jsonify(aud)
 
 
 @app.route("/api/auto-assign", methods=["POST"])

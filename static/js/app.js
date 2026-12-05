@@ -1372,7 +1372,8 @@ async function loadItemList() {
     const si = $('#ilStockInfo');
     if (si) {
       si.textContent = st.count
-        ? `${st.count} products in list · ${st.available} in stock · ` +
+        ? `${st.count} products in list${st.partial ? ' (partial - sheet se ' +
+            'adhoora read)' : ''} · ${st.available} in stock · ` +
           `${st.not_available} not available · updated ${st.updated || '—'}`
         : 'Product list not loaded yet (sheet se padho)';
     }
@@ -1572,6 +1573,47 @@ async function loadLeads() {
     lsPager('leads', lr);
   } catch (e) {
     tb.innerHTML = `<tr><td colspan="9" class="dim pad">${esc(e.message)}</td></tr>`;
+  }
+  loadAssignmentAudit();
+}
+
+/* ── ASSIGNMENT AUDIT (B3) ───────────────────────────────────────────── */
+async function loadAssignmentAudit() {
+  const tb = $('#auditTbl tbody');
+  if (!tb) return;
+  const days = ($('#auditDays') || {}).value || '7';
+  try {
+    const a = await api('/api/assignment-audit?days=' + days + '&limit=100');
+    const evs = a.events || [];
+    const kp = [
+      ['Events', a.total_events || 0, `last ${days} day(s)`, 'info'],
+      ['Manual', a.manual_events || 0, 'admin ne kiya', 'purple'],
+      ['Auto', a.auto_events || 0, 'system ne kiya', 'ok'],
+      ['Assigned IDs', a.assigned_ids || 0, 'total assignment file me', 'warn'],
+    ];
+    const k = $('#auditKpis');
+    if (k) {
+      k.innerHTML = kp.map(c => `
+        <div class="kpi ${c[3]}">
+          <div class="kpi-label">${esc(c[0])}</div>
+          <div class="kpi-val">${esc(c[1])}</div>
+          <div class="kpi-sub">${esc(c[2])}</div>
+        </div>`).join('');
+    }
+    tb.innerHTML = evs.map(e => `<tr>
+      <td class="dim">${esc(e.at || '')}</td>
+      <td><span class="chip ${e.action === 'unassign' ? 'bad' : 'ok'}">
+        ${esc(e.action || '')}</span></td>
+      <td>${esc(e.by || '—')}</td>
+      <td>${esc(e.dp_name || e.dp || '—')}</td>
+      <td>${esc(e.tc_name || e.tc || '—')}</td>
+      <td class="num">${esc(e.count || 0)}</td>
+      <td class="dim">${esc(e.source || '')}</td>
+      <td class="dim">${esc(e.note || '')}</td>
+    </tr>`).join('') ||
+      '<tr><td colspan="8" class="dim pad">No assignment activity yet</td></tr>';
+  } catch (e) {
+    tb.innerHTML = `<tr><td colspan="8" class="dim pad">${esc(e.message)}</td></tr>`;
   }
 }
 
@@ -5676,10 +5718,19 @@ function init() {
     if (si) si.textContent = 'refreshing from Google Sheet…';
     try {
       const r = await api('/api/products/refresh', { method: 'POST' });
-      if (r && r.ok) {
-        toast(`Stock list refreshed — ${r.count} products`, 'ok');
+      if (!r || !r.ok) throw new Error((r && r.error) || 'refresh fail');
+      // background me chalta hai - poll karo (max 90s)
+      let st = null;
+      for (let i = 0; i < 30; i++) {
+        await new Promise(res => setTimeout(res, 3000));
+        const p = await api('/api/products');
+        st = p && p.status;
+        if (st && st.count) break;
+      }
+      if (st && st.count) {
+        toast(`Stock list refreshed — ${st.count} products`, 'ok');
       } else {
-        toast('Refresh fail: ' + ((r && r.error) || 'unknown'), 'bad');
+        toast('Stock list refresh slow hai — baad me check karo', 'warn');
       }
     } catch (e) {
       toast('Refresh fail: ' + e.message, 'bad');
@@ -6113,6 +6164,10 @@ function init() {
   if (teamSearch) {
     teamSearch.oninput = () => renderTeam();
   }
+  const auditDays = $('#auditDays');
+  if (auditDays) auditDays.onchange = () => loadAssignmentAudit();
+  const auditRefresh = $('#auditRefresh');
+  if (auditRefresh) auditRefresh.onclick = () => loadAssignmentAudit();
   $('#assignBtn').onclick = async () => {
     const ids = Array.from(LEAD_SEL);
     const dp = $('#leadDp').value;

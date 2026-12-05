@@ -31,6 +31,9 @@ DATA_DIR = paths.DATA_DIR
 PRIVATE_DIR = paths.PRIVATE_DIR
 TEAM_FILE = os.path.join(PRIVATE_DIR, "team.json")
 ASSIGN_FILE = os.path.join(PRIVATE_DIR, "assignments.json")
+# assignment AUDIT trail - "sahi assignment hui ya nahi" verify karne ke liye
+ASSIGN_LOG_FILE = os.path.join(PRIVATE_DIR, "assign_log.json")
+ASSIGN_LOG_MAX = 2000            # file bounded (last 2000 events)
 
 DEFAULT_SHEET_ID = "1lBo4JQRdefOSTroyWVCg_TijT4J-Hk5tBKkRhx8N3eg"
 
@@ -53,7 +56,26 @@ def _write(path, data):
     tmp = path + ".%d.%d.tmp" % (os.getpid(), threading.get_ident())
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=1)
-    os.replace(tmp, path)
+    _replace(tmp, path)
+
+
+def _replace(tmp, path, tries=6):
+    """os.replace with retry (Windows me antivirus/indexer file lock karta hai)."""
+    last = None
+    for i in range(tries):
+        try:
+            os.replace(tmp, path)
+            return True
+        except PermissionError as e:      # WinError 5 - file locked
+            last = e
+            time.sleep(0.25 * (i + 1))
+        except OSError as e:
+            last = e
+            if i >= tries - 1:
+                raise
+            time.sleep(0.25 * (i + 1))
+    if last:
+        raise last
 
 
 def _norm_mobile(m):
@@ -283,11 +305,16 @@ def save_assignments(a):
     return a
 
 
-def assign(ids, dp=None, tc=None, by="admin", note=""):
-    """Assign delivery boy / telecaller for tracking ids."""
+def assign(ids, dp=None, tc=None, by="admin", note="", source="manual"):
+    """Assign delivery boy / telecaller for tracking ids.
+
+    `source`: "manual" (admin UI) ya "auto" (pincode-wise auto assign).
+    Dono ka record AUDIT log me jata hai - verification ke liye.
+    """
     a = assignments()
     now = time.strftime("%Y-%m-%d %H:%M:%S")
     n = 0
+    done_ids = []
     for sid in ids:
         sid = str(sid or "").strip()
         if not sid:
@@ -302,21 +329,123 @@ def assign(ids, dp=None, tc=None, by="admin", note=""):
         if note:
             rec["note"] = note
         a[sid] = rec
+        done_ids.append(sid)
         n += 1
     save_assignments(a)
+    try:
+        log_assignment("assign", done_ids, dp=dp, tc=tc, by=by, note=note,
+                       source=source)
+    except Exception:
+        pass
     return n
 
 
-def unassign(ids):
+def unassign(ids, by="admin", note="", source="manual"):
+    """Assignment hatao (audit log ke saath)."""
     a = assignments()
     n = 0
+    gone = []
     for sid in ids:
         sid = str(sid or "").strip()
         if sid in a:
             del a[sid]
+            gone.append(sid)
             n += 1
     save_assignments(a)
+    try:
+        log_assignment("unassign", gone, by=by, note=note, source=source)
+    except Exception:
+        pass
     return n
+
+
+# ── ASSIGNMENT AUDIT (B3) ────────────────────────────────────────────────
+def log_assignment(action, ids, dp=None, tc=None, by="", note="",
+                   source="manual", keep=50, count=None):
+    """Assignment event log (append-only, bounded).
+
+    Event: {"at","action","by","source","dp","tc","note","count","ids"}
+    `ids` me sirf pehle `keep` IDs (file badi na ho) - baaki ka count hai.
+    `count` diya ho to wo use hota hai (auto assign me IDs list nahi hoti).
+    """
+    ids = [str(i).strip() for i in (ids or []) if str(i or "").strip()]
+    ev = {
+        "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "action": action or "assign",
+        "by": str(by or ""),
+        "source": source or "manual",
+        "dp": _norm_mobile(dp) if dp else "",
+        "tc": _norm_mobile(tc) if tc else "",
+        "note": str(note or "")[:200],
+        "count": int(count) if count is not None else len(ids),
+        "ids": ids[:keep],
+    }
+    with _lock:
+        d = _read(ASSIGN_LOG_FILE, {})
+        evs = d.get("events") or []
+        evs.append(ev)
+        if len(evs) > ASSIGN_LOG_MAX:
+            evs = evs[-ASSIGN_LOG_MAX:]
+        _write(ASSIGN_LOG_FILE,
+               {"updated": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "count": len(evs), "events": evs})
+    return ev
+
+
+def assignment_log(limit=100):
+    """Recent assignment events (newest first) + names resolved."""
+    d = _read(ASSIGN_LOG_FILE, {})
+    evs = d.get("events") or []
+    mem = {m["mobile"]: m for m in team()}
+    out = []
+    for e in reversed(evs[-int(limit or 100):]):
+        e = dict(e)
+        dp = e.get("dp") or ""
+        tc = e.get("tc") or ""
+        e["dp_name"] = (mem.get(dp) or {}).get("name", dp)
+        e["tc_name"] = (mem.get(tc) or {}).get("name", tc)
+        out.append(e)
+    return out
+
+
+def assignment_audit(days=7):
+    """Assignment audit summary - 'sahi assignment hui ya nahi' check."""
+    evs = assignment_log(500)
+    cutoff = time.time() - max(1, int(days or 7)) * 86400
+    recent = []
+    for e in evs:
+        try:
+            ts = time.mktime(time.strptime(e.get("at") or "", "%Y-%m-%d %H:%M:%S"))
+        except Exception:
+            ts = 0
+        if ts >= cutoff:
+            recent.append(e)
+    manual = [e for e in recent if e.get("source") != "auto"]
+    auto = [e for e in recent if e.get("source") == "auto"]
+    by_user = {}
+    for e in recent:
+        k = e.get("by") or "unknown"
+        by_user[k] = by_user.get(k, 0) + int(e.get("count") or 0)
+    dp_count = {}
+    tc_count = {}
+    for e in recent:
+        if e.get("dp"):
+            dp_count[e.get("dp_name") or e["dp"]] = \
+                dp_count.get(e.get("dp_name") or e["dp"], 0) + int(e.get("count") or 0)
+        if e.get("tc"):
+            tc_count[e.get("tc_name") or e["tc"]] = \
+                tc_count.get(e.get("tc_name") or e["tc"], 0) + int(e.get("count") or 0)
+    a = assignments()
+    return {"events": evs[:50],
+            "days": days,
+            "total_events": len(recent),
+            "manual_events": len(manual),
+            "auto_events": len(auto),
+            "assigned_ids": len(a),
+            "by_user": by_user,
+            "by_delivery_boy": dp_count,
+            "by_telecaller": tc_count,
+            "last_event": evs[-1] if evs else None}
 
 
 def assignment_rows(shipment_rows):
@@ -376,6 +505,19 @@ def _sheet():
     creds = Credentials.from_service_account_file(
         p, scopes=["https://www.googleapis.com/auth/spreadsheets"])
     gc = gspread.authorize(creds)
+    # ⚠️ Sheet API kabhi kabhi 503 / hang karta hai - request timeout
+    #    lagao warna thread hang ho jaati hai (worker pool khaali nahi hota).
+    _tmo = int(os.environ.get("EKART_SHEET_TIMEOUT", "30"))
+    try:
+        gc.set_timeout(_tmo)              # gspread >= 6
+    except Exception:
+        try:
+            gc.http_client.set_timeout(_tmo)
+        except Exception:
+            try:
+                gc.http.set_timeout(_tmo)
+            except Exception:
+                pass
     sid = os.environ.get("EKART_SHEET_ID", DEFAULT_SHEET_ID)
     sh = gc.open_by_key(sid)
     _sheet_cache["sh"] = sh

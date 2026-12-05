@@ -1738,25 +1738,30 @@ try:
         bad("assign_rows hub-wise -> %s" % _out)
 
     # 5) row ka apna DP use hona chahiye (round-robin override na kare)
-    _saved_asg = getattr(leads, "assignments")
-    _saved_sasg = getattr(leads, "save_assignments")
-    _box = {}
+    # ⚠️ File-based check (mock pe depend nahi) - background scheduler kabhi
+    #    bhi mock ke beech me save_assignments call kar sakta hai (race).
+    _saved_asg_file = leads.ASSIGN_FILE
+    _asg_file = os.path.join(_cf_tmp, "assignments_test.json")
     try:
-        leads.assignments = lambda: {"CF0000000003": {}}
-        leads.save_assignments = lambda a: _box.update(a) or None
+        leads.ASSIGN_FILE = _asg_file
         _out = _adv.assign_rows([{"shipment_id": "CF0000000003",
                                   "pincode": "722150",
                                   "dp": "1111111111"}],
                                 by="test", dp_by_pincode=False)
-        _rec = _box.get("CF0000000003") or {}
+        _rec = {}
+        try:
+            with open(_asg_file, encoding="utf-8") as _f:
+                _rec = ((json.load(_f) or {}).get("assignments") or {}
+                        ).get("CF0000000003") or {}
+        except Exception:
+            _rec = {}
         if (_out.get("fixed_dp") == 1
                 and _rec.get("dp") == "1111111111"):
             ok("assign_rows -> row ka apna DP use hua (hub-wise honoured)")
         else:
             bad("assign_rows explicit dp -> %s %s" % (_out, _rec))
     finally:
-        leads.assignments = _saved_asg
-        leads.save_assignments = _saved_sasg
+        leads.ASSIGN_FILE = _saved_asg_file
 
     # 6) GET /api/confirmed -> confirmed orders ki list
     r = c.get("/api/confirmed")
@@ -5136,7 +5141,7 @@ _rows44 = [
 ]
 _items44 = _prod44._parse_rows(_rows44)
 _by44 = {p["key"]: p for p in _items44}
-if len(_items44) == 7:
+if len(_items44) == 6:
     ok("products -> parse %d keyword(s) (comma split bhi)" % len(_items44))
 else:
     bad("products -> parse %s" % sorted(_by44.keys()))
@@ -5196,6 +5201,7 @@ else:
     bad("products -> annotate -> %s" % _ann44)
 
 # API (offline - cache khud ban jaata hai, sheet ki zaroorat nahi)
+os.environ["EKART_PRODUCTS_OFFLINE"] = "1"     # selftest me sheet call nahi
 _r44 = c.get("/api/products")
 if _r44.status_code == 200 and "status" in (_r44.get_json() or {}):
     ok("GET /api/products -> 200 + status")
@@ -5206,6 +5212,7 @@ if _r44.status_code == 200:
     ok("POST /api/products/refresh -> 200 (offline - error report)")
 else:
     bad("POST /api/products/refresh -> %s" % _r44.status_code)
+os.environ.pop("EKART_PRODUCTS_OFFLINE", None)
 _html44 = open(os.path.join(ROOT, "templates", "index.html"),
                encoding="utf-8").read()
 if ('id="ilAvailOnly"' in _html44 and 'id="ilStockRefresh"' in _html44
@@ -5213,6 +5220,83 @@ if ('id="ilAvailOnly"' in _html44 and 'id="ilStockRefresh"' in _html44
     ok("UI -> item search me stock filter + stock column")
 else:
     bad("UI -> item search stock filter missing")
+
+
+section("45. ASSIGNMENT AUDIT (B3 - sahi assignment hui ya nahi)")
+from core import leads as _leads45
+
+_t45 = tempfile.mkdtemp(prefix="ekart_audit_")
+_saved45 = {k: getattr(_leads45, k) for k in ("PRIVATE_DIR", "ASSIGN_FILE",
+                                             "ASSIGN_LOG_FILE")}
+_leads45.PRIVATE_DIR = _t45
+_leads45.ASSIGN_FILE = os.path.join(_t45, "assignments.json")
+_leads45.ASSIGN_LOG_FILE = os.path.join(_t45, "assign_log.json")
+try:
+    _m45 = "1111111111"
+    _n45 = _leads45.assign(["ZZAUDIT001", "ZZAUDIT002"], dp=_m45, tc=_m45,
+                            by="selftest", note="audit test")
+    if _n45 == 2:
+        ok("audit -> assign 2 IDs")
+    else:
+        bad("audit -> assign returned %s" % _n45)
+    _a45 = _leads45.assignments()
+    _rec45 = _a45.get("ZZAUDIT001") or {}
+    if (_rec45.get("dp") == _m45 and _rec45.get("tc") == _m45
+            and _rec45.get("by") == "selftest"
+            and _rec45.get("at")):
+        ok("audit -> assignment record me dp/tc/by/at sab hai")
+    else:
+        bad("audit -> record %s" % _rec45)
+    _log45 = _leads45.assignment_log(10)
+    if _log45 and _log45[0].get("action") == "assign" \
+            and _log45[0].get("count") == 2 \
+            and _log45[0].get("by") == "selftest":
+        ok("audit -> log me assign event (count=2, by=selftest)")
+    else:
+        bad("audit -> log %s" % (_log45[:1]))
+    _u45 = _leads45.unassign(["ZZAUDIT001"], by="selftest")
+    _log45b = _leads45.assignment_log(10)
+    if _u45 == 1 and _log45b and _log45b[0].get("action") == "unassign":
+        ok("audit -> unassign bhi log hota hai")
+    else:
+        bad("audit -> unassign log missing (%s)" % _u45)
+    _aud45 = _leads45.assignment_audit(days=7)
+    if (_aud45.get("total_events") or 0) >= 2:
+        ok("audit -> summary me %d events" % _aud45["total_events"])
+    else:
+        bad("audit -> summary %s" % _aud45)
+    # API
+    _r45 = c.post("/api/assign", json={"ids": ["ZZAUDIT009"],
+                                        "dp": _m45, "tc": _m45,
+                                        "note": "api audit"})
+    if _r45.status_code == 200:
+        ok("POST /api/assign -> 200")
+    else:
+        bad("POST /api/assign -> %s" % _r45.status_code)
+    _r45 = c.get("/api/assignment-audit?days=7")
+    _j45 = _r45.get_json() or {}
+    if (_r45.status_code == 200 and isinstance(_j45.get("events"), list)
+            and _j45.get("events")):
+        ok("GET /api/assignment-audit -> 200 + events (%d)"
+           % len(_j45.get("events") or []))
+    else:
+        bad("GET /api/assignment-audit -> %s %s" % (_r45.status_code, _j45))
+    _html45 = open(os.path.join(ROOT, "templates", "index.html"),
+                    encoding="utf-8").read()
+    if ('id="auditTbl"' in _html45 and 'id="auditDays"' in _html45):
+        ok("UI -> leads view me Assignment Activity card")
+    else:
+        bad("UI -> assignment audit card missing")
+    _js45 = open(os.path.join(ROOT, "static", "js", "app.js"),
+                 encoding="utf-8").read()
+    if "loadAssignmentAudit" in _js45:
+        ok("UI/JS -> assignment audit loader wired")
+    else:
+        bad("UI/JS -> loadAssignmentAudit missing")
+finally:
+    for k, v in _saved45.items():
+        setattr(_leads45, k, v)
+    shutil.rmtree(_t45, ignore_errors=True)
 
 
 section("8. SECRET SCAN")

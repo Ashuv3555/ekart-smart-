@@ -78,7 +78,27 @@ def _write(path, data):
     tmp = path + ".%d.%d.tmp" % (os.getpid(), threading.get_ident())
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=1)
-    os.replace(tmp, path)
+    _replace(tmp, path)
+
+
+def _replace(tmp, path, tries=6):
+    """os.replace with retry (Windows me antivirus/indexer file lock karta hai)."""
+    import time as _t
+    last = None
+    for i in range(tries):
+        try:
+            os.replace(tmp, path)
+            return True
+        except PermissionError as e:      # WinError 5 - file locked
+            last = e
+            _t.sleep(0.25 * (i + 1))
+        except OSError as e:
+            last = e
+            if i >= tries - 1:
+                raise
+            _t.sleep(0.25 * (i + 1))
+    if last:
+        raise last
 
 
 def _stamp():

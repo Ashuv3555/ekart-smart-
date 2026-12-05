@@ -13,10 +13,37 @@ App root = jaha app.py hai. Hosting par app root = public_html, isliye
 `../private` = <domain>/private - jo web se serve nahi hota.
 """
 import os
+import time as _time
 
 APP_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 DATA_DIR = os.environ.get("EKART_DATA_DIR", os.path.join(APP_ROOT, "data"))
+
+
+# ── safe os.replace (Windows file-lock retry) ────────────────────────────
+# Windows par antivirus / search-indexer kabhi kabhi file ko 1-2 second ke
+# liye lock kar deta hai - os.replace PermissionError (WinError 5) deta hai
+# aur app 500 error de deta hai. Ye wrapper sirf PermissionError par retry
+# karta hai (6 baar, chhoti sleep) - baaki sab same rehta hai.
+def _safe_replace(src, dst):
+    last = None
+    for i in range(6):
+        try:
+            return _os_replace(src, dst)
+        except PermissionError as e:          # WinError 5 - file locked
+            last = e
+            _time.sleep(0.25 * (i + 1))
+        except OSError as e:
+            last = e
+            if i >= 5:
+                raise
+            _time.sleep(0.25 * (i + 1))
+    if last:
+        raise last
+
+
+_os_replace = os.replace
+os.replace = _safe_replace      # core ke sabhi modules yahi use karte hain
 
 
 def trim_memory():

@@ -698,6 +698,26 @@
             <tbody></tbody></table></div>
           <div class="pager" data-lspager="leads"></div>
         </div>
+
+        <!-- ── ASSIGNMENT AUDIT (B3): kaun, kab, kis par assign kiya ── -->
+        <div class="card">
+          <div class="card-head"><h2>Assignment Activity (audit)</h2>
+            <span class="hint" style="display:flex;gap:7px">
+              <select id="auditDays" class="sel" style="max-width:150px">
+                <option value="1">Last 24 hours</option>
+                <option value="7" selected>Last 7 days</option>
+                <option value="30">Last 30 days</option>
+              </select>
+              <button class="btn sm ghost" id="auditRefresh">↻ Refresh</button>
+            </span>
+          </div>
+          <div class="kpi-row" id="auditKpis" style="margin:10px 0"></div>
+          <div class="table-wrap"><table class="tbl" id="auditTbl">
+            <thead><tr><th>When</th><th>Action</th><th>By</th>
+              <th>Delivery Boy</th><th>Telecaller</th><th class="num">IDs</th>
+              <th>Mode</th><th>Note</th></tr></thead>
+            <tbody></tbody></table></div>
+        </div>
       </section>
 
       <!-- ─── HUBS (hub-wise delivery boy + bridge number) ─── -->
