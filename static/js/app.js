@@ -1787,14 +1787,12 @@ async function loadQueues() {
       const pct = r.total
         ? Math.min(100, Math.round((r.done / r.total) * 100)) : 0;
       let acts = '<span class="hint">—</span>';
-      if (r.can_stop) {
-        if (r.status === 'paused' && r.can_resume) {
-          acts = `<button class="btn ghost" data-q-resume="${esc(r.kind)}">
-            Resume</button>`;
-        } else {
-          acts = `<button class="btn ghost" data-q-stop="${esc(r.kind)}">
-            Stop</button>`;
-        }
+      if (r.can_stop && r.status === 'paused' && r.can_resume) {
+        acts = `<button class="btn ghost" data-q-resume="${esc(r.kind)}">
+          Resume</button>`;
+      } else if (r.can_stop && r.running) {
+        acts = `<button class="btn ghost" data-q-stop="${esc(r.kind)}">
+          Stop</button>`;
       }
       const upd = r.updated ? String(r.updated).replace('T', ' ')
         .slice(0, 19) : '';

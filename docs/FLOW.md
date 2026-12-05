@@ -1546,3 +1546,92 @@ the - matlab TMS chala tha, sirf POST ka token stale tha.
 User side: Accops HySecure ka session VPN laptop
 (`DESKTOP-3631OUD`) par login hona chahiye; sirf worker heartbeat
 ka aana kaafi nahi - Accops session + VPN tunnel dono chahiye.
+
+## 38. Queue Manager (menu) + Google Sheet ka naya format (05-Dec-2026)
+
+### 38.1 Queue Manager - saari background queues ek jagah
+
+Menu me **System** group ke andar ek **Queues** view hai. Ye 5 background
+queues dikhata hai (status, progress %, found, missing, errors, last error,
+last update) aur har row me **Stop** / **Resume** button:
+
+| queue | engine | kaam |
+|---|---|---|
+| Super bulk bag search | `core/bulkbags.py` | 10,000+ bag IDs (300 per relay call) |
+| Bulk import - tracking IDs | `core/bulkimport.py` | 50,000 - 1,00,000 tracking IDs |
+| Bulk pull - linked shipments | `core/bulkpull.py` | bag se linked missing tracking IDs |
+| Customer contact fill | `core/contact_bulk.py` | missing customer details (name/address) |
+| Bag shipments follow | `core/bagfollow.py` | bag ke saare shipments + details |
+
+**Stop = PAUSE, delete nahi.** Checkpoint file aur jo data aa chuka hai
+wo safe rehta hai; Resume button se queue wahi se chalta hai. Panel me
+**Stop all queues** button hai (confirm ke saath).
+
+Admin ka stop **respect** hota hai: app restart par ya worker wapas aane
+par wo queue apne aap restart nahi hota (`resume_if_needed()` aur worker
+watchdog dono `cancelled by admin` ko check karte hain) - sirf Resume
+button se.
+
+API:
+
+```
+GET  /api/queues            -> {queues: [...]}
+POST /api/queues/stop       {"kind": "bulk-bags"}
+POST /api/queues/stop-all   {}
+POST /api/queues/resume     {"kind": "bulk-bags"}
+```
+
+`core/queues.py` ek hi jagah se har engine ka state padhta hai
+(`status()`), stop/resume karta hai (`cancel()` / `resume()`) aur jo
+engine me stop nahi ho sakta uske liye button hide karta hai.
+
+### 38.2 Google Sheet - A = bag ID, B = ek tracking ID per row
+
+Sheet tabs `bag_list` aur `bags_ids` me ab **har tracking ID apni row
+me** hai (column A = bag ID, column B = tracking ID). Pehle ek bag ki
+saare IDs ek cell me comma se aati thi - wo format badla gaya hai.
+
+Data **raw** le liya jaata hai - dashboard ke exclusion rules (FMPC /
+MYEC prefix, position-4 `P`, RTO / Delivered status) sheet par apply
+nahi hote, kyunki sheet me "saare tracking IDs" chahiye.
+
+Naya endpoint (admin only):
+
+```
+GET /api/sheet-pairs -> {pairs: [[bag_id, tracking_id], ...], count, ...}
+```
+
+2 sources merge hote hain:
+
+1. bulk bag search ka result - har bag ke apne shipment IDs,
+2. poora shipment table - har shipment + uska current `bag_id`.
+
+Ek tracking ID = ek row. Agar dono sources alag bag batate hain to
+bulk-bag-search wala bag rakha jaata hai (user ke search ka result) aur
+`conflicts` count report hota hai.
+
+Sync script (repo ke bahar): `tools/bulk_sync_sheet.py sync` - likhne se
+pehle purana data CSV backup hota hai (`private/`), aur background
+watcher job khatam hone par sheet **automatically** refresh karta hai.
+
+### 38.3 BUG FIX - nayi list par purani list ka data wipe ho raha tha
+
+Nayi bag list start hote hi `found` / `missing` / `shipments` files
+overwrite ho jati thi - iska matlab purani list ka **"not in TMS" list
+hamesha ke liye kho jata tha** (988 list ke 49 missing IDs isi wajah se
+gayab hue).
+
+Ab (`core/bulkbags.py::archive_current`):
+
+* nayi list start hone se **pehle** purani list archive hoti hai:
+  `private/bulk_bags_history/` me `last_found.txt`, `last_missing.txt`,
+  `last_shipments.txt`, `last_ids.txt` + har list ka timestamped copy
+  (`ids_*.txt`, `missing_*.txt`, ...) + `index.json`,
+* "Clear history" button bhi pehle archive karta hai,
+* queue status me purani list dikhti hai (`prev_total`, `prev_missing`),
+* not-in-TMS download purani list ke saath:
+  `GET /api/bulk-bags/missing?history=1`.
+
+Self-test section 42 me naya check: "nayi list par purani list archive
+(missing list wipe nahi hoti)".
+
