@@ -503,6 +503,7 @@ def _phase_multi(st, bags, progress):
     known_found = set(_read_lines(FOUND_FILE))
     pending_merge = {}
     merged = 0
+    _merge_at = [0.0]          # last dashboard-merge time (throttle)
 
     while True:
         if _cancel.is_set():
@@ -513,28 +514,16 @@ def _phase_multi(st, bags, progress):
         if not _worker_check(st):
             return
         batch = pend[:QUEUE_PARALLEL]
-        results, fatal, transient = _run_chunks(
-            batch, bags, partial(tms.bag_multi_track, owner=LANE),
-            BAG_SIZES, known_missing)
-        # ⚠️ Transient error (1 hiccup) - chunk retry hoga, job rukega
-        #    nahi. Agar poori round me kuch bhi na mile to 3 round baad
-        #    pause (real failure samajh ke).
-        if transient and not results:
-            st["err_rounds"] = int(st.get("err_rounds") or 0) + 1
-            if st["err_rounds"] > MAX_TRIES:
-                st["status"] = "paused"
-                st["phase"] = "paused"
-                st["error"] = ("the relay / TMS did not answer - the bulk bag "
-                               "search is paused and your bag list is safe.")
-                _write_state(st)
-                print("[BULKBAGS] paused - %s" % st["error"], flush=True)
-                return
-            print("[BULKBAGS] transient relay error (round %d) - retrying"
-                  % st["err_rounds"], flush=True)
-            time.sleep(15)
-        else:
-            st["err_rounds"] = 0
-        for c, recs, miss, part, stats in results:
+
+        def _apply(c, recs, miss, part, stats):
+            """Ek chunk ka result apply - turant file + live progress.
+
+            ⚠️ Pehle poora parallel batch (6 chunks) khatam hone ke baad
+            hi state update hota tha - progress bar 10-15 min "stuck"
+            dikhta tha. Ab har chunk ke turant baad: file me likha jata
+            hai, dashboard merge hota hai aur progress update hota hai.
+            """
+            nonlocal merged, pending_merge
             c["found"] = len(recs)
             c["missing"] = len(miss)
             if recs:
@@ -578,6 +567,52 @@ def _phase_multi(st, bags, progress):
             st["calls"] = (st.get("calls") or 0) + int(stats.get("calls") or 0)
             st["split"] = (st.get("split") or 0) + int(stats.get("split") or 0)
             merged += 1
+            # ── LIVE PROGRESS (har chunk ke turant baad) ───────────────
+            st["queue"] = queue
+            st["done"] = min(int(st.get("total") or 0),
+                             int(st.get("found") or 0) +
+                             int(st.get("missing") or 0))
+            st["cursor"] = st["done"]
+            st["updated"] = _stamp()
+            _write_state(st)
+            # dashboard me turant dikhao (throttled - 20 s me max 1 merge)
+            now_t = time.time()
+            if pending_merge and (now_t - _merge_at[0] >= 20):
+                _merge_at[0] = now_t
+                try:
+                    ingest.merge_bags(pending_merge, store.DATA_DIR)
+                    pending_merge = {}
+                    merged = 0
+                    store.clear_cache()
+                except Exception as e:
+                    print("[BULKBAGS] merge failed: %s" % e, flush=True)
+            if progress:
+                progress(st["done"], st.get("total") or 0, "bag records")
+
+        results, fatal, transient = _run_chunks(
+            batch, bags, partial(tms.bag_multi_track, owner=LANE),
+            BAG_SIZES, known_missing, on_chunk=_apply)
+        # ⚠️ Transient error (1 hiccup) - chunk retry hoga, job rukega
+        #    nahi. Agar poori round me kuch bhi na mile to 3 round baad
+        #    pause (real failure samajh ke).
+        if transient and not results:
+            st["err_rounds"] = int(st.get("err_rounds") or 0) + 1
+            if st["err_rounds"] > MAX_TRIES:
+                st["status"] = "paused"
+                st["phase"] = "paused"
+                st["error"] = ("the relay / TMS did not answer - the bulk bag "
+                               "search is paused and your bag list is safe.")
+                _write_state(st)
+                print("[BULKBAGS] paused - %s" % st["error"], flush=True)
+                return
+            print("[BULKBAGS] transient relay error (round %d) - retrying"
+                  % st["err_rounds"], flush=True)
+            time.sleep(15)
+        else:
+            st["err_rounds"] = 0
+        # ⚠️ Chunk results already apply ho chuke hain (on_chunk=_apply
+        #    me - har chunk turant file + progress update) - is liye yahan
+        #    dobara process nahi karte (double count hota).
         # queue ka hissa update
         st["queue"] = queue
         # done = jinke liye result confirm ho gaya (found + not found)
@@ -652,11 +687,15 @@ def _transient_error(err):
     return bool(w.get("ok"))
 
 
-def _run_chunks(batch, source, fetch, sizes, known_missing):
+def _run_chunks(batch, source, fetch, sizes, known_missing, on_chunk=None):
     """Queue ke chunks ko parallel chalao.
 
     `fetch` = tms.bag_multi_track / tms.multi_track (missing + partial
     sets ko in-place update karta hai - wapas yahi set padha jata hai).
+
+    `on_chunk` = optional callback (chunk, records, missing, partial,
+    stats) - jab ek chunk khatam ho turant call hota hai (live progress).
+    Ye MAIN thread me chalta hai (as_completed loop) - koi race nahi.
 
     Returns (results, fatal_error, transient):
       results   = [(chunk, records, missing, partial, stats), ...]
@@ -723,7 +762,15 @@ def _run_chunks(batch, source, fetch, sizes, known_missing):
             c["state"] = "done"
             c["found"] = len(recs or {})
             c["missing"] = len(miss_set)
-            out.append((c, recs or {}, miss_set, part_set, st_chunk))
+            recs = recs or {}
+            new_miss = miss_set - set(known_missing)
+            new_part = part_set - set(recs.keys()) - new_miss
+            if on_chunk is not None:
+                try:
+                    on_chunk(c, recs, new_miss, new_part, st_chunk)
+                except Exception as e:
+                    print("[BULKBAGS] chunk apply failed: %s" % e, flush=True)
+            out.append((c, recs, new_miss, new_part, st_chunk))
         return out, fatal, transient
     for f in as_completed(futs):
         c, ids, miss_set, part_set, st_chunk = futs[f]
@@ -746,6 +793,13 @@ def _run_chunks(batch, source, fetch, sizes, known_missing):
         new_miss = miss_set - set(known_missing)
         # partial = jinke liye TMS ne data nahi diya (confirm bhi nahi)
         new_part = part_set - set(recs.keys()) - new_miss
+        if on_chunk is not None:
+            # ⚠️ Chunk turant apply - progress har chunk ke baad dikhta hai
+            #    (pehle poora batch wait karna padta tha = 10-15 min gap)
+            try:
+                on_chunk(c, recs, new_miss, new_part, st_chunk)
+            except Exception as e:
+                print("[BULKBAGS] chunk apply failed: %s" % e, flush=True)
         out.append((c, recs, new_miss, new_part, st_chunk))
     return out, fatal, transient
 
@@ -803,6 +857,7 @@ def _phase_shipments(st, progress):
                                                   "bulk_bags_missing.txt")))
     pending_merge = {}
     merged = 0
+    _merge_at = [0.0]          # last merge time (throttle)
     while True:
         if _cancel.is_set():
             return
@@ -812,25 +867,10 @@ def _phase_shipments(st, progress):
         if not _worker_check(st):
             return
         batch = pend[:QUEUE_PARALLEL]
-        results, fatal, transient = _run_chunks(
-            batch, ids, partial(tms.multi_track, owner=LANE),
-            SHIP_SIZES, known_missing)
-        if transient and not results:
-            st["err_rounds"] = int(st.get("err_rounds") or 0) + 1
-            if st["err_rounds"] > MAX_TRIES:
-                st["status"] = "paused"
-                st["phase"] = "paused"
-                st["error"] = ("the relay / TMS did not answer - the bulk bag "
-                               "search is paused and your bag list is safe.")
-                _write_state(st)
-                print("[BULKBAGS] paused - %s" % st["error"], flush=True)
-                return
-            print("[BULKBAGS] transient relay error (round %d) - retrying"
-                  % st["err_rounds"], flush=True)
-            time.sleep(15)
-        else:
-            st["err_rounds"] = 0
-        for c, recs, miss, part, stats in results:
+
+        def _apply(c, recs, miss, part, stats):
+            """Ek shipment chunk apply - turant live progress update."""
+            nonlocal merged, pending_merge
             c["found"] = len(recs)
             if recs:
                 pending_merge.update(recs)
@@ -855,6 +895,46 @@ def _phase_shipments(st, progress):
             st["calls"] = (st.get("calls") or 0) + int(stats.get("calls") or 0)
             st["split"] = (st.get("split") or 0) + int(stats.get("split") or 0)
             merged += 1
+            # ── LIVE PROGRESS (har chunk ke turant baad) ───────────────
+            st["ship_queue"] = queue
+            st["ship_done"] = min(int(st.get("ship_total") or 0),
+                                  int(st.get("ship_found") or 0))
+            st["updated"] = _stamp()
+            _write_state(st)
+            # All Shipments me turant dikhao (throttled)
+            now_t = time.time()
+            if pending_merge and (now_t - _merge_at[0] >= 20):
+                _merge_at[0] = now_t
+                try:
+                    ingest.merge_shipments(pending_merge, store.DATA_DIR)
+                    pending_merge = {}
+                    merged = 0
+                    store.clear_cache()
+                except Exception:
+                    pass
+            if progress:
+                progress(st["ship_done"], st.get("ship_total") or 0,
+                         "shipments")
+
+        results, fatal, transient = _run_chunks(
+            batch, ids, partial(tms.multi_track, owner=LANE),
+            SHIP_SIZES, known_missing, on_chunk=_apply)
+        if transient and not results:
+            st["err_rounds"] = int(st.get("err_rounds") or 0) + 1
+            if st["err_rounds"] > MAX_TRIES:
+                st["status"] = "paused"
+                st["phase"] = "paused"
+                st["error"] = ("the relay / TMS did not answer - the bulk bag "
+                               "search is paused and your bag list is safe.")
+                _write_state(st)
+                print("[BULKBAGS] paused - %s" % st["error"], flush=True)
+                return
+            print("[BULKBAGS] transient relay error (round %d) - retrying"
+                  % st["err_rounds"], flush=True)
+            time.sleep(15)
+        else:
+            st["err_rounds"] = 0
+        # (chunk results already apply ho chuke hain - on_chunk me)
         st["ship_queue"] = queue
         st["ship_done"] = min(int(st.get("ship_total") or 0),
                               int(st.get("ship_found") or 0))

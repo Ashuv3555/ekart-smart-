@@ -4439,6 +4439,48 @@ try:
     else:
         bad("bulkbags queue states = %s" % [c.get("state") for c in _q42])
 
+    # ── 3a-bis. LIVE PROGRESS: har chunk ke baad state update hona chahiye
+    #        (pehle poora batch wait karne se progress bar "stuck" dikhta
+    #        tha - 10-15 min ka gap) ─────────────────────────────────────
+    _seen42 = []
+
+    def _cb42(c, recs, miss, part, stats):
+        _seen42.append((len(recs or {}), len(miss or set())))
+
+    _c42 = {"i": 0, "n": 10, "step": 0, "state": "pending", "found": 0,
+            "missing": 0, "tries": 0}
+    _r42c, _f42c, _t42c = _bb42._run_chunks(
+        [_c42], ["BAGOK-%04d" % i for i in range(10)], _fake_bmt42,
+        (300, 75, 15, 1), set(), on_chunk=_cb42)
+    if (len(_seen42) == 1 and _seen42[0][0] == 10 and _f42c is None):
+        ok("bulkbags -> on_chunk callback har chunk par call hua (live progress)")
+    else:
+        bad("bulkbags on_chunk -> %s" % _seen42)
+
+    # state file har chunk ke baad likhi jani chahiye
+    _writes42 = []
+    _real_write_state42 = _bb42._write_state
+    _bb42._write_state = lambda s: (_writes42.append(dict(s)),
+                                     _real_write_state42(s))[1]
+    _st42b = {"status": "running", "phase": "multi", "cursor": 0, "total": 1000,
+              "done": 0, "found": 0, "missing": 0, "errors": 0,
+              "with_shipments": False, "with_detail": False}
+    _bb42._write_state(_st42b)
+    _writes42 = []
+    try:
+        _bb42._phase_multi(_st42b, ["BAGOK-%04d" % i for i in range(1000)],
+                           None)
+    finally:
+        _bb42._write_state = _real_write_state42
+    _done_steps42 = [w.get("done") for w in _writes42
+                     if isinstance(w.get("done"), int)]
+    if (len(_writes42) >= 4 and len(set(_done_steps42)) >= 3):
+        ok("bulkbags -> progress har chunk ke baad update hota hai "
+           "(writes=%d done=%s)" % (len(_writes42), _done_steps42[:8]))
+    else:
+        bad("bulkbags live progress -> writes=%d done=%s"
+            % (len(_writes42), _done_steps42[:8]))
+
     # ── 3b. search chal raha ho aur nayi list aaye -> QUEUE (pehle nayi
     #         list chup-chaap ignore ho jati thi - user ko pata hi nahi
     #         chalta tha) ────────────────────────────────────────────────
