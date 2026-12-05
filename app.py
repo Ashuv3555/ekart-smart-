@@ -810,6 +810,15 @@ def api_smart_search():
                                          "The worker or VPN may be busy - "
                                          "please try again shortly.",
                                 "reason": "TIMEOUT"}), 504
+            if le.get("error") == "LANE_BUSY":
+                return jsonify({"ok": False, "mode": mode,
+                                "error": "A background search is using the relay "
+                                         "right now, so this search was not "
+                                         "started. The background search "
+                                         "continues automatically - please try "
+                                         "again in a few minutes, or stop it "
+                                         "from the Queues menu.",
+                                "reason": "LANE_BUSY"}), 503
             if le.get("error"):
                 return jsonify({"ok": False, "mode": mode,
                                 "error": "Relay error: %s" % le["error"],
@@ -825,6 +834,15 @@ def api_smart_search():
                         "partial": bool(note), "note": note,
                         "saved": saved})
     except Exception as e:
+        # relay lane busy (background search chal raha hai) - clear message,
+        # 500 nahi, aur 60s ka hang nahi.
+        if getattr(e, "error", "") == "LANE_BUSY":
+            return jsonify({"ok": False, "mode": mode,
+                            "error": getattr(e, "text", "") or
+                            "A background search is using the relay right "
+                            "now. Please try again in a few minutes, or stop "
+                            "it from the Queues menu.",
+                            "reason": "LANE_BUSY"}), 503
         return jsonify({"ok": False, "error": "%s: %s" % (type(e).__name__, e)}), 500
 
 

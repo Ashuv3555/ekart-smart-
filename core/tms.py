@@ -94,6 +94,10 @@ PRIORITY_TTL = int(os.environ.get("EKART_RELAY_PRIORITY_TTL", "1200"))
 # Bulk calls ke liye relay me zyada der wait kar sakte hain (background
 # job hai - nginx ka 60s limit us par nahi lagta).
 BULK_PROXY_WAIT = int(os.environ.get("EKART_BULK_PROXY_WAIT", "300"))
+# Interactive (web) request relay lane ka max wait (seconds). Isse zyada
+# wait karne se nginx 60s par request kat deta hai (307) - user ko
+# "Loading..." atak dikhta hai. 8s ke baad clear error message.
+WEB_LANE_WAIT = int(os.environ.get("EKART_WEB_LANE_WAIT", "8"))
 _LOCAL = threading.local()
 
 
@@ -401,7 +405,17 @@ def _proxy(method, url, headers=None, body=None, timeout=180, poll_sleep=None,
     """
     import uuid
     # ── priority lane: bulk job chal raha hai to wait karo ───────────
-    wait_for_lane(owner, budget=max(30, int(timeout or 180) * 0.6))
+    # Interactive (web) request: chhota wait + clear message. 30-60s
+    # wait karne se nginx ka request 307/504 par kat jaata tha aur user
+    # ko "Loading..." atak dikhta tha. Ab 8s baad clear error milta hai.
+    budget = max(30, int(timeout or 180) * 0.6)
+    if not owner and in_web_request():
+        budget = min(budget, WEB_LANE_WAIT)
+    if not wait_for_lane(owner, budget=budget):
+        who = priority_owner()
+        if who and who != str(owner or "").strip():
+            return {"status_code": 0, "text": "",
+                    "error": "LANE_BUSY", "lane_owner": who}
     rid = uuid.uuid4().hex
     payload = {
         "key": secret(), "action": "proxy_push", "request_id": rid,
@@ -681,6 +695,15 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
             return [(ch, depth, False)]
         if err == "VPN_OFF":
             raise TmsSearchError(502, "VPN_OFF", r.get("text") or "")
+        if err == "LANE_BUSY":
+            # relay kisi bulk job ke liye reserved hai - user ko clear
+            # message (chhota wait ke baad), 60s hang nahi.
+            who = r.get("lane_owner") or "a background search"
+            raise TmsSearchError(503, "LANE_BUSY",
+                                 "A background search (%s) is using the relay "
+                                 "right now. It continues automatically - "
+                                 "please try again in a few minutes, or stop "
+                                 "it from the Queues menu." % who)
         if code == 0:
             _bump("failed", len(ch))
             raise TmsSearchError(0, err or "RELAY_FAIL", r.get("text") or "")
@@ -944,6 +967,13 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
             return [(ch, depth, False)]
         if err == "VPN_OFF":
             raise TmsSearchError(502, "VPN_OFF", r.get("text") or "")
+        if err == "LANE_BUSY":
+            who = r.get("lane_owner") or "a background search"
+            raise TmsSearchError(503, "LANE_BUSY",
+                                 "A background search (%s) is using the relay "
+                                 "right now. It continues automatically - "
+                                 "please try again in a few minutes, or stop "
+                                 "it from the Queues menu." % who)
         if code == 0:
             _bump("failed", len(ch))
             raise TmsSearchError(0, err or "RELAY_FAIL", r.get("text") or "")
