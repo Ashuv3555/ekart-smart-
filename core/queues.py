@@ -12,6 +12,7 @@ Safety:
     dikhaya jaata hai (UI me button disabled).
 """
 import threading
+import time
 
 QUEUES = [
     {"kind": "bulk-bags", "label": "Super bulk bag search",
@@ -171,15 +172,26 @@ def stop_all():
 
 
 def resume(kind):
-    """Ek paused queue wapas chalao."""
+    """Ek paused queue wapas chalao.
+
+    ⚠️ Stop ke turant baad resume dabane par purana job thread abhi
+       unwinding me hota hai (engine ka lock held hai) - engine "already"
+       deta hai. Tabhi hum kuch second wait karke dobara try karte hain
+       (max ~20 s, nginx 60 s ke andar).
+    """
     q = _find(kind)
     if not q:
         return {"ok": False, "error": "Unknown queue: %s" % kind}
     m = _mod(q["module"])
     if m is None or not hasattr(m, "resume"):
         return {"ok": False, "error": "This queue cannot be resumed"}
-    try:
-        r = m.resume()
-    except Exception as e:
-        return {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
+    r = {}
+    for attempt in range(6):
+        try:
+            r = m.resume()
+        except Exception as e:
+            return {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
+        if not (isinstance(r, dict) and r.get("already")):
+            break
+        time.sleep(4)
     return {"ok": True, "kind": kind, "result": r, "queue": _row(q)}
