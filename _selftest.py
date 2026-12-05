@@ -4784,7 +4784,7 @@ try:
     _proxy_calls42 = []
 
     def _fake_proxy42(method, url, headers=None, body=None, timeout=180,
-                      poll_sleep=None, owner=""):
+                      poll_sleep=None, owner="", stop_check=None):
         _proxy_calls42.append(len(headers or {}))
         if len(_proxy_calls42) == 1:
             return {"status_code": 205,

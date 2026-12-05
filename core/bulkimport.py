@@ -372,7 +372,8 @@ def _phase_multi(st, ids, progress):
                 break
             chunk = ids[cur:cur + MULTI_CHUNK]
             try:
-                recs = tms.multi_track(chunk, chunk=MULTI_CHUNK, timeout=280)
+                recs = tms.multi_track(chunk, chunk=MULTI_CHUNK, timeout=280,
+                                       stop_check=_cancel.is_set)
             except Exception as e:
                 st["errors"] = st.get("errors", 0) + len(chunk)
                 st["error"] = "%s: %s" % (type(e).__name__, e)

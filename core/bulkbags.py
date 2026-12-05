@@ -695,7 +695,9 @@ def _phase_multi(st, bags, progress):
                 progress(st["done"], st.get("total") or 0, "bag records")
 
         results, fatal, transient = _run_chunks(
-            batch, bags, partial(tms.bag_multi_track, owner=LANE),
+            batch, bags,
+            partial(tms.bag_multi_track, owner=LANE,
+                    stop_check=_cancel.is_set),
             BAG_SIZES, known_missing, on_chunk=_apply)
         # ⚠️ Transient error (1 hiccup) - chunk retry hoga, job rukega
         #    nahi. Agar poori round me kuch bhi na mile to 3 round baad
@@ -1022,7 +1024,8 @@ def _phase_shipments(st, progress):
                          "shipments")
 
         results, fatal, transient = _run_chunks(
-            batch, ids, partial(tms.multi_track, owner=LANE),
+            batch, ids, partial(tms.multi_track, owner=LANE,
+                                stop_check=_cancel.is_set),
             SHIP_SIZES, known_missing, on_chunk=_apply)
         if transient and not results:
             st["err_rounds"] = int(st.get("err_rounds") or 0) + 1

@@ -396,18 +396,33 @@ def _headers(cfg=None, csrf=None, content_type="application/json"):
 
 # ══ RELAY PROXY ═════════════════════════════════════════════════════════
 def _proxy(method, url, headers=None, body=None, timeout=180, poll_sleep=None,
-           owner=""):
+           owner="", stop_check=None):
     """relay proxy_push + proxy_fetch.
 
     Push/Fetch SAARE relay URLs par hota hai (byethost + apna standby relay):
     VPN laptop jis relay se claim karta hai, request wahi honi chahiye -
     warna request PENDING me atak jayegi.
+
+    `stop_check` = callable - True return kare to chal raha relay poll
+    ABHI band ho jata hai (admin ne queue stop ki) - request drop karke.
+    Isse "Stop" turant kaam karta hai (worker tak wait nahi karta).
     """
     import uuid
+
+    def _stopped():
+        if stop_check is None:
+            return False
+        try:
+            return bool(stop_check())
+        except Exception:
+            return False
+
     # ── priority lane: bulk job chal raha hai to wait karo ───────────
     # Interactive (web) request: chhota wait + clear message. 30-60s
     # wait karne se nginx ka request 307/504 par kat jaata tha aur user
     # ko "Loading..." atak dikhta tha. Ab 8s baad clear error milta hai.
+    if _stopped():
+        return {"status_code": 0, "text": "", "error": "STOPPED"}
     budget = max(30, int(timeout or 180) * 0.6)
     if not owner and in_web_request():
         budget = min(budget, WEB_LANE_WAIT)
@@ -416,6 +431,8 @@ def _proxy(method, url, headers=None, body=None, timeout=180, poll_sleep=None,
         if who and who != str(owner or "").strip():
             return {"status_code": 0, "text": "",
                     "error": "LANE_BUSY", "lane_owner": who}
+    if _stopped():
+        return {"status_code": 0, "text": "", "error": "STOPPED"}
     rid = uuid.uuid4().hex
     payload = {
         "key": secret(), "action": "proxy_push", "request_id": rid,
@@ -439,6 +456,15 @@ def _proxy(method, url, headers=None, body=None, timeout=180, poll_sleep=None,
     # (worker 2s me claim karta hai).
     sleep = poll_sleep or POLL_SLEEP
     while time.time() < deadline:
+        if _stopped():
+            # admin ne queue stop kiya - pending request drop karo
+            try:
+                relay_client.post_all(
+                    {"key": secret(), "action": "proxy_drop",
+                     "request_id": rid}, timeout=20, retries=1)
+            except Exception:
+                pass
+            return {"status_code": 0, "text": "", "error": "STOPPED"}
         try:
             results = relay_client.post_all(
                 {"key": secret(), "action": "proxy_fetch", "request_id": rid},
@@ -480,7 +506,7 @@ def _json(resp):
 
 
 def _api(method, path, body=None, timeout=240, retries=2, allow_refresh=True,
-         poll_sleep=None, owner="", wait_cap=None):
+         poll_sleep=None, owner="", wait_cap=None, stop_check=None):
     """Central TMS call - session/cookie/csrf manage + auto refresh.
 
     ⚠️ POST (multi-track) par TMS 205 `EBADCSRFTOKEN` ("invalid csrf
@@ -515,11 +541,14 @@ def _api(method, path, body=None, timeout=240, retries=2, allow_refresh=True,
         hdrs = _headers(cfg, csrf)
         payload = json.dumps(body).encode() if body is not None else None
         last = _proxy(method, url, headers=hdrs, body=payload, timeout=wait,
-                      poll_sleep=poll_sleep, owner=owner)
+                      poll_sleep=poll_sleep, owner=owner,
+                      stop_check=stop_check)
         _LAST_ERR.update({"code": last.get("status_code") or 0,
                           "text": (last.get("text") or "")[:300],
                           "error": last.get("error") or ""})
         if last.get("error") == "VPN_OFF":
+            return last
+        if last.get("error") == "STOPPED":
             return last
         code = last.get("status_code")
         if code == 401:
@@ -540,7 +569,8 @@ def _api(method, path, body=None, timeout=240, retries=2, allow_refresh=True,
             if meta:
                 hdrs = _headers(cfg, meta)
                 last = _proxy(method, url, headers=hdrs, body=payload,
-                              timeout=wait, poll_sleep=poll_sleep, owner=owner)
+                              timeout=wait, poll_sleep=poll_sleep, owner=owner,
+                              stop_check=stop_check)
                 _LAST_ERR.update({"code": last.get("status_code") or 0,
                                   "text": (last.get("text") or "")[:300],
                                   "error": last.get("error") or ""})
@@ -578,7 +608,8 @@ def _next_size(n):
 
 # ══ BULK / SINGLE SHIPMENT SEARCH ══════════════════════════════════════
 def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
-                stats=None, missing=None, partial=None, owner=""):
+                stats=None, missing=None, partial=None, owner="",
+                stop_check=None):
     """Bulk search. Returns dict of shipment_id -> record.
 
     ⚠️ TMS ka shipment/multi-track bhi ALL-OR-NOTHING hai - batch me
@@ -618,7 +649,7 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
     def call(ch):
         r = _api("POST", "/hub-ops-routes-api/sal-proxy/v1/shipment/multi-track",
                  body=ch, timeout=timeout, owner=owner,
-                 wait_cap=BULK_PROXY_WAIT)
+                 wait_cap=BULK_PROXY_WAIT, stop_check=stop_check)
         _bump("calls")
         d = _json(r)
         return r.get("status_code") == 200, d, r
@@ -636,6 +667,14 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
         ch, depth, may_split_empty = item
         if not ch:
             return []
+        if stop_check is not None:
+            try:
+                if stop_check():
+                    if stats is not None:
+                        stats["stopped"] = True
+                    return []
+            except Exception:
+                pass
         if deadline and time.time() >= deadline:
             if stats is not None:
                 stats["deadline_hit"] = True
@@ -667,6 +706,11 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
             return []
         code = int(r.get("status_code") or 0)
         err = (r.get("error") or "")
+        if err == "STOPPED":
+            # admin ne queue stop kiya - error nahi, normal exit
+            if stats is not None:
+                stats["stopped"] = True
+            return []
         if code == 500 and _not_found_text(
                 r, ("shipments not found", "shipment not found",
                     "tracking id not found")):
@@ -725,6 +769,14 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
              for i in range(0, len(ids), chunk)]
     from core.pool import get_pool
     while items:
+        if stop_check is not None:
+            try:
+                if stop_check():
+                    if stats is not None:
+                        stats["stopped"] = True
+                    break
+            except Exception:
+                pass
         if deadline and time.time() >= deadline:
             if stats is not None:
                 stats["deadline_hit"] = True
@@ -819,7 +871,7 @@ def _not_found_text(resp, words=("bags not found",)):
 
 def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
                     deadline=None, stats=None, missing=None, partial=None,
-                    owner=""):
+                    owner="", stop_check=None):
     """Bulk bag search - ROBUST version.
 
     ⚠️ TMS ka bag/multi-track endpoint ALL-OR-NOTHING hai:
@@ -881,7 +933,7 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
         r = _api("POST", "/hub-ops-routes-api/sal-proxy/v1/"
                  "loadservice/bag/multi-track",
                  body={"bag_tracking_ids": ch}, timeout=timeout, owner=owner,
-                 wait_cap=BULK_PROXY_WAIT)
+                 wait_cap=BULK_PROXY_WAIT, stop_check=stop_check)
         _bump("calls")
         d = _json(r)
         return r.get("status_code") == 200, d, r
@@ -905,6 +957,16 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
         ch, depth, may_split_empty = item
         if not ch:
             return []
+        if stop_check is not None:
+            try:
+                if stop_check():
+                    # admin ne stop kiya - nayi calls mat karo (jo data
+                    # mila hai wo `out` me safe pada hai)
+                    if stats is not None:
+                        stats["stopped"] = True
+                    return []
+            except Exception:
+                pass
         if deadline and time.time() >= deadline:
             if stats is not None:
                 stats["deadline_hit"] = True
@@ -938,6 +1000,11 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
         # ── call fail ────────────────────────────────────────────────
         code = int(r.get("status_code") or 0)
         err = (r.get("error") or "")
+        if err == "STOPPED":
+            # admin ne queue stop kiya - error nahi, normal exit
+            if stats is not None:
+                stats["stopped"] = True
+            return []
         if code == 500 and _not_found_text(r, ("bags not found",)):
             # batch me koi unknown ID hai - aadhe me todo
             if len(ch) > 1 and depth < BAG_MAX_DEPTH:
@@ -999,6 +1066,14 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
     from core.pool import get_pool
     from concurrent.futures import as_completed
     while items:
+        if stop_check is not None:
+            try:
+                if stop_check():
+                    if stats is not None:
+                        stats["stopped"] = True
+                    break
+            except Exception:
+                pass
         if deadline and time.time() >= deadline:
             if stats is not None:
                 stats["deadline_hit"] = True
@@ -1068,7 +1143,8 @@ def _attrs_of(v):
     return out
 
 
-def _detail_raw(sid, timeout=300, circuit=True, poll_sleep=None):
+def _detail_raw(sid, timeout=300, circuit=True, poll_sleep=None,
+                stop_check=None):
     """Per-ID full detail (events, customer, hubs) - raw.
 
     Ye endpoint aksar 500 deta hai (multi-track chalta hai). Do fail ke baad
@@ -1077,6 +1153,9 @@ def _detail_raw(sid, timeout=300, circuit=True, poll_sleep=None):
 
     `circuit=False` -> wo 5-min ka global skip nahi lagta (bulk pull me
     chahiye - wahan har ID apni retry paas me rakhti hai).
+
+    `stop_check` -> callable; admin ne queue stop ki to relay poll turant
+    ruk jata hai (us call ka wait nahi hota).
     """
     now = time.time()
     if circuit and now < (_DETAIL_STATE.get("broken_until") or 0):
@@ -1084,8 +1163,10 @@ def _detail_raw(sid, timeout=300, circuit=True, poll_sleep=None):
     _DETAIL_STATE["last_try"] = now
     r = _api("GET", "/hub-ops-routes-api/sal-proxy/v1/shipment/%s/track" % sid,
              timeout=timeout, allow_refresh=False, retries=1,
-             poll_sleep=poll_sleep)
+             poll_sleep=poll_sleep, stop_check=stop_check)
     if r.get("status_code") != 200:
+        if r.get("error") == "STOPPED":
+            return {"_error": "stopped"}
         if circuit:
             _DETAIL_STATE["fail"] = (_DETAIL_STATE.get("fail") or 0) + 1
             if _DETAIL_STATE["fail"] >= 2:

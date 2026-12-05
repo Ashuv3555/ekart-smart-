@@ -310,7 +310,8 @@ def _fetch_one(sid):
     """
     try:
         rec = tms._detail_raw(sid, timeout=DETAIL_TIMEOUT, circuit=False,
-                              poll_sleep=POLL_SLEEP) or {}
+                              poll_sleep=POLL_SLEEP,
+                              stop_check=_cancel.is_set) or {}
     except Exception as e:
         return sid, {}, "%s: %s" % (type(e).__name__, e)
     if rec.get("_error"):

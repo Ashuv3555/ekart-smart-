@@ -262,7 +262,8 @@ def _phase_multi(st, progress):
             print("[BAGFOLLOW] paused - %s" % st["error"], flush=True)
             return
         chunk = pending[:MULTI_CHUNK]
-        recs = tms.multi_track(chunk, chunk=MULTI_CHUNK, timeout=280)
+        recs = tms.multi_track(chunk, chunk=MULTI_CHUNK, timeout=280,
+                               stop_check=_cancel.is_set)
         if recs:
             ingest.merge_shipments(recs, store.DATA_DIR)
             st["found"] = (st.get("found") or 0) + len(recs)
