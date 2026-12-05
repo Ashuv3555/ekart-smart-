@@ -1218,6 +1218,53 @@ def api_queues_resume():
     return jsonify(r) if r.get("ok") else (jsonify(r), 400)
 
 
+# ── SHEET PAIRS (Google Sheet ke liye bag + tracking IDs) ───────────────
+@app.route("/api/sheet-pairs")
+def api_sheet_pairs():
+    """(bag_id, tracking_id) ke pairs - RAW data, admin only.
+
+    Dashboard me exclusion rules (FMPC / MYEC prefix, position-4 'P',
+    RTO / Delivered status) kuch tracking IDs chhupa dete hain. Sheet me
+    user ko SAARE tracking IDs chahiye, isliye ye endpoint filtered data
+    nahi, poora raw data deta hai.
+
+    2 sources:
+      1) har bag ke apne shipment IDs (bulk bag search ka result)
+      2) poora shipment table (har shipment + uska bag_id)
+    """
+    err = _admin_only()
+    if err:
+        return err
+    pairs = set()
+    n_bag = 0
+    try:
+        rows, _idx = store.bag_dataset()
+        for b in rows:
+            bid = str(b.get("bag_tracking_id") or "").strip()
+            for sid in (b.get("shipment_ids") or []):
+                sid = str(sid).strip()
+                if sid:
+                    pairs.add((bid, sid))
+                    n_bag += 1
+    except Exception:
+        pass
+    n_ship = 0
+    try:
+        for s in sq.iter_shipments():
+            sid = str(s.get("shipment_id") or "").strip()
+            if not sid:
+                continue
+            bid = str(s.get("bag_id") or "").strip()
+            pairs.add((bid, sid))
+            n_ship += 1
+    except Exception:
+        pass
+    out = [[b, s] for (b, s) in sorted(pairs)]
+    return jsonify({"ok": True, "pairs": out, "count": len(out),
+                    "bag_links": n_bag, "shipments": n_ship,
+                    "bags": len({b for (b, _s) in pairs if b})})
+
+
 # ── BULK PULL (bag-linked missing tracking IDs) ───────────────────────────
 @app.route("/api/pull", methods=["GET", "POST"])
 def api_pull():
