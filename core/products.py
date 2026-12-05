@@ -52,12 +52,27 @@ def _read_cache():
     return {}
 
 
-def _write_cache(d):
+def _write_cache(d, replace=False):
+    """Cache write - KABHI khali list se purana cache mat mita do.
+
+    ⚠️ Google API 503 deta hai - ek failed read pe cache 0 items ho gaya
+       tha aur saare available products GHAB gaye. Ab empty/short list
+       likhne se pehle purana cache merge kiya jata hai.
+    """
+    items = list((d or {}).get("items") or [])
+    if not items:
+        return False
+    if not replace:
+        prev = _read_cache().get("items") or []
+        if prev and len(items) < len(prev):
+            items, _dropped = _merge_items(items, prev)
+    data = dict(d or {})
+    data["items"] = items
     try:
         os.makedirs(PRIVATE_DIR, exist_ok=True)
         tmp = CACHE_FILE + ".%d.tmp" % os.getpid()
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(d, f, ensure_ascii=False, indent=1)
+            json.dump(data, f, ensure_ascii=False, indent=1)
         os.replace(tmp, CACHE_FILE)
         return True
     except Exception:
@@ -174,34 +189,55 @@ def _sheet_client():
     return leads._sheet()
 
 
-def _read_tab(ws):
-    """products tab padho - robust (Google API 503 deta hai).
+def _read_tab(ws, rows_hint=1100, chunk=25, timeout=30, attempts=3,
+              deadline=None):
+    """products tab padho - robust (Google API 503 / timeout deta hai).
 
-    Pehle poora range, phir chhote chunks (25 rows) + retry. Jo chunks
-    fail ho jaayein unhe SKIP kar dete hain - pura data khatam nahi hota.
+    Strategy:
+      1) EK bada range (A1:F<rows>) - agar chala to sab data mil gaya.
+      2) warna CHUNKED fallback (25 rows per call + retry).
 
-    Returns (rows, warn, partial) - `partial` True ka matlab kuch chunks
-    fail hue (list adhoori hai - UI me warning dikhana chahiye).
+    ⚠️ Chunked fallback me jo chunks SUCCESS hue unka data RAKHA jata hai -
+       ek failed chunk poori list nahi dubara maarata. `partial=True`
+       return hota hai taaki UI warning dikha sake (list adhoori hai).
+
+    ⚠️ `deadline` (time.time() absolute) - total time budget. Google API
+       poora down ho to 44 chunks x 3 attempts x 30s = 1+ ghanta ho jaata
+       aur background thread busy rehta hai. Budget khatam hone par jo
+       mila wo return kar dete hain.
+
+    Returns (rows, warn, partial, failed_ranges).
     """
     last_err = ""
     # 1) ek hi bada range
-    for rng in ("A1:F1100", "A1:D1100"):
+    for rng in ("A1:F%d" % rows_hint, "A1:D%d" % rows_hint):
         try:
             v = ws.get_values(rng)
             if v:
-                return v, "", False
+                return v, "", False, []
         except Exception as e:
             last_err = "%s: %s" % (type(e).__name__, str(e)[:80])
-    # 2) chunked fallback
+            if deadline and time.time() > deadline:
+                return [], last_err, True, []
+    # 2) chunked fallback - successful chunks ka data accumulate hota hai
     rows = []
     got_any = False
-    failed_chunks = 0
-    total_chunks = 0
-    for a in range(1, 1101, 25):
-        total_chunks += 1
-        rng = "A%d:F%d" % (a, min(a + 24, 1100))
+    failed = []
+    # sheet ki asli row-count (agar pata ho) - usse aage padhne ka matlab
+    # nahi, warna beech me khaali chunk milne par data chhoot jaata hai.
+    try:
+        sheet_rows = int(getattr(ws, "row_count", 0) or 0)
+    except Exception:
+        sheet_rows = 0
+    last_row = min(rows_hint, sheet_rows) if sheet_rows else rows_hint
+    for a in range(1, last_row + 1, chunk):
+        b = min(a + chunk - 1, last_row)
+        rng = "A%d:F%d" % (a, b)
         v = None
-        for attempt in range(3):
+        for attempt in range(attempts):
+            if deadline and time.time() > deadline:
+                last_err = (last_err or "time budget khatam") + " (budget)"
+                break
             try:
                 v = ws.get_values(rng)
                 break
@@ -211,17 +247,51 @@ def _read_tab(ws):
         if v:
             got_any = True
             rows.extend(v)
-            if len(v) < 25:
-                break
         else:
-            failed_chunks += 1
+            failed.append(rng)              # ye chunk nahi mila - aage badho
+        if b >= last_row:
+            break                           # sheet khatam
     if got_any:
-        return rows, last_err, bool(failed_chunks)
-    return [], last_err, True
+        return rows, last_err, bool(failed), failed
+    return [], last_err, True, failed
 
 
-def refresh(timeout=90):
+def _merge_items(primary, secondary):
+    """Do product lists ko MILA do (keyword key se).
+
+    ⚠️ `primary` ki PRIORITY hai - nayi sheet read primary hoti hai taaki
+       uska availability/qty purane cache ko override kare. `secondary`
+    (purana cache) se wo products bhi bachate hain jo nayi (partial) read
+    me nahi aaye - warna list har baar chhoti hoti jaayegi.
+
+    Returns (merged_list, dropped_count).
+    """
+    out = []
+    seen = set()
+    for p in (primary or []):
+        k = p.get("key") or ""
+        if not k or k in seen:
+            continue
+        seen.add(k)
+        out.append(p)
+    kept = len(out)
+    for p in (secondary or []):
+        k = p.get("key") or ""
+        if not k or k in seen:
+            continue
+        seen.add(k)
+        out.append(p)
+    return out, max(0, len(secondary or []) - kept)
+
+
+def refresh(timeout=90, rows_hint=1100, merge=True, budget=None):
     """products tab padho + cache update karo.
+
+    `timeout`  - ek HTTP call ka timeout (seconds)
+    `budget`   - poore refresh ka total time budget (seconds). Default
+                 `timeout` se compute hota hai (chunked fallback ke liye
+                 zyada dete hain, warna background thread 1+ ghanta busy
+                 rehta hai jab Google API down ho).
 
     Returns {"ok":bool, "count":int, "error":str}.
     """
@@ -229,25 +299,41 @@ def refresh(timeout=90):
             "1", "true", "yes"):
         # offline mode (selftest / no-network) - sheet ko chhoo mat
         return {"ok": False, "count": 0, "error": "offline mode"}
+    tmo = int(os.environ.get("EKART_SHEET_TIMEOUT", str(timeout or 30)))
+    total = int(budget if budget is not None else max(tmo * 3, 120))
+    deadline = time.time() + total
     try:
         sh = _sheet_client()
         ws = sh.worksheet(TAB_NAME)
-        rows, warn, partial = _read_tab(ws)
+        rows, warn, partial, failed = _read_tab(ws, rows_hint=rows_hint,
+                                                timeout=tmo,
+                                                deadline=deadline)
         items = _parse_rows(rows)
         if not items:
             return {"ok": False, "count": 0,
                     "error": "products tab empty ya padha nahi ja sake "
                              "(%s)" % (warn or "no rows")}
-        data = {"items": items, "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
+        merged = items
+        if merge:
+            # Adhoora ya chhota read se purane products GHAB nahi hone
+            # chahiye - nayi list ko purani ke saath merge karte hain.
+            # (naya data primary - purana sirf bache hue products deta hai)
+            prev = _read_cache().get("items") or []
+            if prev and (partial or len(items) < len(prev)):
+                merged, _dropped = _merge_items(items, prev)
+        data = {"items": merged, "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "at": time.time(), "rows": len(rows),
                 "partial": bool(partial)}
-        _write_cache(data)
+        if failed:
+            data["failed_chunks"] = failed[:40]
+        _write_cache(data, replace=not partial)
         with _lock:
-            _mem["items"] = items
+            _mem["items"] = merged
             _mem["at"] = time.time()
             _mem["error"] = ""
-        return {"ok": True, "count": len(items), "error": "",
-                "partial": bool(partial)}
+        return {"ok": True, "count": len(merged), "error": "",
+                "partial": bool(partial), "failed_chunks": len(failed),
+                "read_items": len(items)}
     except Exception as e:
         err = "%s: %s" % (type(e).__name__, str(e)[:160])
         with _lock:

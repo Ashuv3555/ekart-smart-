@@ -5221,6 +5221,111 @@ if ('id="ilAvailOnly"' in _html44 and 'id="ilStockRefresh"' in _html44
 else:
     bad("UI -> item search stock filter missing")
 
+# ── 44b) PARTIAL sheet read: successful chunks ka data bacha rahe ────────
+# Real problem: Google API 503 deta hai -> adhoora read. Purana cache
+# REPLACE hone se available products GHAB jaate the. Ab merge hota hai.
+class _FakeWs44:
+    """Big range fail karta hai; chunked read me kuch chunks fail hote hain."""
+
+    def __init__(self, fail_ranges=()):
+        self.fail_ranges = set(fail_ranges)
+        self.calls = []
+
+    def get_values(self, rng):
+        self.calls.append(rng)
+        if ":" not in rng:                      # "A1:F1100" - whole range
+            raise RuntimeError("503 backend error")
+        a = int(rng.split(":")[0][1:])
+        b = int(rng.split(":")[1][1:])
+        for f in self.fail_ranges:
+            fa = int(f.split(":")[0][1:])
+            fb = int(f.split(":")[1][1:])
+            if fa <= b and a <= fb:             # ranges overlap
+                raise RuntimeError("ReadTimeout")
+        if a == 1:
+            return [["kw one", "cat1", "yes", "1"],
+                    ["kw two", "cat2", "no", ""]]
+        if a == 51:
+            return [["kw six", "cat6", "yes", "3"]]
+        return []
+
+
+_fw44 = _FakeWs44(fail_ranges=("A26:F50",))
+try:
+    _rows44c, _warn44, _part44, _fail44 = _prod44._read_tab(
+        _fw44, rows_hint=1100, chunk=25, timeout=1, attempts=1)
+    if _part44 is True and _fail44:
+        ok("products -> partial read me failed chunk report hota hai")
+    else:
+        bad("products -> partial flag -> %s %s" % (_part44, _fail44))
+    _keys44c = {r[0] for r in _rows44c}
+    if "kw one" in _keys44c and "kw six" in _keys44c:
+        ok("products -> failed chunk ke BAAD ke chunks ka data bhi mila")
+    else:
+        bad("products -> chunk accumulate -> %s" % sorted(_keys44c))
+except Exception as e:
+    bad("products -> _read_tab partial -> %s: %s" % (type(e).__name__, e))
+
+# merge: nayi (partial) list + purana cache -> dono milke rehte hain
+_old44 = [{"keyword": "old prod", "key": "old prod", "category": "c",
+           "available": True, "qty": 5, "note": ""},
+          {"keyword": "kw one", "key": "kw one", "category": "c",
+           "available": False, "qty": None, "note": ""}]
+_new44 = [{"keyword": "kw one", "key": "kw one", "category": "cat1",
+           "available": True, "qty": 1, "note": ""},
+          {"keyword": "new prod", "key": "new prod", "category": "c",
+           "available": False, "qty": None, "note": ""}]
+_mg44, _drop44 = _prod44._merge_items(_new44, _old44)
+_mg_keys = {p["key"]: p for p in _mg44}
+if ("old prod" in _mg_keys and "new prod" in _mg_keys
+        and _mg_keys["kw one"]["available"] is True):
+    ok("products -> merge: purana + naya (naya priority) - data nahi ghata")
+else:
+    bad("products -> merge -> %s" % sorted(_mg_keys.keys()))
+
+# ── 44c) CACHE PROTECTION: failed/empty read se cache KHALI na ho ───────
+# Real incident: Google API 503 -> read 0 rows -> _write_cache ne 25
+# products ke cache ko mita diya. Ab khali list likhi hi nahi jaati.
+_pd44 = tempfile.mkdtemp(prefix="ekart_prod_")
+_saved_pf44 = (_prod44.PRIVATE_DIR, _prod44.CACHE_FILE)
+_prod44.PRIVATE_DIR = _pd44
+_prod44.CACHE_FILE = os.path.join(_pd44, "products_cache.json")
+try:
+    _good44 = {"items": _items44, "updated": "2026-12-06 00:00:00",
+               "at": 1.0, "rows": 6, "partial": False}
+    if _prod44._write_cache(_good44) and os.path.exists(_prod44.CACHE_FILE):
+        ok("products -> cache write hoti hai")
+    else:
+        bad("products -> cache write fail")
+    # ab KHAALI list likhne ki koshish - MANA hona chahiye
+    _prod44._write_cache({"items": [], "rows": 0, "partial": True, "at": 2.0})
+    _after44 = _prod44._read_cache()
+    if len(_after44.get("items") or []) == len(_items44):
+        ok("products -> failed read se cache KHALI nahi hota (protection)")
+    else:
+        bad("products -> cache protection -> %d items"
+            % len(_after44.get("items") or []))
+    # chhoti list bhi purge nahi karegi (merge ho jaata hai)
+    _prod44._write_cache({"items": _items44[:2], "rows": 2, "partial": True,
+                          "at": 3.0})
+    _after44b = _prod44._read_cache()
+    if len(_after44b.get("items") or []) == len(_items44):
+        ok("products -> chhoti list se bhi purana cache bacha")
+    else:
+        bad("products -> short-list protection -> %d items"
+            % len(_after44b.get("items") or []))
+    # PURI read (replace=True) ko chhoti list REPLACE karna chahiye
+    _prod44._write_cache({"items": _items44[:2], "rows": 2, "partial": False,
+                          "at": 4.0}, replace=True)
+    _after44c = _prod44._read_cache()
+    if len(_after44c.get("items") or []) == 2:
+        ok("products -> poori read (replace) list ko replace kar sakti hai")
+    else:
+        bad("products -> replace mode -> %d items"
+            % len(_after44c.get("items") or []))
+finally:
+    _prod44.PRIVATE_DIR, _prod44.CACHE_FILE = _saved_pf44
+
 
 section("45. ASSIGNMENT AUDIT (B3 - sahi assignment hui ya nahi)")
 from core import leads as _leads45
