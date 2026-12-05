@@ -36,8 +36,10 @@ from core import (advance, adminsec, appupdate, auth, backup, bagfollow,
                    bulkassign, bulkbags, bulkdraft, bulkimport, bulkpull,
                    callbacks, capacity, contact, contact_bulk, crashes,
                    dailysummary, delivery, dpareas, exporter, export_job,
-                   ingest, jobs, leads, ops, pincodes, purge, queues, relay,
-                   retryq, settings, sheets_mirror, sq, store, tms)
+                   ingest, jobs, leads, ops, pincodes, purge,
+                   queues, relay, retryq, settings, sheets_mirror, sq, store,
+                   tms)
+from core import products as products_mod
 
 # Hostinger ke nginx front proxy ka hard timeout 60 second hai (uske
 # baad 504/307 milta hai). Isliye har search ko usse pehle complete karna
@@ -248,10 +250,16 @@ def _prefix_state():
     total = sq.shipment_count()
     hidden = store.hidden_count()
     return {"ok": True, "prefixes": prefs,
-            "prefix_text": ", ".join(prefs),
+            # same list, do naam - UI dono keys padhta hai
+            "exclude_prefixes": prefs,
             "pos4": pos4,
+            "exclude_pos4": pos4,
+            "prefix_text": ", ".join(prefs),
             "pos4_text": ", ".join(pos4),
             "pos4_active": "P" in pos4,
+            "defaults": {
+                "prefixes": list(settings.DEFAULT_EXCLUDE_PREFIXES),
+                "pos4": list(settings.DEFAULT_EXCLUDE_POS4)},
             "hidden": hidden,
             "hidden_shipments": store.hidden_shipment_count(),
             "visible": max(0, total - store.hidden_shipment_count()),
@@ -315,6 +323,8 @@ def _status_state():
             "hidden_shipments": hidden,
             "total": total,
             "visible": max(0, total - hidden),
+            "defaults": {
+                "statuses": list(settings.DEFAULT_EXCLUDE_STATUSES)},
             "available": [{"status": s, "count": n} for s, n in available]}
 
 
@@ -1084,7 +1094,49 @@ def api_item_list():
     pg["cod"] = round(sum(r["cod"] for r in rows), 2)
     pg["keywords"] = keywords
     pg["summary"] = store.item_match_summary()
+    # ── PRODUCT AVAILABILITY (Master Data sheet `products` tab) ──────────
+    # "available only" filter - sirf wahi products jo stock me hain.
+    _avail_only = str(request.args.get("available_only") or "").lower() in (
+        "1", "true", "yes")
+    _prods = products_mod.products()
+    for _r in pg["rows"]:
+        _a = products_mod.availability(_r.get("title") or _r.get("key") or "",
+                                       _prods)
+        _r["stock_status"] = _a["label"]
+        _r["stock_available"] = ("yes" if _a["available"] is True else
+                                 "no" if _a["available"] is False else "")
+        _r["stock_qty"] = _a["qty"] if _a["qty"] is not None else ""
+        _r["stock_products"] = ", ".join(
+            p.get("keyword") or "" for p in _a["products"])[:200]
+    if _avail_only:
+        _keep = [r for r in pg["rows"] if r.get("stock_available") == "yes"]
+        pg["rows"] = _keep
+        pg["items"] = _keep
+        pg["available_only"] = True
+    pg["stock"] = products_mod.status()
     return jsonify(pg)
+
+
+# ── PRODUCT AVAILABILITY (Master Data sheet `products` tab) ──────────────
+@app.route("/api/products", methods=["GET"])
+def api_products():
+    """Product list + cache health (yes/no = stock me hai ya nahi)."""
+    if str(request.args.get("refresh") or "").lower() in ("1", "true", "yes"):
+        products_mod.refresh()
+    items = products_mod.products()
+    return jsonify({"ok": True, "status": products_mod.status(),
+                    "items": items[:2000]})
+
+
+@app.route("/api/products/refresh", methods=["POST"])
+def api_products_refresh():
+    """products tab dobara padho (cache update)."""
+    r = products_mod.refresh()
+    if not r.get("ok"):
+        return jsonify({"ok": False, "error": r.get("error") or "refresh fail",
+                        "status": products_mod.status()}), 200
+    return jsonify({"ok": True, "count": r.get("count"),
+                    "status": products_mod.status()})
 
 
 def _split_keywords(raw):

@@ -22,6 +22,20 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PRIVATE_DIR = paths.PRIVATE_DIR
 SETTINGS_FILE = os.path.join(PRIVATE_DIR, "settings.json")
 
+# ── PRE-FILLED DEFAULTS ──────────────────────────────────────────────────
+# Ye list ek baar set ho jaati hai. Admin inhe "Exclusions" menu se add /
+# remove kar sakta hai - koi bhi value manually clear karne par WO permanent
+# rahegi (default wapas nahi aata).
+#
+# ⚠️ Defaults sirf tab lagte hain jab wo key settings file me KABHI save
+#    nahi hui. Isse "Clear all" kaam karta hai - clear karne ke baad
+#    default wapas nahi aata.
+DEFAULT_EXCLUDE_PREFIXES = ["MYEC", "FMPC", "SDLC", "FMPP"]
+# 4th character: P = prepaid, R = reverse (tehraniya shipment)
+DEFAULT_EXCLUDE_POS4 = ["P", "R"]
+# Already delivered / sirf update wale - kaam ke nahi
+DEFAULT_EXCLUDE_STATUSES = ["Delivered", "Delivery_Update"]
+
 
 def _read():
     try:
@@ -101,11 +115,15 @@ def exclude_prefixes():
     """Active excluded tracking-ID prefixes (upper-case list).
 
     Env override : EKART_EXCLUDE_PREFIXES (comma separated)
+    Saved nahi hua to pre-filled default list (MYEC, FMPC, SDLC, FMPP).
     """
     env = os.environ.get("EKART_EXCLUDE_PREFIXES")
     if env:
         return parse_prefixes(env)
-    return parse_prefixes(_read().get("exclude_prefixes"))
+    d = _read()
+    if "exclude_prefixes" not in d:
+        return list(DEFAULT_EXCLUDE_PREFIXES)
+    return parse_prefixes(d.get("exclude_prefixes"))
 
 
 def set_exclude_prefixes(raw):
@@ -144,11 +162,15 @@ def exclude_pos4():
     """4th position par jo characters hide karne hain (e.g. ['P']).
 
     Env override : EKART_EXCLUDE_POS4
+    Saved nahi hua to pre-filled default (P = prepaid, R = reverse).
     """
     env = os.environ.get("EKART_EXCLUDE_POS4")
     if env:
         return parse_chars(env)
-    return parse_chars(_read().get("exclude_pos4"))
+    d = _read()
+    if "exclude_pos4" not in d:
+        return list(DEFAULT_EXCLUDE_POS4)
+    return parse_chars(d.get("exclude_pos4"))
 
 
 def set_exclude_pos4(raw):
@@ -193,11 +215,15 @@ def exclude_statuses():
     """Active excluded status list.
 
     Env override : EKART_EXCLUDE_STATUSES (comma separated)
+    Saved nahi hua to pre-filled default (Delivered, Delivery_Update).
     """
     env = os.environ.get("EKART_EXCLUDE_STATUSES")
     if env:
         return parse_statuses(env)
-    return parse_statuses(_read().get("exclude_statuses"))
+    d = _read()
+    if "exclude_statuses" not in d:
+        return list(DEFAULT_EXCLUDE_STATUSES)
+    return parse_statuses(d.get("exclude_statuses"))
 
 
 def set_exclude_statuses(raw):

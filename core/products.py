@@ -1,0 +1,342 @@
+"""PRODUCT AVAILABILITY - Master Data sheet ke `products` tab se.
+
+Sheet layout (products tab):
+    A = Keyword    - product ka search keyword (ek cell me kai ho sakte hain)
+    B = Category   - category / group
+    C = yes/no     - "yes" = hamare paas stock me hai, "no" = nahi hai
+                     (koi doosri value jaise "need" = unclear / stock mangwao)
+    D = Quantity   - per order kitne pieces (optional - admin bhar sakta hai)
+
+Is module ka kaam:
+  * products tab ko cache karna (private file) - har request me sheet hit
+    na ho (free hosting + slow sheet API),
+  * order ke item names se match karke batana ki wo product available hai
+    ya nahi,
+  * "available only" filter - sirf wahi orders jinke saare products stock
+    me hain.
+
+⚠️ Sheet se padhna OPTIONAL hai - agar credentials / internet nahi hai to
+   purana cache use hota hai (data kabhi kho nahi jata).
+"""
+import json
+import os
+import re
+import threading
+import time
+
+try:
+    from core import paths
+except ImportError:                     # direct module import
+    from . import paths  # type: ignore
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PRIVATE_DIR = paths.PRIVATE_DIR
+CACHE_FILE = os.path.join(PRIVATE_DIR, "products_cache.json")
+TAB_NAME = "products"
+# cache kitne der tak fresh maana jaye (6 ghante)
+TTL = int(os.environ.get("EKART_PRODUCTS_TTL", str(6 * 3600)))
+
+_lock = threading.RLock()
+_mem = {"items": None, "at": 0.0, "error": ""}
+
+
+# ── file helpers ─────────────────────────────────────────────────────────
+def _read_cache():
+    try:
+        with open(CACHE_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            return d
+    except Exception:
+        pass
+    return {}
+
+
+def _write_cache(d):
+    try:
+        os.makedirs(PRIVATE_DIR, exist_ok=True)
+        tmp = CACHE_FILE + ".%d.tmp" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, CACHE_FILE)
+        return True
+    except Exception:
+        return False
+
+
+def _norm(s):
+    return re.sub(r"\s+", " ", str(s or "").strip().lower())
+
+
+# ── parsing ──────────────────────────────────────────────────────────────
+def _split_keywords(raw):
+    """Ek cell me kai keywords ho sakte hain (comma / slash / pipe)."""
+    t = str(raw or "").strip()
+    if not t:
+        return []
+    parts = re.split(r"[,/|;\n\t]+", t)
+    out = []
+    for p in parts:
+        p = p.strip()
+        if p:
+            out.append(p)
+    return out or [t]
+
+
+def _yes(value):
+    """C column: yes -> True, no -> False, baaki -> None (unknown)."""
+    v = _norm(value)
+    if not v:
+        return None
+    if v in ("yes", "y", "true", "1", "available", "avail", "in stock",
+             "in_stock", "stock"):
+        return True
+    if v in ("no", "n", "false", "0", "unavailable", "not available",
+             "out of stock", "outofstock"):
+        return False
+    return None
+
+
+def _qty(value):
+    """D column - number ho to int, warna None (free text allowed)."""
+    t = str(value or "").strip()
+    if not t:
+        return None
+    m = re.search(r"\d+", t)
+    if not m:
+        return None
+    try:
+        return int(m.group(0))
+    except Exception:
+        return None
+
+
+def _parse_rows(rows):
+    """Sheet rows -> product records."""
+    if not rows:
+        return []
+    hdr = [str(c or "").strip().lower() for c in (rows[0] or [])]
+    # header pehchano - "(Keyword)" / "Keyword" / "Product"
+    h0 = hdr[0] if hdr else ""
+    is_header = ("keyword" in h0 or "product" in h0 or
+                 "keyword" in " ".join(hdr))
+    # column dhoondo jisme "qty" / "quantity" / "stock" likha ho
+    qty_col = None
+    note_col = None
+    if is_header:
+        for i, h in enumerate(hdr):
+            if h and ("qty" in h or "quantity" in h or h == "stock"
+                      or h.startswith("stock ")):
+                qty_col = i
+            elif h and h not in ("keyword", "category", "yes", "no", "",
+                                 "(keyword)", "(category)"):
+                note_col = i
+        # default: column D = quantity (sirf numeric values hi lenge)
+        if qty_col is None and len(hdr) > 3:
+            qty_col = 3
+        if note_col is not None and note_col == qty_col:
+            note_col = None
+    body = rows[1:] if is_header else rows
+    out = []
+    seen = set()
+    for r in body:
+        if not r:
+            continue
+        kw_raw = r[0] if len(r) > 0 else ""
+        kws = _split_keywords(kw_raw)
+        if not kws:
+            continue
+        cat = (r[1].strip() if len(r) > 1 and r[1] else "")
+        av = _yes(r[2] if len(r) > 2 else "")
+        q = None
+        if qty_col is not None and len(r) > qty_col:
+            q = _qty(r[qty_col])
+        note = ""
+        if note_col is not None and len(r) > note_col and r[note_col]:
+            note = str(r[note_col]).strip()
+        for kw in kws:
+            key = _norm(kw)
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            out.append({"keyword": kw, "key": key, "category": cat,
+                        "available": av, "qty": q, "note": note})
+    return out
+
+
+# ── sheet read ───────────────────────────────────────────────────────────
+def _sheet_client():
+    """Google Sheet client (credentials private me ya app root me)."""
+    from core import leads
+    if not leads.sheet_available():
+        raise RuntimeError("Google Sheet credentials nahi mili "
+                           "(EKART_SHEET_CREDENTIALS / credentials_python.json)")
+    return leads._sheet()
+
+
+def refresh(timeout=90):
+    """products tab padho + cache update karo.
+
+    Returns {"ok":bool, "count":int, "error":str}.
+    """
+    try:
+        sh = _sheet_client()
+        ws = sh.worksheet(TAB_NAME)
+        rows = []
+        # chunked read (bade range me sheet API 503 deta hai)
+        for a in range(1, 1100, 50):
+            rng = "A%d:F%d" % (a, min(a + 49, 1100))
+            try:
+                v = ws.get_values(rng)
+            except Exception:
+                continue
+            rows.extend(v)
+            if len(v) < 50:
+                break
+        items = _parse_rows(rows)
+        if not items:
+            return {"ok": False, "count": 0,
+                    "error": "products tab empty ya padha nahi ja sake"}
+        data = {"items": items, "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "at": time.time(), "rows": len(rows)}
+        _write_cache(data)
+        with _lock:
+            _mem["items"] = items
+            _mem["at"] = time.time()
+            _mem["error"] = ""
+        return {"ok": True, "count": len(items), "error": ""}
+    except Exception as e:
+        err = "%s: %s" % (type(e).__name__, str(e)[:160])
+        with _lock:
+            _mem["error"] = err
+        return {"ok": False, "count": 0, "error": err}
+
+
+# ── public API ───────────────────────────────────────────────────────────
+def products(max_age=None):
+    """Product list (cache se). Stale ho to ek baar refresh try karo."""
+    with _lock:
+        items = _mem.get("items")
+        at = float(_mem.get("at") or 0)
+    if items is None:
+        d = _read_cache()
+        items = d.get("items") or []
+        at = float(d.get("at") or 0)
+        with _lock:
+            _mem["items"] = items or None
+            _mem["at"] = at
+    ttl = int(max_age if max_age is not None else TTL)
+    if not items:
+        refresh()
+        with _lock:
+            items = _mem.get("items") or []
+    elif ttl and (time.time() - at) > ttl:
+        # stale - background me refresh (request block nahi hota)
+        t = threading.Thread(target=refresh, daemon=True)
+        t.start()
+    return list(items or [])
+
+
+def status():
+    """Cache ki health - UI me dikhane ke liye."""
+    d = _read_cache()
+    items = products()
+    age = time.time() - float(d.get("at") or 0) if d.get("at") else None
+    return {"ok": True,
+            "count": len(items),
+            "updated": d.get("updated") or "",
+            "age_min": round(age / 60.0, 1) if age else None,
+            "stale": bool(age and age > TTL),
+            "available": sum(1 for p in items if p.get("available") is True),
+            "not_available": sum(1 for p in items if p.get("available") is False),
+            "unknown": sum(1 for p in items if p.get("available") is None),
+            "error": _mem.get("error") or "",
+            "tab": TAB_NAME}
+
+
+def _index(items):
+    idx = []
+    for p in items:
+        k = p.get("key") or ""
+        if len(k) >= 3:                 # 1-2 char match bahut noisy hai
+            idx.append(p)
+    idx.sort(key=lambda p: -len(p.get("key") or ""))
+    return idx
+
+
+def match(item_text, items=None):
+    """Item names string se matching products.
+
+    Returns [{"keyword":..., "category":..., "available":..., "qty":...}]
+    """
+    t = _norm(item_text)
+    if not t:
+        return []
+    out = []
+    seen = set()
+    for p in (_index(items if items is not None else products())):
+        k = p.get("key") or ""
+        if k and k in t and k not in seen:
+            seen.add(k)
+            out.append(p)
+    return out
+
+
+def availability(item_text, items=None):
+    """Order ka item-names -> availability summary.
+
+    {"available": True|False|None, "products": [...], "qty": int|None}
+      available = True   -> sab matched products stock me hain
+      available = False  -> koi matched product stock me nahi
+      available = None   -> koi match hi nahi (ya unclear)
+    """
+    its = items if items is not None else products()
+    ms = match(item_text, its)
+    if not ms:
+        return {"available": None, "products": [], "qty": None,
+                "label": "not in product list"}
+    vals = [m.get("available") for m in ms]
+    if any(v is False for v in vals):
+        av = False
+    elif all(v is True for v in vals):
+        av = True
+    else:
+        av = None
+    q = None
+    for m in ms:
+        if m.get("qty") is not None:
+            q = m["qty"] if q is None else max(q, m["qty"])
+    label = ("available" if av is True else
+             "not available" if av is False else "check stock")
+    return {"available": av, "products": ms, "qty": q, "label": label}
+
+
+def annotate(rows, key="item_names"):
+    """Rows list me availability columns add karo (in-place)."""
+    its = products()
+    for r in rows:
+        try:
+            a = availability(r.get(key) or r.get("item") or "", its)
+            r["stock_status"] = a["label"]
+            r["stock_available"] = ("yes" if a["available"] is True else
+                                    "no" if a["available"] is False else "")
+            r["stock_products"] = ", ".join(
+                p.get("keyword") or "" for p in a["products"])[:300]
+            r["stock_qty"] = a["qty"] if a["qty"] is not None else ""
+        except Exception:
+            r["stock_status"] = ""
+            r["stock_available"] = ""
+            r["stock_products"] = ""
+            r["stock_qty"] = ""
+    return rows
+
+
+def only_available(rows, key="item_names"):
+    """Sirf wahi rows jinke saare products available hain."""
+    its = products()
+    out = []
+    for r in rows:
+        a = availability(r.get(key) or r.get("item") or "", its)
+        if a["available"] is True:
+            out.append(r)
+    return out

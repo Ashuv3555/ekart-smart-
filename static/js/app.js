@@ -133,7 +133,9 @@ function renderPrefixUI(d) {
   const inp = $('#prefixInput');
   if (inp && document.activeElement !== inp) inp.value = prefs.join(', ');
   const box = $('#prefixPos4');
-  if (box) box.checked = !!pos4.length;
+  if (box) box.checked = !!pos4.includes('P');
+  const boxR = $('#prefixPos4R');
+  if (boxR) boxR.checked = !!pos4.includes('R');
   const hint = $('#prefixHint');
   if (hint) {
     const rules = pos4.length + prefs.length;
@@ -154,12 +156,59 @@ function renderPrefixUI(d) {
         ` <b>${hidden}</b> tracking ID(s) hidden.`
       : 'All tracking IDs are visible in every view.';
   }
+  const act2 = $('#prefixActive2');
+  if (act2) {
+    act2.innerHTML = pos4.length
+      ? 'Active 4th-character rules: ' +
+        pos4.map(ch => `<span class="chip bad">${esc(ch)}</span>`).join('')
+      : 'No 4th-character rule active.';
+  }
+  renderExclusionChips();
+}
+
+/* ── removable chips (prefixes + pos4 chars) ── */
+function renderExclusionChips() {
+  const pc = $('#prefixChips');
+  if (pc) {
+    pc.innerHTML = (S.prefixes || []).map(p =>
+      `<span class="chip-x" data-rm-pfx="${esc(p)}" title="Remove ${esc(p)}">` +
+      `${esc(p)}<b>&times;</b></span>`).join('');
+  }
+  const zc = $('#prefixPos4Chips');
+  if (zc) {
+    zc.innerHTML = (S.pos4 || []).map(c =>
+      `<span class="chip-x" data-rm-pos4="${esc(c)}" title="Remove ${esc(c)}">` +
+      `4th char ${esc(c)}<b>&times;</b></span>`).join('');
+  }
+  const stc = $('#statusChips');
+  if (stc) {
+    stc.innerHTML = (S.statuses || []).map(s =>
+      `<span class="chip-x" data-rm-st="${esc(s)}" title="Remove ${esc(s)}">` +
+      `${esc(s)}<b>&times;</b></span>`).join('');
+  }
+  const badge = $('#badgeExcl');
+  if (badge) {
+    badge.textContent = (S.prefixes || []).length + (S.pos4 || []).length +
+      (S.statuses || []).length + (S.excludeRto ? 1 : 0);
+  }
+}
+
+/* 4th-character rules collect karo (P + R + custom) */
+function collectPos4() {
+  const out = [];
+  const p = $('#prefixPos4');
+  const r = $('#prefixPos4R');
+  if (p && p.checked) out.push('P');
+  if (r && r.checked) out.push('R');
+  (S.pos4 || []).forEach(c => {
+    if (!out.includes(c) && c !== 'P' && c !== 'R') out.push(c);
+  });
+  return out;
 }
 
 async function applyPrefixFilter() {
   const val = ($('#prefixInput').value || '').trim();
-  const box = $('#prefixPos4');
-  const pos4 = (box && box.checked) ? 'P' : [];
+  const pos4 = collectPos4();
   const btn = $('#prefixApply');
   if (btn) btn.disabled = true;
   try {
@@ -246,6 +295,7 @@ function renderStatusUI(d) {
       });
     }
   }
+  renderExclusionChips();
 }
 
 function syncStatusInput() {
@@ -293,6 +343,18 @@ async function loadStatusFilter() {
     const r = await api('/api/status-filter');
     renderStatusUI(r);
   } catch (e) { /* ignore - card stays empty */ }
+}
+
+/* Exclusions menu - fresh state dono APIs se */
+async function loadExclusions() {
+  try {
+    const p = await api('/api/prefix-filter');
+    renderPrefixUI(p);
+  } catch (e) { /* ignore */ }
+  try {
+    const s = await api('/api/status-filter');
+    renderStatusUI(s);
+  } catch (e) { /* ignore */ }
 }
 
 async function reloadAfterFilter() {
@@ -1255,12 +1317,13 @@ function renderItemList() {
       ${r.variants && r.variants.length > 1
         ? `<div class="dim" style="font-size:11px">${r.variants.length} name variants</div>`
         : ''}</td>
+    <td>${stockChip(r)}</td>
     <td class="num">${r.count}</td>
     <td class="num">${esc(Number(r.cod || 0).toLocaleString('en-IN'))}</td>
     <td class="dim">${esc((r.hubs || []).slice(0, 3).map(h => h[0]).join(' · ') || '—')}</td>
     <td>${(r.groups || []).slice(0, 3).map(g =>
       `<span class="chip">${esc(g[0])} ${g[1]}</span>`).join(' ')}</td>
-  </tr>`).join('') || '<tr><td colspan="6" class="dim pad">No products</td></tr>';
+  </tr>`).join('') || '<tr><td colspan="7" class="dim pad">No products</td></tr>';
   $$('#ilTbl tbody input[type=checkbox]').forEach(cb => cb.onclick = ev => {
     ev.stopPropagation();
     if (cb.checked) IL_SEL.add(cb.dataset.key); else IL_SEL.delete(cb.dataset.key);
@@ -1275,17 +1338,44 @@ function renderItemList() {
   ilSelInfo();
 }
 
+/* stock chip - available / not available / check stock */
+function stockChip(r) {
+  const a = r.stock_available;
+  if (a === 'yes') {
+    const q = r.stock_qty ? ` · ${esc(r.stock_qty)} pcs` : '';
+    return `<span class="chip ok" title="${esc(r.stock_products || '')}">` +
+      `in stock${q}</span>`;
+  }
+  if (a === 'no') {
+    return `<span class="chip bad" title="${esc(r.stock_products || '')}">` +
+      `not available</span>`;
+  }
+  if (r.stock_status === 'not in product list') {
+    return '<span class="chip gray">not in product list</span>';
+  }
+  return '<span class="chip warn">check stock</span>';
+}
+
 async function loadItemList() {
   const tb = $('#ilTbl tbody');
   const raw = (($('#ilSearch') || {}).value || '').trim();
   const keywords = raw.split(/[,;|\n\r]+/).map(s => s.trim().toLowerCase())
     .filter(Boolean);
-  if (!tb.innerHTML) tb.innerHTML = '<tr><td colspan="6" class="dim pad">Loading…</td></tr>';
+  const onlyAvail = !!($('#ilAvailOnly') && $('#ilAvailOnly').checked);
+  if (!tb.innerHTML) tb.innerHTML = '<tr><td colspan="7" class="dim pad">Loading…</td></tr>';
   try {
     const r = await api('/api/item-list?' +
-      lsParams('itemlist', {kw: raw}));
+      lsParams('itemlist', {kw: raw, available_only: onlyAvail ? '1' : ''}));
     IL_ROWS = r.items || r.rows || [];
     IL_ROWS.forEach(x => { IL_MAP[x.key] = x.shipments || []; });
+    const st = r.stock || {};
+    const si = $('#ilStockInfo');
+    if (si) {
+      si.textContent = st.count
+        ? `${st.count} products in list · ${st.available} in stock · ` +
+          `${st.not_available} not available · updated ${st.updated || '—'}`
+        : 'Product list not loaded yet (sheet se padho)';
+    }
     const kwTxt = keywords.length
       ? `keywords: ${keywords.map(k => '"' + k + '"').join(' + ')} · `
       : 'all products · ';
@@ -1309,7 +1399,7 @@ async function loadItemList() {
     renderItemList();
     lsPager('itemlist', r);
   } catch (e) {
-    tb.innerHTML = `<tr><td colspan="6" class="dim pad">${esc(e.message)}</td></tr>`;
+    tb.innerHTML = `<tr><td colspan="7" class="dim pad">${esc(e.message)}</td></tr>`;
   }
 }
 
@@ -5380,6 +5470,7 @@ function showView(v) {
   if (v === 'hr') { loadHR(); loadAppAccess(); }
   if (v === 'health') loadHealth();
   if (v === 'queues') loadQueues();
+  if (v === 'exclusions') loadExclusions();
   qPolling(v === 'queues');
   if (v === 'admin') loadAdmin();
   if (v === 'shipments') loadShipments();
@@ -5575,6 +5666,26 @@ function init() {
   if (ilKwClear) ilKwClear.onclick = () => {
     if (ilSearch) ilSearch.value = '';
     ilRunSearch();
+  };
+  const ilAvail = $('#ilAvailOnly');
+  if (ilAvail) ilAvail.onchange = () => loadItemList();
+  const ilStockRef = $('#ilStockRefresh');
+  if (ilStockRef) ilStockRef.onclick = async () => {
+    ilStockRef.disabled = true;
+    const si = $('#ilStockInfo');
+    if (si) si.textContent = 'refreshing from Google Sheet…';
+    try {
+      const r = await api('/api/products/refresh', { method: 'POST' });
+      if (r && r.ok) {
+        toast(`Stock list refreshed — ${r.count} products`, 'ok');
+      } else {
+        toast('Refresh fail: ' + ((r && r.error) || 'unknown'), 'bad');
+      }
+    } catch (e) {
+      toast('Refresh fail: ' + e.message, 'bad');
+    }
+    await loadItemList();
+    ilStockRef.disabled = false;
   };
   const ilAll = $('#ilAllBtn');
   if (ilAll) ilAll.onclick = () => {
@@ -5840,14 +5951,81 @@ function init() {
     $('#prefixInput').value = '';
     const box = $('#prefixPos4');
     if (box) box.checked = false;
+    const boxR = $('#prefixPos4R');
+    if (boxR) boxR.checked = false;
+    S.pos4 = [];
     await applyPrefixFilter();
   };
   const pBox = $('#prefixPos4');
   if (pBox) pBox.onchange = () => applyPrefixFilter();
+  const pBoxR = $('#prefixPos4R');
+  if (pBoxR) pBoxR.onchange = () => applyPrefixFilter();
   const pInput = $('#prefixInput');
   if (pInput) {
     pInput.onkeydown = e => { if (e.key === 'Enter') applyPrefixFilter(); };
   }
+  const pAdd = $('#prefixAdd');
+  if (pAdd) pAdd.onclick = async () => {
+    const inp = $('#prefixInput');
+    if (!inp) return;
+    const cur = (inp.value || '').split(/[,\s;]+/).map(x => x.trim().toUpperCase())
+      .filter(Boolean);
+    const add = (inp.value || '').trim().toUpperCase();
+    if (!add) { toast('Type a prefix first', 'bad'); return; }
+    if (!cur.includes(add)) cur.push(add);
+    inp.value = cur.join(', ');
+    await applyPrefixFilter();
+  };
+  const pPos4Add = $('#prefixPos4Add');
+  if (pPos4Add) pPos4Add.onclick = async () => {
+    const inp = $('#prefixPos4Input');
+    if (!inp) return;
+    const ch = (inp.value || '').trim().toUpperCase().charAt(0);
+    if (!ch) { toast('Type one character', 'bad'); return; }
+    if (!S.pos4.includes(ch)) S.pos4 = (S.pos4 || []).concat([ch]);
+    inp.value = '';
+    await applyPrefixFilter();
+  };
+  const pPos4In = $('#prefixPos4Input');
+  if (pPos4In) {
+    pPos4In.onkeydown = e => {
+      if (e.key === 'Enter' && pPos4Add) pPos4Add.onclick();
+    };
+  }
+  const pDef = $('#prefixDefaults');
+  if (pDef) pDef.onclick = async () => {
+    try {
+      const d = await api('/api/prefix-filter');
+      const def = (d && d.defaults) || {};
+      const inp = $('#prefixInput');
+      if (inp) inp.value = (def.prefixes || []).join(', ');
+      S.pos4 = (def.pos4 || []).slice();
+      const b = $('#prefixPos4');
+      if (b) b.checked = S.pos4.includes('P');
+      const br = $('#prefixPos4R');
+      if (br) br.checked = S.pos4.includes('R');
+      await applyPrefixFilter();
+    } catch (e) { toast('Fail: ' + e.message, 'bad'); }
+  };
+  /* removable chips - prefix / pos4 / status */
+  const pc = $('#prefixChips');
+  if (pc) pc.onclick = async e => {
+    const el = e.target.closest('[data-rm-pfx]');
+    if (!el) return;
+    const v = el.dataset.rmPfx;
+    S.prefixes = (S.prefixes || []).filter(x => x !== v);
+    const inp = $('#prefixInput');
+    if (inp) inp.value = S.prefixes.join(', ');
+    await applyPrefixFilter();
+  };
+  const zc = $('#prefixPos4Chips');
+  if (zc) zc.onclick = async e => {
+    const el = e.target.closest('[data-rm-pos4]');
+    if (!el) return;
+    const v = el.dataset.rmPos4;
+    S.pos4 = (S.pos4 || []).filter(x => x !== v);
+    await applyPrefixFilter();
+  };
 
   /* ── STATUS EXCLUSION ── */
   const sApply = $('#statusApply');
@@ -5869,6 +6047,41 @@ function init() {
   if (sInput) {
     sInput.onkeydown = e => { if (e.key === 'Enter') applyStatusFilter(); };
   }
+  const sAdd = $('#statusAdd');
+  if (sAdd) sAdd.onclick = async () => {
+    const inp = $('#statusInput');
+    if (!inp) return;
+    const raw = (inp.value || '').split(/[,\n;]+/).map(x => x.trim())
+      .filter(Boolean);
+    if (!raw.length) { toast('Type a status name first', 'bad'); return; }
+    const cur = (S.statuses || []).slice();
+    raw.forEach(s => {
+      if (!cur.some(x => String(x).toLowerCase() === s.toLowerCase())) cur.push(s);
+    });
+    inp.value = cur.join(', ');
+    await applyStatusFilter();
+  };
+  const sc = $('#statusChips');
+  if (sc) sc.onclick = async e => {
+    const el = e.target.closest('[data-rm-st]');
+    if (!el) return;
+    const v = el.dataset.rmSt;
+    S.statuses = (S.statuses || []).filter(x =>
+      String(x).toLowerCase() !== String(v).toLowerCase());
+    const inp = $('#statusInput');
+    if (inp) inp.value = S.statuses.join(', ');
+    await applyStatusFilter();
+  };
+  const sDef = $('#statusDefaults');
+  if (sDef) sDef.onclick = async () => {
+    try {
+      const d = await api('/api/status-filter');
+      const def = (d && d.defaults) || {};
+      const inp = $('#statusInput');
+      if (inp) inp.value = (def.statuses || []).join(', ');
+      await applyStatusFilter();
+    } catch (e) { toast('Fail: ' + e.message, 'bad'); }
+  };
 
   /* ── LOGOUT ── */
   $('#logoutBtn').onclick = async () => {

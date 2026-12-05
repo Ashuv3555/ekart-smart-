@@ -80,6 +80,10 @@
       </button>
 
       <div class="nav-group">System</div>
+      <button class="nav-item" data-view="exclusions">
+        <span class="nav-ico">⊘</span> Exclusions
+        <span class="nav-badge" id="badgeExcl">0</span>
+      </button>
       <button class="nav-item" data-view="queues">
         <span class="nav-ico">⏸</span> Queues
         <span class="nav-badge" id="badgeQueue">0</span>
@@ -387,43 +391,6 @@
 
         <div class="kpi-row" id="kpiRow"></div>
 
-        <div class="card">
-          <div class="card-head"><h2>Tracking ID Prefix Exclusion</h2>
-            <span class="hint" id="prefixHint">No prefix excluded</span></div>
-          <div class="filter-bar" style="margin-bottom:8px">
-            <input id="prefixInput" class="sel prefix-input" type="text"
-                   autocomplete="off"
-                   placeholder="Tracking ID prefix, e.g. FMPP (separate many with comma)">
-            <button class="btn primary" id="prefixApply">Apply</button>
-            <button class="btn ghost" id="prefixClear">Clear all</button>
-          </div>
-          <label class="prefix-rule">
-            <input type="checkbox" id="prefixPos4">
-            <span>Hide every tracking ID whose <b>4th character is P</b>
-              &mdash; every prefix (FMPP&hellip;, MYEP&hellip;, SDLP&hellip;)</span>
-          </label>
-          <div class="dim prefix-note" id="prefixActive"></div>
-        </div>
-
-        <div class="card">
-          <div class="card-head"><h2>Status Exclusion</h2>
-            <span class="hint" id="statusHint">Loading…</span></div>
-          <label class="prefix-rule">
-            <input type="checkbox" id="statusRto">
-            <span>Hide <b>RTO / Marked RTO</b> shipments &mdash; every hub whose
-              name contains <b>MPHub</b> is treated as <b>Marked RTO</b></span>
-          </label>
-          <div class="filter-bar" style="margin:10px 0 8px">
-            <input id="statusInput" class="sel prefix-input" type="text"
-                   autocomplete="off"
-                   placeholder="Status names to hide, e.g. Undelivered_Not_Attended, Not_Received">
-            <button class="btn primary" id="statusApply">Apply</button>
-            <button class="btn ghost" id="statusClear">Clear statuses</button>
-          </div>
-          <div class="dim prefix-note" id="statusActive"></div>
-          <div class="status-list" id="statusList"></div>
-        </div>
-
         <div class="grid-2">
           <div class="card">
             <div class="card-head"><h2>Status Breakdown</h2>
@@ -624,6 +591,22 @@
             must match (AND)</span>
         </div>
 
+        <!-- ── PRODUCT AVAILABILITY (Master Data sheet `products` tab) ── -->
+        <div class="card" style="padding:13px 16px;margin-bottom:14px;
+             display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+          <label style="display:flex;align-items:center;gap:6px;font-size:13px;
+                 color:var(--fg2)">
+            <input type="checkbox" id="ilAvailOnly" style="width:auto">
+            Show only products that are <b>in stock</b>
+          </label>
+          <button class="btn ghost sm" id="ilStockRefresh">
+            ↻ Refresh stock list</button>
+          <span class="hint" id="ilStockInfo">loading…</span>
+          <span class="hint" style="margin-left:auto">
+            Availability comes from the Master Data sheet → <b>products</b>
+            tab (column&nbsp;C = yes / no)</span>
+        </div>
+
         <div class="card" style="padding:13px 16px;margin-bottom:14px;
              display:flex;gap:10px;align-items:center;flex-wrap:wrap">
           <select class="sel ls-per" data-lsper="itemlist">
@@ -644,6 +627,7 @@
         <div class="card tight">
           <div class="table-wrap tall"><table class="tbl hover" id="ilTbl">
             <thead><tr><th class="sel"></th><th>Product</th>
+              <th>Stock</th>
               <th class="num">Shipments</th><th class="num">COD</th>
               <th>Hubs</th><th>Status</th></tr></thead>
             <tbody></tbody></table></div>
@@ -1200,6 +1184,91 @@
           <p>Live status of the relay tunnel and the VPN laptop worker</p>
         </div>
         <div class="card" id="healthBox"><div class="pad">Loading…</div></div>
+      </section>
+
+      <!-- ─── EXCLUSIONS (own menu - pre-filled, add/remove) ─── -->
+      <section class="view hidden" id="view-exclusions">
+        <div class="page-head">
+          <h1>Exclusions</h1>
+          <p>Tracking-ID prefixes, 4th-character rules and shipment statuses
+             that are hidden in every view (shipments, items, item list, bags,
+             leads, hubs, reports and the mobile apps)</p>
+        </div>
+
+        <!-- 1 · prefix exclusions -->
+        <div class="card" style="padding:14px 16px;margin-bottom:14px">
+          <div class="card-head"><h2>1 · Tracking ID prefixes to exclude</h2>
+            <span class="hint" id="prefixHint">No prefix excluded</span></div>
+          <p class="hint" style="margin:0 0 11px">
+            Example: <b>MYEC</b>, <b>FMPC</b>, <b>SDLC</b>, <b>FMPP</b> &mdash;
+            a tracking ID starting with these is never shown, never assigned
+            and never called.
+          </p>
+          <div class="filter-bar" style="margin-bottom:8px">
+            <input id="prefixInput" class="sel prefix-input" type="text"
+                   autocomplete="off"
+                   placeholder="Type a prefix and press Add (e.g. FMPC)">
+            <button class="btn primary" id="prefixAdd">Add</button>
+            <button class="btn ghost" id="prefixApply">Apply all</button>
+            <button class="btn ghost" id="prefixClear">Clear all</button>
+            <button class="btn ghost" id="prefixDefaults">Restore defaults</button>
+          </div>
+          <div class="chip-row" id="prefixChips"></div>
+          <div class="dim prefix-note" id="prefixActive"></div>
+        </div>
+
+        <!-- 2 · 4th character rule -->
+        <div class="card" style="padding:14px 16px;margin-bottom:14px">
+          <div class="card-head"><h2>2 · 4th-character rule</h2>
+            <span class="hint">P = prepaid &middot; R = reverse</span></div>
+          <p class="hint" style="margin:0 0 11px">
+            A tracking ID whose <b>4th character</b> is one of these is
+            excluded no matter which prefix it has.
+          </p>
+          <label class="prefix-rule">
+            <input type="checkbox" id="prefixPos4">
+            <span><b>P</b> &mdash; prepaid shipments</span>
+          </label>
+          <label class="prefix-rule">
+            <input type="checkbox" id="prefixPos4R">
+            <span><b>R</b> &mdash; reverse shipments</span>
+          </label>
+          <div class="filter-bar" style="margin:8px 0 4px">
+            <input id="prefixPos4Input" class="sel prefix-input" type="text"
+                   autocomplete="off" maxlength="1"
+                   placeholder="Other character (optional)">
+            <button class="btn ghost" id="prefixPos4Add">Add character</button>
+          </div>
+          <div class="chip-row" id="prefixPos4Chips"></div>
+          <div class="dim prefix-note" id="prefixActive2"></div>
+        </div>
+
+        <!-- 3 · status exclusions -->
+        <div class="card" style="padding:14px 16px;margin-bottom:14px">
+          <div class="card-head"><h2>3 · Shipment statuses to exclude</h2>
+            <span class="hint" id="statusHint">Loading…</span></div>
+          <p class="hint" style="margin:0 0 11px">
+            Example: <b>Delivered</b>, <b>Delivery_Update</b> &mdash; pick from
+            the list below or type a name.
+          </p>
+          <label class="prefix-rule">
+            <input type="checkbox" id="statusRto">
+            <span>Hide <b>RTO / Marked RTO</b> shipments &mdash; every hub whose
+              name contains <b>MPHub</b> is treated as <b>Marked RTO</b></span>
+          </label>
+          <div class="filter-bar" style="margin:10px 0 8px">
+            <input id="statusInput" class="sel prefix-input" type="text"
+                   autocomplete="off"
+                   placeholder="Status names to hide, e.g. Delivered, Delivery_Update">
+            <button class="btn primary" id="statusAdd">Add</button>
+            <button class="btn ghost" id="statusApply">Apply all</button>
+            <button class="btn ghost" id="statusClear">Clear statuses</button>
+            <button class="btn ghost" id="statusDefaults">Restore defaults</button>
+          </div>
+          <div class="chip-row" id="statusChips"></div>
+          <div class="dim prefix-note" id="statusActive"></div>
+          <div class="status-list" id="statusList"></div>
+        </div>
       </section>
 
       <!-- ─── ADMIN & TOOLS (TOP 15) ─── -->

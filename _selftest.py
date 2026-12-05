@@ -3465,6 +3465,10 @@ _sq34.PII_FILE = os.path.join(_t34_priv, "ekart_pii.db")
 _store34.DATA_DIR = _t34_data
 _set34.PRIVATE_DIR = _t34_priv
 _set34.SETTINGS_FILE = os.path.join(_t34_priv, "settings.json")
+# test apna exclusion state khud set karta hai (pre-filled defaults se free)
+_set34.set_exclude_prefixes("")
+_set34.set_exclude_pos4([])
+_set34.set_exclude_statuses("")
 _sq34.close_all()
 try:
     _recs34 = {
@@ -3632,6 +3636,10 @@ _sq34.PII_FILE = os.path.join(_t35_priv, "ekart_pii.db")
 _store35.DATA_DIR = _t35_data
 _set34.PRIVATE_DIR = _t35_priv
 _set34.SETTINGS_FILE = os.path.join(_t35_priv, "settings.json")
+# export test: pre-filled defaults OFF (test raw rows chahta hai)
+_set34.set_exclude_prefixes("")
+_set34.set_exclude_pos4([])
+_set34.set_exclude_statuses("")
 _sq34.close_all()
 try:
     from core import ingest as _ing35
@@ -4994,6 +5002,217 @@ try:
 except Exception as _e42:
     bad("queue manager test crash: %s: %s" % (type(_e42).__name__, _e42))
     _shutil2.rmtree(_t42, ignore_errors=True)
+
+
+section("43. EXCLUSIONS MENU (pre-filled defaults + add/remove + own menu)")
+# Naya alag menu "Exclusions" - prefix list, 4th-char rule, status list,
+# RTO toggle. Sab PRE-FILLED hote hain aur admin add/remove kar sakta hai.
+from core import settings as _set43
+
+_t43 = tempfile.mkdtemp(prefix="ekart_excl_")
+_saved43 = {k: getattr(_set43, k) for k in ("PRIVATE_DIR", "SETTINGS_FILE")}
+for _v in ("EKART_EXCLUDE_PREFIXES", "EKART_EXCLUDE_POS4",
+           "EKART_EXCLUDE_STATUSES", "EKART_EXCLUDE_RTO"):
+    os.environ.pop(_v, None)
+_set43.PRIVATE_DIR = _t43
+_set43.SETTINGS_FILE = os.path.join(_t43, "settings.json")
+try:
+    # 1) PRE-FILLED DEFAULTS (settings file empty -> default list)
+    if _set43.exclude_prefixes() == _set43.DEFAULT_EXCLUDE_PREFIXES:
+        ok("exclusions -> prefix defaults pre-filled (%s)"
+           % ",".join(_set43.DEFAULT_EXCLUDE_PREFIXES))
+    else:
+        bad("exclusions -> prefix defaults %s" % _set43.exclude_prefixes())
+    if _set43.exclude_pos4() == ["P", "R"]:
+        ok("exclusions -> 4th-char defaults pre-filled (P=prepaid, R=reverse)")
+    else:
+        bad("exclusions -> pos4 defaults %s" % _set43.exclude_pos4())
+    if _set43.exclude_statuses() == ["Delivered", "Delivery_Update"]:
+        ok("exclusions -> status defaults pre-filled (Delivered, Delivery_Update)")
+    else:
+        bad("exclusions -> status defaults %s" % _set43.exclude_statuses())
+    if _set43.exclude_rto() is True:
+        ok("exclusions -> RTO rule default ON")
+    else:
+        bad("exclusions -> RTO default OFF")
+
+    # 2) CLEAR = PERMANENT (default wapas nahi aata)
+    _set43.set_exclude_prefixes("")
+    _set43.set_exclude_pos4([])
+    _set43.set_exclude_statuses("")
+    if (_set43.exclude_prefixes() == [] and _set43.exclude_pos4() == []
+            and _set43.exclude_statuses() == []):
+        ok("exclusions -> clear karne par default wapas nahi aata (permanent)")
+    else:
+        bad("exclusions -> clear ke baad default wapas aa gaya")
+
+    # 3) API - GET state + defaults exposed
+    r43 = c.get("/api/prefix-filter")
+    _j43 = r43.get_json() or {}
+    if (r43.status_code == 200 and "exclude_prefixes" in _j43
+            and "defaults" in _j43):
+        ok("GET /api/prefix-filter -> 200 + exclude_prefixes + defaults")
+    else:
+        bad("GET /api/prefix-filter -> %s %s" % (r43.status_code, _j43))
+    r43 = c.get("/api/status-filter")
+    _j43 = r43.get_json() or {}
+    if (r43.status_code == 200 and "defaults" in _j43
+            and "exclude_rto" in _j43):
+        ok("GET /api/status-filter -> 200 + defaults + exclude_rto")
+    else:
+        bad("GET /api/status-filter -> %s %s" % (r43.status_code, _j43))
+
+    # 4) API - add / remove (P aur R dono ek saath)
+    r43 = c.post("/api/prefix-filter",
+                 json={"prefixes": "MYEC, FMPC", "pos4": ["P", "R"]})
+    _j43 = r43.get_json() or {}
+    if (r43.status_code == 200 and _j43.get("prefixes") == ["MYEC", "FMPC"]
+            and _j43.get("pos4") == ["P", "R"]):
+        ok("POST /api/prefix-filter -> prefix add + P/R dono set")
+    else:
+        bad("POST /api/prefix-filter -> %s" % _j43)
+    r43 = c.post("/api/status-filter",
+                 json={"statuses": "Delivered, Delivery_Update",
+                       "exclude_rto": False})
+    _j43 = r43.get_json() or {}
+    if (r43.status_code == 200 and len(_j43.get("statuses") or []) == 2
+            and _j43.get("exclude_rto") is False):
+        ok("POST /api/status-filter -> status add + RTO toggle off")
+    else:
+        bad("POST /api/status-filter -> %s" % _j43)
+    # remove one prefix -> list update
+    r43 = c.post("/api/prefix-filter", json={"prefixes": "MYEC"})
+    _j43 = r43.get_json() or {}
+    if _j43.get("prefixes") == ["MYEC"]:
+        ok("POST /api/prefix-filter -> ek prefix remove (add/remove)")
+    else:
+        bad("POST /api/prefix-filter remove -> %s" % _j43.get("prefixes"))
+
+    # 5) UI - alag menu + view + JS wiring
+    _html43 = open(os.path.join(ROOT, "templates", "index.html"),
+                   encoding="utf-8").read()
+    if 'data-view="exclusions"' in _html43:
+        ok("UI -> nav me alag 'Exclusions' menu item")
+    else:
+        bad("UI -> nav me Exclusions menu item nahi")
+    if 'id="view-exclusions"' in _html43:
+        ok("UI -> alag view (dashboard se hat gaya)")
+    else:
+        bad("UI -> view-exclusions section nahi")
+    if ('id="prefixChips"' in _html43 and 'id="statusChips"' in _html43
+            and 'id="prefixPos4R"' in _html43):
+        ok("UI -> removable chips + R rule checkbox")
+    else:
+        bad("UI -> chips / pos4-R missing")
+    if 'id="prefixInput"' in _html43 and 'id="statusInput"' in _html43 \
+            and 'id="prefixActive"' not in _html43.split("view-dashboard")[0]:
+        ok("UI -> exclusion cards dashboard se hat gaye")
+    else:
+        bad("UI -> exclusion cards abhi bhi dashboard me")
+    _js43 = open(os.path.join(ROOT, "static", "js", "app.js"),
+                 encoding="utf-8").read()
+    if ("loadExclusions" in _js43 and "data-rm-pfx" in _js43
+            and "data-rm-st" in _js43 and "collectPos4" in _js43):
+        ok("UI/JS -> exclusions loader + chip remove + pos4 collect")
+    else:
+        bad("UI/JS -> exclusions wiring missing")
+finally:
+    for k, v in _saved43.items():
+        setattr(_set43, k, v)
+    shutil.rmtree(_t43, ignore_errors=True)
+
+
+section("44. PRODUCT AVAILABILITY (Master Data sheet `products` tab)")
+# products tab: A=keyword, B=category, C=yes/no (stock me hai?), D=quantity
+from core import products as _prod44
+
+_rows44 = [
+    ["(Keyword)", "(Category)", "", "orders"],
+    ["anti skid tape", "anti skid tape", "need", ""],
+    ["silk briefs boxers", "boxers", "no", ""],
+    ["foot patch, patches", "patches", "yes", "2"],
+    ["japanese gel", "pain relief", "YES", "3"],
+    ["reading glass", "reading glasses", "yes", ""],
+]
+_items44 = _prod44._parse_rows(_rows44)
+_by44 = {p["key"]: p for p in _items44}
+if len(_items44) == 7:
+    ok("products -> parse %d keyword(s) (comma split bhi)" % len(_items44))
+else:
+    bad("products -> parse %s" % sorted(_by44.keys()))
+if _by44.get("anti skid tape", {}).get("available") is None:
+    ok("products -> 'need' = unknown (stock check karna hai)")
+else:
+    bad("products -> 'need' -> %s" % _by44.get("anti skid tape"))
+if _by44.get("silk briefs boxers", {}).get("available") is False:
+    ok("products -> 'no' = not available")
+else:
+    bad("products -> 'no' -> %s" % _by44.get("silk briefs boxers"))
+if (_by44.get("foot patch", {}).get("available") is True
+        and _by44.get("patches", {}).get("available") is True):
+    ok("products -> 'yes' = available (case-insensitive)")
+else:
+    bad("products -> 'yes' -> %s" % _by44.get("foot patch"))
+if _by44.get("foot patch", {}).get("qty") == 2:
+    ok("products -> quantity column D parse hui")
+else:
+    bad("products -> qty -> %s" % _by44.get("foot patch", {}).get("qty"))
+if _by44.get("foot patch", {}).get("category") == "patches":
+    ok("products -> category column B parse hui")
+else:
+    bad("products -> category -> %s" % _by44.get("foot patch"))
+
+# matching - order ke item names se product match
+_m44 = _prod44.match("Japanese Pain Relief Foot Patch - 2 pcs", _items44)
+if _m44 and any(p["key"] == "foot patch" for p in _m44):
+    ok("products -> item names se keyword match")
+else:
+    bad("products -> match -> %s" % [p["key"] for p in _m44])
+_a44 = _prod44.availability("Foot Patch", _items44)
+if _a44["available"] is True and _a44["qty"] == 2:
+    ok("products -> availability(available) + qty")
+else:
+    bad("products -> availability -> %s" % _a44)
+_a44b = _prod44.availability("Silk Briefs Boxers", _items44)
+if _a44b["available"] is False:
+    ok("products -> availability(not available)")
+else:
+    bad("products -> availability(not) -> %s" % _a44b)
+_a44c = _prod44.availability("Something Nobody Sells", _items44)
+if _a44c["available"] is None and _a44c["products"] == []:
+    ok("products -> match na hua to 'not in product list'")
+else:
+    bad("products -> no-match -> %s" % _a44c)
+_rows44b = [{"item_names": "Foot Patch"}, {"item_names": "Silk Briefs Boxers"}]
+_out44 = _prod44.only_available(_rows44b, _items44)
+if len(_out44) == 1 and _out44[0]["item_names"] == "Foot Patch":
+    ok("products -> 'available only' filter")
+else:
+    bad("products -> available-only -> %s" % _out44)
+_ann44 = _prod44.annotate([{"item_names": "Foot Patch"}], _items44)
+if _ann44 and _ann44[0].get("stock_available") == "yes":
+    ok("products -> annotate stock columns")
+else:
+    bad("products -> annotate -> %s" % _ann44)
+
+# API (offline - cache khud ban jaata hai, sheet ki zaroorat nahi)
+_r44 = c.get("/api/products")
+if _r44.status_code == 200 and "status" in (_r44.get_json() or {}):
+    ok("GET /api/products -> 200 + status")
+else:
+    bad("GET /api/products -> %s" % _r44.status_code)
+_r44 = c.post("/api/products/refresh")
+if _r44.status_code == 200:
+    ok("POST /api/products/refresh -> 200 (offline - error report)")
+else:
+    bad("POST /api/products/refresh -> %s" % _r44.status_code)
+_html44 = open(os.path.join(ROOT, "templates", "index.html"),
+               encoding="utf-8").read()
+if ('id="ilAvailOnly"' in _html44 and 'id="ilStockRefresh"' in _html44
+        and "<th>Stock</th>" in _html44):
+    ok("UI -> item search me stock filter + stock column")
+else:
+    bad("UI -> item search stock filter missing")
 
 
 section("8. SECRET SCAN")

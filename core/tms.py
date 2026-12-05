@@ -609,7 +609,7 @@ def _next_size(n):
 # ══ BULK / SINGLE SHIPMENT SEARCH ══════════════════════════════════════
 def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
                 stats=None, missing=None, partial=None, owner="",
-                stop_check=None):
+                stop_check=None, split=True, call_budget=None):
     """Bulk search. Returns dict of shipment_id -> record.
 
     ⚠️ TMS ka shipment/multi-track bhi ALL-OR-NOTHING hai - batch me
@@ -624,6 +624,16 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
 
     `missing` me woh IDs daale jate hain jo TMS me nahi mile (confirmed).
     `partial` me woh IDs jo is call me confirm nahi ho paye.
+
+    ⚙️ split=False -> internal half-split BAND (caller khud manage kare).
+       Kyun: internal split + CALL_BUDGET(60) + 6 parallel workers ek
+       saath = budget depth ~6 pe khatam, aur chunk ka data BINA mile
+       20+ minute me khatam ho jaata tha (ek bad ID pure 1000-chunk ko
+       dubao deti thi). split=False me ek call = ek attempt, to caller
+       apni ladder (1000 -> 100 -> 10 -> 1) chala sakta hai - har level
+       parallel, cost predictable.
+
+    ⚙️ call_budget -> is call ka apna budget (default: global CALL_BUDGET).
     """
     ids = [i.strip() for i in ids if i and i.strip()]
     if not ids or not secret():
@@ -632,6 +642,7 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
     out = {}
     miss = set() if missing is None else missing
     part = set() if partial is None else partial
+    budget = int(call_budget) if call_budget else CALL_BUDGET
     counters = {"calls": 0, "split": 0, "failed": 0, "missing": 0,
                 "partial": 0, "auth_retry": 0}
     if stats is not None:
@@ -696,7 +707,9 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
             # leftover "missing" NAHI hai - wo abhi confirm nahi hua.
             _bump("partial", len(leftover))
             part.update(leftover)
-            if counters.get("calls", 0) >= CALL_BUDGET or depth >= BAG_MAX_DEPTH:
+            if not split:
+                return []
+            if counters.get("calls", 0) >= budget or depth >= BAG_MAX_DEPTH:
                 return []
             nxt = _next_size(len(ch))
             if nxt and nxt < len(ch):
@@ -714,6 +727,11 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
         if code == 500 and _not_found_text(
                 r, ("shipments not found", "shipment not found",
                     "tracking id not found")):
+            if not split:
+                # caller khud ladder chalayega - bas ye attempt fail
+                part.update(ch)
+                _bump("failed", len(ch))
+                return []
             if len(ch) > 1 and depth < BAG_MAX_DEPTH:
                 # ⚠️ Binary split ka budget: 500 "not found" me 2N-1 calls
                 #    lag sakte hain (300 ID = ~600 calls = 30 min, bina
@@ -721,7 +739,7 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
                 #    "unconfirmed" chhod do - queue ladder unhe CHHOTE
                 #    chunk me dobara check karegi (data safe, progress
                 #    dikhta rahega).
-                if counters.get("calls", 0) >= CALL_BUDGET:
+                if counters.get("calls", 0) >= budget:
                     part.update(ch)
                     return []
                 _bump("split")
@@ -757,7 +775,9 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
         part.update(ch)
         if not may_split_empty:
             return []
-        if counters.get("calls", 0) >= CALL_BUDGET or depth >= BAG_MAX_DEPTH:
+        if not split:
+            return []
+        if counters.get("calls", 0) >= budget or depth >= BAG_MAX_DEPTH:
             return []
         if len(ch) > 1 and depth < BAG_MAX_DEPTH:
             _bump("split")
