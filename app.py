@@ -36,8 +36,8 @@ from core import (advance, adminsec, appupdate, auth, backup, bagfollow,
                    bulkassign, bulkbags, bulkdraft, bulkimport, bulkpull,
                    callbacks, capacity, contact, contact_bulk, crashes,
                    dailysummary, delivery, dpareas, exporter, export_job,
-                   ingest, jobs, leads, ops, pincodes, purge, relay, retryq,
-                   settings, sheets_mirror, sq, store, tms)
+                   ingest, jobs, leads, ops, pincodes, purge, queues, relay,
+                   retryq, settings, sheets_mirror, sq, store, tms)
 
 # Hostinger ke nginx front proxy ka hard timeout 60 second hai (uske
 # baad 504/307 milta hai). Isliye har search ko usse pehle complete karna
@@ -1180,6 +1180,42 @@ def api_job(job_id):
 @app.route("/api/jobs")
 def api_jobs_list():
     return jsonify({"jobs": jobs.list_jobs()})
+
+
+# ── QUEUE MANAGER (menu me "Queues" view) ───────────────────────────────
+@app.route("/api/queues")
+def api_queues():
+    """Saari background queues + unka current state."""
+    return jsonify({"ok": True, "queues": queues.list_queues()})
+
+
+@app.route("/api/queues/stop", methods=["POST"])
+def api_queues_stop():
+    """Ek queue stop (pause) karo - data safe, baad me resume ho sakta hai."""
+    p = request.get_json(silent=True) or {}
+    kind = str(p.get("kind") or p.get("queue") or "").strip()
+    if not kind:
+        return jsonify({"ok": False, "error": "Which queue?"}), 400
+    r = queues.stop(kind)
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+@app.route("/api/queues/stop-all", methods=["POST"])
+def api_queues_stop_all():
+    """Saari chal rahi queues ek saath stop karo."""
+    r = queues.stop_all()
+    return jsonify(r)
+
+
+@app.route("/api/queues/resume", methods=["POST"])
+def api_queues_resume():
+    """Ek paused queue wapas chalao."""
+    p = request.get_json(silent=True) or {}
+    kind = str(p.get("kind") or p.get("queue") or "").strip()
+    if not kind:
+        return jsonify({"ok": False, "error": "Which queue?"}), 400
+    r = queues.resume(kind)
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
 
 
 # ── BULK PULL (bag-linked missing tracking IDs) ───────────────────────────
@@ -4142,7 +4178,7 @@ def _job_watchdog():
                 if st.get("status") != "paused":
                     continue
                 err = str(st.get("error") or "")
-                if "cancelled by admin" in err:
+                if "cancelled by admin" in err or "stopped by the admin" in err:
                     continue
                 try:
                     mod.resume()

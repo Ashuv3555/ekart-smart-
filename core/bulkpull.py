@@ -45,6 +45,8 @@ DETAIL_TIMEOUT = int(os.environ.get("EKART_PULL_DETAIL_TIMEOUT", "90"))
 
 _lock = threading.Lock()
 _run_lock = threading.Lock()
+# Admin "Stop queue" button - job rok do (data safe, checkpoint bacha rehta hai)
+_cancel = threading.Event()
 
 
 def _stamp():
@@ -128,11 +130,37 @@ def status():
 
 
 # ── job ───────────────────────────────────────────────────────────────────
+def cancel():
+    """Admin ne pull queue stop ki - job rukega, data safe rahega."""
+    _cancel.set()
+    st = _read_state()
+    st["status"] = "paused"
+    st["phase"] = "paused"
+    st["error"] = "cancelled by admin"
+    st["updated"] = _stamp()
+    _write_state(st)
+    print("[PULL] stop requested by the admin", flush=True)
+    return {"ok": True, "pull": status()}
+
+
+def resume():
+    """Paused pull ko wapas chalao."""
+    _cancel.clear()
+    st = _read_state()
+    if st.get("status") == "done":
+        return {"ok": False, "error": "Pull already finished", "pull": status()}
+    if _run_lock.locked():
+        return {"ok": True, "already": True, "pull": status()}
+    job_id = jobs.start(_run, kind="bulk-pull", meta={})
+    return {"ok": True, "job_id": job_id, "pull": status()}
+
+
 def start(reset=False):
     """Pull shuru karo (already chal raha ho to wahi job chalega)."""
     if not tms.secret():
         return {"ok": False,
                 "error": "EKART_RELAY_SECRET is not configured"}
+    _cancel.clear()
     st = _read_state()
     if reset:
         st = {}
@@ -208,6 +236,14 @@ def _phase_multi(st, progress):
     st["phase"] = "multi"
     _write_state(st)
     while pending:
+        if _cancel.is_set():
+            st["status"] = "paused"
+            st["phase"] = "paused"
+            st["error"] = "cancelled by admin"
+            st["updated"] = _stamp()
+            _write_state(st)
+            print("[PULL] stopped by the admin", flush=True)
+            return
         chunk = pending[:MULTI_CHUNK]
         recs = tms.multi_track(chunk, chunk=MULTI_CHUNK, timeout=280)
         if recs:
@@ -297,6 +333,10 @@ def _phase_detail(st, progress):
             futs = {ex.submit(_detail_one, sid): sid for sid in ids}
             for f in as_completed(futs):
                 sid = futs[f]
+                if _cancel.is_set():
+                    # admin ne stop kiya - pending list bach jayegi (resume)
+                    ex.shutdown(wait=False, cancel_futures=True)
+                    break
                 try:
                     _, dt, _sec = f.result()
                 except Exception as e:
@@ -453,6 +493,10 @@ def resume_if_needed():
         return {"ok": True, "skipped": True, "pull": status()}
     if _run_lock.locked():
         return {"ok": True, "already": True}
+    # admin ne stop kiya hai - auto-resume NAHI karna (Resume button se chalega)
+    if st.get("error") == "cancelled by admin":
+        return {"ok": True, "skipped": True, "reason": "cancelled",
+                "pull": status()}
     if st.get("status") == "paused":
         # relay abhi down hai? - phir mat chalao (wapas try karenge)
         if not relay_ok():

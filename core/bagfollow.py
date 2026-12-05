@@ -376,4 +376,8 @@ def resume_if_needed():
         return {"ok": True, "skipped": True, "follow": status()}
     if _run_lock.locked():
         return {"ok": True, "already": True}
+    # admin ne stop kiya hai - auto-resume NAHI (Resume button se chalega)
+    if st.get("error") == "cancelled by admin":
+        return {"ok": True, "skipped": True, "reason": "cancelled",
+                "follow": status()}
     return resume()

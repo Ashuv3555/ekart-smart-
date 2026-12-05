@@ -80,6 +80,10 @@
       </button>
 
       <div class="nav-group">System</div>
+      <button class="nav-item" data-view="queues">
+        <span class="nav-ico">⏸</span> Queues
+        <span class="nav-badge" id="badgeQueue">0</span>
+      </button>
       <button class="nav-item" data-view="health">
         <span class="nav-ico">◉</span> Relay Health
       </button>
@@ -1156,6 +1160,36 @@
               <th>App account</th><th>Status</th><th>Last seen</th><th></th></tr></thead>
             <tbody></tbody></table></div>
           <div class="pager" data-lspager="appaccess"></div>
+        </div>
+      </section>
+
+      <!-- ─── QUEUES (background queue manager) ─── -->
+      <section class="view hidden" id="view-queues">
+        <div class="page-head">
+          <h1>Queues</h1>
+          <p>Background queues - stop one queue or stop all of them.
+             Stopping a queue only pauses it: the data already fetched stays
+             safe and the queue can be resumed later.</p>
+        </div>
+        <div class="card" style="padding:14px 16px;margin-bottom:14px">
+          <div class="row-end" style="justify-content:space-between;
+               align-items:center;gap:12px;flex-wrap:wrap">
+            <div>
+              <h2 style="margin:0 0 3px">Background queues</h2>
+              <span class="hint" id="qSummary">checking…</span>
+            </div>
+            <div class="row-end" style="gap:9px;flex-wrap:wrap">
+              <button class="btn ghost" id="qRefresh">⟳ Refresh</button>
+              <button class="btn primary" id="qStopAll">Stop all queues</button>
+            </div>
+          </div>
+          <div id="qMsg" class="msg"></div>
+          <div class="table-wrap" style="margin-top:12px">
+            <table class="tbl hover" id="qTbl">
+              <thead><tr><th>Queue</th><th>Status</th><th>Progress</th>
+                <th>Found</th><th>Missing</th><th>Errors</th><th>Updated</th>
+                <th></th></tr></thead>
+              <tbody></tbody></table></div>
         </div>
       </section>
 

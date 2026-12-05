@@ -4839,6 +4839,110 @@ finally:
      _bb42.ingest.merge_shipments, _bb42.store.clear_cache,
      _adv42.store.bag_dataset, _adv42.tms.bag_multi_track,
      _adv42.ingest.merge_bags, _adv42.WORK_DIR) = _saved42
+
+
+section("7d. QUEUE MANAGER (menu me queues list + stop / stop-all)")
+try:
+    from core import queues as _q42
+
+    class _FakeQ42:
+        def __init__(self, st=None):
+            self.st = st or {"status": "running", "phase": "multi",
+                             "total": 100, "done": 40, "found": 30,
+                             "missing": 5, "errors": 0,
+                             "updated": "2026-01-01 00:00:00"}
+            self.cancelled = 0
+            self.resumed = 0
+
+        def status(self):
+            return dict(self.st)
+
+        def cancel(self):
+            self.cancelled += 1
+            self.st["status"] = "paused"
+            return {"ok": True}
+
+        def resume(self):
+            self.resumed += 1
+            self.st["status"] = "running"
+            return {"ok": True}
+
+    _fake42 = {"bulkbags": _FakeQ42(), "bulkimport": _FakeQ42(),
+               "bulkpull": _FakeQ42({"status": "idle", "total": 0,
+                                     "done": 0}),
+               "contact_bulk": _FakeQ42(), "bagfollow": _FakeQ42()}
+    _real_mod42 = _q42._mod
+    _q42._mod = lambda name: _fake42.get(name)
+    try:
+        _rows42 = _q42.list_queues()
+        _kinds42 = [r.get("kind") for r in _rows42]
+        if (len(_rows42) == 5 and "bulk-bags" in _kinds42
+                and all(r.get("label") and r.get("status") for r in _rows42)):
+            ok("queues -> list me 5 queues (label + status + progress)")
+        else:
+            bad("queues list -> %s" % _kinds42)
+
+        _r42 = _q42.stop("bulk-bags")
+        if (_r42.get("ok") and _fake42["bulkbags"].cancelled == 1
+                and _fake42["bulkimport"].cancelled == 0):
+            ok("queues -> sirf ek queue stop hui (baaki chalu)")
+        else:
+            bad("queues stop -> %s" % _r42)
+
+        _fake42["bulkimport"].st["status"] = "paused"
+        _r42b = _q42.stop_all()
+        if (_r42b.get("ok") and "bulk-import" in (_r42b.get("stopped") or [])
+                and "bulk-pull" not in (_r42b.get("stopped") or [])):
+            ok("queues -> stop_all sirf active/paused queues par chala "
+               "(idle chhoda)")
+        else:
+            bad("queues stop_all -> %s" % _r42b.get("stopped"))
+
+        _r42c = _q42.resume("bulk-bags")
+        if (_r42c.get("ok") and _fake42["bulkbags"].resumed == 1):
+            ok("queues -> paused queue resume ho sakti hai")
+        else:
+            bad("queues resume -> %s" % _r42c)
+
+        _r42d = _q42.stop("does-not-exist")
+        if not _r42d.get("ok"):
+            ok("queues -> unknown queue par clear error (crash nahi)")
+        else:
+            bad("queues unknown -> %s" % _r42d)
+    finally:
+        _q42._mod = _real_mod42
+
+    # ── API endpoints (offline Flask test client) ─────────────────────
+    _c42 = flask_app.test_client()
+    _logged42 = False
+    if _admin_id and _admin_pwd:
+        _lr42 = _c42.post("/api/login", json={"uid": _admin_id,
+                                              "pwd": _admin_pwd})
+        _logged42 = _lr42.status_code == 200
+    if not _logged42:
+        warn("admin login nahi hua - queue API test skip")
+    else:
+        _r42e = _c42.get("/api/queues")
+        _b42 = _r42e.get_json() or {}
+        if (_r42e.status_code == 200 and _b42.get("ok")
+                and len(_b42.get("queues") or []) == 5):
+            ok("GET /api/queues -> 200 + 5 queues")
+        else:
+            bad("GET /api/queues -> %s %s"
+                % (_r42e.status_code, str(_b42)[:120]))
+        _r42f = _c42.post("/api/queues/stop", json={"kind": "nope"})
+        if _r42f.status_code == 400:
+            ok("POST /api/queues/stop (unknown) -> 400 + error")
+        else:
+            bad("POST /api/queues/stop unknown -> %s" % _r42f.status_code)
+        _r42g = _c42.post("/api/queues/stop-all", json={})
+        if (_r42g.status_code == 200 and
+                (_r42g.get_json() or {}).get("ok")):
+            ok("POST /api/queues/stop-all -> 200 + stopped list")
+        else:
+            bad("POST /api/queues/stop-all -> %s" % _r42g.status_code)
+except Exception as _e42:
+    bad("queue manager test crash: %s: %s" % (type(_e42).__name__, _e42))
     _shutil2.rmtree(_t42, ignore_errors=True)
 
 

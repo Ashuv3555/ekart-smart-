@@ -1757,6 +1757,114 @@ function renderSearchResults(d) {
 }
 
 /* ── HEALTH ── */
+/* ── QUEUES (background queue manager) ───────────────────────────────── */
+let Q_TIMER = null;
+
+function qChip(st) {
+  const s = String(st || '').toLowerCase();
+  if (s === 'running') return '<span class="chip ok">running</span>';
+  if (s === 'paused') return '<span class="chip warn">paused</span>';
+  if (s === 'done') return '<span class="chip">done</span>';
+  if (s === 'error') return '<span class="chip bad">error</span>';
+  if (s === 'idle') return '<span class="chip gray">idle</span>';
+  return `<span class="chip gray">${esc(st || 'idle')}</span>`;
+}
+
+async function loadQueues() {
+  const tb = $('#qTbl tbody');
+  const sum = $('#qSummary');
+  if (!tb) return;
+  try {
+    const d = await api('/api/queues');
+    const rows = d.queues || [];
+    const running = rows.filter(r => r.running).length;
+    const paused = rows.filter(r => r.status === 'paused').length;
+    const badge = $('#badgeQueue');
+    if (badge) badge.textContent = running;
+    sum.textContent = running + ' running · ' + paused + ' paused · ' +
+      rows.length + ' queues';
+    tb.innerHTML = rows.map(r => {
+      const pct = r.total
+        ? Math.min(100, Math.round((r.done / r.total) * 100)) : 0;
+      let acts = '<span class="hint">—</span>';
+      if (r.can_stop) {
+        if (r.status === 'paused' && r.can_resume) {
+          acts = `<button class="btn ghost" data-q-resume="${esc(r.kind)}">
+            Resume</button>`;
+        } else {
+          acts = `<button class="btn ghost" data-q-stop="${esc(r.kind)}">
+            Stop</button>`;
+        }
+      }
+      const upd = r.updated ? String(r.updated).replace('T', ' ')
+        .slice(0, 19) : '';
+      return `<tr>
+        <td><div class="h-name">${esc(r.label)}</div>
+          <div class="h-sub">${esc(r.hint || '')}</div></td>
+        <td>${qChip(r.status)}
+          ${r.phase && r.phase !== r.status
+            ? `<div class="h-sub">${esc(r.phase)}</div>` : ''}</td>
+        <td><div class="bi-bar" style="min-width:130px">
+            <i style="width:${pct}%"></i></div>
+          <div class="h-sub">${r.done} / ${r.total}${r.total
+            ? ' (' + pct + '%)' : ''}</div></td>
+        <td>${r.found}</td>
+        <td>${r.missing}</td>
+        <td>${r.errors}</td>
+        <td><div class="h-sub">${esc(upd)}</div>
+          ${r.error ? `<div class="h-sub" style="color:var(--bad)">${
+            esc(r.error)}</div>` : ''}</td>
+        <td>${acts}</td>
+      </tr>`;
+    }).join('');
+    tb.querySelectorAll('[data-q-stop]').forEach(b => {
+      b.onclick = async () => {
+        const kind = b.dataset.qStop;
+        b.disabled = true;
+        try {
+          const r = await api('/api/queues/stop', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({kind})});
+          toast(r.ok ? ('Queue stopped - ' + kind)
+            : (r.error || 'Could not stop that queue'), r.ok ? 'ok' : 'bad');
+          await loadQueues();
+        } catch (e) {
+          toast('Stop failed - ' + e.message, 'bad');
+          b.disabled = false;
+        }
+      };
+    });
+    tb.querySelectorAll('[data-q-resume]').forEach(b => {
+      b.onclick = async () => {
+        const kind = b.dataset.qResume;
+        b.disabled = true;
+        try {
+          const r = await api('/api/queues/resume', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({kind})});
+          toast(r.ok ? ('Queue resumed - ' + kind)
+            : (r.error || 'Could not resume that queue'), r.ok ? 'ok' : 'bad');
+          await loadQueues();
+        } catch (e) {
+          toast('Resume failed - ' + e.message, 'bad');
+          b.disabled = false;
+        }
+      };
+    });
+  } catch (e) {
+    sum.textContent = 'The queue list could not be loaded.';
+    tb.innerHTML = `<tr><td colspan="8"><div class="msg bad show">${
+      esc(e.message)}</div></td></tr>`;
+  }
+}
+
+function qPolling(on) {
+  if (Q_TIMER) { clearInterval(Q_TIMER); Q_TIMER = null; }
+  if (on) Q_TIMER = setInterval(loadQueues, 5000);
+}
+
 async function loadHealth() {
   const box = $('#healthBox');
   box.innerHTML = '<div class="pad">Checking the relay…</div>';
@@ -5273,6 +5381,8 @@ function showView(v) {
   if (v === 'reports') loadReports(REP_TAB);
   if (v === 'hr') { loadHR(); loadAppAccess(); }
   if (v === 'health') loadHealth();
+  if (v === 'queues') loadQueues();
+  qPolling(v === 'queues');
   if (v === 'admin') loadAdmin();
   if (v === 'shipments') loadShipments();
   if (v === 'search') checkVpn();
@@ -5294,6 +5404,29 @@ function init() {
     };
   }
   $('#refreshBtn').onclick = () => showView('search');
+  // ── QUEUE MANAGER buttons ─────────────────────────────────────────
+  $('#qRefresh').onclick = () => loadQueues();
+  $('#qStopAll').onclick = async () => {
+    const b = $('#qStopAll');
+    if (!confirm('Stop all running queues?\n\n' +
+      'Stopping pauses a queue only - data already fetched stays safe and ' +
+      'each queue can be resumed later.')) return;
+    b.disabled = true;
+    try {
+      const r = await api('/api/queues/stop-all', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: '{}'});
+      const n = (r.stopped || []).length;
+      toast(n ? ('Stopped ' + n + ' queue' + (n > 1 ? 's' : '') + ': ' +
+        r.stopped.join(', '))
+        : 'No queue was running', n ? 'ok' : '');
+      await loadQueues();
+    } catch (e) {
+      toast('Stop all failed - ' + e.message, 'bad');
+    }
+    b.disabled = false;
+  };
   $('#searchRun').onclick = runSmartSearch;
   $('#searchSingle').onkeydown = e => { if (e.key === 'Enter') runSmartSearch(); };
 
