@@ -4352,6 +4352,7 @@ from core import advance as _adv42
 
 _saved42 = (_bb42.STATE_FILE, _bb42.IDS_FILE, _bb42.FOUND_FILE,
             _bb42.MISSING_FILE, _bb42.SHIPMENTS_FILE,
+            _bb42.NEXT_FILE, _bb42.NEXT_META,
             _bb42.tms.worker_online, _bb42.tms.bag_multi_track,
             _bb42.tms.secret, _bb42.tms.multi_track, _bb42.ingest.merge_bags,
             _bb42.ingest.merge_shipments, _bb42.store.clear_cache,
@@ -4434,6 +4435,31 @@ try:
         ok("bulkbags queue -> har chunk 'done' mark hua (resume ke liye ready)")
     else:
         bad("bulkbags queue states = %s" % [c.get("state") for c in _q42])
+
+    # ── 3b. search chal raha ho aur nayi list aaye -> QUEUE (pehle nayi
+    #         list chup-chaap ignore ho jati thi - user ko pata hi nahi
+    #         chalta tha) ────────────────────────────────────────────────
+    _bb42.NEXT_FILE = os.path.join(_t42, "bulk_bags_next.txt")
+    _bb42.NEXT_META = os.path.join(_t42, "bulk_bags_next.json")
+    _bb42._run_lock.acquire()          # "ek search chal rahi hai" simulate
+    try:
+        _r42 = _bb42.start(["BAGNEXT-%04d" % i for i in range(500)],
+                           with_shipments=False)
+        _nxt42 = _bb42._read_lines(_bb42.NEXT_FILE)
+        if (_r42.get("queued") and _r42.get("next_total") == 500
+                and len(_nxt42) == 500):
+            ok("bulkbags -> chal rahi search ke dauraan nayi list queue hui")
+        else:
+            bad("bulkbags queue-next -> %s" % _r42)
+        _r42b = _bb42.start(["EAACWNR-937856", "EAACWNR-937857"],
+                            with_shipments=False)
+        if _r42b.get("already"):
+            ok("bulkbags -> wahi list dobara start par 'already' (kuch nahi badla)")
+        else:
+            bad("bulkbags already -> %s" % _r42b)
+    finally:
+        _bb42._run_lock.release()
+    _bb42._write_lines(_bb42.NEXT_FILE, [])
 
     # ── 4. advance: 10k bag list chunked + resumable ─────────────────
     _adv42.WORK_DIR = os.path.join(_t42, "advwork")
@@ -4678,6 +4704,7 @@ except Exception as _e42:
 finally:
     (_bb42.STATE_FILE, _bb42.IDS_FILE, _bb42.FOUND_FILE,
      _bb42.MISSING_FILE, _bb42.SHIPMENTS_FILE,
+     _bb42.NEXT_FILE, _bb42.NEXT_META,
      _bb42.tms.worker_online, _bb42.tms.bag_multi_track, _bb42.tms.secret,
      _bb42.tms.multi_track, _bb42.ingest.merge_bags,
      _bb42.ingest.merge_shipments, _bb42.store.clear_cache,

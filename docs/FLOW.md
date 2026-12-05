@@ -1098,6 +1098,14 @@ Card 3 works like card 1 but for **bag IDs**:
 Module: `core/bulkbags.py`. Phases: `multi` (bag records) -> `follow`
 (shipments of those bags) -> `detail` (customer contact).
 
+**A second list while a search is running** is *queued*, not dropped: it
+is stored in `private/bulk_bags_next.txt` and starts automatically when
+the running search finishes (its results are added to the same
+found/missing set). Before this, a new list was silently ignored while
+the old job was active and the page still said "started" - the user never
+knew that the list had not run. The web app now shows the queued list
+(next list: N bag IDs) and says so in the message.
+
 ### 34.2 Why it is safe for 1 lakh bags
 
 | Concern | How it is handled |
@@ -1113,6 +1121,8 @@ Checkpoint files (PRIVATE):
 private/bulk_bags_state.json    status + counters + cursor
 private/bulk_bags_ids.txt       the original bag list
 private/bulk_bags_found.txt     bag IDs whose record was found
+private/bulk_bags_next.txt      the list queued behind the running search
+private/bulk_bags_next.json     its options (shipments / detail)
 ```
 
 ### 34.3 API

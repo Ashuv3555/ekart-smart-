@@ -3818,6 +3818,9 @@ function bbRender(st) {
       : '—', (sqs.pending || 0) + ' pending', ''],
     ['TMS calls', (st.calls || 0).toLocaleString('en-IN'),
       (st.split || 0) + ' chunk split(s)', ''],
+    ['Next list', st.next_total ? st.next_total.toLocaleString('en-IN') : '—',
+      st.next_total ? 'queued - starts after this search' : '',
+      st.next_total ? 'info' : ''],
     ['Errors', (st.errors || 0).toLocaleString('en-IN'),
       'not found / failed', st.errors ? 'warn' : ''],
   ];
@@ -3843,7 +3846,10 @@ async function bbPoll() {
         msg.className = 'msg show';
         msg.textContent = 'The bulk bag search is running in the background — ' +
           'you can close this page, it keeps going. Saved bags appear in ' +
-          'Bags and their shipments in All Shipments.';
+          'Bags and their shipments in All Shipments.' +
+          (st.next_total ? ' A second list (' +
+            st.next_total.toLocaleString('en-IN') + ' bag IDs) is queued and ' +
+            'starts automatically when this one finishes.' : '');
       } else if (st.status === 'done') {
         msg.className = 'msg ok show';
         msg.textContent = 'Bulk bag search complete — ' +
@@ -3898,6 +3904,29 @@ async function bbStart() {
     if (!r.ok) {
       msg.className = 'msg bad show';
       msg.textContent = r.error || 'The bulk bag search could not be started';
+      btn.disabled = false;
+      return;
+    }
+    // pehle se ek search chal raha hai -> nayi list "next" me queue hui
+    if (r.queued) {
+      msg.className = 'msg warn show';
+      msg.textContent = 'A bulk bag search is already running. This list (' +
+        (r.next_total || ids.length).toLocaleString('en-IN') +
+        ' bag IDs) is queued - it starts automatically when the current ' +
+        'search finishes.';
+      bbRender(r.bags || {});
+      startBbPoll();
+      btn.disabled = false;
+      return;
+    }
+    // bilkul wahi list pehle se chal rahi hai
+    if (r.already) {
+      msg.className = 'msg warn show';
+      msg.textContent = 'This exact list is already being searched (' +
+        ((r.bags && r.bags.total) || ids.length).toLocaleString('en-IN') +
+        ' bag IDs) - nothing new was started.';
+      bbRender(r.bags || {});
+      startBbPoll();
       btn.disabled = false;
       return;
     }

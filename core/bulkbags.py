@@ -49,6 +49,11 @@ IDS_FILE = os.path.join(PRIVATE_DIR, "bulk_bags_ids.txt")
 FOUND_FILE = os.path.join(PRIVATE_DIR, "bulk_bags_found.txt")
 MISSING_FILE = os.path.join(PRIVATE_DIR, "bulk_bags_missing.txt")
 SHIPMENTS_FILE = os.path.join(PRIVATE_DIR, "bulk_bags_shipments.txt")
+# "Next" list - jab ek search chal rahi ho aur admin nayi list deta hai,
+# to wo list yahan rakh di jati hai aur current search khatam hone par
+# apne aap chalu ho jati hai (results usi set me add hote hain).
+NEXT_FILE = os.path.join(PRIVATE_DIR, "bulk_bags_next.txt")
+NEXT_META = os.path.join(PRIVATE_DIR, "bulk_bags_next.json")
 
 # 1 TMS call me max 300 bag IDs
 BAG_CHUNK = int(os.environ.get("EKART_BAGB_CHUNK", "300"))
@@ -257,29 +262,71 @@ def status():
     st["sizes"] = list(BAG_SIZES)
     st["queue_stats"] = _queue_stats(st.get("queue") or [])
     st["ship_queue_stats"] = _queue_stats(st.get("ship_queue") or [])
+    # next list (queued) ka info - UI me dikhane ke liye
+    nxt = _read_lines(NEXT_FILE)
+    if nxt:
+        meta = _read(NEXT_META, {})
+        st["next_total"] = len(nxt)
+        st["next_queued"] = meta.get("queued") or ""
+    else:
+        st["next_total"] = 0
     return st
 
 
 # ── start / cancel / resume / clear ──────────────────────────────────────
 def start(bag_ids=None, with_shipments=True, with_detail=False):
-    """Super bulk bag search start (background job)."""
+    """Super bulk bag search start (background job).
+
+    Agar ek search pehle se chal rahi hai to nayi list "next" me rakh di
+    jati hai - current search khatam hone par wo apne aap chalu ho jati
+    hai. (Pehle nayi list chup-chaap ignore ho jati thi aur UI galat
+    message dikhata tha - user ko pata hi nahi chalta tha.)
+    """
+    return _start(bag_ids, with_shipments, with_detail, continue_results=False)
+
+
+def _start(bag_ids=None, with_shipments=True, with_detail=False,
+           continue_results=False, force=False):
+    """Asli start. continue_results=True -> purane found/missing rakh ke
+    nayi list usi set me add hoti hai (chained job)."""
     if not tms.secret():
         return {"ok": False,
                 "error": "EKART_RELAY_SECRET is not configured"}
     bags = parse_bags(bag_ids)
     if not bags:
         return {"ok": False, "error": "No bag IDs found in the list"}
-    if _run_lock.locked():
+    cur = _read_lines(IDS_FILE)
+    if bags == cur:
+        # bilkul wahi list pehle se chal rahi hai - kuch nahi karna
         return {"ok": True, "already": True, "bags": status()}
+    st = _read_state()
+    cancelled = (st.get("error") or "") == "cancelled by admin"
+    active = (not force and not cancelled
+              and st.get("status") in ("running", "paused") and bool(cur))
+    if active:
+        # nayi list -> "next" me rakh do (current job khatam hone par chalu)
+        _write_lines(NEXT_FILE, bags)
+        _write_json(NEXT_META, {"with_shipments": bool(with_shipments),
+                                "with_detail": bool(with_detail),
+                                "queued": _stamp(), "total": len(bags)})
+        print("[BULKBAGS] next list queued (%d IDs) - current job khatam "
+              "hone par ye chalu hogi" % len(bags), flush=True)
+        return {"ok": True, "queued": True, "next_total": len(bags),
+                "bags": status(),
+                "message": "The list is queued and starts automatically after "
+                           "the current search finishes."}
     _cancel.clear()
     _write_lines(IDS_FILE, bags)
-    _write_lines(FOUND_FILE, [])
-    _write_lines(MISSING_FILE, [])
-    _write_lines(SHIPMENTS_FILE, [])
+    if not continue_results:
+        _write_lines(FOUND_FILE, [])
+        _write_lines(MISSING_FILE, [])
+        _write_lines(SHIPMENTS_FILE, [])
     st = {
         "status": "running", "phase": "multi",
         "started": _stamp(), "updated": _stamp(),
-        "total": len(bags), "cursor": 0, "done": 0, "found": 0, "missing": 0,
+        "total": len(bags), "cursor": 0, "done": 0,
+        "found": len(_read_lines(FOUND_FILE)) if continue_results else 0,
+        "missing": len(_read_lines(MISSING_FILE)) if continue_results else 0,
         "errors": 0, "calls": 0, "split": 0,
         "with_shipments": bool(with_shipments),
         "with_detail": bool(with_detail),
@@ -292,7 +339,8 @@ def start(bag_ids=None, with_shipments=True, with_detail=False):
     _write_state(st)
     job_id = jobs.start(_run, kind="bulk-bags",
                         meta={"bags": len(bags),
-                              "with_shipments": bool(with_shipments)})
+                              "with_shipments": bool(with_shipments),
+                              "continued": bool(continue_results)})
     return {"ok": True, "job_id": job_id, "total": len(bags), "bags": status()}
 
 
@@ -329,7 +377,8 @@ def resume():
 def clear():
     """History + list files hatao (shipment data nahi hatta)."""
     _cancel.set()
-    for p in (STATE_FILE, IDS_FILE, FOUND_FILE, MISSING_FILE, SHIPMENTS_FILE):
+    for p in (STATE_FILE, IDS_FILE, FOUND_FILE, MISSING_FILE, SHIPMENTS_FILE,
+              NEXT_FILE, NEXT_META):
         try:
             if os.path.exists(p):
                 os.remove(p)
@@ -340,6 +389,8 @@ def clear():
 
 # ── worker ───────────────────────────────────────────────────────────────
 def _run(progress):
+    next_job = None
+    result = {}
     with _run_lock:
         st = _read_state()
         if not st or st.get("status") in (None, "idle"):
@@ -373,17 +424,38 @@ def _run(progress):
                 store.clear_cache()
             except Exception:
                 pass
-            return {"total": st.get("total"), "done": st.get("done"),
-                    "found": st.get("found"), "missing": st.get("missing"),
-                    "errors": st.get("errors"),
-                    "ship_total": st.get("ship_total"),
-                    "ship_done": st.get("ship_done"),
-                    "status": st.get("status")}
+            result = {"total": st.get("total"), "done": st.get("done"),
+                      "found": st.get("found"), "missing": st.get("missing"),
+                      "errors": st.get("errors"),
+                      "ship_total": st.get("ship_total"),
+                      "ship_done": st.get("ship_done"),
+                      "status": st.get("status")}
+            # search khatam ho gayi -> "next" list ko chalu karo
+            # (lock bahar release hone ke baad - warna start() use
+            #  "already" samajh lega)
+            if st.get("status") == "done":
+                nxt = _read_lines(NEXT_FILE)
+                if nxt:
+                    meta = _read(NEXT_META, {})
+                    _write_lines(NEXT_FILE, [])
+                    _write_json(NEXT_META, {})
+                    next_job = (nxt, meta)
         except Exception as e:
             st["status"] = "paused"
             st["error"] = "%s: %s" % (type(e).__name__, e)
             _write_state(st)
             raise
+    # ── lock release ke baad ───────────────────────────────────────────
+    if next_job:
+        nxt, meta = next_job
+        print("[BULKBAGS] current search done - next list start (%d IDs)"
+              % len(nxt), flush=True)
+        try:
+            _start(nxt, meta.get("with_shipments", True),
+                   bool(meta.get("with_detail")), continue_results=True)
+        except Exception as e:
+            print("[BULKBAGS] next list start failed: %s" % e, flush=True)
+    return result
 
 
 def _worker_check(st):
