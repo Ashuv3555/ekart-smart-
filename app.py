@@ -1231,11 +1231,16 @@ def api_sheet_pairs():
     2 sources:
       1) har bag ke apne shipment IDs (bulk bag search ka result)
       2) poora shipment table (har shipment + uska bag_id)
+
+    Ek tracking ID = ek row. Agar dono sources alag bag batate hain to
+    bulk-bag-search wala bag rakha jaata hai (wo user ke search ka
+    result hai) aur conflict count report hota hai.
     """
     err = _admin_only()
     if err:
         return err
-    pairs = set()
+    bag_of = {}        # tracking id -> bag id (bag dataset se)
+    ship_of = {}      # tracking id -> bag id (shipment table se)
     n_bag = 0
     try:
         rows, _idx = store.bag_dataset()
@@ -1244,7 +1249,7 @@ def api_sheet_pairs():
             for sid in (b.get("shipment_ids") or []):
                 sid = str(sid).strip()
                 if sid:
-                    pairs.add((bid, sid))
+                    bag_of[sid] = bid
                     n_bag += 1
     except Exception:
         pass
@@ -1254,14 +1259,22 @@ def api_sheet_pairs():
             sid = str(s.get("shipment_id") or "").strip()
             if not sid:
                 continue
-            bid = str(s.get("bag_id") or "").strip()
-            pairs.add((bid, sid))
+            ship_of[sid] = str(s.get("bag_id") or "").strip()
             n_ship += 1
     except Exception:
         pass
-    out = [[b, s] for (b, s) in sorted(pairs)]
-    return jsonify({"ok": True, "pairs": out, "count": len(out),
+    conflicts = 0
+    pairs = []
+    for sid in set(bag_of) | set(ship_of):
+        b1 = bag_of.get(sid, "")
+        b2 = ship_of.get(sid, "")
+        if b1 and b2 and b1 != b2:
+            conflicts += 1
+        pairs.append([b1 or b2, sid])
+    pairs.sort(key=lambda p: (p[0], p[1]))
+    return jsonify({"ok": True, "pairs": pairs, "count": len(pairs),
                     "bag_links": n_bag, "shipments": n_ship,
+                    "conflicts": conflicts,
                     "bags": len({b for (b, _s) in pairs if b})})
 
 
