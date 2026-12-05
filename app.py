@@ -1485,14 +1485,23 @@ def api_bulk_bags_missing():
 
     ?format=text  -> plain list (download)
     ?format=json  -> {count, ids}
+    ?history=1    -> purani list ka archive bhi (jo list shift ho gayi)
     """
     ids = bulkbags._read_lines(bulkbags.MISSING_FILE)
+    prev = []
+    if request.args.get("history") in ("1", "true", "yes"):
+        try:
+            prev = bulkbags.history().get("last_missing") or []
+        except Exception:
+            prev = []
     fmt = (request.args.get("format") or "text").lower()
     if fmt == "json":
-        return jsonify({"ok": True, "count": len(ids), "ids": ids})
+        return jsonify({"ok": True, "count": len(ids), "ids": ids,
+                        "history_count": len(prev), "history_ids": prev})
     body = "\n".join(ids)
-    if not body:
-        body = ""
+    if prev:
+        body = (body + ("\n" if body else "")
+                + "\n".join(prev))
     return Response(body, mimetype="text/plain; charset=utf-8",
                     headers={"Content-Disposition":
                              'attachment; filename="bulk-bags-not-in-tms.txt"'})

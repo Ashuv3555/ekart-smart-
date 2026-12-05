@@ -56,6 +56,20 @@ SHIPMENTS_FILE = os.path.join(PRIVATE_DIR, "bulk_bags_shipments.txt")
 NEXT_FILE = os.path.join(PRIVATE_DIR, "bulk_bags_next.txt")
 NEXT_META = os.path.join(PRIVATE_DIR, "bulk_bags_next.json")
 
+# ── PREVIOUS LIST ARCHIVE ────────────────────────────────────────────────
+# Nayi list start hone se pehle purani list ke results (found / missing /
+# shipments / ID list) yahan archive ho jate hain - kabhi wipe nahi hote.
+# (Pehle nayi list start karte hi found/missing files khaali ho jate the -
+#  purani list ka "not in TMS" data kho jata tha.)
+PREV_DIR = os.path.join(PRIVATE_DIR, "bulk_bags_history")
+PREV_FOUND = os.path.join(PREV_DIR, "last_found.txt")
+PREV_MISSING = os.path.join(PREV_DIR, "last_missing.txt")
+PREV_SHIPMENTS = os.path.join(PREV_DIR, "last_shipments.txt")
+PREV_IDS = os.path.join(PREV_DIR, "last_ids.txt")
+PREV_META = os.path.join(PREV_DIR, "last_meta.json")
+# poori history (har list alag file me) - timestamps ke saath
+HISTORY_INDEX = os.path.join(PREV_DIR, "index.json")
+
 # 1 TMS call me max 300 bag IDs
 BAG_CHUNK = int(os.environ.get("EKART_BAGB_CHUNK", "300"))
 # ⚠️ TMS bade batch me PARTIAL data deta hai (200 par kam bags) - jinke
@@ -156,6 +170,72 @@ def _append_lines(path, ids):
         return True
     except Exception:
         return False
+
+
+# ── previous list archive ─────────────────────────────────────────────────
+def archive_current(reason="new list"):
+    """Current list ke results archive karo (WIPE kabhi nahi hota).
+
+    Nayi list start hone par purani list ka found / missing / shipments
+    data private/bulk_bags_history/ me chala jaata hai - user ka
+    "not in TMS" list safe rehta hai aur download hota reh sakta hai.
+    """
+    try:
+        os.makedirs(PREV_DIR, exist_ok=True)
+    except Exception:
+        return {"ok": False}
+    found = _read_lines(FOUND_FILE)
+    missing = _read_lines(MISSING_FILE)
+    ships = _read_lines(SHIPMENTS_FILE)
+    ids = _read_lines(IDS_FILE)
+    if not (found or missing or ships or ids):
+        return {"ok": True, "skipped": "nothing to archive"}
+    stamp = _stamp().replace(":", "").replace(" ", "_")
+    try:
+        if ids:
+            _write_lines(os.path.join(PREV_DIR, "ids_%s.txt" % stamp), ids)
+        if missing:
+            _write_lines(os.path.join(PREV_DIR, "missing_%s.txt" % stamp),
+                         missing)
+        if found:
+            _write_lines(os.path.join(PREV_DIR, "found_%s.txt" % stamp), found)
+        if ships:
+            _write_lines(os.path.join(PREV_DIR, "shipments_%s.txt" % stamp),
+                         ships)
+    except Exception:
+        pass
+    # "last" pointers (latest purani list)
+    _write_lines(PREV_IDS, ids)
+    _write_lines(PREV_FOUND, found)
+    _write_lines(PREV_MISSING, missing)
+    _write_lines(PREV_SHIPMENTS, ships)
+    meta = {"archived": _stamp(), "reason": reason, "total": len(ids),
+            "found": len(found), "missing": len(missing),
+            "shipments": len(ships)}
+    _write_json(PREV_META, meta)
+    # history index (har list ka record)
+    idx = _read(HISTORY_INDEX, {})
+    if not isinstance(idx, dict):
+        idx = {}
+    idx.setdefault("lists", [])
+    idx["lists"].append(meta)
+    idx["lists"] = idx["lists"][-50:]
+    idx["updated"] = _stamp()
+    _write_json(HISTORY_INDEX, idx)
+    print("[BULKBAGS] previous list archived - %d IDs (%d found, %d missing)"
+          % (len(ids), len(found), len(missing)), flush=True)
+    return {"ok": True, **meta}
+
+
+def history():
+    """Purani lists ka record + last archived missing IDs."""
+    idx = _read(HISTORY_INDEX, {})
+    if not isinstance(idx, dict):
+        idx = {}
+    return {"lists": idx.get("lists") or [],
+            "last": _read(PREV_META, {}),
+            "last_missing": _read_lines(PREV_MISSING),
+            "last_found": _read_lines(PREV_FOUND)}
 
 
 # ── ID parsing ───────────────────────────────────────────────────────────
@@ -265,6 +345,18 @@ def status():
     st["max_bags"] = MAX_BAGS
     st["chunk_size"] = BAG_SIZES[0] if BAG_SIZES else BAG_CHUNK
     st["sizes"] = list(BAG_SIZES)
+    # purani list ka archive (kabhi wipe nahi hota - nayi list par shift)
+    try:
+        h = history()
+        st["history"] = h.get("lists") or []
+        st["prev_missing"] = len(h.get("last_missing") or [])
+        st["prev_total"] = (h.get("last") or {}).get("total") or 0
+        st["prev_found"] = len(h.get("last_found") or [])
+    except Exception:
+        st["history"] = []
+        st["prev_missing"] = 0
+        st["prev_total"] = 0
+        st["prev_found"] = 0
     st["queue_stats"] = _queue_stats(st.get("queue") or [])
     st["ship_queue_stats"] = _queue_stats(st.get("ship_queue") or [])
     # next list (queued) ka info - UI me dikhane ke liye
@@ -321,6 +413,11 @@ def _start(bag_ids=None, with_shipments=True, with_detail=False,
                 "message": "The list is queued and starts automatically after "
                            "the current search finishes."}
     _cancel.clear()
+    if not continue_results:
+        # ⚠️ nayi list = purani list ka data pehle ARCHIVE karo (wipe nahi).
+        #    (Order zaroori hai - nayi ID list likhne se PEHLE archive karo,
+        #     warna archive me nayi list archive ho jayegi.)
+        archive_current("new list started")
     _write_lines(IDS_FILE, bags)
     if not continue_results:
         _write_lines(FOUND_FILE, [])
@@ -380,8 +477,16 @@ def resume():
 
 
 def clear():
-    """History + list files hatao (shipment data nahi hatta)."""
+    """History + list files hatao (shipment data nahi hatta).
+
+    ⚠️ Delete karne se pehle results archive karo - user ka "not in TMS"
+    list kho na jaaye.
+    """
     _cancel.set()
+    try:
+        archive_current("history cleared")
+    except Exception:
+        pass
     for p in (STATE_FILE, IDS_FILE, FOUND_FILE, MISSING_FILE, SHIPMENTS_FILE,
               NEXT_FILE, NEXT_META):
         try:

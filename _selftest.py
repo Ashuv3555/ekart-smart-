@@ -4372,6 +4372,9 @@ from core import advance as _adv42
 _saved42 = (_bb42.STATE_FILE, _bb42.IDS_FILE, _bb42.FOUND_FILE,
             _bb42.MISSING_FILE, _bb42.SHIPMENTS_FILE,
             _bb42.NEXT_FILE, _bb42.NEXT_META,
+            _bb42.PREV_DIR, _bb42.PREV_FOUND, _bb42.PREV_MISSING,
+            _bb42.PREV_SHIPMENTS, _bb42.PREV_IDS, _bb42.PREV_META,
+            _bb42.HISTORY_INDEX,
             _bb42.tms.PRIORITY_FILE,
             _bb42.tms.worker_online, _bb42.tms.bag_multi_track,
             _bb42.tms.secret, _bb42.tms.multi_track, _bb42.ingest.merge_bags,
@@ -4524,6 +4527,50 @@ try:
     finally:
         _bb42._run_lock.release()
     _bb42._write_lines(_bb42.NEXT_FILE, [])
+
+    # ── 3b2. NAYI LIST START par purani list ka data ARCHIVE hota hai
+    #         (pehle wipe ho jata tha - "not in TMS" list kho jati thi)
+    _bb42.PREV_DIR = os.path.join(_t42, "hist42")
+    _bb42.PREV_FOUND = os.path.join(_bb42.PREV_DIR, "last_found.txt")
+    _bb42.PREV_MISSING = os.path.join(_bb42.PREV_DIR, "last_missing.txt")
+    _bb42.PREV_SHIPMENTS = os.path.join(_bb42.PREV_DIR, "last_shipments.txt")
+    _bb42.PREV_IDS = os.path.join(_bb42.PREV_DIR, "last_ids.txt")
+    _bb42.PREV_META = os.path.join(_bb42.PREV_DIR, "last_meta.json")
+    _bb42.HISTORY_INDEX = os.path.join(_bb42.PREV_DIR, "index.json")
+    _bb42._write_lines(_bb42.IDS_FILE, ["BAGOLD-0001", "BAGOLD-0002"])
+    _bb42._write_lines(_bb42.FOUND_FILE, ["BAGOLD-0001"])
+    _bb42._write_lines(_bb42.MISSING_FILE, ["BAGOLD-0002"])
+    _bb42._write_lines(_bb42.SHIPMENTS_FILE, ["TSHIP-0001"])
+    _bb42.tms.worker_online = lambda *a, **k: {"ok": False,
+                                               "reason": "worker offline"}
+    _st_old42 = {"status": "paused", "phase": "paused", "total": 2, "done": 2,
+                 "found": 1, "missing": 1, "errors": 0,
+                 "error": "cancelled by admin"}
+    _bb42._write_state(_st_old42)
+    _bb42._cancel.set()          # "admin ne stop kiya" -> nayi list fresh
+    try:
+        _r42c = _bb42.start(["BAGNEW-0001", "BAGNEW-0002"],
+                            with_shipments=False)
+        _arch42 = _bb42.history()
+        _prev_missing42 = _arch42.get("last_missing") or []
+        _prev_ids42 = _bb42._read_lines(_bb42.PREV_IDS)
+        if (_r42c.get("ok") and "BAGOLD-0002" in _prev_missing42
+                and "BAGOLD-0001" in _prev_ids42
+                and _bb42._read_lines(_bb42.MISSING_FILE) == []
+                and _bb42._read_lines(_bb42.IDS_FILE) == ["BAGNEW-0001",
+                                                           "BAGNEW-0002"]):
+            ok("bulkbags -> nayi list par purani list archive (missing list "
+               "wipe nahi hoti)")
+        else:
+            bad("bulkbags archive -> prev_missing=%s prev_ids=%s r=%s"
+                % (_prev_missing42, _prev_ids42, str(_r42c)[:120]))
+    finally:
+        _bb42._cancel.clear()
+        try:
+            _bb42._run_lock.acquire(timeout=0.1)
+            _bb42._run_lock.release()
+        except Exception:
+            pass
 
     # ── 3c. relay priority lane ──────────────────────────────────────
     # VPN laptop ek time me ek kaam karta hai - bulk job chalte time
@@ -4833,6 +4880,9 @@ finally:
     (_bb42.STATE_FILE, _bb42.IDS_FILE, _bb42.FOUND_FILE,
      _bb42.MISSING_FILE, _bb42.SHIPMENTS_FILE,
      _bb42.NEXT_FILE, _bb42.NEXT_META,
+     _bb42.PREV_DIR, _bb42.PREV_FOUND, _bb42.PREV_MISSING,
+     _bb42.PREV_SHIPMENTS, _bb42.PREV_IDS, _bb42.PREV_META,
+     _bb42.HISTORY_INDEX,
      _bb42.tms.PRIORITY_FILE,
      _bb42.tms.worker_online, _bb42.tms.bag_multi_track, _bb42.tms.secret,
      _bb42.tms.multi_track, _bb42.ingest.merge_bags,
