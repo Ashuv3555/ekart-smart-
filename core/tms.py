@@ -657,6 +657,15 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
                 r, ("shipments not found", "shipment not found",
                     "tracking id not found")):
             if len(ch) > 1 and depth < BAG_MAX_DEPTH:
+                # ⚠️ Binary split ka budget: 500 "not found" me 2N-1 calls
+                #    lag sakte hain (300 ID = ~600 calls = 30 min, bina
+                #    kisi checkpoint ke). Budget khatam hote hi in IDs ko
+                #    "unconfirmed" chhod do - queue ladder unhe CHHOTE
+                #    chunk me dobara check karegi (data safe, progress
+                #    dikhta rahega).
+                if counters.get("calls", 0) >= CALL_BUDGET:
+                    part.update(ch)
+                    return []
                 _bump("split")
                 h = len(ch) // 2
                 return [(ch[:h], depth + 1, True), (ch[h:], depth + 1, True)]
@@ -680,6 +689,8 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
         _bump("failed", len(ch))
         part.update(ch)
         if not may_split_empty:
+            return []
+        if counters.get("calls", 0) >= CALL_BUDGET or depth >= BAG_MAX_DEPTH:
             return []
         if len(ch) > 1 and depth < BAG_MAX_DEPTH:
             _bump("split")
@@ -907,6 +918,15 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
         if code == 500 and _not_found_text(r, ("bags not found",)):
             # batch me koi unknown ID hai - aadhe me todo
             if len(ch) > 1 and depth < BAG_MAX_DEPTH:
+                # ⚠️ Binary split ka budget: 500 "not found" me 2N-1 calls
+                #    lag sakte hain (300 ID = ~600 calls = 30 min, bina
+                #    kisi checkpoint ke). Budget khatam hote hi in IDs ko
+                #    "unconfirmed" chhod do - queue ladder unhe CHHOTE
+                #    chunk me dobara check karegi (data safe, progress
+                #    dikhta rahega).
+                if counters.get("calls", 0) >= CALL_BUDGET:
+                    part.update(ch)
+                    return []
                 _bump("split")
                 h = len(ch) // 2
                 return [(ch[:h], depth + 1, True), (ch[h:], depth + 1, True)]
