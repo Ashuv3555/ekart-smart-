@@ -4493,6 +4493,41 @@ try:
     else:
         bad("relay lane exclusive -> got=%s" % _got42b)
 
+    # ── 3d. transient 502 (VPN hiccup) poora job pause nahi karega ───
+    def _boom42(ids, **kw):
+        raise _bb42.tms.TmsSearchError(502, "VPN_OFF", "connect timeout")
+
+    _c42 = {"i": 0, "n": 10, "step": 0, "state": "pending", "found": 0,
+            "missing": 0, "tries": 0}
+    _bb42.tms.worker_online = lambda *a, **k: {"ok": True, "host": "X"}
+    try:
+        _r42c, _f42c, _t42c = _bb42._run_chunks([_c42], ["BAGX-%03d" % i
+                                                        for i in range(10)],
+                                                _boom42, (300, 75, 15, 1), set())
+        if (_f42c is None and _t42c == 1 and not _r42c
+                and _c42.get("state") == "pending"):
+            ok("bulkbags -> transient 502 par job pause nahi (chunk retry)")
+        else:
+            bad("bulkbags transient -> fatal=%s transient=%s state=%s"
+                % (_f42c, _t42c, _c42.get("state")))
+    except Exception as e:
+        bad("bulkbags transient crash: %s: %s" % (type(e).__name__, e))
+    # worker OFF par wahi error FATAL hona chahiye (pause)
+    _bb42.tms.worker_online = lambda *a, **k: {"ok": False, "reason": "off"}
+    _c42b = {"i": 0, "n": 10, "step": 0, "state": "pending", "found": 0,
+             "missing": 0, "tries": 0}
+    try:
+        _r42d, _f42d, _t42d = _bb42._run_chunks([_c42b], ["BAGY-%03d" % i
+                                                         for i in range(10)],
+                                                 _boom42, (300, 75, 15, 1), set())
+        if _f42d is not None and _t42d == 0:
+            ok("bulkbags -> worker OFF par error FATAL (job pause, data safe)")
+        else:
+            bad("bulkbags worker-off -> fatal=%s transient=%s"
+                % (_f42d, _t42d))
+    except Exception as e:
+        bad("bulkbags worker-off crash: %s: %s" % (type(e).__name__, e))
+
     # ── 4. advance: 10k bag list chunked + resumable ─────────────────
     _adv42.WORK_DIR = os.path.join(_t42, "advwork")
     _adv42.store.bag_dataset = lambda: ([], {})

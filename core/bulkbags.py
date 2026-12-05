@@ -513,9 +513,27 @@ def _phase_multi(st, bags, progress):
         if not _worker_check(st):
             return
         batch = pend[:QUEUE_PARALLEL]
-        results, fatal = _run_chunks(batch, bags,
-                                     partial(tms.bag_multi_track, owner=LANE),
-                                     BAG_SIZES, known_missing)
+        results, fatal, transient = _run_chunks(
+            batch, bags, partial(tms.bag_multi_track, owner=LANE),
+            BAG_SIZES, known_missing)
+        # ⚠️ Transient error (1 hiccup) - chunk retry hoga, job rukega
+        #    nahi. Agar poori round me kuch bhi na mile to 3 round baad
+        #    pause (real failure samajh ke).
+        if transient and not results:
+            st["err_rounds"] = int(st.get("err_rounds") or 0) + 1
+            if st["err_rounds"] > MAX_TRIES:
+                st["status"] = "paused"
+                st["phase"] = "paused"
+                st["error"] = ("the relay / TMS did not answer - the bulk bag "
+                               "search is paused and your bag list is safe.")
+                _write_state(st)
+                print("[BULKBAGS] paused - %s" % st["error"], flush=True)
+                return
+            print("[BULKBAGS] transient relay error (round %d) - retrying"
+                  % st["err_rounds"], flush=True)
+            time.sleep(15)
+        else:
+            st["err_rounds"] = 0
         for c, recs, miss, part, stats in results:
             c["found"] = len(recs)
             c["missing"] = len(miss)
@@ -616,16 +634,36 @@ def _phase_multi(st, bags, progress):
     _write_state(st)
 
 
+def _transient_error(err):
+    """Ye error TRANSIENT hai? (worker abhi bhi online hai to retry)
+
+    VPN tunnel ka 1-second hiccup (502) ya relay ka ek timeout - is se
+    poori job pause nahi honi chahiye. Worker ka heartbeat fresh hai to
+    iska matlab laptop online hai - chunk ko dobara try karo.
+    """
+    code = int(getattr(err, "code", 0) or 0)
+    ecode = str(getattr(err, "error", "") or "")
+    if code != 502 and "VPN" not in ecode.upper() and "TIMEOUT" not in ecode.upper():
+        return False
+    try:
+        w = tms.worker_online()
+    except Exception:
+        return False
+    return bool(w.get("ok"))
+
+
 def _run_chunks(batch, source, fetch, sizes, known_missing):
     """Queue ke chunks ko parallel chalao.
 
     `fetch` = tms.bag_multi_track / tms.multi_track (missing + partial
     sets ko in-place update karta hai - wapas yahi set padha jata hai).
 
-    Returns (results, fatal_error):
-      results = [(chunk, records, missing, partial, stats), ...]
-      fatal   = pehla fatal error (VPN off / relay down) - None agar sab
-                theek chala
+    Returns (results, fatal_error, transient):
+      results   = [(chunk, records, missing, partial, stats), ...]
+      fatal     = pehla fatal error (VPN off / relay down) - None agar sab
+                  theek chala
+      transient = kitne chunks sirf TRANSIENT error se fail hue (worker
+                  online hai -> unhe chunk retry karna hai, job rukega nahi)
     ⚠️ Ek chunk fail hone par BAaki chunks ka data ZAYA nahi jata - jo
        chunks success hue unka data turant save hota hai.
     """
@@ -653,6 +691,7 @@ def _run_chunks(batch, source, fetch, sizes, known_missing):
         return c, ids, miss_set, part_set, st_chunk, recs
 
     futs = {}
+    transient = 0
     try:
         for c in batch:
             ids = _item_ids(c, source)
@@ -685,15 +724,22 @@ def _run_chunks(batch, source, fetch, sizes, known_missing):
             c["found"] = len(recs or {})
             c["missing"] = len(miss_set)
             out.append((c, recs or {}, miss_set, part_set, st_chunk))
-        return out, fatal
+        return out, fatal, transient
     for f in as_completed(futs):
         c, ids, miss_set, part_set, st_chunk = futs[f]
         try:
             recs = f.result() or {}
         except tms.TmsSearchError as e:
             # VPN off / relay down - chunk pending rahega (retry hoga)
-            fatal = fatal or e
             c["tries"] = c.get("tries", 0) + 1
+            # ⚠️ Ek TRANSIENT 502 (VPN tunnel ka 1-second hiccup) poore
+            #    batch ko rok deta tha - 5 min wait + auto-resume. Ab agar
+            #    worker abhi bhi ONLINE hai to ye chunk retry hoga, job
+            #    rukega nahi (data safe rahega).
+            if _transient_error(e):
+                transient += 1
+                continue
+            fatal = fatal or e
             continue
         except Exception:
             recs = {}
@@ -701,7 +747,7 @@ def _run_chunks(batch, source, fetch, sizes, known_missing):
         # partial = jinke liye TMS ne data nahi diya (confirm bhi nahi)
         new_part = part_set - set(recs.keys()) - new_miss
         out.append((c, recs, new_miss, new_part, st_chunk))
-    return out, fatal
+    return out, fatal, transient
 
 
 def _shipment_ids_of(bag_ids):
@@ -766,9 +812,24 @@ def _phase_shipments(st, progress):
         if not _worker_check(st):
             return
         batch = pend[:QUEUE_PARALLEL]
-        results, fatal = _run_chunks(batch, ids,
-                                     partial(tms.multi_track, owner=LANE),
-                                     SHIP_SIZES, known_missing)
+        results, fatal, transient = _run_chunks(
+            batch, ids, partial(tms.multi_track, owner=LANE),
+            SHIP_SIZES, known_missing)
+        if transient and not results:
+            st["err_rounds"] = int(st.get("err_rounds") or 0) + 1
+            if st["err_rounds"] > MAX_TRIES:
+                st["status"] = "paused"
+                st["phase"] = "paused"
+                st["error"] = ("the relay / TMS did not answer - the bulk bag "
+                               "search is paused and your bag list is safe.")
+                _write_state(st)
+                print("[BULKBAGS] paused - %s" % st["error"], flush=True)
+                return
+            print("[BULKBAGS] transient relay error (round %d) - retrying"
+                  % st["err_rounds"], flush=True)
+            time.sleep(15)
+        else:
+            st["err_rounds"] = 0
         for c, recs, miss, part, stats in results:
             c["found"] = len(recs)
             if recs:
