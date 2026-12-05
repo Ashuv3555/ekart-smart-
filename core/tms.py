@@ -18,6 +18,7 @@ import base64
 import json
 import os
 import re
+import threading
 import time
 
 from core import relay as relay_client
@@ -77,6 +78,111 @@ POLL_SLEEP = float(os.environ.get("EKART_POLL_SLEEP", "0.7"))
 def last_error():
     """Last TMS call ka error (VPN_OFF / TIMEOUT / RELAY_FAIL etc.)."""
     return dict(_LAST_ERR)
+
+
+# ── relay priority lane ─────────────────────────────────────────────────
+# VPN laptop ka relay ek time me ek hi kaam karta hai. Agar 5-6 jobs
+# ek saath TMS call karein to har call 2-4 min me TIMEOUT ho jati hai
+# (queue me atak ke) aur koi data nahi aata.
+#
+# Is liye "bulk bags" job chalte time relay USI ke liye reserve hota hai
+# (file lock - app restart par bhi survive karta hai). Baaki jobs
+# (pull / import / contact / bag-follow) uske liye wait karti hain -
+# unka data safe rehta hai, bas thoda late aata hai.
+PRIORITY_FILE = os.path.join(paths.PRIVATE_DIR, "relay_priority.json")
+PRIORITY_TTL = int(os.environ.get("EKART_RELAY_PRIORITY_TTL", "1200"))
+# Bulk calls ke liye relay me zyada der wait kar sakte hain (background
+# job hai - nginx ka 60s limit us par nahi lagta).
+BULK_PROXY_WAIT = int(os.environ.get("EKART_BULK_PROXY_WAIT", "300"))
+_LOCAL = threading.local()
+
+
+def set_web_request(flag=True):
+    """Ye thread web request handle kar raha hai (background nahi)."""
+    _LOCAL.web = bool(flag)
+
+
+def in_web_request():
+    """Current thread web request hai? (relay lane ka wait yahan se
+    chhota hota hai - nginx 60s me request maar deta hai)"""
+    return bool(getattr(_LOCAL, "web", False))
+
+
+def _priority_read():
+    try:
+        with open(PRIORITY_FILE, encoding="utf-8") as f:
+            return json.loads(f.read() or "{}")
+    except Exception:
+        return {}
+
+
+def priority_owner():
+    """Relay abhi kis job ke liye reserved hai? ('' = free)"""
+    d = _priority_read()
+    who = str(d.get("owner") or "").strip()
+    if not who:
+        return ""
+    try:
+        ts = float(d.get("at") or 0)
+    except Exception:
+        ts = 0.0
+    if ts and (time.time() - ts) > PRIORITY_TTL:
+        return ""
+    return who
+
+
+def hold_priority(owner, ttl=None):
+    """Relay ko is job ke liye reserve karo (timestamp refresh bhi)."""
+    who = str(owner or "").strip()
+    if not who:
+        return
+    try:
+        os.makedirs(os.path.dirname(PRIORITY_FILE), exist_ok=True)
+        with open(PRIORITY_FILE, "w", encoding="utf-8") as f:
+            json.dump({"owner": who, "at": time.time(),
+                       "ttl": int(ttl or PRIORITY_TTL)}, f)
+    except Exception:
+        pass
+
+
+def release_priority(owner):
+    """Relay ka reservation chhod do (owner hi chhod sakta hai)."""
+    if priority_owner() == str(owner or "").strip():
+        try:
+            os.remove(PRIORITY_FILE)
+        except Exception:
+            pass
+
+
+def wait_for_lane(owner="", budget=0):
+    """Dusre job ne relay reserve kiya hai to uske liye wait karo.
+
+    Returns True agar is call ko relay mila (ya lane free thi).
+    """
+    me = str(owner or "").strip()
+    t0 = time.time()
+    waited = 0
+    # Lane kisi aur ka hai to zyada der mat ruko - web request 60s me
+    # kat jati hai. 30s baad chalo (queue me ek request extra - theek hai).
+    # Background jobs (pull/import/contact) zyada der wait karte hain -
+    # bulk job ko relay chahiye.
+    if not me:
+        if in_web_request():
+            budget = min(int(budget or 0), 30)
+        else:
+            budget = min(int(budget or 0), 240)
+    while True:
+        who = priority_owner()
+        if not who or who == me:
+            if me:
+                hold_priority(me)          # timestamp refresh
+            return True
+        if budget and (time.time() - t0) >= budget:
+            return False
+        time.sleep(3)
+        waited = 3
+        if waited > 300:                   # max 5 min wait
+            return False
 
 
 def secret():
@@ -285,7 +391,8 @@ def _headers(cfg=None, csrf=None, content_type="application/json"):
 
 
 # ══ RELAY PROXY ═════════════════════════════════════════════════════════
-def _proxy(method, url, headers=None, body=None, timeout=180, poll_sleep=None):
+def _proxy(method, url, headers=None, body=None, timeout=180, poll_sleep=None,
+           owner=""):
     """relay proxy_push + proxy_fetch.
 
     Push/Fetch SAARE relay URLs par hota hai (byethost + apna standby relay):
@@ -293,6 +400,8 @@ def _proxy(method, url, headers=None, body=None, timeout=180, poll_sleep=None):
     warna request PENDING me atak jayegi.
     """
     import uuid
+    # ── priority lane: bulk job chal raha hai to wait karo ───────────
+    wait_for_lane(owner, budget=max(30, int(timeout or 180) * 0.6))
     rid = uuid.uuid4().hex
     payload = {
         "key": secret(), "action": "proxy_push", "request_id": rid,
@@ -357,7 +466,7 @@ def _json(resp):
 
 
 def _api(method, path, body=None, timeout=240, retries=2, allow_refresh=True,
-         poll_sleep=None):
+         poll_sleep=None, owner="", wait_cap=None):
     """Central TMS call - session/cookie/csrf manage + auto refresh.
 
     ⚠️ POST (multi-track) par TMS 205 `EBADCSRFTOKEN` ("invalid csrf
@@ -375,7 +484,8 @@ def _api(method, path, body=None, timeout=240, retries=2, allow_refresh=True,
     har search me 30-45s extra leta tha).
     """
     url = TMS_BASE + path
-    wait = min(int(timeout), PROXY_WAIT)
+    cap = int(wait_cap or PROXY_WAIT)
+    wait = min(int(timeout), cap)
     last = {"status_code": 0, "text": "", "error": "NO_CALL"}
     is_post = method.upper() == "POST"
     for attempt in range(retries):
@@ -391,7 +501,7 @@ def _api(method, path, body=None, timeout=240, retries=2, allow_refresh=True,
         hdrs = _headers(cfg, csrf)
         payload = json.dumps(body).encode() if body is not None else None
         last = _proxy(method, url, headers=hdrs, body=payload, timeout=wait,
-                      poll_sleep=poll_sleep)
+                      poll_sleep=poll_sleep, owner=owner)
         _LAST_ERR.update({"code": last.get("status_code") or 0,
                           "text": (last.get("text") or "")[:300],
                           "error": last.get("error") or ""})
@@ -416,7 +526,7 @@ def _api(method, path, body=None, timeout=240, retries=2, allow_refresh=True,
             if meta:
                 hdrs = _headers(cfg, meta)
                 last = _proxy(method, url, headers=hdrs, body=payload,
-                              timeout=wait, poll_sleep=poll_sleep)
+                              timeout=wait, poll_sleep=poll_sleep, owner=owner)
                 _LAST_ERR.update({"code": last.get("status_code") or 0,
                                   "text": (last.get("text") or "")[:300],
                                   "error": last.get("error") or ""})
@@ -454,7 +564,7 @@ def _next_size(n):
 
 # ══ BULK / SINGLE SHIPMENT SEARCH ══════════════════════════════════════
 def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
-                stats=None, missing=None, partial=None):
+                stats=None, missing=None, partial=None, owner=""):
     """Bulk search. Returns dict of shipment_id -> record.
 
     ⚠️ TMS ka shipment/multi-track bhi ALL-OR-NOTHING hai - batch me
@@ -493,7 +603,8 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
 
     def call(ch):
         r = _api("POST", "/hub-ops-routes-api/sal-proxy/v1/shipment/multi-track",
-                 body=ch, timeout=timeout)
+                 body=ch, timeout=timeout, owner=owner,
+                 wait_cap=BULK_PROXY_WAIT)
         _bump("calls")
         d = _json(r)
         return r.get("status_code") == 200, d, r
@@ -673,7 +784,8 @@ def _not_found_text(resp, words=("bags not found",)):
 
 
 def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
-                    deadline=None, stats=None, missing=None, partial=None):
+                    deadline=None, stats=None, missing=None, partial=None,
+                    owner=""):
     """Bulk bag search - ROBUST version.
 
     ⚠️ TMS ka bag/multi-track endpoint ALL-OR-NOTHING hai:
@@ -734,7 +846,8 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
     def call(ch):
         r = _api("POST", "/hub-ops-routes-api/sal-proxy/v1/"
                  "loadservice/bag/multi-track",
-                 body={"bag_tracking_ids": ch}, timeout=timeout)
+                 body={"bag_tracking_ids": ch}, timeout=timeout, owner=owner,
+                 wait_cap=BULK_PROXY_WAIT)
         _bump("calls")
         d = _json(r)
         return r.get("status_code") == 200, d, r

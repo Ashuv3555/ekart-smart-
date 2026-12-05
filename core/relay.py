@@ -414,6 +414,39 @@ def post_all(payload, timeout=60, retries=2, probe=False):
     return out
 
 
+def cleanup_stale(timeout=40):
+    """Relay queue se purane (10 min+) zombie rows hatao.
+
+    VPN laptop band rahe to requests PENDING me atak jate hain. Phir
+    worker wapas aaye to naye request unke PECHHE lag jate hain aur
+    har call TIMEOUT hoti hai. Is liye stale rows periodically clean
+    karte hain (in-flight requests 10 min se chhote hain - safe).
+    """
+    n = 0
+    try:
+        for u, r in post_all({"key": _secret(), "action": "proxy_cleanup"},
+                             timeout=timeout, retries=1):
+            if (r or {}).get("ok"):
+                n += 1
+    except Exception:
+        pass
+    return n
+
+
+def _secret():
+    """Relay secret (tms module se - circular import se bachne ke liye
+    yahan halka sa wrapper)."""
+    try:
+        from core import tms
+        return tms.secret()
+    except Exception:
+        try:
+            from . import tms
+            return tms.secret()
+        except Exception:
+            return ""
+
+
 def post_any_with_session(payload, timeout=120, retries=2, need=None):
     """Relay jiska jawab me `need` (dict) me truthy value ho.
 

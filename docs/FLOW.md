@@ -1111,9 +1111,31 @@ knew that the list had not run. The web app now shows the queued list
 | Concern | How it is handled |
 |---|---|
 | nginx 60 s limit | the job runs in a background thread - the browser only polls |
-| relay batch limit 15 | one call = 200 bag IDs (`BAG_CHUNK`), 6 chunks in parallel (`ROUND_CHUNKS`) |
+| relay batch limit 15 | one call = 300 bag IDs (`BAG_CHUNK`), 6 chunks in parallel (`QUEUE_PARALLEL`) |
 | host kills background processes after 60 min | the checkpoint file is written after every round; the job resumes on boot |
 | worker (VPN laptop) offline | the job pauses with a clear message and resumes automatically when the worker is back |
+
+### 34.2.1 Relay priority lane (`private/relay_priority.json`)
+
+The VPN laptop executes **one TMS request at a time**. When several jobs
+(pull / import / contact / bag-follow / bulk bags) call TMS together,
+every request queues up behind the others and the call times out
+(2-4 min) - no data at all.
+
+So the bulk bag search takes an **exclusive lane** on the relay:
+
+* while the job runs it writes `private/relay_priority.json`
+  (`{"owner": "bulkbags", "at": <ts>}` - the timestamp is refreshed on
+  every call, the reservation expires after 20 min),
+* every other job waits at the relay before it pushes a request
+  (background jobs wait longer, a web request waits max 30 s because
+  nginx cuts it at 60 s),
+* when the job finishes / pauses the reservation is released, so the
+  other jobs continue.
+
+The relay queue itself is also cleaned every 5 min
+(`proxy_cleanup`): requests that were pushed while the VPN laptop was
+off stay `PENDING` for ever and would otherwise block every new call.
 
 Checkpoint files (PRIVATE):
 

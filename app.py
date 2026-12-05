@@ -36,7 +36,7 @@ from core import (advance, adminsec, appupdate, auth, backup, bagfollow,
                    bulkassign, bulkbags, bulkdraft, bulkimport, bulkpull,
                    callbacks, capacity, contact, contact_bulk, crashes,
                    dailysummary, delivery, dpareas, exporter, export_job,
-                   ingest, jobs, leads, ops, pincodes, purge, retryq,
+                   ingest, jobs, leads, ops, pincodes, purge, relay, retryq,
                    settings, sheets_mirror, sq, store, tms)
 
 # Hostinger ke nginx front proxy ka hard timeout 60 second hai (uske
@@ -82,6 +82,8 @@ def _no_cache_static(resp):
 @app.before_request
 def _guard():
     """Har page/API login ke peeche (health + static open)."""
+    # Web request hai - relay priority lane me chhota wait (nginx 60s)
+    tms.set_web_request(True)
     if auth.is_admin():
         return None
     p = request.path or "/"
@@ -101,6 +103,12 @@ def _guard():
     if p.startswith("/api/"):
         return jsonify({"error": "login required", "need_login": True}), 401
     return redirect(url_for("login_page", next=p))
+
+
+@app.teardown_request
+def _guard_end(exc=None):
+    """Web request khatam - background threads ke liye lane wait normal."""
+    tms.set_web_request(False)
 
 
 @app.route("/login", methods=["GET", "POST"])
@@ -4055,6 +4063,17 @@ def _auto_resume_pull():
     except Exception:
         pass
     while True:
+        try:
+            # Relay queue se purane zombie rows hatao (VPN laptop band
+            # rehne se atke hue requests) - naye calls ko aage se
+            # service milti hai.
+            n_clean = relay.cleanup_stale(timeout=40)
+            if n_clean:
+                print("[RELAY] stale queue cleanup done on %d relay(s)"
+                      % n_clean, flush=True)
+        except Exception as e:
+            print("[RELAY] cleanup failed: %s: %s" % (type(e).__name__, e),
+                  flush=True)
         try:
             r = bulkpull.resume_if_needed()
             print("[PULL] auto-resume -> %s" % r, flush=True)

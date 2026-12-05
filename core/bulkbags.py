@@ -37,6 +37,7 @@ import json
 import os
 import threading
 import time
+from functools import partial
 
 try:
     from core import ingest, jobs, paths, store, tms
@@ -78,6 +79,10 @@ DETAIL_BATCH = int(os.environ.get("EKART_BAGB_DETAIL_BATCH", "100"))
 DETAIL_TIMEOUT = int(os.environ.get("EKART_BAGB_DETAIL_TIMEOUT", "90"))
 
 MAX_BAGS = int(os.environ.get("EKART_BAGB_MAX_BAGS", "100000"))
+
+# Relay priority lane ka naam - jab ye job chalti hai to VPN laptop ka
+# relay isi ke liye reserved hota hai (doosre jobs wait karti hain).
+LANE = "bulkbags"
 
 _lock = threading.Lock()
 _run_lock = threading.Lock()
@@ -391,60 +396,70 @@ def clear():
 def _run(progress):
     next_job = None
     result = {}
-    with _run_lock:
-        st = _read_state()
-        if not st or st.get("status") in (None, "idle"):
-            return {"skipped": "no bulk bag state"}
-        try:
-            bags = _read_lines(IDS_FILE)
-            if not bags:
-                st["status"] = "error"
-                st["error"] = "the bag ID list file is missing"
-                _write_state(st)
-                return {"error": st["error"]}
-            if st.get("total") != len(bags):
-                st["total"] = len(bags)
-            _phase_multi(st, bags, progress)
-            if st.get("status") == "running" and st.get("with_shipments"):
-                _phase_shipments(st, progress)
-            if st.get("status") == "running" and st.get("with_detail"):
-                _phase_detail(st, progress)
-            if _cancel.is_set():
-                st["status"] = "paused"
-                st["error"] = "cancelled by admin"
-            elif st.get("phase") == "done":
-                st["status"] = "done"
-                st["finished"] = _stamp()
-            else:
-                st["status"] = "paused"
-                if not st.get("error"):
-                    st["error"] = "the relay / TMS did not answer - paused"
-            _write_state(st)
+    # ── relay priority lane ─────────────────────────────────────────
+    # VPN laptop ek time me ek hi kaam karta hai. Bulk bag search ko
+    # exclusive lane do - baaki jobs (pull/import/contact/bag-follow)
+    # wait karein, warna har call 2-4 min me TIMEOUT ho jati hai aur
+    # koi data hi nahi aata.
+    tms.hold_priority(LANE)
+    try:
+        with _run_lock:
+            st = _read_state()
+            if not st or st.get("status") in (None, "idle"):
+                return {"skipped": "no bulk bag state"}
             try:
-                store.clear_cache()
-            except Exception:
-                pass
-            result = {"total": st.get("total"), "done": st.get("done"),
-                      "found": st.get("found"), "missing": st.get("missing"),
-                      "errors": st.get("errors"),
-                      "ship_total": st.get("ship_total"),
-                      "ship_done": st.get("ship_done"),
-                      "status": st.get("status")}
-            # search khatam ho gayi -> "next" list ko chalu karo
-            # (lock bahar release hone ke baad - warna start() use
-            #  "already" samajh lega)
-            if st.get("status") == "done":
-                nxt = _read_lines(NEXT_FILE)
-                if nxt:
-                    meta = _read(NEXT_META, {})
-                    _write_lines(NEXT_FILE, [])
-                    _write_json(NEXT_META, {})
-                    next_job = (nxt, meta)
-        except Exception as e:
-            st["status"] = "paused"
-            st["error"] = "%s: %s" % (type(e).__name__, e)
-            _write_state(st)
-            raise
+                bags = _read_lines(IDS_FILE)
+                if not bags:
+                    st["status"] = "error"
+                    st["error"] = "the bag ID list file is missing"
+                    _write_state(st)
+                    return {"error": st["error"]}
+                if st.get("total") != len(bags):
+                    st["total"] = len(bags)
+                _phase_multi(st, bags, progress)
+                if st.get("status") == "running" and st.get("with_shipments"):
+                    _phase_shipments(st, progress)
+                if st.get("status") == "running" and st.get("with_detail"):
+                    _phase_detail(st, progress)
+                if _cancel.is_set():
+                    st["status"] = "paused"
+                    st["error"] = "cancelled by admin"
+                elif st.get("phase") == "done":
+                    st["status"] = "done"
+                    st["finished"] = _stamp()
+                else:
+                    st["status"] = "paused"
+                    if not st.get("error"):
+                        st["error"] = "the relay / TMS did not answer - paused"
+                _write_state(st)
+                try:
+                    store.clear_cache()
+                except Exception:
+                    pass
+                result = {"total": st.get("total"), "done": st.get("done"),
+                          "found": st.get("found"), "missing": st.get("missing"),
+                          "errors": st.get("errors"),
+                          "ship_total": st.get("ship_total"),
+                          "ship_done": st.get("ship_done"),
+                          "status": st.get("status")}
+                # search khatam ho gayi -> "next" list ko chalu karo
+                # (lock bahar release hone ke baad - warna start() use
+                #  "already" samajh lega)
+                if st.get("status") == "done":
+                    nxt = _read_lines(NEXT_FILE)
+                    if nxt:
+                        meta = _read(NEXT_META, {})
+                        _write_lines(NEXT_FILE, [])
+                        _write_json(NEXT_META, {})
+                        next_job = (nxt, meta)
+            except Exception as e:
+                st["status"] = "paused"
+                st["error"] = "%s: %s" % (type(e).__name__, e)
+                _write_state(st)
+                raise
+    finally:
+        # relay ka reservation chhodo - doosre jobs ab chal sakein
+        tms.release_priority(LANE)
     # ── lock release ke baad ───────────────────────────────────────────
     if next_job:
         nxt, meta = next_job
@@ -498,7 +513,8 @@ def _phase_multi(st, bags, progress):
         if not _worker_check(st):
             return
         batch = pend[:QUEUE_PARALLEL]
-        results, fatal = _run_chunks(batch, bags, tms.bag_multi_track,
+        results, fatal = _run_chunks(batch, bags,
+                                     partial(tms.bag_multi_track, owner=LANE),
                                      BAG_SIZES, known_missing)
         for c, recs, miss, part, stats in results:
             c["found"] = len(recs)
@@ -750,7 +766,8 @@ def _phase_shipments(st, progress):
         if not _worker_check(st):
             return
         batch = pend[:QUEUE_PARALLEL]
-        results, fatal = _run_chunks(batch, ids, tms.multi_track,
+        results, fatal = _run_chunks(batch, ids,
+                                     partial(tms.multi_track, owner=LANE),
                                      SHIP_SIZES, known_missing)
         for c, recs, miss, part, stats in results:
             c["found"] = len(recs)

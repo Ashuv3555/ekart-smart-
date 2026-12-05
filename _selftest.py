@@ -4353,6 +4353,7 @@ from core import advance as _adv42
 _saved42 = (_bb42.STATE_FILE, _bb42.IDS_FILE, _bb42.FOUND_FILE,
             _bb42.MISSING_FILE, _bb42.SHIPMENTS_FILE,
             _bb42.NEXT_FILE, _bb42.NEXT_META,
+            _bb42.tms.PRIORITY_FILE,
             _bb42.tms.worker_online, _bb42.tms.bag_multi_track,
             _bb42.tms.secret, _bb42.tms.multi_track, _bb42.ingest.merge_bags,
             _bb42.ingest.merge_shipments, _bb42.store.clear_cache,
@@ -4361,6 +4362,8 @@ _saved42 = (_bb42.STATE_FILE, _bb42.IDS_FILE, _bb42.FOUND_FILE,
 _t42 = _tempfile2.mkdtemp(prefix="ekart_bulk42_")
 _real_bmt42 = _bb42.tms.bag_multi_track
 try:
+    # relay priority lane - test me real private dir mat chhedo
+    _bb42.tms.PRIORITY_FILE = os.path.join(_t42, "relay_priority.json")
     # ── 1. bag list parsing ───────────────────────────────────────────
     _raw42 = "bag_id\nEAACWNR-937856\nEAACWNR-937857\n\nEAACWNR-937856\n"
     _ids42 = _bb42.parse_bags(_raw42)
@@ -4460,6 +4463,35 @@ try:
     finally:
         _bb42._run_lock.release()
     _bb42._write_lines(_bb42.NEXT_FILE, [])
+
+    # ── 3c. relay priority lane ──────────────────────────────────────
+    # VPN laptop ek time me ek kaam karta hai - bulk job chalte time
+    # doosre jobs (pull/import/contact) wait karne chahiye.
+    _tms42 = _bb42.tms
+    _tms42.hold_priority("bulkbags")
+    if _tms42.priority_owner() == "bulkbags":
+        ok("relay lane -> bulk job ne relay reserve kiya")
+    else:
+        bad("relay lane hold -> %s" % _tms42.priority_owner())
+    _t0_42 = time.time()
+    _got42 = _tms42.wait_for_lane("", budget=30)
+    if (not _got42) and (time.time() - _t0_42) >= 2:
+        ok("relay lane -> doosra job wait karta hai (bulk job chal raha hai)")
+    else:
+        bad("relay lane wait -> got=%s in %.1fs"
+            % (_got42, time.time() - _t0_42))
+    _tms42.release_priority("bulkbags")
+    if _tms42.priority_owner() == "":
+        ok("relay lane -> job khatam par reservation chhud gayi")
+    else:
+        bad("relay lane release -> %s" % _tms42.priority_owner())
+    _tms42.hold_priority("other")
+    _got42b = _tms42.wait_for_lane("bulkbags", budget=5)
+    _tms42.release_priority("other")
+    if not _got42b:
+        ok("relay lane -> dusra owner wait nahi kar sakta (exclusive)")
+    else:
+        bad("relay lane exclusive -> got=%s" % _got42b)
 
     # ── 4. advance: 10k bag list chunked + resumable ─────────────────
     _adv42.WORK_DIR = os.path.join(_t42, "advwork")
@@ -4609,7 +4641,7 @@ try:
     _proxy_calls42 = []
 
     def _fake_proxy42(method, url, headers=None, body=None, timeout=180,
-                      poll_sleep=None):
+                      poll_sleep=None, owner=""):
         _proxy_calls42.append(len(headers or {}))
         if len(_proxy_calls42) == 1:
             return {"status_code": 205,
@@ -4705,6 +4737,7 @@ finally:
     (_bb42.STATE_FILE, _bb42.IDS_FILE, _bb42.FOUND_FILE,
      _bb42.MISSING_FILE, _bb42.SHIPMENTS_FILE,
      _bb42.NEXT_FILE, _bb42.NEXT_META,
+     _bb42.tms.PRIORITY_FILE,
      _bb42.tms.worker_online, _bb42.tms.bag_multi_track, _bb42.tms.secret,
      _bb42.tms.multi_track, _bb42.ingest.merge_bags,
      _bb42.ingest.merge_shipments, _bb42.store.clear_cache,
