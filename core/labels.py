@@ -108,7 +108,7 @@ def _addr_of(d):
 
 def label_rows(dp=None, ids=None, limit=0, hub=None, status=None,
                with_contact_only=False, exclude_delivered=True,
-               bridges=None, all_assigned=False):
+               bridges=None, all_assigned=False, stats=None):
     """Label rows banao (1 label per shipment).
 
     `dp`       : delivery boy mobile (sirf uske assigned orders)
@@ -118,6 +118,9 @@ def label_rows(dp=None, ids=None, limit=0, hub=None, status=None,
     `status`   : status filter (exact, case-insensitive)
     `limit`    : 0 = sab
     `bridges`  : {tracking_id: {bridge, pin}} - label par bridge dikhane ke liye
+    `stats`    : optional dict - {wanted, labels, missing, filtered} bhar
+                 jaata hai (UI ko batata hai ki assigned vs labels ka
+                 difference kyun hai).
     """
     store.load()
     a = leads.assignments() or {}
@@ -147,16 +150,29 @@ def label_rows(dp=None, ids=None, limit=0, hub=None, status=None,
             if i:
                 wanted.add(i)
     if not wanted:
+        if stats is not None:
+            try:
+                stats.update({"wanted": 0, "labels": 0, "missing": 0,
+                              "filtered": 0})
+            except Exception:
+                pass
         return []
     rows = []
+    missing = 0
+    filtered = 0
     for sid in sorted(wanted):
         s = store.get(sid) or {}
         if not s:
+            # Assigned hai par shipment record abhi store me nahi
+            # (data abhi fetch nahi hua / fragmented store)
+            missing += 1
             continue
         st = str(s.get("status") or "")
         if status and st.lower() != str(status).lower():
+            filtered += 1
             continue
         if hub and str(s.get("delivery_hub") or "") != str(hub):
+            filtered += 1
             continue
         # ⚠️ Delivered / Delivery_Update default se exclude hote hain -
         #    LEKIN user ne explicitly wo status filter me chuna hai to
@@ -166,10 +182,12 @@ def label_rows(dp=None, ids=None, limit=0, hub=None, status=None,
         _want_delivered = bool(status) and str(status).lower() in (
             "delivered", "delivery_update")
         if exclude_delivered and _delivered_status and not _want_delivered:
+            filtered += 1
             continue
         d = _detail(sid)
         if with_contact_only and not (d.get("customer_name")
                                       or d.get("address1")):
+            filtered += 1
             continue
         rec_a = a.get(sid) or {}
         dp_mob = str(rec_a.get("dp") or "")
@@ -193,6 +211,14 @@ def label_rows(dp=None, ids=None, limit=0, hub=None, status=None,
         })
         if limit and len(rows) >= int(limit):
             break
+    if stats is not None:
+        try:
+            stats["wanted"] = len(wanted)
+            stats["labels"] = len(rows)
+            stats["missing"] = missing
+            stats["filtered"] = filtered
+        except Exception:
+            pass
     return rows
 
 
@@ -350,10 +376,19 @@ def _draw_label(c, r, date_str):
     if not addr_lines:
         addr_lines = ["Address not available"]
     c.setFont("Helvetica", 7.5)
+    # ⚠️ Address 2 lines ho to unhe thoda upar rakho, warna 2nd line
+    #    "Delivery Pincode" line se overlap karti hai (live me dikha).
+    #    1-line address ke liye reference (DK_Arora) positions bilkul same.
+    if len(addr_lines) >= 2:
+        a_y0, a_y1 = 74.5, 82.5
+        p_y = 90.0
+    else:
+        a_y0, a_y1 = 75.8, 75.8
+        p_y = 88.3
     for i, ln in enumerate(addr_lines):
-        c.drawString(15.0, _y(75.8 + i * 9.5), ln)
+        c.drawString(15.0, _y(a_y0 + i * (a_y1 - a_y0)), ln)
     c.setFont("Helvetica-Bold", 6.75)
-    c.drawString(15.0, _y(88.3),
+    c.drawString(15.0, _y(p_y),
                  "Delivery Pincode: %s" % (r.get("pin") or ""))
 
     # ── BOX 2: SHIPMENT DETAILS (y 96.4..127.9) ──

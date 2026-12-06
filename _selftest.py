@@ -6456,6 +6456,23 @@ try:
         ok("APP46 -> bridge display + expired flag exposed")
     else:
         bad("APP46 -> bridge display/expired missing")
+
+    # ── 46.6 assigned-vs-labels mismatch visible (missing shipment data) ──
+    try:
+        _st46 = {}
+        _lbl_mod.label_rows(dp="9999999999", stats=_st46)
+        if (isinstance(_st46, dict) and "missing" in _st46
+                and "wanted" in _st46 and _st46.get("wanted") == 0):
+            ok("labels.label_rows -> stats dict (wanted/labels/missing)")
+        else:
+            bad("labels.label_rows stats -> %s" % _st46)
+    except Exception as e:
+        bad("labels.label_rows(stats=) raised: %s: %s" % (type(e).__name__, e))
+    if ('"missing": True' in _app46 and '"missing": missing' in _app46
+            and '"labels": lbl_counts.get(mob, 0)' in _app46):
+        ok("APP46 -> dp/orders missing rows + per-DP label count")
+    else:
+        bad("APP46 -> dp/orders missing rows / label count missing")
 except Exception as e:
     bad("section 46 raised: %s: %s" % (type(e).__name__, e))
 

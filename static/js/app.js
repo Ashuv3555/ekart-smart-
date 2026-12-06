@@ -1855,8 +1855,8 @@ function renderLblDpTable() {
     <td class="mono dim">${esc(d.mobile)}</td>
     <td class="num">${Number(d.assigned || 0).toLocaleString('en-IN')}</td>
     <td>${bridgeCell(d)}</td>
-    <td><span class="hint">${Number(d.assigned || 0).toLocaleString('en-IN')}
-      label(s)</span></td>
+    <td><span class="hint">${Number(d.labels != null ? d.labels
+        : (d.assigned || 0)).toLocaleString('en-IN')} label(s)</span></td>
     <td>
       <button class="btn sm primary" data-lblpdf="${esc(d.mobile)}">PDF</button>
       <button class="btn sm ghost" data-lblzip="${esc(d.mobile)}">ZIP</button>
@@ -1892,10 +1892,12 @@ async function openDpOrders(mobile) {
     const r = await api('/api/dp/orders?dp=' + encodeURIComponent(mobile) +
       '&per_page=200');
     const dp = r.dp || {};
+    const st = r.stats || {};
     $('#dpOrdersTitle').textContent = dp.name || mobile;
     $('#dpOrdersSub').textContent =
       `${Number(r.total || 0).toLocaleString('en-IN')} assigned orders · ` +
-      `COD ₹${Number((r.stats || {}).cod || 0).toLocaleString('en-IN')}` +
+      `COD ₹${Number(st.cod || 0).toLocaleString('en-IN')}` +
+      (st.missing ? ` · ${Number(st.missing).toLocaleString('en-IN')} ka data abhi nahi aaya` : '') +
       (dp.bridge_display ? ` · bridge ${dp.bridge_display}` :
         ' · bridge nahi hai (raat 12 baje wala naya banana padega)');
     const rows = r.rows || [];
@@ -1910,13 +1912,17 @@ async function openDpOrders(mobile) {
       <div class="table-wrap tall"><table class="tbl hover">
         <thead><tr><th>Tracking ID</th><th>Item</th><th>Hub</th><th>Pin</th>
           <th class="num">COD</th><th>Status</th></tr></thead>
-        <tbody>${rows.map(o => `<tr data-sid="${esc(o.shipment_id)}">
+        <tbody>${rows.map(o => `<tr data-sid="${esc(o.shipment_id)}"
+          ${o.missing ? 'style="opacity:.55"' : ''}>
           <td class="mono">${esc(o.shipment_id)}</td>
-          <td class="wrap">${esc(o.item || '—')}</td>
+          <td class="wrap">${o.missing
+            ? '<span class="dim">data nahi aaya abhi</span>'
+            : esc(o.item || '—')}</td>
           <td class="dim">${esc(o.hub || '—')}</td>
           <td>${esc(o.pincode || '—')}</td>
           <td class="num">${o.cod ? Number(o.cod).toLocaleString('en-IN') : '—'}</td>
-          <td>${groupChip(o.status_group || '')}</td>
+          <td>${o.missing ? '<span class="dim">—</span>'
+            : groupChip(o.status_group || '')}</td>
         </tr>`).join('') || '<tr><td colspan="6" class="dim pad">No orders</td></tr>'}
         </tbody></table></div>`;
     $$('#dpOrdersBody tbody tr[data-sid]').forEach(tr => tr.onclick = () => {
@@ -1948,23 +1954,49 @@ function lblQuery() {
   return p.toString();
 }
 
-function downloadLabels(url, name) {
+async function downloadLabels(url, name) {
   const msg = $('#lblMsg');
   if (msg) {
     msg.className = 'msg show';
     msg.textContent = 'PDF ban raha hai…';
   }
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = '';
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  if (msg) {
-    setTimeout(() => {
+  try {
+    const r = await fetch(url, { credentials: 'same-origin' });
+    if (!r.ok) {
+      let e = 'PDF nahi bana (HTTP ' + r.status + ')';
+      try {
+        const j = await r.json();
+        if (j && j.error) e = j.error;
+      } catch (_) { /* non-json */ }
+      if (msg) { msg.className = 'msg bad show'; msg.textContent = e; }
+      else toast(e, 'bad');
+      return;
+    }
+    const blob = await r.blob();
+    const cd = r.headers.get('Content-Disposition') || '';
+    let fname = '';
+    const m = cd.match(/filename="?([^";]+)"?/i);
+    if (m) fname = m[1];
+    if (!fname) {
+      fname = String(name || 'labels').replace(/[^A-Za-z0-9_.-]+/g, '_');
+      if (!/\.pdf$/i.test(fname) && !/\.zip$/i.test(fname)) fname += '.pdf';
+    }
+    const objUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = objUrl;
+    a.download = fname;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
+    if (msg) {
       msg.className = 'msg ok show';
-      msg.textContent = 'Download shuru ho gaya (' + (name || 'labels') + ')';
-    }, 900);
+      msg.textContent = 'Download ho gaya: ' + fname +
+        ' (' + Math.round(blob.size / 1024) + ' KB)';
+    }
+  } catch (e) {
+    if (msg) { msg.className = 'msg bad show'; msg.textContent = e.message; }
+    else toast(e.message || 'Download fail', 'bad');
   }
 }
 
@@ -7031,9 +7063,12 @@ function init() {
       const r = await api('/api/labels/rows?' + q.toString());
       if (msg) {
         msg.className = 'msg ok show';
+        const miss = Number(r.missing || 0);
         msg.textContent = `${Number(r.total || 0).toLocaleString('en-IN')} label(s) · ` +
           ((r.groups || []).map(g => `${g.dp_name}: ${g.count}`).join(', ')
-            || 'koi order nahi');
+            || 'koi order nahi') +
+          (miss ? ` · ${miss.toLocaleString('en-IN')} order ka data abhi nahi aaya`
+            : '');
       }
     } catch (e) {
       if (msg) { msg.className = 'msg bad show'; msg.textContent = e.message; }

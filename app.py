@@ -2284,25 +2284,32 @@ def api_labels_rows():
     status = (a.get("status") or "").strip()
     all_flag = str(a.get("all") or "").lower() in ("1", "true", "yes")
     rows = []
+    st_tot = {"wanted": 0, "labels": 0, "missing": 0, "filtered": 0}
     if all_flag:
         rows = labels_mod.label_rows(
             ids=ids, limit=limit, hub=hub, status=status,
-            all_assigned=True,
+            all_assigned=True, stats=st_tot,
             exclude_delivered=str(a.get("delivered", "")).lower()
             not in ("1", "true", "yes"))
     else:
         for d in dps:
+            _st = {}
             rows.extend(labels_mod.label_rows(
                 dp=d, ids=ids if d == dps[0] else [], limit=limit, hub=hub,
-                status=status,
+                status=status, stats=_st,
                 exclude_delivered=str(a.get("delivered", "")).lower()
                 not in ("1", "true", "yes")))
+            for _k in ("wanted", "missing", "filtered"):
+                st_tot[_k] += int(_st.get(_k) or 0)
     groups = labels_mod.group_by_dp(rows)
     return jsonify({
         "ok": True,
         "total": len(rows),
         "groups": [{"dp": m, "dp_name": n, "count": len(rs)}
                    for (n, m, rs) in groups],
+        "missing": st_tot.get("missing", 0),
+        "wanted": st_tot.get("wanted", 0),
+        "filtered": st_tot.get("filtered", 0),
     })
 
 
@@ -2352,7 +2359,9 @@ def api_labels_pdf():
                 exclude_delivered=str(a.get("delivered", "")).lower()
                 not in ("1", "true", "yes")))
     if not rows:
-        return jsonify({"ok": False, "error": "No labels found"}), 404
+        return jsonify({"ok": False, "error": "No labels found - is delivery "
+                      "boy ke assigned orders ka shipment data abhi store me "
+                      "nahi hai (ya sab delivered / excluded hain)."}), 404
     pdf = labels_mod.build_pdf(rows, title="eKart Labels")
     fname = labels_mod.label_filename(
         (labels_mod.group_by_dp(rows) or [("ALL", "", [])])[0][0])
@@ -2401,14 +2410,21 @@ def api_labels_zip():
                 exclude_delivered=str(a.get("delivered", "")).lower()
                 not in ("1", "true", "yes")))
     if not rows:
-        return jsonify({"ok": False, "error": "No labels found"}), 404
+        return jsonify({"ok": False, "error": "No labels found - assigned "
+                      "orders ka shipment data abhi store me nahi hai (ya sab "
+                      "delivered / excluded hain)."}), 404
     groups = {}
     for name, mob, rs in labels_mod.group_by_dp(rows):
         groups[name] = rs
     data = labels_mod.build_zip(groups, combined=True)
+    zname = "eKart_labels_by_delivery_boy.zip"
+    if len(dps) == 1:
+        zname = labels_mod.label_filename(
+            (labels_mod.group_by_dp(rows) or [("ALL", "", [])])[0][0]
+        ).replace(".pdf", ".zip")
     return send_file(io.BytesIO(data), mimetype="application/zip",
                      as_attachment=True,
-                     download_name="eKart_labels_by_delivery_boy.zip")
+                     download_name=zname)
 
 
 @app.route("/api/dp/orders", methods=["GET"])
@@ -2440,6 +2456,21 @@ def api_dp_orders():
             if not d:
                 continue
             counts[d] = counts.get(d, 0) + 1
+        # Har DP ke REAL label count (delivered exclude + missing data
+        # chhupane ke baad) - ek hi pass me, taaki UI "9 label(s)" na
+        # dikhaye jab sirf 0 labels ban sakte hain.
+        lbl_counts = {}
+        lbl_missing = {}
+        try:
+            from core import labels as _lbl
+            _st = {}
+            _all = _lbl.label_rows(all_assigned=True, stats=_st)
+            for r in _all:
+                _m = str(r.get("dp") or "")
+                lbl_counts[_m] = lbl_counts.get(_m, 0) + 1
+            lbl_missing["total"] = int(_st.get("missing") or 0)
+        except Exception:
+            lbl_missing["total"] = 0
         # ⚠️ Team + areas ke saare DPs bhi dikhao (0 assigned ke saath) -
         #    list kabhi khali nahi lagegi, admin ko pura roster dikhega.
         areas = _dp.area_map()
@@ -2457,6 +2488,7 @@ def api_dp_orders():
                 "mobile": mob,
                 "name": m.get("name") or ar.get("name") or mob,
                 "assigned": n,
+                "labels": lbl_counts.get(mob, 0),
                 "role": role,
                 "active": (m.get("active", True) is not False
                            and ar.get("active", True) is not False),
@@ -2471,19 +2503,40 @@ def api_dp_orders():
         rows.sort(key=lambda r: (-r["assigned"], str(r["name"]).lower()))
         return jsonify({"ok": True, "rows": rows,
                         "total": sum(r["assigned"] for r in rows),
+                        "labels": sum(r["labels"] for r in rows),
+                        "missing": lbl_missing.get("total", 0),
                         "with_orders": sum(1 for r in rows if r["assigned"]),
                         "dps": len(rows)})
     # ek DP ke orders
     ids = [str(sid) for sid, rec in a.items()
            if str((rec or {}).get("dp") or "") == dp]
     rows = []
+    missing = 0
     for sid in ids:
-        s = store.get(sid) or {}
-        if not s:
-            continue
         if store.is_excluded(sid):
             continue
         rec_a = a.get(sid) or {}
+        s = store.get(sid) or {}
+        if not s:
+            # Assigned hai par shipment record store me nahi (data fetch
+            # nahi hua / fragmented store) - chhupa mat do, admin ko
+            # dikhao taki count aur rows match karein.
+            missing += 1
+            rows.append({
+                "shipment_id": sid,
+                "item": "",
+                "hub": "",
+                "pincode": "",
+                "cod": 0,
+                "status": "",
+                "status_group": "",
+                "bag_id": "",
+                "at": rec_a.get("at") or "",
+                "by": rec_a.get("by") or "",
+                "tc": rec_a.get("tc") or "",
+                "missing": True,
+            })
+            continue
         rows.append({
             "shipment_id": sid,
             "item": s.get("item_names") or "",
@@ -2496,6 +2549,7 @@ def api_dp_orders():
             "at": rec_a.get("at") or "",
             "by": rec_a.get("by") or "",
             "tc": rec_a.get("tc") or "",
+            "missing": False,
         })
     rows.sort(key=lambda r: str(r.get("shipment_id")))
     pg = _paginate(rows, default_per=100, max_per=1000)
@@ -2517,6 +2571,7 @@ def api_dp_orders():
         "delivered": sum(1 for r in rows
                          if str(r.get("status") or "").lower()
                          in ("delivered", "delivery_update")),
+        "missing": missing,
     }
     return jsonify(pg)
 
