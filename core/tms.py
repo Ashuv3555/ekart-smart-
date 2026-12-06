@@ -330,12 +330,39 @@ def refresh_session(wait=150):
     return live_config(force=True)
 
 
-def csrf_token(cfg=None):
+# config ka "csrf" 24-char `csrfSecret` hai - page ka csrf-token 36-char.
+# POST (multi-track) ke liye 24-char secret se 205 EBADCSRFTOKEN aata hai.
+CSRF_MIN_LEN = 30
+
+
+def _csrf_usable(tok, for_post=False):
+    """Token POST ke liye usable hai?
+
+    config ka 24-char `csrfSecret` GET ke liye chalta hai par POST ke liye
+    205 EBADCSRFTOKEN deta hai - isliye POST par token >= 30 chars hona
+    zaroori hai.
+    """
+    t = str(tok or "").strip()
+    if not t:
+        return False
+    if for_post and len(t) < CSRF_MIN_LEN:
+        return False
+    return True
+
+
+def csrf_token(cfg=None, owner="", for_post=False):
     """Asili CSRF token (36 chars) - app page ke meta csrf-token se.
 
     Cache session ke saath bind hota hai. Pehle har config refresh par token
     dobara fetch hota tha (30-45s per "active" call) - ab wahi token reuse
     hota hai jab tak session same hai.
+
+    ⚠️ `owner` ZAROORI hai (06-Dec fix): page fetch `_proxy()` se hota hai
+       aur pehle owner BHEJA HI NAHI jata tha. Jab koi background job relay
+       lane hold karta tha to owner="" wala fetch LANE_BUSY de deta tha
+       (72 s waste + 24-char csrfSecret par SILENT fallback) - phir har POST
+       par 205 EBADCSRFTOKEN. Ab same owner jaata hai, to `wait_for_lane()`
+       same-owner ko turant jaan deta hai aur 36-char token mil jaata hai.
     """
     now = time.time()
     cfg = cfg or live_config()
@@ -344,31 +371,45 @@ def csrf_token(cfg=None):
                  and now - _CFG.get("csrf_at", 0) < CSRF_TTL
                  and (not _CFG.get("csrf_session")
                       or _CFG["csrf_session"] == sess))
-    if cached_ok:
+    if cached_ok and _csrf_usable(_CFG["csrf"], for_post):
         return _CFG["csrf"]
-    # NOTE: config ka "csrf" 24-char csrfSecret hai - multi-track POST ke liye
-    # page ka 36-char csrf-token chahiye (csrfSecret se 205 EBADCSRFTOKEN aata
-    # hai). Isliye token page se hi lena padta hai (worker claim fast hone se
-    # ye ab 2-3 second me aata hai).
     if not sess:
         return _CFG.get("csrf", "") or ""
-    try:
-        r = _proxy("GET", TMS_BASE + "/hub-ops/runsheet/list-runsheet/active",
-                   headers=_headers(cfg), timeout=120)
-        html = r.get("text") or ""
-        m = (re.search(r'<meta[^>]+name=["\']csrf-token["\'][^>]+'
-                        r'content=["\']?([^"\']+)["\']?', html, re.I)
-             or re.search(r'<meta[^>]+content=["\']?([^"\']+)["\']?[^>]+'
-                          r'name=["\']csrf-token["\']', html, re.I))
-        if m:
-            _CFG["csrf"] = m.group(1)
-            _CFG["csrf_at"] = now
-            _CFG["csrf_session"] = sess
-            return _CFG["csrf"]
-    except Exception:
-        pass
-    # fetch fail hua to purana token use karo (TMS 205 dega to reset hoga)
-    return _CFG.get("csrf", "") or cfg.get("csrf", "") or ""
+    # page se 36-char token scrape karo (OWNER ke saath - lane safe)
+    for attempt in range(2):
+        try:
+            r = _proxy("GET", TMS_BASE + "/hub-ops/runsheet/list-runsheet/active",
+                       headers=_headers(cfg), timeout=120, owner=owner)
+            if int(r.get("status_code") or 0) == 200:
+                html = r.get("text") or ""
+                m = (re.search(r'<meta[^>]+name=["\']csrf-token["\'][^>]+'
+                                r'content=["\']?([^"\']+)["\']?', html, re.I)
+                     or re.search(r'<meta[^>]+content=["\']?([^"\']+)["\']?[^>]+'
+                                  r'name=["\']csrf-token["\']', html, re.I))
+                if m:
+                    tok = (m.group(1) or "").strip()
+                    if _csrf_usable(tok, for_post):
+                        _CFG["csrf"] = tok
+                        _CFG["csrf_at"] = now
+                        _CFG["csrf_session"] = sess
+                        return tok
+        except Exception:
+            pass
+        if attempt == 0:
+            # cache clear + chhota wait - shayad lane free ho gaya
+            _CFG["csrf_at"] = 0.0
+            try:
+                time.sleep(2)
+            except Exception:
+                pass
+    # fetch fail hua -> purana (36-char) token use karo (TMS 205 dega to
+    # reset hoga). 24-char csrfSecret POST par KABHI use nahi hota.
+    old = _CFG.get("csrf", "") or ""
+    if _csrf_usable(old, for_post):
+        return old
+    if for_post:
+        return ""
+    return old or cfg.get("csrf", "") or ""
 
 
 def _headers(cfg=None, csrf=None, content_type="application/json"):
@@ -537,7 +578,16 @@ def _api(method, path, body=None, timeout=240, retries=2, allow_refresh=True,
                 cfg = live_config(force=True)
             except Exception:
                 pass
-        csrf = csrf_token(cfg)
+        csrf = csrf_token(cfg, owner=owner, for_post=is_post)
+        # ⚠️ POST par 24-char csrfSecret KABHI nahi bhejte - usse hamesha
+        #    205 EBADCSRFTOKEN aata hai. Valid token nahi mila to request
+        #    bhejne ka koi matlab nahi - infra error return karo (queue
+        #    dobara try karegi, "not found" ki tarah split nahi hogi).
+        if is_post and not _csrf_usable(csrf, True):
+            _LAST_ERR.update({"code": 0, "text": "",
+                              "error": "CSRF_UNAVAILABLE"})
+            return {"status_code": 0, "text": "",
+                    "error": "CSRF_UNAVAILABLE"}
         hdrs = _headers(cfg, csrf)
         payload = json.dumps(body).encode() if body is not None else None
         last = _proxy(method, url, headers=hdrs, body=payload, timeout=wait,
@@ -563,10 +613,10 @@ def _api(method, path, body=None, timeout=240, retries=2, allow_refresh=True,
             _CFG["csrf"] = ""
             _CFG["csrf_at"] = 0.0
             try:
-                meta = csrf_token(cfg)
+                meta = csrf_token(cfg, owner=owner, for_post=is_post)
             except Exception:
                 meta = ""
-            if meta:
+            if meta and _csrf_usable(meta, is_post):
                 hdrs = _headers(cfg, meta)
                 last = _proxy(method, url, headers=hdrs, body=payload,
                               timeout=wait, poll_sleep=poll_sleep, owner=owner,

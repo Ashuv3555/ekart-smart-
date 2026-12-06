@@ -4809,7 +4809,8 @@ try:
     try:
         _tms42._proxy = _fake_proxy42
         _tms42.live_config = lambda force=False: {"session": "s", "csrf": "c"}
-        _tms42.csrf_token = lambda cfg=None: "newtoken123"
+        _tms42.csrf_token = lambda cfg=None, owner="", for_post=False: \
+            "wTnv1rkE-lmH3LYj_NPV_hCD1IrVBOgp1ET8"
         _tms42.refresh_session = lambda *a, **k: {}
         _r42 = _tms42._api("POST", "/hub-ops-routes-api/sal-proxy/v1/"
                            "loadservice/bag/multi-track",
@@ -4826,6 +4827,76 @@ try:
         _tms42.live_config = _cfg42
         _tms42.csrf_token = _tok42
         _tms42.refresh_session = _ref42
+
+    # ── 8b. CSRF LANE BUG FIX (06-Dec) ─────────────────────────────────
+    #    csrf_token() page fetch `_proxy()` se owner BHEJE BINA karta tha -
+    #    background job lane hold kare to LANE_BUSY + 24-char csrfSecret
+    #    par silent fallback -> har POST 205 EBADCSRFTOKEN.
+    _proxy_owners42 = []
+    _tok_calls42 = []
+
+    def _fake_proxy42b(method, url, headers=None, body=None, timeout=180,
+                       poll_sleep=None, owner="", stop_check=None):
+        _proxy_owners42.append(owner)
+        if method.upper() == "GET":
+            return {"status_code": 200,
+                    "text": '<html><meta name="csrf-token" '
+                            'content="wTnv1rkE-lmH3LYj_NPV_hCD1IrVBOgp1ET8">'
+                            '</html>', "error": ""}
+        return {"status_code": 200, "text": '{"results":[{"data":[]}]}',
+                "error": ""}
+
+    try:
+        _tms42._proxy = _fake_proxy42b
+        _tms42.live_config = lambda force=False: {
+            "session": "s", "csrf": "oste7C-GNq52MaO3i1NAst74"}
+        _tms42._CFG["csrf"] = ""
+        _tms42._CFG["csrf_at"] = 0.0
+        _tok42b = _tms42.csrf_token({"session": "s",
+                                     "csrf": "oste7C-GNq52MaO3i1NAst74"},
+                                    owner="bulk-pull", for_post=True)
+        if (_proxy_owners42 and _proxy_owners42[0] == "bulk-pull"
+                and len(_tok42b) >= 30):
+            ok("tms csrf_token -> page fetch me owner='bulk-pull' gaya "
+               "(LANE_BUSY fix) + 36-char token")
+        else:
+            bad("tms csrf_token owner pass nahi hua: owners=%s token=%s"
+                % (_proxy_owners42, _tok42b))
+        # 24-char csrfSecret POST par kabhi use nahi hona chahiye
+        _tms42._CFG["csrf"] = ""
+        _tms42._CFG["csrf_at"] = 0.0
+        _proxy_owners42 = []
+        _fake_proxy42b_fail = True
+
+        def _proxy_fail42(method, url, headers=None, body=None, timeout=180,
+                          poll_sleep=None, owner="", stop_check=None):
+            _proxy_owners42.append(owner)
+            return {"status_code": 0, "text": "", "error": "LANE_BUSY"}
+
+        _tms42._proxy = _proxy_fail42
+        _tok42c = _tms42.csrf_token({"session": "s",
+                                     "csrf": "oste7C-GNq52MaO3i1NAst74"},
+                                    owner="bulk-pull", for_post=True)
+        if _tok42c != "oste7C-GNq52MaO3i1NAst74":
+            ok("tms csrf_token(for_post) -> 24-char csrfSecret fallback BAND")
+        else:
+            bad("tms csrf_token(for_post) -> 24-char secret de diya")
+        # POST par valid token nahi to 205-storm nahi, infra error
+        _r42b = _tms42._api("POST", "/hub-ops-routes-api/sal-proxy/v1/"
+                            "shipment/multi-track", body={"ids": ["X1"]},
+                            timeout=30, retries=2, owner="bulk-pull")
+        if (_r42b.get("status_code") == 0
+                and _r42b.get("error") == "CSRF_UNAVAILABLE"):
+            ok("tms _api POST (token nahi mila) -> CSRF_UNAVAILABLE "
+               "(infra error, 205 storm nahi)")
+        else:
+            bad("tms _api POST CSRF guard -> %s" % _r42b)
+    finally:
+        _tms42._proxy = _proxy42
+        _tms42.live_config = _cfg42
+        _tms42.csrf_token = _tok42
+        _tms42._CFG["csrf"] = ""
+        _tms42._CFG["csrf_at"] = 0.0
 
     # ── 9. 205 par koi ID 'missing' nahi hona chahiye ────────────────
     def _fake_api20542(method, path, body=None, timeout=240, **kw):
