@@ -67,6 +67,10 @@ TERMINAL_DEFAULT = os.environ.get(
 _CFG = {"cfg": None, "at": 0.0, "csrf": "", "csrf_at": 0.0, "csrf_session": ""}
 _REFRESH_LOCK = {"at": 0.0}
 _LAST_ERR = {"code": 0, "text": "", "error": "", "detail": ""}
+# Worker online/offline check ka cache (CSRF page fetch se pehle use hota
+# hai - har call par relay hit na ho).
+_WORKER_ST = {"at": 0.0, "ok": True}
+WORKER_CHECK_TTL = int(os.environ.get("EKART_WORKER_CHECK_TTL", "30"))
 # Per-ID detail endpoint (/shipment/<id>/track) aksar 500 deta hai jabki
 # multi-track chalta hai -> har search me 2 extra slow calls. Jab tak woh
 # endpoint fail hota rahe, use skip karte hain (har 5 min me ek baar try).
@@ -352,6 +356,32 @@ def _csrf_usable(tok, for_post=False):
     return True
 
 
+def worker_available(timeout=15, stale_minutes=15):
+    """VPN laptop worker online hai? (30 s cache ke saath)
+
+    ⚠️ Ye CSRF page fetch se pehle use hota hai. VPN OFF laptop se request
+       PUSH karna bekaar hai - koi usay claim nahi karta aur wo relay
+       queue me PENDING atak jati hai. 10 aise stuck GETs dekh rahe the
+       (URL: /hub-ops/runsheet/list-runsheet/active - yahi CSRF page hai).
+       VPN on hone par bhi purane PENDING rows pehle process hote hain
+       (worker FIFO order me claim karta hai) - isliye push hi nahi karna.
+
+    Unknown (relay fail / device list nahi mili) -> True (block mat karo).
+    """
+    now = time.time()
+    if now - (_WORKER_ST.get("at") or 0) < WORKER_CHECK_TTL:
+        return bool(_WORKER_ST.get("ok"))
+    ok = True
+    try:
+        st = worker_online(timeout=timeout, stale_minutes=stale_minutes)
+        ok = bool(st.get("ok", True))
+    except Exception:
+        ok = True
+    _WORKER_ST["at"] = now
+    _WORKER_ST["ok"] = ok
+    return ok
+
+
 def csrf_token(cfg=None, owner="", for_post=False):
     """Asili CSRF token (36 chars) - app page ke meta csrf-token se.
 
@@ -377,6 +407,12 @@ def csrf_token(cfg=None, owner="", for_post=False):
         return _CFG["csrf"]
     if not sess:
         return _CFG.get("csrf", "") or ""
+    # ⚠️ Worker offline hai to page fetch PUSH mat karo - wo relay queue
+    #    me PENDING atak jati hai (koi claim nahi karta) aur VPN on hone
+    #    par purani requests pehle process hoti hain (FIFO).
+    if not worker_available():
+        old = _CFG.get("csrf", "") or ""
+        return old if _csrf_usable(old, for_post) else ""
     # page se 36-char token scrape karo (OWNER ke saath - lane safe)
     for attempt in range(2):
         try:

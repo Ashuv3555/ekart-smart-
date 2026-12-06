@@ -4834,6 +4834,7 @@ try:
     #    par silent fallback -> har POST 205 EBADCSRFTOKEN.
     _proxy_owners42 = []
     _tok_calls42 = []
+    _wo42 = _tms42.worker_online
 
     def _fake_proxy42b(method, url, headers=None, body=None, timeout=180,
                        poll_sleep=None, owner="", stop_check=None):
@@ -4850,6 +4851,12 @@ try:
         _tms42._proxy = _fake_proxy42b
         _tms42.live_config = lambda force=False: {
             "session": "s", "csrf": "oste7C-GNq52MaO3i1NAst74"}
+        # worker ko ONLINE dikha do - warna naya offline-guard page fetch
+        # skip kar dega (test live relay state pe depend na kare)
+        _tms42.worker_online = lambda timeout=15, target=None, \
+            stale_minutes=15: {"ok": True, "reason": ""}
+        _tms42._WORKER_ST["at"] = 0.0
+        _tms42._WORKER_ST["ok"] = True
         _tms42._CFG["csrf"] = ""
         _tms42._CFG["csrf_at"] = 0.0
         _tok42b = _tms42.csrf_token({"session": "s",
@@ -4895,6 +4902,9 @@ try:
         _tms42._proxy = _proxy42
         _tms42.live_config = _cfg42
         _tms42.csrf_token = _tok42
+        _tms42.worker_online = _wo42
+        _tms42._WORKER_ST["at"] = 0.0
+        _tms42._WORKER_ST["ok"] = True
         _tms42._CFG["csrf"] = ""
         _tms42._CFG["csrf_at"] = 0.0
 
@@ -5034,6 +5044,69 @@ try:
             _tms42.relay_client.post_all = _pa42c
     except Exception as e:
         bad("relay push/circuit-breaker fix test -> %s: %s"
+            % (type(e).__name__, e))
+
+    # ── 8d. WORKER OFFLINE par CSRF page fetch PUSH nahi hona chahiye ───
+    #    VPN OFF laptop se push kiye gaye CSRF GETs relay queue me PENDING
+    #    atak jati thi (koi claim nahi karta) - VPN on hone par bhi purani
+    #    requests FIFO order me pehle process hoti hain.
+    try:
+        _proxy_n8d = [0]
+        _wo8d = [None]
+
+        def _fake_proxy8d(method, url, headers=None, body=None, timeout=180,
+                          poll_sleep=None, owner="", stop_check=None):
+            _proxy_n8d[0] += 1
+            return {"status_code": 200,
+                    "text": '<html><meta name="csrf-token" '
+                            'content="wTnv1rkE-lmH3LYj_NPV_hCD1IrVBOgp1ET8">'
+                            '</html>', "error": ""}
+
+        _p8d = _tms42._proxy
+        _tms42._proxy = _fake_proxy8d
+        _tms42._CFG["csrf"] = ""
+        _tms42._CFG["csrf_at"] = 0.0
+        try:
+            # 1) worker OFFLINE -> page fetch push nahi hona chahiye
+            _wo8d[0] = {"ok": False, "reason": "VPN OFF"}
+            _tms42.worker_online = lambda timeout=15, target=None, \
+                stale_minutes=15: _wo8d[0]
+            _tms42._WORKER_ST["at"] = 0.0
+            _tms42._WORKER_ST["ok"] = True
+            _proxy_n8d[0] = 0
+            _tok8d = _tms42.csrf_token({"session": "s",
+                                        "csrf": "oste7C-GNq52MaO3i1NAst74"},
+                                       owner="bulk-pull", for_post=True)
+            if _proxy_n8d[0] == 0:
+                ok("tms csrf_token -> worker OFFLINE par page fetch PUSH "
+                   "nahi kiya (relay queue me PENDING nahi jayegi)")
+            else:
+                bad("tms csrf_token worker offline par bhi %d push kiya"
+                    % _proxy_n8d[0])
+            # 2) worker ONLINE -> page fetch hona chahiye
+            _wo8d[0] = {"ok": True, "reason": ""}
+            _tms42._WORKER_ST["at"] = 0.0
+            _tms42._WORKER_ST["ok"] = True
+            _proxy_n8d[0] = 0
+            _tms42._CFG["csrf"] = ""
+            _tms42._CFG["csrf_at"] = 0.0
+            _tok8e = _tms42.csrf_token({"session": "s",
+                                        "csrf": "oste7C-GNq52MaO3i1NAst74"},
+                                       owner="bulk-pull", for_post=True)
+            if _proxy_n8d[0] >= 1 and len(_tok8e) >= 30:
+                ok("tms csrf_token -> worker ONLINE par page fetch hota hai "
+                   "(%d push, 36-char token)" % _proxy_n8d[0])
+            else:
+                bad("tms csrf_token worker online par fetch nahi hua: "
+                    "push=%s token=%s" % (_proxy_n8d[0], _tok8e))
+        finally:
+            _tms42._proxy = _p8d
+            _tms42._WORKER_ST["at"] = 0.0
+            _tms42._WORKER_ST["ok"] = True
+            _tms42._CFG["csrf"] = ""
+            _tms42._CFG["csrf_at"] = 0.0
+    except Exception as e:
+        bad("csrf worker-offline guard test -> %s: %s"
             % (type(e).__name__, e))
 
     # ── 9. 205 par koi ID 'missing' nahi hona chahiye ────────────────
