@@ -890,7 +890,12 @@ def _run_chunks(batch, source, fetch, sizes, known_missing, on_chunk=None):
     ex = get_pool("bulkbags", max(QUEUE_PARALLEL, 2))
 
     def _run_one(c):
-        """Ek queue item ko chalao - (c, ids, miss_set, part_set, stats)."""
+        """Ek queue item ko chalao.
+
+        Returns: (c, ids, miss_set, part_set, stats, recs) - 6 values
+        (sequential fallback path me unpack hota hai - 5 hone par
+        ValueError aata tha).
+        """
         ids = _item_ids(c, source)
         # ⚠️ 06-Dec: CONFIRMED-missing IDs dobara TMS ko mat bhejo.
         if known_missing:
@@ -899,7 +904,7 @@ def _run_chunks(batch, source, fetch, sizes, known_missing, on_chunk=None):
             c["state"] = "done"
             c["found"] = 0
             c["missing"] = 0
-            return c, [], set(), set(), {}
+            return c, [], set(), set(), {}, {}
         size = _size_for(c, sizes)
         miss_set = set(known_missing)
         part_set = set()
