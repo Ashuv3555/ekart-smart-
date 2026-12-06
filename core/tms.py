@@ -66,13 +66,15 @@ TERMINAL_DEFAULT = os.environ.get(
 
 _CFG = {"cfg": None, "at": 0.0, "csrf": "", "csrf_at": 0.0, "csrf_session": ""}
 _REFRESH_LOCK = {"at": 0.0}
-_LAST_ERR = {"code": 0, "text": "", "error": ""}
+_LAST_ERR = {"code": 0, "text": "", "error": "", "detail": ""}
 # Per-ID detail endpoint (/shipment/<id>/track) aksar 500 deta hai jabki
 # multi-track chalta hai -> har search me 2 extra slow calls. Jab tak woh
 # endpoint fail hota rahe, use skip karte hain (har 5 min me ek baar try).
 _DETAIL_STATE = {"fail": 0, "broken_until": 0.0, "last_try": 0.0}
 DETAIL_BROKEN_TTL = int(os.environ.get("EKART_DETAIL_BROKEN_TTL", "300"))
 POLL_SLEEP = float(os.environ.get("EKART_POLL_SLEEP", "0.7"))
+# Relay push kitni baar try ho (har attempt NAYA request_id ke saath).
+PUSH_ATTEMPTS = int(os.environ.get("EKART_PUSH_ATTEMPTS", "3"))
 
 
 def last_error():
@@ -482,15 +484,34 @@ def _proxy(method, url, headers=None, body=None, timeout=180, poll_sleep=None,
         "session_key": "", "follow": 0, "prefer_host": PREFER_HOST,
     }
     pushed = []
-    try:
-        for u, p in relay_client.post_all(payload, timeout=60, retries=2):
-            if p.get("ok"):
-                pushed.append(u)
-    except Exception as e:
-        return {"status_code": 0, "text": "",
-                "error": "RELAY_FAIL: %s" % (type(e).__name__)}
+    errs = []
+    # ⚠️ Push retry NAYA request_id ke saath - relay me request_id PRIMARY
+    #    KEY hai (same id dobara = UNIQUE error -> 500 HTML -> PUSH_FAIL).
+    #    Pehle sirf 1 push thi: ek read-timeout par poora request PUSH_FAIL
+    #    ho jata tha (aur relay actually deliver kar chuka hota tha).
+    for attempt in range(PUSH_ATTEMPTS):
+        payload["request_id"] = uuid.uuid4().hex
+        try:
+            for u, p in relay_client.post_all(payload, timeout=60, retries=1,
+                                             post_retries=1):
+                if p.get("ok"):
+                    pushed.append(u)
+                else:
+                    errs.append("%s:%s" % (
+                        relay_client._host(u),
+                        (p.get("error") or p.get("_error")
+                         or p.get("detail") or "?")))
+        except Exception as e:
+            errs.append("%s: %s" % (type(e).__name__, str(e)[:80]))
+        if pushed:
+            break
+        if attempt + 1 < PUSH_ATTEMPTS:
+            time.sleep(1.5)
     if not pushed:
-        return {"status_code": 0, "text": "", "error": "PUSH_FAIL"}
+        return {"status_code": 0, "text": "",
+                "error": "PUSH_FAIL",
+                "detail": ("relay push fail: " + "; ".join(errs))[:300]}
+    rid = payload["request_id"]
     deadline = time.time() + timeout
     # Poll bahut tez karne se relay (free PHP hosting) saturate ho jata hai
     # - har poll ek extra request hai. Bulk pull me 1.5-2s rakhte hain
@@ -595,7 +616,8 @@ def _api(method, path, body=None, timeout=240, retries=2, allow_refresh=True,
                       stop_check=stop_check)
         _LAST_ERR.update({"code": last.get("status_code") or 0,
                           "text": (last.get("text") or "")[:300],
-                          "error": last.get("error") or ""})
+                          "error": last.get("error") or "",
+                          "detail": (last.get("detail") or "")[:300]})
         if last.get("error") == "VPN_OFF":
             return last
         if last.get("error") == "STOPPED":
@@ -623,7 +645,8 @@ def _api(method, path, body=None, timeout=240, retries=2, allow_refresh=True,
                               stop_check=stop_check)
                 _LAST_ERR.update({"code": last.get("status_code") or 0,
                                   "text": (last.get("text") or "")[:300],
-                                  "error": last.get("error") or ""})
+                                  "error": last.get("error") or "",
+                                  "detail": (last.get("detail") or "")[:300]})
                 if last.get("status_code") == 200:
                     return last
             # 2) token se kaam nahi bana -> naya session (JWT) le lo
@@ -818,7 +841,8 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
                                  "it from the Queues menu." % who)
         if code == 0:
             _bump("failed", len(ch))
-            raise TmsSearchError(0, err or "RELAY_FAIL", r.get("text") or "")
+            raise TmsSearchError(0, err or "RELAY_FAIL",
+                                 r.get("detail") or r.get("text") or "")
         # dusra server error - TRANSIENT: "missing" mat bolo, unconfirmed
         # rakho (queue dobara try karegi) - doosre chunks ka data safe.
         _bump("failed", len(ch))
@@ -1113,7 +1137,8 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
                                  "it from the Queues menu." % who)
         if code == 0:
             _bump("failed", len(ch))
-            raise TmsSearchError(0, err or "RELAY_FAIL", r.get("text") or "")
+            raise TmsSearchError(0, err or "RELAY_FAIL",
+                                 r.get("detail") or r.get("text") or "")
         # dusra server error (TMS 500 / timeout) - ye TRANSIENT hai, ID ko
         # "missing" mat bolo - unconfirmed rakho taaki queue use dobara
         # try kare (aur doosre chunks ka data na kho jaye).

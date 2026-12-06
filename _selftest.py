@@ -4898,6 +4898,144 @@ try:
         _tms42._CFG["csrf"] = ""
         _tms42._CFG["csrf_at"] = 0.0
 
+    # ── 8c. RELAY PUSH / CIRCUIT-BREAKER FIX (06-Dec) ─────────────────────
+    #    300-bag bulk "TmsSearchError: 0: PUSH_FAIL" (1139 s) ka root cause:
+    #      * relay par ek READ TIMEOUT aaya -> `_post_parallel` ne relay ko
+    #        DEAD mark kar diya (120 s skip) -> saare pushes "skipped" ->
+    #        PUSH_FAIL -> 300-bag job maar gaya.
+    #      * relay.post_all ka `retries` param IGNORE hota tha.
+    #      * proxy_push retry SAME request_id se hota to PRIMARY KEY clash.
+    #    Fix: read-timeout par dead mark NAHI; post_all retries follow karta
+    #    hai; push retry NAYA request_id ke saath; PUSH_FAIL me detail.
+    try:
+        from core import relay as _relmod42c
+        _cnt42c = [None]
+
+        def _fake_parallel42c(urls, payload, timeout, first_ok=False,
+                              post_retries=2):
+            _cnt42c[0] = (_cnt42c[0] or 0) + 1
+            if _cnt42c[0] < 2:
+                return [(u, {"_error": "slow"}) for u in urls]
+            return [(u, {"ok": True, "request_id": "X"}) for u in urls]
+
+        _pp42c = _relmod42c._post_parallel
+        _relmod42c._post_parallel = _fake_parallel42c
+        try:
+            _res42c = _relmod42c.post_all({"key": "k", "action": "ping"},
+                                         timeout=5, retries=2)
+            if (_cnt42c[0] == 2 and any((r or {}).get("ok")
+                                         for _u, r in _res42c)):
+                ok("relay post_all -> 'retries' param ab follow hota hai "
+                   "(pehle ignore hota tha)")
+            else:
+                bad("relay post_all retries ignore: rounds=%s res=%s"
+                    % (_cnt42c[0], _res42c))
+        finally:
+            _relmod42c._post_parallel = _pp42c
+
+        # read timeout -> relay DEAD mark NAHI hona chahiye
+        _post42c = _relmod42c.post
+        _dead42c = dict(_relmod42c._DEAD)
+        _relmod42c._DEAD.clear()
+
+        def _slow_post42c(url, payload, timeout=120, retries=3):
+            raise _relmod42c.RelayError("relay slow (read timeout)",
+                                       connect=False)
+
+        _relmod42c.post = _slow_post42c
+        try:
+            _out42c = _relmod42c.post_all({"key": "k", "action": "ping"},
+                                         timeout=1, retries=1)
+            if not _relmod42c.dead_hosts():
+                ok("relay read-timeout -> DEAD mark nahi hua "
+                   "(circuit breaker sirf connect-failure par)")
+            else:
+                bad("relay read-timeout par dead mark hua: %s"
+                    % _relmod42c.dead_hosts())
+        finally:
+            _relmod42c.post = _post42c
+            _relmod42c._DEAD.clear()
+            _relmod42c._DEAD.update(_dead42c)
+
+        # connect failure -> DEAD mark hona CHAHIE
+        _relmod42c._DEAD.clear()
+
+        def _dead_post42c(url, payload, timeout=120, retries=3):
+            raise _relmod42c.RelayError("relay unreachable", connect=True)
+
+        _relmod42c.post = _dead_post42c
+        try:
+            _relmod42c.post_all({"key": "k", "action": "ping"},
+                               timeout=1, retries=1)
+            if _relmod42c.dead_hosts():
+                ok("relay connect-failure -> DEAD mark hua (circuit breaker "
+                   "kaam kar raha hai)")
+            else:
+                bad("relay connect-failure par dead mark nahi hua")
+        finally:
+            _relmod42c.post = _post42c
+            _relmod42c._DEAD.clear()
+            _relmod42c._DEAD.update(_dead42c)
+
+        # proxy push retry NAYA request_id ke saath + detail PUSH_FAIL me
+        _rids42c = []
+        _push_n42c = [0]
+
+        def _fake_post_all42c(payload, timeout=60, retries=2, probe=False,
+                              post_retries=2):
+            if payload.get("action") != "proxy_push":
+                # proxy_fetch -> turant ready
+                return [("https://relay.invalid/api/relay.php",
+                         {"ok": True, "ready": True, "status_code": 200})]
+            _rids42c.append(payload.get("request_id"))
+            _push_n42c[0] += 1
+            if _push_n42c[0] < 3:
+                return [("https://relay.invalid/api/relay.php",
+                         {"ok": False, "error": "DB_FAIL"})]
+            return [("https://relay.invalid/api/relay.php",
+                     {"ok": True, "request_id": payload.get("request_id")})]
+
+        _pa42c = _tms42.relay_client.post_all
+        _tms42.relay_client.post_all = _fake_post_all42c
+        try:
+            _r42c = _tms42._proxy("GET", "http://10.24.1.71/x",
+                                  headers={}, body=None, timeout=30,
+                                  owner="bulk-pull")
+            if (_push_n42c[0] >= 2
+                    and len(set(_rids42c)) == len(_rids42c)
+                    and _r42c.get("status_code") == 200):
+                ok("tms _proxy push -> retry me NAYA request_id (%d tries, "
+                   "%d unique ids) - PRIMARY KEY clash nahi"
+                   % (_push_n42c[0], len(set(_rids42c))))
+            else:
+                bad("tms _proxy push retry -> tries=%s rids=%s res=%s"
+                    % (_push_n42c[0], _rids42c, _r42c))
+        finally:
+            _tms42.relay_client.post_all = _pa42c
+
+        # push har relay par fail -> PUSH_FAIL + detail (kyun batana chahiye)
+        def _fake_post_all_fail42c(payload, timeout=60, retries=2, probe=False,
+                                   post_retries=2):
+            return [("https://relay.invalid/api/relay.php",
+                     {"ok": False, "error": "DB_FAIL",
+                      "detail": "database is locked"})]
+
+        _tms42.relay_client.post_all = _fake_post_all_fail42c
+        try:
+            _r42d = _tms42._proxy("GET", "http://10.24.1.71/x", headers={},
+                                  body=None, timeout=30, owner="bulk-pull")
+            if (_r42d.get("error") == "PUSH_FAIL"
+                    and "DB_FAIL" in (_r42d.get("detail") or "")):
+                ok("tms _proxy PUSH_FAIL -> detail me relay ka reason hai "
+                   "(DB_FAIL) - pehle sirf 'PUSH_FAIL' tha")
+            else:
+                bad("tms _proxy PUSH_FAIL detail missing: %s" % _r42d)
+        finally:
+            _tms42.relay_client.post_all = _pa42c
+    except Exception as e:
+        bad("relay push/circuit-breaker fix test -> %s: %s"
+            % (type(e).__name__, e))
+
     # ── 9. 205 par koi ID 'missing' nahi hona chahiye ────────────────
     def _fake_api20542(method, path, body=None, timeout=240, **kw):
         return {"status_code": 205,

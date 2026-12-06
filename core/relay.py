@@ -49,6 +49,23 @@ _TEST_COOKIES = {}
 # host -> last failure epoch (circuit breaker)
 _DEAD = {}
 
+
+class RelayError(RuntimeError):
+    """Relay call fail hui.
+
+    `connect=True`  -> host tak pahunch hi nahi saka (TCP blackhole /
+                        DNS fail). SIRF isi case me circuit breaker
+                        trigger hota hai.
+    `connect=False` -> host reachable tha par read timeout / bad answer
+                        mila. Aise case me relay DEAD mark NAHI karna -
+                        warna 120 s tak har push "PUSH_FAIL" hokar job
+                        ko maar deta hai (06-Dec ka 300-bag failure).
+    """
+
+    def __init__(self, msg, connect=False):
+        super().__init__(msg)
+        self.connect = bool(connect)
+
 # ── keep-alive sessions (TLS handshake har call me 0.5s+ lagta tha) ─────
 try:
     import requests as _requests
@@ -318,12 +335,15 @@ def post(url, payload, timeout=120, retries=3):
             # Circuit breaker ko chance do: mark karke turant return.
             if _is_connect_error(e):
                 _mark_dead(url)
-                raise RuntimeError("relay %s unreachable (%s)"
-                                   % (host, last_err))
+                raise RelayError("relay %s unreachable (%s)"
+                                 % (host, last_err), connect=True)
             if attempt < retries - 1:
                 time.sleep(2 + attempt * 2)
                 continue
-            raise RuntimeError("relay %s unreachable (%s)" % (host, last_err))
+            # read timeout / bad answer - relay SAAF hai, sirf slow tha.
+            # Isko dead mark nahi karna (warna 120 s PUSH_FAIL storm).
+            raise RelayError("relay %s slow/failed (%s)" % (host, last_err),
+                             connect=False)
         t = (txt or "").lstrip()
         if t.startswith("{") or t.startswith("["):
             try:
@@ -337,7 +357,8 @@ def post(url, payload, timeout=120, retries=3):
             continue
         last_err = "non-json answer: %s" % (txt or "")[:120]
         time.sleep(2)
-    raise RuntimeError("relay %s failed (%s)" % (_host(url), last_err))
+    raise RelayError("relay %s failed (%s)" % (_host(url), last_err),
+                     connect=False)
 
 
 def _is_connect_error(e):
@@ -389,7 +410,7 @@ def post_any(payload, timeout=120, retries=3):
     raise RuntimeError("relays failed -> " + " | ".join(errs))
 
 
-def post_all(payload, timeout=60, retries=2, probe=False):
+def post_all(payload, timeout=60, retries=2, probe=False, post_retries=2):
     """SAARE relay URLs par post karo - list of (url, response|error).
 
     Proxy push/fetch me ye zaroori hai: VPN laptop jis relay se claim karta
@@ -398,9 +419,26 @@ def post_all(payload, timeout=60, retries=2, probe=False):
 
     `probe=True` -> circuit breaker ignore karo (health check ke liye -
     mar gaya relay bhi dikhana hai).
+
+    ⚠️ `retries` pehle IGNORE hota tha (bug) - ek hi round chalti thi.
+       Ab koi bhi relay `ok:true` na de to round dobara chalti hai.
+       ⚠️ proxy_push ke liye retry SAME request_id se NAHI karna -
+       relay ka request_id PRIMARY KEY hai (duplicate = DB error).
+       Isliye push retry `_proxy()` me naye request_id ke saath hota hai.
+
+    `post_retries` -> har relay ke andar kitni baar try (read timeout par
+    dubara). Push ke liye 1 rakhte hain - fail hone par jaldi pata chale.
     """
-    urls = RELAY_URLS if probe else _alive_urls()
-    res = _post_parallel(urls, payload, timeout, first_ok=False)
+    tries = max(1, min(int(retries or 1), 3))
+    res = []
+    for attempt in range(tries):
+        urls = RELAY_URLS if probe else _alive_urls()
+        res = _post_parallel(urls, payload, timeout, first_ok=False,
+                             post_retries=post_retries)
+        if any(isinstance(r, dict) and r.get("ok") for _u, r in res):
+            break
+        if attempt + 1 < tries:
+            time.sleep(1.5)
     out = []
     for u in RELAY_URLS:
         hit = None
@@ -524,7 +562,7 @@ def _alive_urls(urls=None):
     return out
 
 
-def _post_parallel(urls, payload, timeout, first_ok=False):
+def _post_parallel(urls, payload, timeout, first_ok=False, post_retries=2):
     """Parallel POST - [(url, response | {"_error": ...})].
 
     first_ok=True -> pehla successful answer milte hi return (baaki
@@ -537,7 +575,8 @@ def _post_parallel(urls, payload, timeout, first_ok=False):
         return res
     ex = ThreadPoolExecutor(max_workers=min(4, len(urls)))
     try:
-        futs = {ex.submit(post, u, payload, timeout, 2): u for u in urls}
+        futs = {ex.submit(post, u, payload, timeout, post_retries): u
+                for u in urls}
         pending = set(futs)
         while pending:
             done, pending = wait(pending, timeout=timeout,
@@ -555,7 +594,11 @@ def _post_parallel(urls, payload, timeout, first_ok=False):
                             pf.cancel()
                         return res
                 except Exception as e:
-                    _mark_dead(u)
+                    # ⚠️ SIRF connect-level failure par dead mark karo.
+                    # Read timeout (relay slow tha) par dead mark karne se
+                    # 120 s tak har push "skipped" hokar PUSH_FAIL deta hai.
+                    if getattr(e, "connect", False):
+                        _mark_dead(u)
                     res.append((u, {"_error": str(e)[:160]}))
         # pending futures (timeout / cancel) - best effort result
         for f in list(pending):
@@ -567,7 +610,8 @@ def _post_parallel(urls, payload, timeout, first_ok=False):
                 _mark_alive(u)
                 res.append((u, r))
             except Exception as e:
-                _mark_dead(u)
+                if getattr(e, "connect", False):
+                    _mark_dead(u)
                 res.append((u, {"_error": str(e)[:160]}))
     finally:
         ex.shutdown(wait=False)
