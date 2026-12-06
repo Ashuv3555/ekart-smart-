@@ -5286,6 +5286,28 @@ try:
 except Exception as e:
     bad("products -> time budget -> %s: %s" % (type(e).__name__, e))
 
+# big range ka timeout LONG hona chahiye (Google 200+ s me jawab deta hai)
+class _Gc44:
+    def __init__(self):
+        self.timeouts = []
+
+    def set_timeout(self, t):
+        self.timeouts.append(int(t))
+
+
+_gc44 = _Gc44()
+try:
+    _prod44._read_tab(_DeadWs44(), rows_hint=1100, chunk=25, timeout=45,
+                      attempts=1, deadline=time.time() + 3, gc=_gc44,
+                      big_timeout=240)
+    if _gc44.timeouts and max(_gc44.timeouts) >= 180:
+        ok("products -> big range ke liye LONG timeout (%d s) use hota hai"
+           % max(_gc44.timeouts))
+    else:
+        bad("products -> big timeout -> %s" % _gc44.timeouts)
+except Exception as e:
+    bad("products -> big timeout -> %s: %s" % (type(e).__name__, e))
+
 # merge: nayi (partial) list + purana cache -> dono milke rehte hain
 _old44 = [{"keyword": "old prod", "key": "old prod", "category": "c",
            "available": True, "qty": 5, "note": ""},

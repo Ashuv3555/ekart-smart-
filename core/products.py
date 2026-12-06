@@ -180,13 +180,39 @@ def _parse_rows(rows):
 
 
 # ── sheet read ───────────────────────────────────────────────────────────
-def _sheet_client():
-    """Google Sheet client (credentials private me ya app root me)."""
+def _sheet_client(timeout=0):
+    """Google Sheet client (credentials private me ya app root me).
+
+    ⚠️ `timeout` - dedicated client banaya jata hai (shared `leads._sheet()`
+       client ka timeout nahi badla jata - dusre threads ko affect na ho).
+       Google ke values GET kabhi 200+ second me jawab deta hai, is liye
+       products ke liye LONGER timeout chahiye.
+
+    Returns (spreadsheet, worksheet, client).
+    """
     from core import leads
     if not leads.sheet_available():
         raise RuntimeError("Google Sheet credentials nahi mili "
                            "(EKART_SHEET_CREDENTIALS / credentials_python.json)")
-    return leads._sheet()
+    if timeout:
+        import gspread
+        from google.oauth2.service_account import Credentials
+        creds_path = leads._creds_path()
+        creds = Credentials.from_service_account_file(
+            creds_path, scopes=["https://www.googleapis.com/auth/spreadsheets"])
+        gc = gspread.authorize(creds)
+        try:
+            gc.set_timeout(int(timeout))
+        except Exception:
+            try:
+                gc.http_client.set_timeout(int(timeout))
+            except Exception:
+                pass
+        sid = os.environ.get("EKART_SHEET_ID", leads.DEFAULT_SHEET_ID)
+        sh = gc.open_by_key(sid)
+        return sh, sh.worksheet(TAB_NAME), gc
+    sh = leads._sheet()
+    return sh, sh.worksheet(TAB_NAME), None
 
 
 def _accepts_timeout(ws):
@@ -200,11 +226,13 @@ def _accepts_timeout(ws):
 
 
 def _read_tab(ws, rows_hint=1100, chunk=25, timeout=30, attempts=3,
-              deadline=None):
-    """products tab padho - robust (Google API 503 / timeout deta hai).
+              deadline=None, gc=None, big_timeout=0):
+    """products tab padho - robust (Google API 500/503 / timeout deta hai).
 
     Strategy:
-      1) EK bada range (A1:F<rows>) - agar chala to sab data mil gaya.
+      1) EK bada range (A1:F<rows>) - agar chala to sab data ek call me.
+         ⚠️ Iske liye LONG timeout chahiye (big_timeout) - Google kabhi
+            200+ second me jawab deta hai, 30s pe to hamesha fail hoga.
       2) warna CHUNKED fallback (25 rows per call + retry).
 
     ⚠️ Chunked fallback me jo chunks SUCCESS hue unka data RAKHA jata hai -
@@ -219,23 +247,18 @@ def _read_tab(ws, rows_hint=1100, chunk=25, timeout=30, attempts=3,
     Returns (rows, warn, partial, failed_ranges).
     """
     last_err = ""
-    # 1) ek hi bada range - SHORT timeout ke saath (poora budget khaali
-    #    mat karo - chunked fallback ke liye time bacha rahe).
-    big_timeout = min(timeout, 15)
+    # 1) ek hi bada range - LONG timeout (poora data ek call me)
+    btmo = int(big_timeout or max(timeout * 4, 120))
+    if gc is not None:
+        try:
+            gc.set_timeout(btmo)
+        except Exception:
+            pass
     for rng in ("A1:F%d" % rows_hint, "A1:D%d" % rows_hint):
         try:
-            v = ws.get_values(rng, timeout=big_timeout) \
-                if _accepts_timeout(ws) else ws.get_values(rng)
+            v = ws.get_values(rng)
             if v:
                 return v, "", False, []
-        except TypeError:
-            # purana gspread - timeout argument nahi leta
-            try:
-                v = ws.get_values(rng)
-                if v:
-                    return v, "", False, []
-            except Exception as e:
-                last_err = "%s: %s" % (type(e).__name__, str(e)[:80])
         except Exception as e:
             last_err = "%s: %s" % (type(e).__name__, str(e)[:80])
             if deadline and time.time() > deadline:
@@ -244,6 +267,11 @@ def _read_tab(ws, rows_hint=1100, chunk=25, timeout=30, attempts=3,
     rows = []
     got_any = False
     failed = []
+    if gc is not None:
+        try:
+            gc.set_timeout(int(timeout))
+        except Exception:
+            pass
     # sheet ki asli row-count (agar pata ho) - usse aage padhne ka matlab
     # nahi, warna beech me khaali chunk milne par data chhoot jaata hai.
     try:
@@ -313,11 +341,15 @@ def _merge_items(primary, secondary):
 def refresh(timeout=90, rows_hint=1100, merge=True, budget=None):
     """products tab padho + cache update karo.
 
-    `timeout`  - ek HTTP call ka timeout (seconds)
+    `timeout`  - ek CHUNK call ka timeout (seconds)
     `budget`   - poore refresh ka total time budget (seconds). Default
                  `timeout` se compute hota hai (chunked fallback ke liye
                  zyada dete hain, warna background thread 1+ ghanta busy
                  rehta hai jab Google API down ho).
+
+    ⚠️ Big range (poora tab ek call) ke liye LONGER timeout use hota hai
+       (big_timeout) - Google kabhi 200+ second me jawab deta hai, 30s
+       pe to hamesha "ReadTimeout" milta hai aur data kabhi nahi aata.
 
     Returns {"ok":bool, "count":int, "error":str}.
     """
@@ -325,15 +357,18 @@ def refresh(timeout=90, rows_hint=1100, merge=True, budget=None):
             "1", "true", "yes"):
         # offline mode (selftest / no-network) - sheet ko chhoo mat
         return {"ok": False, "count": 0, "error": "offline mode"}
-    tmo = int(os.environ.get("EKART_SHEET_TIMEOUT", str(timeout or 30)))
-    total = int(budget if budget is not None else max(tmo * 3, 120))
+    tmo = int(os.environ.get("EKART_PRODUCTS_TIMEOUT", str(timeout or 45)))
+    big_tmo = int(os.environ.get("EKART_PRODUCTS_BIG_TIMEOUT",
+                                 str(max(tmo * 4, 180))))
+    total = int(budget if budget is not None else max(tmo * 3, 180))
     deadline = time.time() + total
     try:
-        sh = _sheet_client()
-        ws = sh.worksheet(TAB_NAME)
+        _sh, ws, gc = _sheet_client(timeout=big_tmo)
         rows, warn, partial, failed = _read_tab(ws, rows_hint=rows_hint,
                                                 timeout=tmo,
-                                                deadline=deadline)
+                                                deadline=deadline,
+                                                gc=gc,
+                                                big_timeout=big_tmo)
         items = _parse_rows(rows)
         if not items:
             return {"ok": False, "count": 0,
