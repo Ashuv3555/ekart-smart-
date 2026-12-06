@@ -437,7 +437,6 @@ def _run(progress):
                         found += 1
                     else:
                         no_contact += 1
-                done = len(done_all)
                 errors += len(failed)
                 # fail hue IDs ek dobara try honge (transient error)
                 retry = []
@@ -448,6 +447,9 @@ def _run(progress):
                         retry.append(sid)
                 processed = set(ok_recs) | set(s for s, _ in failed)
                 done_all |= processed
+                # ⚠️ `done` = UNIQUE processed IDs (retry wale bhi ek hi
+                #    baar count honge) - `done_all` update ke BAAD hi.
+                done = len(done_all)
                 st["pending"] = [x for x in pending if x not in processed] + retry
                 st["done"] = done
                 st["found"] = found
