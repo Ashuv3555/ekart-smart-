@@ -845,6 +845,81 @@ except Exception as _e:
     else:
         bad("_is_connect_error -> read timeout galat se dead mark hua")
 
+# 3c. BROKEN HOSTING PAGE (byethost "Domain Suspended") -> dead mark
+#     Ye fix PUSH_FAIL storm rokta hai: 50 KB HTML har call me download
+#     hota tha + relay galti se "alive" rehti thi.
+if _relay2._looks_broken("<html><title>Domain Suspended</title>"
+                         "<body>Account has been suspended</body></html>"):
+    ok("_looks_broken -> 'Domain Suspended' page detect ho gaya")
+else:
+    bad("_looks_broken -> suspended page detect nahi hua")
+if _relay2._looks_broken("<html><title>Under Construction</title></html>"):
+    ok("_looks_broken -> 'Under Construction' page detect ho gaya")
+else:
+    bad("_looks_broken -> under-construction page detect nahi hua")
+if not _relay2._looks_broken('{"ok":true,"result":"pong"}'):
+    ok("_looks_broken -> normal JSON relay answer ko broken mat maana")
+else:
+    bad("_looks_broken -> normal JSON ko broken mark kar diya")
+
+# 3d. post() -> suspended page par DEAD mark (connect=True)
+_dead_saved3c = dict(_relay2._DEAD)
+_relay2._DEAD.clear()
+_orig_post_once3c = _relay2._post_once
+try:
+    _relay2._post_once = lambda *a, **k: (
+        "<html><head><title>Domain Suspended</title></head>"
+        "<body>Sorry, this domain is suspended.</body></html>")
+    _err3c = None
+    try:
+        _relay2.post("https://broken.example.invalid/api/relay.php",
+                     {"key": "x"}, timeout=5, retries=1)
+    except Exception as _e3c:
+        _err3c = _e3c
+    _is_relay_err3c = isinstance(_err3c, _relay2.RelayError)
+    _conn3c = getattr(_err3c, "connect", False)
+    if _is_relay_err3c and _conn3c \
+            and "broken.example.invalid" in _relay2.dead_hosts():
+        ok("relay.post -> suspended hosting page par DEAD mark (connect=True)")
+    else:
+        bad("relay.post suspended -> err=%s dead=%s"
+            % (_err3c, _relay2.dead_hosts()))
+finally:
+    _relay2._post_once = _orig_post_once3c
+    _relay2._DEAD.clear()
+    _relay2._DEAD.update(_dead_saved3c)
+
+# 3e. post() -> READ timeout (slow but alive) par DEAD mark NAHI
+_dead_saved3e = dict(_relay2._DEAD)
+_relay2._DEAD.clear()
+
+
+class _RT3e(Exception):
+    pass
+
+
+_RT3e.__name__ = "ReadTimeout"
+try:
+    _relay2._post_once = lambda *a, **k: (_ for _ in ()).throw(
+        _RT3e("read timed out"))
+    _err3e = None
+    try:
+        _relay2.post("https://slow.example.invalid/api/relay.php",
+                     {"key": "x"}, timeout=5, retries=2)
+    except Exception as _e3e:
+        _err3e = _e3e
+    _conn3e = getattr(_err3e, "connect", True)
+    if isinstance(_err3e, _relay2.RelayError) and not _conn3e \
+            and "slow.example.invalid" not in _relay2.dead_hosts():
+        ok("relay.post -> read timeout par DEAD mark nahi (slow relay safe)")
+    else:
+        bad("relay.post read timeout -> err=%s dead=%s"
+            % (_err3e, _relay2.dead_hosts()))
+finally:
+    _relay2._post_once = _orig_post_once3c
+    _relay2._DEAD.clear()
+    _relay2._DEAD.update(_dead_saved3e)
+
 # 4. relay secret UTF-8 BOM safe ho (Windows upload par BAD_KEY hota tha)
 _tmp5 = tempfile.mkdtemp(prefix="ekart_secret_")
 try:
