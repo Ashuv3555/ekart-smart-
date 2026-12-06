@@ -4559,6 +4559,37 @@ async function bbClear() {
 }
 
 // ── DAILY 5K AUTO-RUN ───────────────────────────────────────────────────
+async function bbDailyPause() {
+  const msg = $('#bbDailyMsg');
+  const btn = $('#bbDailyPause');
+  const st = $('#bbDailyStats');
+  const isPaused = btn && (btn.dataset.on === '1');
+  btn.disabled = true;
+  msg.className = 'msg show';
+  msg.textContent = isPaused ? 'Resuming the daily auto-run…'
+                             : 'Pausing the daily auto-run…';
+  try {
+    const r = await api('/api/bulk-bags/daily', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pause: !isPaused }),
+    });
+    if (!r.ok) {
+      msg.className = 'msg bad show';
+      msg.textContent = r.error || 'could not change the daily setting';
+      btn.disabled = false;
+      return;
+    }
+    msg.className = 'msg ok show';
+    msg.textContent = r.paused
+      ? 'Daily auto-run is paused — nothing will start on its own.'
+      : 'Daily auto-run is active again.';
+    await bbDailyStatus();
+  } catch (e) {
+    msg.className = 'msg bad show'; msg.textContent = e.message;
+  }
+  btn.disabled = false;
+}
+
 async function bbDailyStatus() {
   const st = $('#bbDailyStats');
   if (!st) return;
@@ -4572,8 +4603,15 @@ async function bbDailyStatus() {
       ' · processed: ' + (r.done || 0).toLocaleString('en-IN') +
       ' · pending: ' + (r.pending || 0).toLocaleString('en-IN') +
       ' · per day: ' + (r.daily || 5000).toLocaleString('en-IN') +
-      (r.last_run ? ' · last run: ' + r.last_run : '');
+      (r.last_run ? ' · last run: ' + r.last_run : '') +
+      (r.paused ? ' · PAUSED' : '');
     const hint = $('#bbDailyHint');
+    const pbtn = $('#bbDailyPause');
+    if (pbtn) {
+      pbtn.dataset.on = r.paused ? '1' : '0';
+      pbtn.textContent = r.paused ? 'Resume daily auto-run'
+                                  : 'Pause daily auto-run';
+    }
     if (hint) {
       const h = r.hour;
       let when = 'Scheduler: every hour check';
@@ -6148,6 +6186,8 @@ function init() {
   if (bbDailySaveBtn) bbDailySaveBtn.onclick = bbDailySave;
   const bbDailyRunBtn = $('#bbDailyRun');
   if (bbDailyRunBtn) bbDailyRunBtn.onclick = bbDailyRun;
+  const bbDailyPauseBtn = $('#bbDailyPause');
+  if (bbDailyPauseBtn) bbDailyPauseBtn.onclick = bbDailyPause;
   const bbDailyFile = $('#bbDailyFile');
   if (bbDailyFile) bbDailyFile.onchange = bbDailyFilePicked;
   bbDailyStatus();

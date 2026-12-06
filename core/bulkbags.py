@@ -70,6 +70,9 @@ NEXT_META = os.path.join(PRIVATE_DIR, "bulk_bags_next.json")
 # skip hote hain - isliye har din naye 5000 hi jate hain.
 MASTER_FILE = os.path.join(PRIVATE_DIR, "bulk_bags_master.txt")
 DAILY_STATE = os.path.join(PRIVATE_DIR, "bulk_bags_daily.json")
+# Admin ne daily auto-run PAUSE kiya hai? (file ki existence = paused)
+# Bench / manual test ke time auto-run chalu na ho -> is file se control.
+DAILY_PAUSE_FILE = os.path.join(PRIVATE_DIR, "bulk_bags_daily_pause.txt")
 # Roz kitne bag IDs (user: 5K)
 DAILY_BAGS = int(os.environ.get("EKART_BAGB_DAILY", "5000"))
 # Kin local hour se chalao (server UTC hai - 4 UTC = 09:30 IST).
@@ -466,8 +469,13 @@ def _start(bag_ids=None, with_shipments=True, with_detail=False,
         "status": "running", "phase": "multi",
         "started": _stamp(), "updated": _stamp(),
         "total": len(bags), "cursor": 0, "done": 0,
-        "found": len(_read_lines(FOUND_FILE)) if continue_results else 0,
-        "missing": len(_read_lines(MISSING_FILE)) if continue_results else 0,
+        # ⚠️ Ye counters ISI RUN ke hain (continue_results me cumulative
+        #    nahi) - warna progress bar 100% se upar chala jata hai
+        #    (pehle ka found + is run ka found).
+        "found": 0,
+        "missing": 0,
+        "found_total": len(_read_lines(FOUND_FILE)) if continue_results else 0,
+        "missing_total": len(_read_lines(MISSING_FILE)) if continue_results else 0,
         "errors": 0, "calls": 0, "split": 0,
         "with_shipments": bool(with_shipments),
         "with_detail": bool(with_detail),
@@ -697,6 +705,7 @@ def _phase_multi(st, bags, progress):
                     known_found.update(found_ids)
                     _append_lines(FOUND_FILE, found_ids)
                 st["found"] = (st.get("found") or 0) + len(recs)
+                st["found_total"] = (st.get("found_total") or 0) + len(recs)
                 # bag ke shipment IDs bhi collect karo (follow phase ke liye)
                 sids = []
                 for b in recs.values():
@@ -707,6 +716,7 @@ def _phase_multi(st, bags, progress):
                 known_missing.update(miss)
                 _append_lines(MISSING_FILE, sorted(miss))
                 st["missing"] = (st.get("missing") or 0) + len(miss)
+                st["missing_total"] = (st.get("missing_total") or 0) + len(miss)
             # ── PARTIAL: inke liye data nahi aaya - chhote chunk me ────
             #    dobara check karenge (queue me hi - kaam chalta rahe)
             if part:
@@ -1256,6 +1266,30 @@ def _phase_detail(st, progress):
 
 
 # ── DAILY AUTO RUN (06-Dec) ────────────────────────────────────────────────
+def set_daily_paused(paused=True):
+    """Daily auto-run pause / resume karo (admin toggle).
+
+    Paused = file exists. Isse bench / manual test me auto-run nahi
+    chalta, aur user ko bhi control milta hai.
+    """
+    try:
+        if paused:
+            _write_lines(DAILY_PAUSE_FILE, ["paused"])
+        else:
+            try:
+                os.remove(DAILY_PAUSE_FILE)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return {"ok": True, "paused": bool(paused)}
+
+
+def daily_paused():
+    """Daily auto-run paused hai?"""
+    return os.path.exists(DAILY_PAUSE_FILE)
+
+
 def set_master_list(bag_ids):
     """Master list set karo (roz 5000 bag IDs isme se nikalenge).
 
@@ -1282,6 +1316,7 @@ def master_status():
             "pending": len(todo), "daily": DAILY_BAGS,
             "hour": DAILY_HOUR, "last_run": ds.get("last_day") or "",
             "last_taken": ds.get("taken") or 0,
+            "paused": daily_paused(),
             "job_status": st.get("status") or "idle",
             "job_running": _run_lock.locked()}
 
@@ -1297,6 +1332,8 @@ def daily_tick(now=None, force=False):
     lt = time.localtime(now)
     day = time.strftime("%Y-%m-%d", lt)
     ds = _read_json(DAILY_STATE, {})
+    if not force and daily_paused():
+        return {"ok": True, "skipped": True, "reason": "daily auto-run is paused"}
     if not force and ds.get("last_day") == day:
         return {"ok": True, "skipped": True, "reason": "already ran today"}
     if not force and DAILY_HOUR and lt.tm_hour < DAILY_HOUR:

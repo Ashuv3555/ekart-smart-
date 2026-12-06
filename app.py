@@ -1809,6 +1809,13 @@ def api_bulk_bags_daily():
     if request.method == "GET":
         return jsonify(bulkbags.master_status())
     p = request.get_json(silent=True) or {}
+    # ── pause / resume toggle (daily auto-run) ─────────────────────────
+    if "pause" in p or "paused" in p:
+        want = p.get("pause", p.get("paused"))
+        r = bulkbags.set_daily_paused(bool(want))
+        if not request.args.get("run") in ("1", "true", "yes"):
+            r.update(bulkbags.master_status())
+            return jsonify(r)
     raw = p.get("bag_ids")
     if raw is None:
         raw = p.get("ids")
