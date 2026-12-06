@@ -5231,12 +5231,12 @@ class _FakeWs44:
         self.fail_ranges = set(fail_ranges)
         self.calls = []
 
-    def get_values(self, rng):
+    def get_values(self, rng, timeout=None):
         self.calls.append(rng)
-        if ":" not in rng:                      # "A1:F1100" - whole range
-            raise RuntimeError("503 backend error")
         a = int(rng.split(":")[0][1:])
         b = int(rng.split(":")[1][1:])
+        if b - a > 100:                   # ek hi bada range - fail karta hai
+            raise RuntimeError("503 backend error")
         for f in self.fail_ranges:
             fa = int(f.split(":")[0][1:])
             fb = int(f.split(":")[1][1:])
@@ -5266,6 +5266,26 @@ try:
 except Exception as e:
     bad("products -> _read_tab partial -> %s: %s" % (type(e).__name__, e))
 
+# time budget: Google API poora down ho to read turant ruk jaani chahiye
+class _DeadWs44:
+    row_count = 1100
+
+    def get_values(self, rng, timeout=None):
+        raise RuntimeError("ReadTimeout")
+
+
+_t0_44 = time.time()
+try:
+    _prod44._read_tab(_DeadWs44(), rows_hint=1100, chunk=25, timeout=1,
+                      attempts=1, deadline=time.time() + 5)
+    _el44 = time.time() - _t0_44
+    if _el44 < 20:
+        ok("products -> time budget: hung read %d s me ruk gayi" % _el44)
+    else:
+        bad("products -> time budget -> %.0fs (budget 5s)" % _el44)
+except Exception as e:
+    bad("products -> time budget -> %s: %s" % (type(e).__name__, e))
+
 # merge: nayi (partial) list + purana cache -> dono milke rehte hain
 _old44 = [{"keyword": "old prod", "key": "old prod", "category": "c",
            "available": True, "qty": 5, "note": ""},
@@ -5282,6 +5302,16 @@ if ("old prod" in _mg_keys and "new prod" in _mg_keys
     ok("products -> merge: purana + naya (naya priority) - data nahi ghata")
 else:
     bad("products -> merge -> %s" % sorted(_mg_keys.keys()))
+
+# merge kabhi list CHHOTA nahi karna chahiye (primary=25, secondary=49)
+_big44 = [{"keyword": "p%d" % i, "key": "p%d" % i, "available": True,
+           "qty": None, "category": "", "note": ""} for i in range(49)]
+_small44 = _big44[:25]
+_mg44b, _drop44b = _prod44._merge_items(_small44, _big44)
+if len(_mg44b) == 49:
+    ok("products -> merge list ko CHHOTA nahi karta (25+49 -> 49)")
+else:
+    bad("products -> merge shrink -> %d (49 expected)" % len(_mg44b))
 
 # ── 44c) CACHE PROTECTION: failed/empty read se cache KHALI na ho ───────
 # Real incident: Google API 503 -> read 0 rows -> _write_cache ne 25

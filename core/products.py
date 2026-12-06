@@ -189,6 +189,16 @@ def _sheet_client():
     return leads._sheet()
 
 
+def _accepts_timeout(ws):
+    """gspread >= 6 me get_values(range, timeout=...) support hai."""
+    try:
+        import inspect
+        sig = inspect.signature(ws.get_values)
+        return "timeout" in sig.parameters
+    except Exception:
+        return False
+
+
 def _read_tab(ws, rows_hint=1100, chunk=25, timeout=30, attempts=3,
               deadline=None):
     """products tab padho - robust (Google API 503 / timeout deta hai).
@@ -209,12 +219,23 @@ def _read_tab(ws, rows_hint=1100, chunk=25, timeout=30, attempts=3,
     Returns (rows, warn, partial, failed_ranges).
     """
     last_err = ""
-    # 1) ek hi bada range
+    # 1) ek hi bada range - SHORT timeout ke saath (poora budget khaali
+    #    mat karo - chunked fallback ke liye time bacha rahe).
+    big_timeout = min(timeout, 15)
     for rng in ("A1:F%d" % rows_hint, "A1:D%d" % rows_hint):
         try:
-            v = ws.get_values(rng)
+            v = ws.get_values(rng, timeout=big_timeout) \
+                if _accepts_timeout(ws) else ws.get_values(rng)
             if v:
                 return v, "", False, []
+        except TypeError:
+            # purana gspread - timeout argument nahi leta
+            try:
+                v = ws.get_values(rng)
+                if v:
+                    return v, "", False, []
+            except Exception as e:
+                last_err = "%s: %s" % (type(e).__name__, str(e)[:80])
         except Exception as e:
             last_err = "%s: %s" % (type(e).__name__, str(e)[:80])
             if deadline and time.time() > deadline:
@@ -230,6 +251,10 @@ def _read_tab(ws, rows_hint=1100, chunk=25, timeout=30, attempts=3,
     except Exception:
         sheet_rows = 0
     last_row = min(rows_hint, sheet_rows) if sheet_rows else rows_hint
+    # har chunk call ka timeout - chhota rakho taaki budget me zyada
+    # chunks try ho sakein (ek hung call poora budget khaali kar deti hai)
+    ctmo = min(timeout, 20)
+    has_to = _accepts_timeout(ws)
     for a in range(1, last_row + 1, chunk):
         b = min(a + chunk - 1, last_row)
         rng = "A%d:F%d" % (a, b)
@@ -239,7 +264,8 @@ def _read_tab(ws, rows_hint=1100, chunk=25, timeout=30, attempts=3,
                 last_err = (last_err or "time budget khatam") + " (budget)"
                 break
             try:
-                v = ws.get_values(rng)
+                v = ws.get_values(rng, timeout=ctmo) if has_to \
+                    else ws.get_values(rng)
                 break
             except Exception as e:
                 last_err = "%s: %s" % (type(e).__name__, str(e)[:80])
