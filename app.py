@@ -40,6 +40,7 @@ from core import (advance, adminsec, appupdate, auth, backup, bagfollow,
                    queues, relay, retryq, settings, sheets_mirror, sq, store,
                    tms)
 from core import products as products_mod
+from core import itemfilter
 
 # Hostinger ke nginx front proxy ka hard timeout 60 second hai (uske
 # baad 504/307 milta hai). Isliye har search ko usse pehle complete karna
@@ -358,6 +359,9 @@ def api_status_filter():
 def api_shipments():
     store.load()
     a = request.args
+    # "Show excluded" - admin ko hidden data (prefix / status / RTO rule
+    # chhupane wala) dekhna ho tab ON karein.
+    show_hidden = str(a.get("show_hidden") or "").lower() in ("1", "true", "yes")
     r = store.query(
         q=a.get("q"), status=a.getlist("status"), group=a.getlist("group"),
         hub=a.getlist("hub"), tier=a.getlist("tier"),
@@ -366,8 +370,49 @@ def api_shipments():
         attempts=a.get("attempts"), days=a.get("days"),
         from_date=a.get("from"), to_date=a.get("to"),
         sort=a.get("sort", "shipment_id"), order=a.get("order", "asc"),
-        page=a.get("page", 1), per_page=a.get("per_page", 50))
+        page=a.get("page", 1), per_page=a.get("per_page", 50),
+        show_hidden=show_hidden)
+    r["show_hidden"] = show_hidden
+    r["exclusion"] = _exclusion_breakdown()
     return jsonify(r)
+
+
+def _exclusion_breakdown():
+    """Kaunsa rule kitne shipments hide kar raha hai (live counts)."""
+    try:
+        prefixes, pos4 = store.exclusion_rules()
+        sts = settings.exclude_statuses()
+        rto = settings.exclude_rto()
+        total = sq.shipment_count()
+        w, p = store._exclusion_sql("shipments")
+        hidden = sq.shipment_count(w, p) if w else 0
+        # ek-ek rule ka alag count
+        def _cnt(sql, params):
+            try:
+                return sq.shipment_count(sql, params)
+            except Exception:
+                return None
+        by_prefix = {}
+        for pre in prefixes or []:
+            n = _cnt("UPPER(shipment_id) LIKE ?", [pre + "%"])
+            by_prefix[pre] = n
+        by_pos4 = {}
+        for ch in pos4 or []:
+            n = _cnt("SUBSTR(UPPER(shipment_id),4,1) = ?", [ch])
+            by_pos4[ch] = n
+        by_status = {}
+        for st in sts or []:
+            n = _cnt("%s = ?" % sq.STATUS_EXPR, [st])
+            by_status[st] = n
+        return {"total": total, "hidden": hidden,
+                "visible": max(0, total - hidden),
+                "prefixes": prefixes or [], "pos4": pos4 or [],
+                "statuses": sts or [], "exclude_rto": bool(rto),
+                "by_prefix": by_prefix, "by_pos4": by_pos4,
+                "by_status": by_status,
+                "rules": bool(prefixes or pos4 or sts or rto)}
+    except Exception as e:
+        return {"error": "%s: %s" % (type(e).__name__, str(e)[:80])}
 
 
 @app.route("/api/shipments/<sid>")
@@ -916,6 +961,87 @@ def api_bridge(sid):
 
 
 
+@app.route("/api/bridge/bulk", methods=["POST", "GET"])
+def api_bridge_bulk():
+    """Delivery boy ke liye bridge numbers banao (bulk).
+
+    Body:
+      {"dp": "1234567890", "scope": "assigned|pincodes|hub|all",
+       "hub": "", "limit": 300, "confirm": true}
+
+    `confirm` ke bina sirf PREVIEW (counts) milta hai - kuch banata nahi.
+    confirm=true par BACKGROUND JOB chalta hai (nginx 60s limit safe).
+    """
+    from core import bridgebulk
+    p = request.get_json(silent=True) or {}
+    if request.method == "GET":
+        p = request.args.to_dict()
+    dp = str(p.get("dp") or "").strip()
+    scope = str(p.get("scope") or "assigned").lower()
+    hub = str(p.get("hub") or "").strip()
+    try:
+        limit = int(p.get("limit") or 300)
+    except Exception:
+        limit = 300
+    limit = max(1, min(limit, 2000))
+    if not dp:
+        return jsonify({"ok": False,
+                        "error": "Delivery boy select karo"}), 400
+    if not tms.secret():
+        return jsonify({"ok": False,
+                        "error": "EKART_RELAY_SECRET is not configured"}), 503
+    preview = bridgebulk.target_ids(dp, scope=scope, hub=hub, limit=limit)
+    if not preview.get("ok"):
+        return jsonify(preview), 400
+    if not str(p.get("confirm") or "").lower() in ("1", "true", "yes"):
+        preview["preview"] = True
+        preview.pop("ids", None)
+        return jsonify(preview)
+    if not preview.get("ids"):
+        preview["ok"] = True
+        preview["message"] = ("Is scope me koi shipment nahi hai jise bridge "
+                              "number chahiye")
+        preview.pop("ids", None)
+        return jsonify(preview)
+
+    def work(progress):
+        return bridgebulk.run_bridge_bulk(
+            dp, scope=scope, hub=hub, limit=limit, progress=progress)
+
+    job_id = jobs.start(work, kind="bridge-bulk",
+                        meta={"dp": dp, "scope": scope, "hub": hub,
+                              "total": preview.get("taking")})
+    return jsonify({"ok": True, "started": True, "job_id": job_id,
+                    "total": preview.get("taking"),
+                    "dp": preview.get("name") or dp})
+
+
+@app.route("/api/bridge/dp-list", methods=["GET"])
+def api_bridge_dp_list():
+    """Delivery boys ki list + unke bridge numbers (button ke liye)."""
+    from core import bridgebulk, dpareas as _dp
+    mem = {m["mobile"]: m for m in leads.team()}
+    areas = _dp.area_map()
+    out = []
+    for mob, m in mem.items():
+        if (m.get("role") or "dp") not in ("dp", "both"):
+            continue
+        area = areas.get(mob) or {}
+        out.append({
+            "mobile": mob,
+            "name": m.get("name") or area.get("name") or mob,
+            "role": m.get("role"),
+            "active": m.get("active", True) is not False,
+            "pincodes": area.get("pincodes") or [],
+            "pincode_count": len(area.get("pincodes") or []),
+            "bridge": advance.bridge_for("dp", mob),
+            "assigned": sum(1 for r in (leads.assignments() or {}).values()
+                            if str((r or {}).get("dp") or "") == mob),
+        })
+    return jsonify({"ok": True, "rows": out,
+                    "bridge_table": advance.bridge_table()})
+
+
 @app.route("/api/items")
 def api_items():
     store.load()
@@ -1052,28 +1178,25 @@ def api_item_match():
 
 
 # ── ITEM LIST (selection step of the flow) ───────────────────────────────
-@app.route("/api/item-list")
-def api_item_list():
-    """Product list with shipment counts (desc) - the selection screen.
+def _item_rows(filt=None):
+    """Item groups + stock columns (SAB rows, pagination se PEHLE).
 
-    Names are matched ignoring size / pack / quantity, same rule as
-    Item Match. Every row carries its shipment IDs so the admin can run a
-    single search for the selected products only.
+    ⚠️ Pehle stock columns sirf current page ke rows par lagte the aur
+       `available_only` filter PAGINATION ke baad - is liye "in stock only"
+       par sirf 50 me se 7 row dikhte the aur total count galat tha.
 
-    Keyword search (?kw=):
-      "shoe, black, sandal" -> comma / semicolon / new line se keywords
-      alag hote hain. Har keyword name me hona chahiye (AND logic).
-      Size, pack aur quantity IGNORE hote hain.
+    `filt` - filter dict (raw). None -> request args.
     """
     store.load()
-    q = request.args.get("q")
-    mn = request.args.get("min_count", 1)
+    f = filt if filt is not None else request.args
+    kw = (f.get("kw") or "") if hasattr(f, "get") else ""
+    q = (f.get("q") or "") if hasattr(f, "get") else ""
     try:
-        mn = int(mn)
+        mn = int(f.get("min_count", 1) or 1)
     except Exception:
         mn = 1
-    keywords = _split_keywords(request.args.get("kw") or "")
-    groups = store.item_groups(q=q, min_count=mn, keywords=keywords)
+    keywords = _split_keywords(kw)
+    groups = store.item_groups(q=(q or None), min_count=mn, keywords=keywords)
     rows = []
     for g in groups:
         rows.append({
@@ -1087,34 +1210,153 @@ def api_item_list():
                          for v in g["variants"]],
             "shipments": g["shipments"],
         })
-    rows = _filter_rows(rows, ("key", "title", "variants"))
-    pg = _paginate(rows)
-    pg["items"] = pg["rows"]
-    pg["shipments"] = sum(r["count"] for r in rows)
-    pg["cod"] = round(sum(r["cod"] for r in rows), 2)
-    pg["keywords"] = keywords
-    pg["summary"] = store.item_match_summary()
     # ── PRODUCT AVAILABILITY (Master Data sheet `products` tab) ──────────
-    # "available only" filter - sirf wahi products jo stock me hain.
-    _avail_only = str(request.args.get("available_only") or "").lower() in (
-        "1", "true", "yes")
     _prods = products_mod.products()
-    for _r in pg["rows"]:
+    _idx = products_mod._index(_prods)
+    for _r in rows:
         _a = products_mod.availability(_r.get("title") or _r.get("key") or "",
-                                       _prods)
+                                       _prods, idx=_idx)
         _r["stock_status"] = _a["label"]
         _r["stock_available"] = ("yes" if _a["available"] is True else
                                  "no" if _a["available"] is False else "")
         _r["stock_qty"] = _a["qty"] if _a["qty"] is not None else ""
         _r["stock_products"] = ", ".join(
             p.get("keyword") or "" for p in _a["products"])[:200]
-    if _avail_only:
-        _keep = [r for r in pg["rows"] if r.get("stock_available") == "yes"]
-        pg["rows"] = _keep
-        pg["items"] = _keep
-        pg["available_only"] = True
+    return rows
+
+
+def _item_filtered(filt=None):
+    """(rows, norm_filter) - advanced filter + sort apply karke."""
+    f = filt if filt is not None else request.args
+    rows = _item_rows(f)
+    nf = itemfilter.norm_filter(f)
+    rows = itemfilter.apply(rows, nf)
+    return rows, nf
+
+
+@app.route("/api/item-list")
+def api_item_list():
+    """Product list with shipment counts (desc) - the selection screen.
+
+    Names are matched ignoring size / pack / quantity, same rule as
+    Item Match. Every row carries its shipment IDs so the admin can run a
+    single search for the selected products only.
+
+    Keyword search (?kw=):
+      "shoe, black, sandal" -> comma / semicolon / new line se keywords
+      alag hote hain. Har keyword name me hona chahiye (AND logic).
+      Size, pack aur quantity IGNORE hote hain.
+
+    ⚠️ ADVANCED FILTER (sab pehle se pehle apply hota hai, phir pagination):
+       ?stock=yes|no|unknown|not_in_list  ?min_count= ?max_count=
+       ?min_cod= ?max_cod= ?hub= ?grp= ?min_variants=
+       ?excl=a,b  ?incl=c,d  ?sort=count_desc|count_asc|cod_desc|...
+    """
+    rows, nf = _item_filtered()
+    pg = _paginate(rows)
+    pg["items"] = pg["rows"]
+    pg["shipments"] = sum(r["count"] for r in rows)
+    pg["cod"] = round(sum(r["cod"] for r in rows), 2)
+    pg["keywords"] = _split_keywords(nf.get("kw") or "")
+    pg["summary"] = store.item_match_summary()
+    pg["filter"] = nf
+    pg["filter_chips"] = itemfilter.summary(nf)
     pg["stock"] = products_mod.status()
     return jsonify(pg)
+
+
+@app.route("/api/item-list/resolve", methods=["POST"])
+def api_item_list_resolve():
+    """Filter ke basis par SAARE matching products (har page ka, na sirf
+    current page ka) - 'Select all matching' + delete preview ke liye.
+
+    Body: {"filter": {...}}  (same keys as GET query string)
+    Returns: {ok, total, keys[], shipments[], cod}
+    """
+    p = request.get_json(silent=True) or {}
+    filt = p.get("filter") or p
+    rows, nf = _item_filtered(filt)
+    keys = []
+    ids = []
+    pairs = []
+    seen = set()
+    for r in rows:
+        keys.append(r["key"])
+        sids = [s for s in (r.get("shipments") or []) if s not in seen]
+        for sid in sids:
+            seen.add(sid)
+        pairs.append([r["key"], sids])
+        ids.extend(sids)
+    return jsonify({
+        "ok": True,
+        "total": len(rows),
+        "keys": keys[:20000],
+        "pairs": pairs[:20000],
+        "shipments": ids[:200000],
+        "shipment_total": len(ids),
+        "cod": round(sum(r["cod"] for r in rows), 2),
+        "filter": nf,
+        "filter_chips": itemfilter.summary(nf),
+    })
+
+
+@app.route("/api/item-list/delete", methods=["POST"])
+def api_item_list_delete():
+    """Advanced filter ke basis par data DELETE karo.
+
+    Body:
+      {"filter": {...}, "mode": "selected" | "filtered",
+       "keys": [...],          # mode=selected ke liye product keys
+       "confirm": "DELETE"}    # confirm ke bina sirf PREVIEW milega
+
+    `mode="filtered"` -> filter me match karne wale SAB products (har page
+    ka) ke saare shipments delete. `mode="selected"` -> sirf `keys` wale.
+
+    ⚠️ Preview (counts) hamesha pehle dikhaiye - confirm ke bina kuch
+       delete nahi hota.
+    """
+    p = request.get_json(silent=True) or {}
+    filt = p.get("filter") or {}
+    mode = str(p.get("mode") or "filtered").lower()
+    if mode not in ("selected", "filtered"):
+        mode = "filtered"
+    rows, nf = _item_filtered(filt)
+    if mode == "selected":
+        want = set(str(k) for k in (p.get("keys") or []))
+        rows = [r for r in rows if r["key"] in want]
+    ids = []
+    seen = set()
+    for r in rows:
+        for sid in (r.get("shipments") or []):
+            if sid not in seen:
+                seen.add(sid)
+                ids.append(sid)
+    confirm = str(p.get("confirm") or "")
+    base = {
+        "ok": True,
+        "mode": mode,
+        "products": len(rows),
+        "shipments": len(ids),
+        "cod": round(sum(r["cod"] for r in rows), 2),
+        "filter": nf,
+        "filter_chips": itemfilter.summary(nf),
+    }
+    if confirm.upper() != "DELETE":
+        pv = purge.preview_ids(ids)
+        base["preview"] = True
+        base["will_delete"] = pv.get("will_delete") or pv.get("counts") or {}
+        base["preview_full"] = {k: v for k, v in pv.items()
+                                if k not in ("ok",)}
+        return jsonify(base)
+    if not ids:
+        base["ok"] = False
+        base["error"] = "Is filter se koi shipment nahi mila - delete nahi hua"
+        return jsonify(base), 400
+    r = purge.purge_ids(ids, confirm=confirm)
+    base.update(r or {})
+    base["products"] = len(rows)
+    base["shipments"] = len(ids)
+    return jsonify(base) if r.get("ok") else (jsonify(base), 400)
 
 
 # ── PRODUCT AVAILABILITY (Master Data sheet `products` tab) ──────────────

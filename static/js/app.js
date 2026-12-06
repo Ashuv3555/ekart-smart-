@@ -551,7 +551,29 @@ function queryString() {
   p.set('order', S.order);
   p.set('page', st.page || S.page);
   p.set('per_page', st.perPage || S.perPage);
+  if (shHiddenOn()) p.set('show_hidden', '1');
   return p.toString();
+}
+
+/* ── "Show excluded" toggle (shipments view) ── */
+const SH_HIDDEN_KEY = 'ekart.shipments.showHidden';
+
+function shHiddenOn() {
+  const e = $('#shShowHidden');
+  return !!(e && e.checked);
+}
+
+function shSaveHidden() {
+  try { localStorage.setItem(SH_HIDDEN_KEY, shHiddenOn() ? '1' : '0'); }
+  catch (e) { /* ignore */ }
+}
+
+function shRestoreHidden() {
+  try {
+    const v = localStorage.getItem(SH_HIDDEN_KEY);
+    const e = $('#shShowHidden');
+    if (e && v !== null) e.checked = (v === '1');
+  } catch (e) { /* ignore */ }
 }
 
 /* ══ GENERIC LIST — pagination + bulk filter + delete selected ══════════
@@ -789,9 +811,32 @@ async function loadShipments() {
   tb.innerHTML = '<tr><td colspan="14" class="dim pad">Loading…</td></tr>';
   try {
     const r = await api('/api/shipments?' + queryString());
+    const ex = r.exclusion || {};
+    const vis = Number(ex.visible != null ? ex.visible : r.total || 0);
+    const hid = Number(ex.hidden || 0);
     $('#shipSub').textContent =
       `${Number(r.total || 0).toLocaleString('en-IN')} matching · ` +
-      `page ${r.page}/${r.pages || 1}`;
+      `page ${r.page}/${r.pages || 1}` +
+      (hid ? ` · ${hid.toLocaleString('en-IN')} excluded by your rules` : '');
+    const xi = $('#shExclInfo');
+    if (xi) {
+      if (!ex.rules) {
+        xi.textContent = 'No exclusion rules active';
+      } else {
+        const parts = [];
+        if (ex.prefixes && ex.prefixes.length)
+          parts.push('prefix ' + ex.prefixes.join(','));
+        if (ex.pos4 && ex.pos4.length)
+          parts.push('4th char ' + ex.pos4.join(','));
+        if (ex.statuses && ex.statuses.length)
+          parts.push('status ' + ex.statuses.join(','));
+        if (ex.exclude_rto) parts.push('RTO');
+        xi.innerHTML = `Showing <b>${vis.toLocaleString('en-IN')}</b> of ` +
+          `<b>${Number(ex.total || 0).toLocaleString('en-IN')}</b> · hidden: ` +
+          `${hid.toLocaleString('en-IN')} (${esc(parts.join(' · ') || 'rules')})` +
+          (shHiddenOn() ? ' · <b>excluded bhi dikha rahe hain</b>' : '');
+      }
+    }
     $('#shipHead').innerHTML =
       '<th class="sel"><input type="checkbox" class="ls-all" data-lskey="shipments"></th>' +
       S.shipCols.map(c => {
@@ -1356,6 +1401,75 @@ function stockChip(r) {
   return '<span class="chip warn">check stock</span>';
 }
 
+/* ── ITEM LIST: super advanced filter + delete ── */
+const IL_STORE_KEY = 'ekart.itemlist.filter';
+const IL_FIELDS = ['ilFStock', 'ilFMinCount', 'ilFMaxCount', 'ilFMinCod',
+  'ilFMaxCod', 'ilFHub', 'ilFGrp', 'ilFVars', 'ilFExcl', 'ilFIncl',
+  'ilFSort', 'ilSearch'];
+
+/* filter + page save (reload ke baad bhi wahi rahe) */
+function ilSaveState() {
+  try {
+    const o = { f: {}, page: (ls('itemlist').page || 1),
+      per: (ls('itemlist').perPage || 50),
+      avail: !!($('#ilAvailOnly') && $('#ilAvailOnly').checked) };
+    IL_FIELDS.forEach(id => {
+      const e = $('#' + id);
+      if (e) o.f[id] = e.value || '';
+    });
+    localStorage.setItem(IL_STORE_KEY, JSON.stringify(o));
+  } catch (e) { /* ignore */ }
+}
+
+function ilRestoreState() {
+  let o = null;
+  try { o = JSON.parse(localStorage.getItem(IL_STORE_KEY) || 'null'); } catch (e) { }
+  if (!o) return;
+  if (o.f) Object.keys(o.f).forEach(id => {
+    const e = $('#' + id);
+    if (e && o.f[id] !== undefined && o.f[id] !== null) e.value = o.f[id];
+  });
+  const av = $('#ilAvailOnly');
+  if (av) av.checked = !!o.avail;
+  const st = ls('itemlist');
+  if (o.page) st.page = o.page;
+  if (o.per) st.perPage = o.per;
+}
+
+function ilFilterParams() {
+  const g = id => {
+    const e = $('#' + id);
+    return e ? String(e.value || '').trim() : '';
+  };
+  const onlyAvail = !!($('#ilAvailOnly') && $('#ilAvailOnly').checked);
+  let stock = g('ilFStock');
+  if (onlyAvail) stock = 'yes';
+  return {
+    kw: (($('#ilSearch') || {}).value || '').trim(),
+    stock: stock,
+    min_count: g('ilFMinCount'),
+    max_count: g('ilFMaxCount'),
+    min_cod: g('ilFMinCod'),
+    max_cod: g('ilFMaxCod'),
+    hub: g('ilFHub'),
+    grp: g('ilFGrp'),
+    min_variants: g('ilFVars'),
+    excl: g('ilFExcl'),
+    incl: g('ilFIncl'),
+    sort: g('ilFSort'),
+  };
+}
+
+/* active filter chips */
+function ilRenderChips(chips) {
+  const row = $('#ilFChips');
+  if (!row) return;
+  const list = chips || [];
+  row.innerHTML = list.length
+    ? list.map(c => `<span class="chip">${esc(c.label)}</span>`).join('')
+    : '<span class="dim">No filter applied - showing everything</span>';
+}
+
 async function loadItemList() {
   const tb = $('#ilTbl tbody');
   const raw = (($('#ilSearch') || {}).value || '').trim();
@@ -1364,8 +1478,7 @@ async function loadItemList() {
   const onlyAvail = !!($('#ilAvailOnly') && $('#ilAvailOnly').checked);
   if (!tb.innerHTML) tb.innerHTML = '<tr><td colspan="7" class="dim pad">Loading…</td></tr>';
   try {
-    const r = await api('/api/item-list?' +
-      lsParams('itemlist', {kw: raw, available_only: onlyAvail ? '1' : ''}));
+    const r = await api('/api/item-list?' + lsParams('itemlist', ilFilterParams()));
     IL_ROWS = r.items || r.rows || [];
     IL_ROWS.forEach(x => { IL_MAP[x.key] = x.shipments || []; });
     const st = r.stock || {};
@@ -1376,6 +1489,14 @@ async function loadItemList() {
             'adhoora read)' : ''} · ${st.available} in stock · ` +
           `${st.not_available} not available · updated ${st.updated || '—'}`
         : 'Product list not loaded yet (sheet se padho)';
+    }
+    ilRenderChips(r.filter_chips);
+    const fi = $('#ilFilterInfo');
+    if (fi) {
+      const n = (r.filter_chips || []).length;
+      fi.textContent = n
+        ? `${n} filter(s) active - ${Number(r.total || 0).toLocaleString('en-IN')} products match`
+        : 'filter lagane ke liye Apply dabao';
     }
     const kwTxt = keywords.length
       ? `keywords: ${keywords.map(k => '"' + k + '"').join(' + ')} · `
@@ -1399,30 +1520,91 @@ async function loadItemList() {
       </div>`).join('');
     renderItemList();
     lsPager('itemlist', r);
+    ilSaveState();
   } catch (e) {
     tb.innerHTML = `<tr><td colspan="7" class="dim pad">${esc(e.message)}</td></tr>`;
   }
 }
 
-/* Selected products ke shipments delete karo */
-async function deleteSelectedItems() {
-  const ids = ilSelectedShipments();
-  if (!ids.length) { toast('Select at least one product first', 'bad'); return; }
-  if (!confirm(`Delete the data of ${ids.length} shipment(s) behind the ` +
-    `selected products?\n\nThis removes the shipment data, customer details, ` +
-    `assignments and the call log.`)) return;
+/* ── select ALL products matching the filter (har page ka) ── */
+async function ilSelectAllMatching() {
+  const btn = $('#ilMatchAllBtn');
+  if (btn) btn.disabled = true;
   try {
-    let done = 0;
-    for (let i = 0; i < ids.length; i += 2000) {
-      const part = ids.slice(i, i + 2000);
-      const r = await api('/api/data/delete-ids', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ids: part, confirm: 'DELETE'})
-      });
-      if (!r.ok) { toast(r.error || 'Delete failed', 'bad'); return; }
-      done += (r.deleted && r.deleted.shipments) || 0;
-    }
-    toast(`Deleted ${done} shipment(s)`, 'ok');
+    const r = await api('/api/item-list/resolve', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ filter: ilFilterParams() })
+    });
+    IL_SEL.clear();
+    IL_MAP = {};
+    (r.pairs || []).forEach(p => {
+      IL_SEL.add(p[0]);
+      IL_MAP[p[0]] = p[1] || [];
+    });
+    (r.keys || []).forEach(k => IL_SEL.add(k));
+    ilSelInfo();
+    renderItemList();
+    toast(`Selected ${IL_SEL.size} matching products - ` +
+      `${Number(r.shipment_total || 0).toLocaleString('en-IN')} shipments`, 'ok');
+  } catch (e) {
+    toast('Select all matching failed: ' + e.message, 'bad');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+/* Selected products YA filter ke sab matching products ka data delete karo */
+async function deleteSelectedItems() {
+  const scope = ($('#ilDelScope') || {}).value || 'selected';
+  const ids = ilSelectedShipments();
+  if (scope === 'selected' && !ids.length) {
+    toast('Select at least one product first', 'bad');
+    return;
+  }
+  const body = {
+    filter: ilFilterParams(),
+    mode: scope === 'selected' ? 'selected' : 'filtered',
+    keys: Array.from(IL_SEL),
+  };
+  let pv;
+  try {
+    pv = await api('/api/item-list/delete', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+  } catch (e) {
+    toast('Preview failed: ' + e.message, 'bad');
+    return;
+  }
+  if (!pv || !pv.ok) {
+    toast((pv && pv.error) || 'Preview failed', 'bad');
+    return;
+  }
+  const w = pv.preview_full || {};
+  const n = x => Number(x || 0).toLocaleString('en-IN');
+  const lines = [
+    `Products matching : ${n(pv.products)}`,
+    `Shipments          : ${n(pv.shipments)}`,
+    `Items              : ${n(w.items)}`,
+    `Customer details   : ${n(w.detail_pii)}`,
+    `Assignments        : ${n(w.assignments)}`,
+    `Call log rows      : ${n(w.calls)}`,
+    `Bags affected      : ${n(w.bags)}`,
+    `TOTAL records      : ${n(w.total_records)}`,
+  ];
+  if (!confirm(
+    `DELETE ${scope === 'filtered' ? 'ALL MATCHING' : 'SELECTED'} PRODUCT DATA\n\n` +
+    lines.join('\n') + '\n\n' +
+    'This removes the shipment data, customer details, assignments and the ' +
+    'call log.\nIt cannot be undone (except from a backup).\n\n' +
+    'Are you sure?')) return;
+  try {
+    body.confirm = 'DELETE';
+    const r = await api('/api/item-list/delete', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    toast(`Deleted ${n((r.deleted || {}).shipments || r.shipments)} shipment(s)`, 'ok');
     IL_SEL.clear();
     IL_MAP = {};
     boot();
@@ -2863,6 +3045,137 @@ function pollBridgeJob(jobId, msg) {
   setTimeout(tick, 2500);
 }
 
+/* ══ DELIVERY BOY BRIDGE NUMBERS (bulk) ══════════════════════════════ */
+let BR_ROWS = [];
+
+async function loadBridgeDp() {
+  const sel = $('#brDp');
+  if (!sel) return;
+  try {
+    const r = await api('/api/bridge/dp-list');
+    BR_ROWS = r.rows || [];
+    const cur = sel.value;
+    if (!BR_ROWS.length) {
+      sel.innerHTML = '<option value="">— koi delivery boy nahi —</option>';
+      return;
+    }
+    sel.innerHTML = BR_ROWS.map(d => {
+      const pins = (d.pincodes || []).length;
+      const br = d.bridge ? ' · bridge ' + d.bridge : ' · bridge nahi';
+      return `<option value="${esc(d.mobile)}">${esc(d.name)} — ${esc(d.mobile)}` +
+        ` · ${pins} pincode · ${d.assigned || 0} assigned${esc(br)}</option>`;
+    }).join('');
+    if (cur && BR_ROWS.some(d => d.mobile === cur)) sel.value = cur;
+  } catch (e) { /* ignore */ }
+}
+
+function brParams() {
+  return {
+    dp: ($('#brDp') || {}).value || '',
+    scope: ($('#brScope') || {}).value || 'assigned',
+    hub: ($('#brHub') || {}).value || '',
+    limit: parseInt((($('#brLimit') || {}).value || '300'), 10) || 300,
+  };
+}
+
+async function brPreview() {
+  const msg = $('#brMsg'), info = $('#brInfo');
+  const p = brParams();
+  if (!p.dp) { toast('Delivery boy select karo', 'bad'); return; }
+  if (msg) msg.textContent = 'Preview…';
+  try {
+    const r = await api('/api/bridge/bulk?' + new URLSearchParams(p).toString());
+    if (!r.ok) throw new Error(r.error || 'preview fail');
+    if (info) {
+      info.innerHTML = `Matched <b>${Number(r.matched || 0).toLocaleString('en-IN')}</b>` +
+        ` · already have bridge <b>${Number(r.already_have_bridge || 0).toLocaleString('en-IN')}</b>` +
+        ` · need bridge <b>${Number(r.need_bridge || 0).toLocaleString('en-IN')}</b>` +
+        ` · is run me banenge <b>${Number(r.taking || 0).toLocaleString('en-IN')}</b>` +
+        (r.pincodes && r.pincodes.length
+          ? ` · pincodes: ${esc(r.pincodes.slice(0, 12).join(', '))}` +
+            (r.pincodes.length > 12 ? '…' : '')
+          : '') +
+        (r.existing_bridge ? ` · delivery boy ka apna bridge: <b>${esc(r.existing_bridge)}</b>` : '');
+    }
+    if (msg) msg.textContent = `Ready — ${r.taking} bridge number(s) banenge`;
+    return r;
+  } catch (e) {
+    if (msg) msg.textContent = 'Preview fail: ' + e.message;
+    toast('Preview failed: ' + e.message, 'bad');
+    return null;
+  }
+}
+
+async function brRun() {
+  const msg = $('#brMsg'), box = $('#brMsgBox');
+  const p = brParams();
+  if (!p.dp) { toast('Delivery boy select karo', 'bad'); return; }
+  const pv = await brPreview();
+  if (!pv) return;
+  if (!pv.taking) {
+    if (box) {
+      box.className = 'msg warn show';
+      box.textContent = 'Is scope me koi shipment nahi hai jise bridge number chahiye.';
+    }
+    return;
+  }
+  if (!confirm(`${pv.name || p.dp} ke ${pv.taking} shipment(s) ke bridge numbers ` +
+    `banayein?`)) return;
+  try {
+    const r = await api('/api/bridge/bulk', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(Object.assign({}, p, { confirm: true }))
+    });
+    if (!r.ok) throw new Error(r.error || 'fail');
+    if (box) {
+      box.className = 'msg ok show';
+      box.textContent = `Started — ${r.total} bridge number(s) background me ban rahe hain.`;
+    }
+    if (msg) msg.textContent = 'Running…';
+    pollBrJob(r.job_id, msg, box);
+  } catch (e) {
+    if (box) { box.className = 'msg bad show'; box.textContent = e.message; }
+  }
+}
+
+function pollBrJob(jobId, msg, box) {
+  let tries = 0;
+  const tick = async () => {
+    tries += 1;
+    try {
+      const rr = await api('/api/jobs/' + jobId);
+      const j = rr.job || rr;
+      if (j.state === 'running') {
+        const done = Number(j.done || 0), total = Number(j.total || 0);
+        if (msg) {
+          msg.textContent = `Bridge numbers ban rahe hain… ${done}/${total}` +
+            (j.message ? ' · ' + j.message : '');
+        }
+        if (tries < 1200) setTimeout(tick, 3000);
+        return;
+      }
+      if (j.state === 'error') {
+        if (msg) msg.textContent = 'Fail: ' + (j.error || '');
+        if (box) { box.className = 'msg bad show'; box.textContent = j.error || 'fail'; }
+        return;
+      }
+      const res = j.result || {};
+      const made = Number(res.made || 0);
+      if (msg) msg.textContent = `Done — ${made} bridge number(s) ban gaye` +
+        (res.failed ? `, ${res.failed} fail` : '');
+      if (box) {
+        box.className = 'msg ok show';
+        box.textContent = `Done — ${made} bridge number(s) made` +
+          (res.failed ? `, ${res.failed} failed` : '') +
+          (res.bridge ? ` · delivery boy ka bridge: ${res.bridge}` : '');
+      }
+      loadBridgeDp();
+      loadRoutes();
+    } catch (e) { /* poll khatam */ }
+  };
+  setTimeout(tick, 2500);
+}
+
 async function loadRoutes() {
   try {
     const [r, au] = await Promise.all([api('/api/routes'), api('/api/app/users')]);
@@ -2911,6 +3224,7 @@ async function loadRoutes() {
       summary: { assigned_hubs: sum.assigned_hubs || 0,
                  total_hubs: sum.total_hubs || 0,
                  unassigned_hubs: sum.unassigned_hubs || 0 } });
+    loadBridgeDp();
   } catch (e) {
     toast('Fail: ' + e.message, 'bad');
   }
@@ -5492,8 +5806,25 @@ async function loadAdmin() {
 }
 
 /* ── NAV ── */
+const VIEW_KEY = 'ekart.view';
+
+function saveView(v) {
+  try { localStorage.setItem(VIEW_KEY, v); } catch (e) { /* private mode */ }
+  try { history.replaceState(null, '', '#' + v); } catch (e) { /* no history */ }
+}
+
+/* Reload ke baad wahi page khula rahe - URL hash pehle, phir localStorage. */
+function restoreView() {
+  let v = '';
+  try { v = (location.hash || '').replace(/^#/, '').trim(); } catch (e) { }
+  if (!v) { try { v = localStorage.getItem(VIEW_KEY) || ''; } catch (e) { } }
+  if (v && $('#view-' + v)) { showView(v); return true; }
+  return false;
+}
+
 function showView(v) {
   S.view = v;
+  saveView(v);
   $$('.view').forEach(x => x.classList.add('hidden'));
   $('#view-' + v).classList.remove('hidden');
   $$('.nav-item').forEach(b => b.classList.toggle('active',
@@ -5502,7 +5833,7 @@ function showView(v) {
   document.body.classList.remove('nav-open');
   if (v === 'bags') loadBags();
   if (v === 'items') loadItems();
-  if (v === 'itemlist') loadItemList();
+  if (v === 'itemlist') { ilRestoreState(); loadItemList(); }
   if (v === 'bulk') loadBulkSection();
   if (v === 'leads') loadLeads();
   if (v === 'team') loadTeamSection();
@@ -5710,7 +6041,58 @@ function init() {
     ilRunSearch();
   };
   const ilAvail = $('#ilAvailOnly');
-  if (ilAvail) ilAvail.onchange = () => loadItemList();
+  if (ilAvail) ilAvail.onchange = () => {
+    // checkbox ON -> Stock select bhi 'yes'
+    const sel = $('#ilFStock');
+    if (sel && ilAvail.checked) sel.value = 'yes';
+    ls('itemlist').page = 1;
+    ilSaveState();
+    loadItemList();
+  };
+  // ── Super advanced filter buttons ──
+  const ilFStock = $('#ilFStock');
+  if (ilFStock) ilFStock.onchange = () => {
+    const av = $('#ilAvailOnly');
+    if (av) av.checked = (ilFStock.value === 'yes');
+  };
+  const ilFApply = $('#ilFApply');
+  if (ilFApply) ilFApply.onclick = () => {
+    ls('itemlist').page = 1;
+    ilSaveState();
+    loadItemList();
+  };
+  const ilFReset = $('#ilFReset');
+  if (ilFReset) ilFReset.onclick = () => {
+    IL_FIELDS.forEach(id => {
+      const e = $('#' + id);
+      if (!e) return;
+      if (id === 'ilFStock' || id === 'ilFSort') {
+        e.value = (id === 'ilFStock') ? 'any' : 'count_desc';
+      } else e.value = '';
+    });
+    const av = $('#ilAvailOnly');
+    if (av) av.checked = false;
+    const kw = $('#ilSearch');
+    if (kw) kw.value = '';
+    ls('itemlist').page = 1;
+    ilSaveState();
+    loadItemList();
+  };
+  // Enter key se bhi apply
+  ['ilFMinCount', 'ilFMaxCount', 'ilFMinCod', 'ilFMaxCod', 'ilFHub',
+    'ilFGrp', 'ilFVars', 'ilFExcl', 'ilFIncl'].forEach(id => {
+      const e = $('#' + id);
+      if (e) e.onkeydown = ev => {
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          ls('itemlist').page = 1;
+          ilSaveState();
+          loadItemList();
+        }
+      };
+    });
+  const ilMatchAll = $('#ilMatchAllBtn');
+  if (ilMatchAll) ilMatchAll.onclick = ilSelectAllMatching;
   const ilStockRef = $('#ilStockRefresh');
   if (ilStockRef) ilStockRef.onclick = async () => {
     ilStockRef.disabled = true;
@@ -5746,6 +6128,7 @@ function init() {
   const ilNone = $('#ilNoneBtn');
   if (ilNone) ilNone.onclick = () => {
     IL_SEL.clear();
+    IL_MAP = {};
     renderItemList();
   };
   const ilRun = $('#ilSingleBtn');
@@ -5818,6 +6201,15 @@ function init() {
   if (advAreaDesc) advAreaDesc.onclick = () => sortAreas(-1);
   const rtApply = $('#rtApplyBtn');
   if (rtApply) rtApply.onclick = applyRoutes;
+  /* ── delivery boy bridge numbers (bulk) ── */
+  const brPv = $('#brPreviewBtn');
+  if (brPv) brPv.onclick = brPreview;
+  const brGo = $('#brRunBtn');
+  if (brGo) brGo.onclick = brRun;
+  const brSel = $('#brDp');
+  if (brSel) brSel.onchange = () => brPreview();
+  const brSc = $('#brScope');
+  if (brSc) brSc.onchange = () => brPreview();
   const cuCreate = $('#cuCreateBtn');
   if (cuCreate) cuCreate.onclick = createUserProfile;
   const goRoutes = $('#advGoRoutes');
@@ -5992,6 +6384,14 @@ function init() {
     Object.keys(S.filters).forEach(k => S.filters[k] = '');
     $$('.filter-bar .sel').forEach(s => s.value = '');
     S.page = 1; loadShipments();
+  };
+  /* ── "Show excluded" toggle ── */
+  shRestoreHidden();
+  const shHid = $('#shShowHidden');
+  if (shHid) shHid.onchange = () => {
+    shSaveHidden();
+    ls('shipments').page = 1;
+    loadShipments();
   };
 
   /* ── TRACKING-ID PREFIX EXCLUSION ── */
@@ -6308,4 +6708,13 @@ function init() {
   };
 }
 
-document.addEventListener('DOMContentLoaded', () => { init(); boot(); });
+document.addEventListener('DOMContentLoaded', () => {
+  init();
+  boot();
+  // reload ke baad wahi page khule (URL hash / localStorage se)
+  restoreView();
+  window.addEventListener('hashchange', () => {
+    const v = (location.hash || '').replace(/^#/, '').trim();
+    if (v && $('#view-' + v) && v !== S.view) showView(v);
+  });
+});

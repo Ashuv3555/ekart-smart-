@@ -5456,6 +5456,286 @@ finally:
     shutil.rmtree(_t45, ignore_errors=True)
 
 
+section("7B. ITEM SEARCH ADVANCED FILTER + DELETE + SHOW-EXCLUDED + BRIDGE BULK")
+
+# ── 7B.1 itemfilter unit (pure function - koi DB / network nahi) ──────────
+from core import itemfilter as _itf
+
+_ITF_ROWS = []
+for _i in range(120):
+    _sa, _ss = {0: ("yes", "in stock"), 1: ("no", "not available"),
+                2: ("", "not in product list"), 3: ("", "unknown")}[_i % 4]
+    _ITF_ROWS.append({
+        "key": "prod %02d" % _i,
+        "title": "Prod %02d" % _i,
+        "count": _i,
+        "cod": float(_i * 10),
+        "hubs": [["Hub A", 3]] if _i % 2 == 0 else [["Hub B", 2]],
+        "groups": [["G1", 1]] if _i % 3 == 0 else [["G2", 1]],
+        "variants": [{"name": "v%d" % _j, "count": 1}
+                     for _j in range(_i % 3)],
+        "shipments": ["ZZS%06d" % _i],
+        "stock_available": _sa,
+        "stock_status": _ss,
+    })
+
+_nf = _itf.norm_filter({"stock": "yes", "min_count": "10",
+                         "max_count": "20", "min_cod": "100",
+                         "max_cod": "200", "hub": "Hub A", "grp": "G1",
+                         "min_variants": "1", "excl": "prod 01",
+                         "incl": "prod", "sort": "cod_desc"})
+if (_nf["stock"] == "yes" and _nf["min_count"] == 10 and _nf["max_count"] == 20
+        and _nf["min_cod"] == 100.0 and _nf["max_cod"] == 200.0
+        and _nf["hub"] == "hub a" and _nf["grp"] == "g1"
+        and _nf["min_variants"] == 1 and _nf["excl"] == ["prod 01"]
+        and _nf["incl"] == ["prod"] and _nf["sort"] == "cod_desc"):
+    ok("itemfilter.norm_filter -> sab params normalize")
+else:
+    bad("itemfilter.norm_filter -> %s" % _nf)
+
+_nf2 = _itf.norm_filter({"stock": "galat", "sort": "galat"})
+if _nf2["stock"] == "any" and _nf2["sort"] == "count_desc":
+    ok("itemfilter.norm_filter -> invalid stock/sort default pe wapas")
+else:
+    bad("itemfilter.norm_filter invalid fallback -> %s" % _nf2)
+
+_F = [("stock=yes", {"stock": "yes"}, 29),
+      ("stock=no", {"stock": "no"}, 30),
+      ("stock=not_in_list", {"stock": "not_in_list"}, 30),
+      ("stock=unknown", {"stock": "unknown"}, 30),
+      ("min_count=50", {"min_count": "50"}, 70),
+      ("min_count=50&max_count=59", {"min_count": "50", "max_count": "59"}, 10),
+      ("cod 500..590", {"min_cod": "500", "max_cod": "590"}, 10),
+      ("hub=hub a", {"hub": "hub a"}, 59),
+      ("grp=g1", {"grp": "g1"}, 39),
+      ("excl=prod 01", {"excl": "prod 01"}, 118),
+      ("incl=prod 07", {"incl": "prod 07"}, 1),
+      ("min_variants=2", {"min_variants": "2"}, 40)]
+for _lbl, _f, _exp in _F:
+    _out = _itf.apply(list(_ITF_ROWS), _f)
+    if len(_out) == _exp:
+        ok("itemfilter.apply %s -> %d rows" % (_lbl, len(_out)))
+    else:
+        bad("itemfilter.apply %s -> %d rows (expected %d)"
+            % (_lbl, len(_out), _exp))
+
+_srt = _itf.apply(list(_ITF_ROWS), {"sort": "count_desc"})
+if _srt and _srt[0]["count"] == 119 and _srt[-1]["count"] == 1:
+    ok("itemfilter sort count_desc -> sabse zyada pehle")
+else:
+    bad("itemfilter sort count_desc galat")
+_srt = _itf.apply(list(_ITF_ROWS), {"sort": "count_asc"})
+if _srt and _srt[0]["count"] == 1 and _srt[-1]["count"] == 119:
+    ok("itemfilter sort count_asc -> sabse kam pehle")
+else:
+    bad("itemfilter sort count_asc galat")
+_srt = _itf.apply(list(_ITF_ROWS), {"sort": "cod_desc"})
+if _srt and abs(_srt[0]["cod"] - 1190.0) < 0.01:
+    ok("itemfilter sort cod_desc -> sabse bada COD pehle")
+else:
+    bad("itemfilter sort cod_desc galat")
+_srt = _itf.apply(list(_ITF_ROWS), {"sort": "title_asc"})
+if _srt and _srt[0]["title"].lower() == "prod 01":
+    ok("itemfilter sort title_asc -> naam A-Z")
+else:
+    bad("itemfilter sort title_asc galat")
+
+_chips = _itf.summary(_itf.norm_filter({"stock": "yes", "min_count": "5",
+                                         "hub": "hub a", "sort": "cod_desc"}))
+_ckeys = [x["key"] for x in _chips]
+if ({"stock", "min_count", "hub", "sort"} <= set(_ckeys)
+        and all("label" in x for x in _chips)):
+    ok("itemfilter.summary -> %d chips (stock/min_count/hub/sort)" % len(_chips))
+else:
+    bad("itemfilter.summary -> %s" % _ckips)
+
+# ── 7B.2 FILTER BEFORE PAGINATION (API) - pehle current-page-only bug tha ─
+import app as _app_mod
+_saved_item_rows = _app_mod._item_rows
+try:
+    _app_mod._item_rows = lambda filt=None: [dict(r) for r in _ITF_ROWS]
+    _r = c.get("/api/item-list?stock=yes&per_page=10")
+    _j = _r.get_json() or {}
+    if (_r.status_code == 200 and _j.get("total") == 29
+            and len(_j.get("items") or _j.get("rows") or []) == 10):
+        ok("GET /api/item-list?stock=yes -> total 29 (sab rows, page 10 nahi)")
+    else:
+        bad("GET /api/item-list filter-before-pagination -> %s %s"
+            % (_r.status_code, _j.get("total")))
+    if _j.get("filter_chips"):
+        ok("GET /api/item-list -> filter_chips bhi bhejta hai (%d)"
+           % len(_j.get("filter_chips") or []))
+    else:
+        bad("GET /api/item-list -> filter_chips missing")
+    _r = c.get("/api/item-list?min_count=100&max_count=109&per_page=5")
+    _j = _r.get_json() or {}
+    if _j.get("total") == 10:
+        ok("GET /api/item-list count range -> total 10")
+    else:
+        bad("GET /api/item-list count range -> %s" % _j.get("total"))
+
+    # ── 7B.3 RESOLVE - sab pages ke matching products ──
+    _r = c.post("/api/item-list/resolve",
+                json={"filter": {"stock": "yes"}})
+    _j = _r.get_json() or {}
+    if (_r.status_code == 200 and _j.get("total") == 29
+            and len(_j.get("keys") or []) == 29
+            and len(_j.get("pairs") or []) == 29
+            and _j.get("shipment_total") == 29):
+        ok("POST /api/item-list/resolve -> 29 products (har page ka)")
+    else:
+        bad("POST /api/item-list/resolve -> %s %s"
+            % (_r.status_code, _j.get("total")))
+
+    # ── 7B.4 DELETE - preview + mode (confirm nahi bheja -> kuch delete nahi) ─
+    _r = c.post("/api/item-list/delete",
+                json={"filter": {"stock": "yes"}, "mode": "filtered"})
+    _j = _r.get_json() or {}
+    if (_r.status_code == 200 and _j.get("ok") and _j.get("preview")
+            and _j.get("mode") == "filtered" and _j.get("products") == 29
+            and _j.get("shipments") == 29):
+        ok("POST /api/item-list/delete filtered -> preview (29 products)")
+    else:
+        bad("POST /api/item-list/delete filtered -> %s %s"
+            % (_r.status_code, _j))
+    _r = c.post("/api/item-list/delete",
+                json={"filter": {"stock": "yes"}, "mode": "selected",
+                      "keys": ["prod 04", "prod 08"]})
+    _j = _r.get_json() or {}
+    if (_r.status_code == 200 and _j.get("mode") == "selected"
+            and _j.get("products") == 2 and _j.get("shipments") == 2):
+        ok("POST /api/item-list/delete selected -> sirf 2 products")
+    else:
+        bad("POST /api/item-list/delete selected -> %s %s"
+            % (_r.status_code, _j.get("products")))
+    # ⚠️ confirm="DELETE" kabhi nahi bhejte - selftest me real delete nahi hona
+    #    chahiye. Sirf preview path test hota hai.
+finally:
+    _app_mod._item_rows = _saved_item_rows
+
+# ── 7B.5 SHOW EXCLUDED (shipments view) ───────────────────────────────────
+_r = c.get("/api/shipments?per_page=1")
+_j1 = _r.get_json() or {}
+_r = c.get("/api/shipments?per_page=1&show_hidden=1")
+_j2 = _r.get_json() or {}
+if (_r.status_code == 200 and _j1.get("show_hidden") is False
+        and _j2.get("show_hidden") is True):
+    ok("GET /api/shipments -> show_hidden flag 0/1 dono sahi")
+else:
+    bad("GET /api/shipments show_hidden flag -> %s / %s"
+        % (_j1.get("show_hidden"), _j2.get("show_hidden")))
+if (isinstance(_j1.get("exclusion"), dict)
+        and "rules" in (_j1.get("exclusion") or {})):
+    ok("GET /api/shipments -> exclusion breakdown bhejta hai")
+else:
+    bad("GET /api/shipments -> exclusion breakdown missing")
+if int(_j2.get("total") or 0) >= int(_j1.get("total") or 0):
+    ok("show_hidden=1 -> hidden shipments bhi dikhti hain (%s >= %s)"
+       % (_j2.get("total"), _j1.get("total")))
+else:
+    bad("show_hidden=1 total %s < normal %s"
+        % (_j2.get("total"), _j1.get("total")))
+
+from core import store as _store_mod
+_saved_ex_sql = _store_mod._exclusion_sql
+try:
+    _store_mod._exclusion_sql = lambda table="shipments": (
+        "UPPER(shipment_id) NOT LIKE ?", ["X%"])
+    _w1, _a1, _o1 = _store_mod._shipment_filter(show_hidden=False)
+    _w2, _a2, _o2 = _store_mod._shipment_filter(show_hidden=True)
+    if "NOT LIKE" in (_w1 or "") and "NOT LIKE" not in (_w2 or ""):
+        ok("store._shipment_filter -> show_hidden=True exclusion bypass karta hai")
+    else:
+        bad("store._shipment_filter show_hidden bypass nahi hua: %r / %r"
+            % (_w1, _w2))
+finally:
+    _store_mod._exclusion_sql = _saved_ex_sql
+
+# ── 7B.6 BRIDGE BULK (delivery boy) - offline target resolution ────────────
+from core import bridgebulk as _bb
+
+class _BBLeads(object):
+    @staticmethod
+    def team():
+        return [{"mobile": "1111111111", "name": "Test DP", "role": "dp",
+                 "active": True}]
+
+    @staticmethod
+    def assignments():
+        return {"ZZBB0001": {"dp": "1111111111", "tc": "2222222222"}}
+
+
+class _BBDP(object):
+    @staticmethod
+    def area_map():
+        return {"1111111111": {"mobile": "1111111111", "name": "Test DP",
+                               "pincodes": ["432101"]}}
+
+
+class _BBAdv(object):
+    @staticmethod
+    def bridge_for(side, mob):
+        return ""
+
+_sb_leads, _sb_dpareas, _sb_advance = _bb.leads, _bb.dpareas, _bb.advance
+try:
+    _bb.leads, _bb.dpareas, _bb.advance = _BBLeads, _BBDP, _BBAdv
+    _di = _bb.dp_info("1111111111")
+    if (_di.get("ok") and _di.get("name") == "Test DP"
+            and _di.get("pincodes") == ["432101"]):
+        ok("bridgebulk.dp_info -> name + pincodes")
+    else:
+        bad("bridgebulk.dp_info -> %s" % _di)
+    _di = _bb.dp_info("9999999999")
+    if not _di.get("ok"):
+        ok("bridgebulk.dp_info (unknown dp) -> error")
+    else:
+        bad("bridgebulk.dp_info unknown dp -> %s" % _di)
+    _tg = _bb.target_ids("1111111111", scope="assigned")
+    if (_tg.get("ok") and _tg.get("matched") == 1
+            and _tg.get("need_bridge") == 1
+            and _tg.get("ids") == ["ZZBB0001"]):
+        ok("bridgebulk.target_ids assigned -> 1 shipment")
+    else:
+        bad("bridgebulk.target_ids assigned -> %s" % _tg)
+    _tg = _bb.target_ids("1111111111", scope="galat-scope")
+    if not _tg.get("ok"):
+        ok("bridgebulk.target_ids (unknown scope) -> error")
+    else:
+        bad("bridgebulk.target_ids unknown scope -> %s" % _tg)
+finally:
+    _bb.leads, _bb.dpareas, _bb.advance = _sb_leads, _sb_dpareas, _sb_advance
+
+# ── 7B.7 UI / JS wiring ────────────────────────────────────────────────────
+_html7b = open(os.path.join(ROOT, "templates", "index.html"),
+               encoding="utf-8").read()
+for _id in ("ilFApply", "ilFReset", "ilFStock", "ilFMinCount", "ilFMaxCod",
+            "ilFHub", "ilFGrp", "ilFVars", "ilFExcl", "ilFIncl", "ilFSort",
+            "ilFChips", "ilDelScope", "ilMatchAllBtn", "shShowHidden",
+            "brRunBtn", "brPreviewBtn", "brDp", "brScope"):
+    if ('id="%s"' % _id) in _html7b:
+        ok("UI -> %s present" % _id)
+    else:
+        bad("UI -> %s missing" % _id)
+
+_js7b = open(os.path.join(ROOT, "static", "js", "app.js"),
+             encoding="utf-8").read()
+for _needle, _lbl in (("ilFilterParams", "advanced filter params"),
+                      ("ilSelectAllMatching", "select all matching"),
+                      ("/api/item-list/resolve", "resolve API call"),
+                      ("/api/item-list/delete", "delete API call"),
+                      ("ilRenderChips", "filter chips render"),
+                      ("restoreView", "reload pe same page"),
+                      ("shShowHidden", "show excluded toggle"),
+                      ("brPreview", "bridge preview"),
+                      ("brRun", "bridge run"),
+                      ("/api/bridge/bulk", "bridge bulk API")):
+    if _needle in _js7b:
+        ok("JS -> %s wired" % _lbl)
+    else:
+        bad("JS -> %s missing" % _lbl)
+
+
 section("8. SECRET SCAN")
 import re as _re
 SECRET_PAT = ["Ekart@" + "Lavaka", "Lavaka" + "#2026"]

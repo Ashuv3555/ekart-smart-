@@ -479,17 +479,22 @@ def _index(items):
     return idx
 
 
-def match(item_text, items=None):
+def match(item_text, items=None, idx=None):
     """Item names string se matching products.
 
     Returns [{"keyword":..., "category":..., "available":..., "qty":...}]
+
+    `idx` - pehle se banaya hua index pass karo (6,000+ rows me har row
+    ke liye sort dobara karna slow tha).
     """
     t = _norm(item_text)
     if not t:
         return []
     out = []
     seen = set()
-    for p in (_index(items if items is not None else products())):
+    its = idx if idx is not None else _index(
+        items if items is not None else products())
+    for p in its:
         k = p.get("key") or ""
         if k and k in t and k not in seen:
             seen.add(k)
@@ -497,7 +502,7 @@ def match(item_text, items=None):
     return out
 
 
-def availability(item_text, items=None):
+def availability(item_text, items=None, idx=None):
     """Order ka item-names -> availability summary.
 
     {"available": True|False|None, "products": [...], "qty": int|None}
@@ -506,7 +511,7 @@ def availability(item_text, items=None):
       available = None   -> koi match hi nahi (ya unclear)
     """
     its = items if items is not None else products()
-    ms = match(item_text, its)
+    ms = match(item_text, its, idx=idx)
     if not ms:
         return {"available": None, "products": [], "qty": None,
                 "label": "not in product list"}

@@ -1,0 +1,194 @@
+"""BRIDGE NUMBERS - delivery boy ke liye bulk banaiye.
+
+Pehle sirf ek shipment ka bridge banaya ja sakta tha (`/api/bridge/<sid>`)
+aur wo bhi telecaller ke mobile se. Delivery boy ko apne area ke saare
+shipments ke liye ek saath bridge number banane ka koi button nahi tha.
+
+Yeh module:
+  * target shipments dhoondta hai (assignment / pincodes / hub / all)
+  * jinme bridge number pehle se hai unhe skip karta hai
+  * background job chala ke TMS se bridge numbers laata hai (6 parallel)
+  * har shipment ka bridge `data/bridge.json` me save karta hai
+  * delivery boy ka apna bridge `private/bridge_sides.json` me save karta hai
+"""
+import os
+import time
+
+from core import advance, dpareas, ingest, leads, sq, store, tms
+
+
+def _norm_mobile(m):
+    d = "".join(ch for ch in str(m or "") if ch.isdigit())
+    if len(d) == 10 and d[0] in "6789":
+        return d
+    if len(d) == 12 and d.startswith("91"):
+        return d[2:]
+    return d
+
+
+def dp_info(mobile):
+    """Delivery boy ki info (name, role, pincodes, existing bridge)."""
+    mob = _norm_mobile(mobile)
+    if not mob:
+        return {"ok": False, "error": "delivery boy mobile number required"}
+    mem = {m["mobile"]: m for m in leads.team()}
+    m = mem.get(mob) or {}
+    areas = dpareas.area_map()
+    area = areas.get(mob) or {}
+    if not m and not area:
+        return {"ok": False,
+                "error": "%s team me nahi hai (Team Members me add karo)" % mob}
+    return {"ok": True, "mobile": mob,
+            "name": m.get("name") or area.get("name") or mob,
+            "role": m.get("role") or "dp",
+            "active": m.get("active", True) is not False,
+            "pincodes": area.get("pincodes") or [],
+            "bridge": advance.bridge_for("dp", mob),
+            "in_team": bool(m)}
+
+
+def _assigned_ids(mob):
+    """Us delivery boy ke assigned shipments."""
+    out = []
+    for sid, rec in (leads.assignments() or {}).items():
+        if str((rec or {}).get("dp") or "") == mob:
+            out.append(str(sid))
+    return out
+
+
+def _hub_ids(hub):
+    """Hub ke shipments - SQL se (RAM me sab rows nahi)."""
+    w, p = store._exclusion_sql("shipments")
+    parts = ["delivery_hub = ?"]
+    args = [str(hub or "")]
+    if w:
+        parts.append(w)
+        args.extend(p)
+    out = []
+    for r in sq.iter_shipments(" AND ".join(parts), args):
+        out.append(str(r.get("shipment_id") or ""))
+    return [x for x in out if x]
+
+
+def _pincode_ids(pins):
+    """Pincode ke shipments - SQL se."""
+    pins = [str(p).strip() for p in (pins or []) if str(p).strip()]
+    if not pins:
+        return []
+    w, p = store._exclusion_sql("shipments")
+    marks = ",".join("?" for _ in pins)
+    parts = ["delivery_pincode IN (%s)" % marks]
+    args = list(pins)
+    if w:
+        parts.append(w)
+        args.extend(p)
+    out = []
+    for r in sq.iter_shipments(" AND ".join(parts), args):
+        out.append(str(r.get("shipment_id") or ""))
+    return [x for x in out if x]
+
+
+def target_ids(mobile, scope="assigned", hub="", limit=300,
+               skip_existing=True, include_delivered=False):
+    """Target shipments + counts (preview ke liye)."""
+    info = dp_info(mobile)
+    if not info.get("ok"):
+        return info
+    mob = info["mobile"]
+    scope = (scope or "assigned").lower()
+    if scope == "assigned":
+        ids = _assigned_ids(mob)
+    elif scope == "pincodes":
+        ids = _pincode_ids(info.get("pincodes") or [])
+    elif scope == "hub":
+        ids = _hub_ids(hub)
+    elif scope == "all":
+        w, p = store._exclusion_sql("shipments")
+        ids = [str(x) for x in sq.shipment_ids(w, p)]
+    else:
+        return {"ok": False, "error": "unknown scope %s" % scope}
+    # excluded (hidden) shipments skip
+    try:
+        ids = [i for i in ids if not store.is_excluded(i)]
+    except Exception:
+        pass
+    already = 0
+    delivered = 0
+    try:
+        have = ingest.read_bridge(store.DATA_DIR) or {}
+    except Exception:
+        have = {}
+    # Delivered / Delivery_Update ke liye bridge number nahi banata
+    delivered_ids = set()
+    if not include_delivered and ids:
+        try:
+            marks = ",".join("?" for _ in ids[:3000])
+            for _r in sq.iter_shipments(
+                    "shipment_id IN (%s)" % marks, ids[:3000]):
+                _st = str(_r.get("status") or "").strip().lower()
+                if _st in ("delivered", "delivery_update"):
+                    delivered_ids.add(str(_r.get("shipment_id") or ""))
+        except Exception:
+            delivered_ids = set()
+    keep = []
+    for sid in ids:
+        if sid in delivered_ids:
+            delivered += 1
+            continue
+        if skip_existing and (have.get(sid) or {}).get("bridge"):
+            already += 1
+            continue
+        keep.append(sid)
+    keep.sort()
+    capped = keep[:max(1, int(limit or 300))]
+    return {"ok": True, "mobile": mob, "name": info.get("name"),
+            "scope": scope, "hub": hub,
+            "pincodes": info.get("pincodes") or [],
+            "matched": len(ids), "already_have_bridge": already,
+            "delivered_skipped": delivered,
+            "need_bridge": len(keep), "taking": len(capped),
+            "ids": capped,
+            "existing_bridge": info.get("bridge") or ""}
+
+
+def run_bridge_bulk(mobile, scope="assigned", hub="", limit=300,
+                    progress=None, include_delivered=False):
+    """Bridge numbers banao (blocking - background job me chalta hai)."""
+    t = target_ids(mobile, scope=scope, hub=hub, limit=limit,
+                   include_delivered=include_delivered)
+    if not t.get("ok"):
+        return t
+    ids = t["ids"]
+    if not ids:
+        return {"ok": True, "made": 0, "message": "No shipment needs a bridge "
+                "number", "target": t}
+    stats = {}
+
+    def _prog(done, total, msg):
+        if progress:
+            progress(done, total, msg)
+
+    res = tms.bridge_many(ids, phone=t["mobile"], timeout=180,
+                          progress=_prog, stats=stats)
+    good = {}
+    for sid, rec in (res or {}).items():
+        if (rec or {}).get("bridge"):
+            good[sid] = rec
+    if good:
+        try:
+            ingest.merge_bridge(good, store.DATA_DIR)
+        except Exception:
+            pass
+    # delivery boy ka APNA bridge number save karo (dp side)
+    if good:
+        try:
+            advance.set_bridges("dp", t["mobile"], good)
+        except Exception:
+            pass
+    return {"ok": True, "made": len(good), "failed": len(ids) - len(good),
+            "total": len(ids), "target": {k: v for k, v in t.items()
+                                         if k != "ids"},
+            "bridge": (advance.bridge_for("dp", t["mobile"]) or ""),
+            "sample": [{"shipment_id": k, "bridge": v.get("bridge"),
+                        "pin": v.get("pin") or ""}
+                       for k, v in list(good.items())[:10]]}

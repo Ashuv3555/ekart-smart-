@@ -451,8 +451,12 @@ def _num(v):
 def _shipment_filter(q=None, status=None, group=None, hub=None, tier=None,
                      stype=None, delivered=None, promise=None, bag=None,
                      attempts=None, days=None, from_date=None, to_date=None,
-                     sort="shipment_id", order="asc"):
-    """Shipment filters -> (where_sql, params, order_sql)."""
+                     sort="shipment_id", order="asc", show_hidden=False):
+    """Shipment filters -> (where_sql, params, order_sql).
+
+    `show_hidden=True` -> exclusion rules (prefix / 4th-char / status / RTO)
+    IGNORE hoti hain - admin ko hidden data dekhna ho tab.
+    """
     status = status or []
     group = group or []
     hub = hub or []
@@ -472,7 +476,7 @@ def _shipment_filter(q=None, status=None, group=None, hub=None, tier=None,
     if isinstance(bag, str):
         bag = [bag]
 
-    where, params = _exclusion_sql("shipments")
+    where, params = ("", []) if show_hidden else _exclusion_sql("shipments")
     parts = [where] if where else []
     args = list(params)
 
@@ -543,13 +547,18 @@ def _shipment_filter(q=None, status=None, group=None, hub=None, tier=None,
 def query(q=None, status=None, group=None, hub=None, tier=None,
           stype=None, delivered=None, promise=None, bag=None,
           attempts=None, days=None, from_date=None, to_date=None,
-          sort="shipment_id", order="asc", page=1, per_page=50):
-    """Filter + sort + paginate shipments (SQL - fast + low RAM)."""
+          sort="shipment_id", order="asc", page=1, per_page=50,
+          show_hidden=False):
+    """Filter + sort + paginate shipments (SQL - fast + low RAM).
+
+    `show_hidden=True` -> exclusion rules ignore (hidden data dekho).
+    """
     load()
     wsql, args, order_sql = _shipment_filter(
         q=q, status=status, group=group, hub=hub, tier=tier, stype=stype,
         delivered=delivered, promise=promise, bag=bag, attempts=attempts,
-        days=days, from_date=from_date, to_date=to_date, sort=sort, order=order)
+        days=days, from_date=from_date, to_date=to_date, sort=sort, order=order,
+        show_hidden=show_hidden)
 
     total = sq.shipment_count(wsql, args)
     if int(per_page or 0) == 0:
