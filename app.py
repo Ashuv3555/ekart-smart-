@@ -1793,6 +1793,41 @@ def api_bulk_bags_file():
     return jsonify({"ok": True, "count": len(bags), "ids": bags})
 
 
+@app.route("/api/bulk-bags/daily", methods=["GET", "POST"])
+def api_bulk_bags_daily():
+    """DAILY AUTO-RUN - roz 5000 bag IDs (master list se) + unki shipments.
+
+    POST body: {"bag_ids": "<text or list>"} -> master list set karo
+    POST query ?run=1 -> turant chala do (scheduler ke wait me nahi)
+    GET  -> status (kitne bache, last run kab hua)
+
+    Master list se roz DAILY_HOUR (server local = UTC, 3 UTC = 08:30 IST)
+    par 5000 UNPROCESSED IDs uthakar bag-multi-track + shipments phase
+    chalta hai. Jo IDs pehle found/missing ho chuke hain wo skip hote
+    hain - isliye har din naye 5000 hi process hote hain.
+    """
+    if request.method == "GET":
+        return jsonify(bulkbags.master_status())
+    p = request.get_json(silent=True) or {}
+    raw = p.get("bag_ids")
+    if raw is None:
+        raw = p.get("ids")
+    if raw is None:
+        raw = p.get("text")
+    if raw is not None:
+        r = bulkbags.set_master_list(raw)
+        if not r.get("ok"):
+            return jsonify(r), 400
+        if request.args.get("run") not in ("1", "true", "yes"):
+            return jsonify(r)
+    try:
+        r = bulkbags.daily_tick()
+    except Exception as e:
+        return jsonify({"ok": False,
+                        "error": "%s: %s" % (type(e).__name__, e)}), 500
+    return jsonify(r)
+
+
 @app.route("/api/bulk-bags/missing")
 def api_bulk_bags_missing():
     """Wo bag IDs jo TMS me nahi mile (download karne ke liye).
@@ -4725,6 +4760,14 @@ def _start_schedulers():
             print("[SCHED] %s scheduler started" % name, flush=True)
         except Exception as e:
             print("[SCHED] %s scheduler failed: %s" % (name, e), flush=True)
+    try:
+        threading.Thread(target=bulkbags.daily_scheduler_thread,
+                         daemon=True).start()
+        print("[SCHED] BULKBAGS-DAILY scheduler started "
+              "(%d bags/day @ hour %s)" % (bulkbags.DAILY_BAGS,
+                                           bulkbags.DAILY_HOUR), flush=True)
+    except Exception as e:
+        print("[SCHED] BULKBAGS-DAILY scheduler failed: %s" % e, flush=True)
     try:
         threading.Thread(target=_job_watchdog, daemon=True).start()
         print("[SCHED] job watchdog started", flush=True)

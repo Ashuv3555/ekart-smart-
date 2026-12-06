@@ -30,8 +30,9 @@ except ImportError:                     # direct module import
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
+# ⚠️ 06-Dec: PRIMARY = Hostinger (humanrightswing.in), fallback = byethost.
 RELAY_URL = os.environ.get(
-    "EKART_RELAY_URL", "https://ekart.byethost7.com/api/relay.php")
+    "EKART_RELAY_URL", "https://humanrightswing.in/api/relay.php")
 TMS_BASE = os.environ.get("EKART_TMS_BASE", "http://10.24.1.71")
 PREFER_HOST = os.environ.get("EKART_PREFER_HOST", "DESKTOP-3631OUD")
 MAX_CHUNK = int(os.environ.get("EKART_MAX_CHUNK", "3000"))
@@ -49,11 +50,25 @@ BAG_SPLIT_WORKERS = int(os.environ.get("EKART_BAG_SPLIT_WORKERS", "6"))
 #    375 IDs/s. Ab 6-12 parallel chunks -> 500+ IDs/s.
 #    Har parallel chunk = 1 relay push + 1 TMS call (batched protocol
 #    me poora wave 1 push + 1 fetch).
-BULK_WORKERS = int(os.environ.get("EKART_BULK_WORKERS", "12"))
+BULK_WORKERS = int(os.environ.get("EKART_BULK_WORKERS", "24"))
 # Ek relay wave me kitne requests push/fetch kare (batched protocol)
-BATCH_MAX = int(os.environ.get("EKART_BATCH_MAX", "60"))
+# ⚠️ 06-Dec: 60 -> 100. Worker 24 threads me execute karta hai, par
+#    RELAY 60+ requests ek push me rakh leta hai - app ko ek wave me
+#    100 probes bhejni ho to 100 ki zaroorat hai (proxy_push_many me
+#    PHP post_max_size 600 KB se bache rehte hain).
+BATCH_MAX = int(os.environ.get("EKART_BATCH_MAX", "100"))
 # kitni split rounds tak jaaye (300 -> 150 -> 75 -> ... 1)
 BAG_MAX_DEPTH = int(os.environ.get("EKART_BAG_MAX_DEPTH", "12"))
+# ⚠️ BAG SPLIT STRATEGY (06-Dec speed fix)
+#    "Bags not found" = ALL-OR-NOTHING (ek galat ID se poora batch doob
+#    jaata hai). Pehle har failing chunk ko 4-way todte the aur phir
+#    wahi ladder 5-6 levels chala tha (300 -> 75 -> 19 -> 5 -> 2 -> 1).
+#    Ab: chhote failing chunk ko 1-1 ID me tod kar EK parallel wave me
+#    probe karte hain - 1 round trip me pata chalta hai kaunsa ID galat
+#    hai. Bade chunk (>64) abhi bhi 4-way split (kam calls).
+#    Isse "100 me se 99 sahi + 1 galat" wala case 1 round trip me solve
+#    hota hai (pehle 4-5 levels = 1-2 min).
+BAG_PROBE_MAX = int(os.environ.get("EKART_BAG_PROBE_MAX", "64"))
 # ⚠️ TMS bade batch me PARTIAL data deta hai - 200 (success) aata hai par
 #    sirf kuch hi bag/shipment IDs ka data hota hai (baaki chupke se drop).
 #    Live proof (988 bag IDs, 4 calls): sent=300 -> got=16 / 69 / 52.
@@ -64,7 +79,10 @@ BAG_SHRINK = (300, 75, 15, 5, 1)
 # ek call-round me max kitne TMS calls (budget khatam par leftover queue
 # me chala jata hai - background job usse baad me chhote chunk me check
 # karta hai)
-CALL_BUDGET = int(os.environ.get("EKART_TMS_CALL_BUDGET", "60"))
+# ⚠️ 06-Dec: 60 -> 400. Individual-probe strategy me ek 300-ID chunk
+#    poori tarah fail hone par 300 single probes lag sakte hain - 60 ka
+#    budget beech me kat jata tha aur data "unconfirmed" chhod deta tha.
+CALL_BUDGET = int(os.environ.get("EKART_TMS_CALL_BUDGET", "400"))
 # same shipment multi-track ke liye
 SHIP_MAX_CHUNK = int(os.environ.get("EKART_SHIP_MAX_CHUNK", "3000"))
 CFG_TTL = int(os.environ.get("EKART_CFG_TTL", "240"))
@@ -1264,6 +1282,11 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
                 return []
             if counters.get("calls", 0) >= budget or depth >= BAG_MAX_DEPTH:
                 return []
+            # ⚠️ 06-Dec SPEED FIX: chhota leftover -> 1-1 ID parallel probe
+            #    (1 round trip) - ladder (300->75->15->5->1) me 4-5 levels
+            #    lagte the.
+            if len(leftover) <= BAG_PROBE_MAX:
+                return [([x], depth + 1, True) for x in leftover]
             nxt = _next_size(len(ch))
             if nxt and nxt < len(ch):
                 _bump("split")
@@ -1296,6 +1319,10 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
                     part.update(ch)
                     return []
                 _bump("split")
+                # ⚠️ 06-Dec SPEED FIX: chhota failing chunk -> 1-1 ID
+                #    parallel probe (1 round trip) - ladder nahi.
+                if len(ch) <= BAG_PROBE_MAX:
+                    return [([x], depth + 1, True) for x in ch]
                 # 4-way split (06-Dec speed fix) - depth 8-9 levels ->
                 # 4-5 levels. Wave = 4 parallel calls.
                 parts = _split_parts(ch, 4)
@@ -1584,8 +1611,15 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
                     part.update(ch)
                     return []
                 _bump("split")
-                # 4-way split (06-Dec speed fix) - depth 8-9 levels ->
-                # 4-5 levels. Wave = 4 parallel calls.
+                # ── 06-Dec SPEED FIX: individual parallel probe ──────────
+                #   Chhota failing chunk (≤ BAG_PROBE_MAX) -> har ID ko
+                #   ALAG call me bhejo, sab EK parallel wave me.
+                #   Worker 24 threads me chala hai -> 64 IDs = ~3 rounds.
+                #   Isse "100 me 99 sahi + 1 galat" 1-2 round trip me
+                #   solve hota hai (pehle 4-5 levels = 1-2 MINUTE).
+                if len(ch) <= BAG_PROBE_MAX:
+                    return [([x], depth + 1, True) for x in ch]
+                # Bade chunk: 4-way split (depth 8-9 levels -> 4-5 levels)
                 parts = _split_parts(ch, 4)
                 return [(p, depth + 1, True) for p in parts]
             miss.update(ch)

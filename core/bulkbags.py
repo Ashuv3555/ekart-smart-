@@ -56,6 +56,21 @@ SHIPMENTS_FILE = os.path.join(PRIVATE_DIR, "bulk_bags_shipments.txt")
 NEXT_FILE = os.path.join(PRIVATE_DIR, "bulk_bags_next.txt")
 NEXT_META = os.path.join(PRIVATE_DIR, "bulk_bags_next.json")
 
+# ── DAILY AUTO RUN (06-Dec) ────────────────────────────────────────────────
+# User: "humara DAILY 5K BAGS RUN KARNE HAI QUEUE me, aur unki SHIPMENTS
+# ko bhi check karna hai - poora process automatic ho."
+# MASTER_FILE me admin (ya API) poori list rakhta hai. Har din scheduler
+# us list se 5000 UNPROCESSED IDs uthakar bag-multi-track + shipments
+# phase chala deta hai. Jo IDs pehle ho chuke hain (found/missing) wo
+# skip hote hain - isliye har din naye 5000 hi jate hain.
+MASTER_FILE = os.path.join(PRIVATE_DIR, "bulk_bags_master.txt")
+DAILY_STATE = os.path.join(PRIVATE_DIR, "bulk_bags_daily.json")
+# Roz kitne bag IDs (user: 5K)
+DAILY_BAGS = int(os.environ.get("EKART_BAGB_DAILY", "5000"))
+# Kin local hour pe chalao (server UTC hai - 3 UTC = 08:30 IST).
+# EKART_BAGB_DAILY_HOUR=0 -> kisi bhi waqt check karo (manual trigger).
+DAILY_HOUR = int(os.environ.get("EKART_BAGB_DAILY_HOUR", "3"))
+
 # ── PREVIOUS LIST ARCHIVE ────────────────────────────────────────────────
 # Nayi list start hone se pehle purani list ke results (found / missing /
 # shipments / ID list) yahan archive ho jate hain - kabhi wipe nahi hote.
@@ -80,7 +95,10 @@ BAG_SIZES = tuple(int(x) for x in os.environ.get(
 SHIP_SIZES = tuple(int(x) for x in os.environ.get(
     "EKART_BAGB_SHIP_SIZES", "300,75,15,1").split(",") if str(x).strip())
 # queue se kitne chunks ek saath chalein
-QUEUE_PARALLEL = int(os.environ.get("EKART_BAGB_PARALLEL", "6"))
+# ⚠️ 06-Dec speed fix: 6 -> 24. Worker ke paas 24 proxy threads hain -
+#    6 chunks par hum worker ka sirf 25% use kar rahe the (6 concurrent
+#    TMS calls). 24 par worker saturated hota hai.
+QUEUE_PARALLEL = int(os.environ.get("EKART_BAGB_PARALLEL", "24"))
 # ek chunk kitni baar retry ho sakta hai
 MAX_TRIES = int(os.environ.get("EKART_BAGB_MAX_TRIES", "3"))
 # har kitne chunk ke baad bags.json me merge karo (poora file dobara
@@ -129,6 +147,10 @@ def _write_json(path, data):
         return True
     except Exception:
         return False
+
+
+def _read_json(path, default=None):
+    return _read(path, default if default is not None else {})
 
 
 def _read_state():
@@ -611,13 +633,19 @@ def _worker_check(st):
 def _phase_multi(st, bags, progress):
     """Bag IDs -> TMS bag records (QUEUE se, chunk by chunk)."""
     queue = st.get("queue") or []
+    known_missing = set(_read_lines(MISSING_FILE))
+    # ⚠️ 06-Dec speed fix: CONFIRMED-missing bag IDs (jinke liye TMS ne
+    #    single-ID probe par bola "not found") dobara TMS ko NAHI bhejte.
+    #    Pehle har run me wahi galat IDs phir se jaate the -> chunk fail ->
+    #    split ladder (1-2 min per chunk). Filtering `_run_chunks` me hoti
+    #    hai (range items ka index toota nahi).
     if not queue:
         queue = _build_queue(len(bags), BAG_CHUNK)
         st["queue"] = queue
+        st["skipped_known_missing"] = len(known_missing)
         _write_state(st)
     st["phase"] = "multi"
     _write_state(st)
-    known_missing = set(_read_lines(MISSING_FILE))
     known_found = set(_read_lines(FOUND_FILE))
     pending_merge = {}
     merged = 0
@@ -837,6 +865,9 @@ def _run_chunks(batch, source, fetch, sizes, known_missing, on_chunk=None):
     def _run_one(c):
         """Ek queue item ko chalao - (c, ids, miss_set, part_set, stats)."""
         ids = _item_ids(c, source)
+        # ⚠️ 06-Dec: CONFIRMED-missing IDs dobara TMS ko mat bhejo.
+        if known_missing:
+            ids = [i for i in ids if i not in known_missing]
         if not ids:
             c["state"] = "done"
             c["found"] = 0
@@ -855,6 +886,9 @@ def _run_chunks(batch, source, fetch, sizes, known_missing, on_chunk=None):
     try:
         for c in batch:
             ids = _item_ids(c, source)
+            # ⚠️ 06-Dec: known-missing skip (0 TMS calls)
+            if known_missing:
+                ids = [i for i in ids if i not in known_missing]
             if not ids:
                 c["state"] = "done"
                 c["found"] = 0
@@ -1161,6 +1195,93 @@ def _phase_detail(st, progress):
     st["errors"] = errors
     st["phase"] = "done"
     _write_state(st)
+
+
+# ── DAILY AUTO RUN (06-Dec) ────────────────────────────────────────────────
+def set_master_list(bag_ids):
+    """Master list set karo (roz 5000 bag IDs isme se nikalenge).
+
+    Returns: {"ok": True, "count": N, "pending": M}
+    """
+    bags = parse_bags(bag_ids)
+    if not bags:
+        return {"ok": False, "error": "No bag IDs found in the list"}
+    _write_lines(MASTER_FILE, bags)
+    done = set(_read_lines(FOUND_FILE)) | set(_read_lines(MISSING_FILE))
+    todo = [b for b in bags if b not in done]
+    return {"ok": True, "count": len(bags), "pending": len(todo),
+            "daily": DAILY_BAGS}
+
+
+def master_status():
+    """Master list ka status (kitne bache, agla run kab hai)."""
+    bags = _read_lines(MASTER_FILE)
+    done = set(_read_lines(FOUND_FILE)) | set(_read_lines(MISSING_FILE))
+    todo = [b for b in bags if b not in done]
+    ds = _read_json(DAILY_STATE, {})
+    st = _read_state()
+    return {"ok": True, "master": len(bags), "done": len(bags) - len(todo),
+            "pending": len(todo), "daily": DAILY_BAGS,
+            "hour": DAILY_HOUR, "last_run": ds.get("last_day") or "",
+            "last_taken": ds.get("taken") or 0,
+            "job_status": st.get("status") or "idle",
+            "job_running": _run_lock.locked()}
+
+
+def daily_tick(now=None):
+    """Roz ka auto-run (agar is time par list bachi hai to chala do).
+
+    Manual trigger bhi yahi se hota hai (force=True).
+    """
+    now = float(now or time.time())
+    lt = time.localtime(now)
+    day = time.strftime("%Y-%m-%d", lt)
+    ds = _read_json(DAILY_STATE, {})
+    if ds.get("last_day") == day:
+        return {"ok": True, "skipped": True, "reason": "already ran today"}
+    if DAILY_HOUR and lt.tm_hour != DAILY_HOUR:
+        return {"ok": True, "skipped": True, "reason": "not the scheduled hour",
+                "hour": DAILY_HOUR, "now": lt.tm_hour}
+    master = _read_lines(MASTER_FILE)
+    if not master:
+        return {"ok": True, "skipped": True, "reason": "no master list"}
+    done = set(_read_lines(FOUND_FILE)) | set(_read_lines(MISSING_FILE))
+    todo = [b for b in master if b not in done]
+    if not todo:
+        _write_json(DAILY_STATE, {"last_day": day, "at": _stamp(), "taken": 0})
+        return {"ok": True, "skipped": True, "reason": "master list complete"}
+    # already koi job chal rahi hai? - chhedte nahi
+    st = _read_state()
+    if st.get("status") in ("running", "paused") and not st.get("admin_stopped"):
+        return {"ok": True, "skipped": True, "reason": "a job is already active"}
+    # worker (VPN laptop) online nahi to queue me maar ke nahi rakhenge
+    try:
+        w = tms.worker_online()
+        if not w.get("ok"):
+            return {"ok": True, "skipped": True,
+                    "reason": "VPN worker offline: %s" % (w.get("reason") or "")}
+    except Exception:
+        pass
+    take = todo[:DAILY_BAGS]
+    r = _start(take, with_shipments=True, with_detail=False,
+               continue_results=True)
+    _write_json(DAILY_STATE, {"last_day": day, "at": _stamp(),
+                               "taken": len(take), "left": len(todo) - len(take),
+                               "job_id": r.get("job_id")})
+    print("[BULKBAGS-DAILY] %s: %d bag IDs start (left %d)"
+          % (day, len(take), len(todo) - len(take)), flush=True)
+    return {"ok": True, "started": True, "taken": len(take),
+            "left": len(todo) - len(take), "job_id": r.get("job_id")}
+
+
+def daily_scheduler_thread():
+    """Background thread - roz DAILY_HOUR par 5000 bags chalao."""
+    while True:
+        time.sleep(180)
+        try:
+            daily_tick()
+        except Exception as e:
+            print("[BULKBAGS-DAILY] %s: %s" % (type(e).__name__, e), flush=True)
 
 
 # ── boot resume ──────────────────────────────────────────────────────────
