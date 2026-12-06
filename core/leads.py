@@ -594,7 +594,11 @@ def pincode_map():
 
 
 def auto_assign(shipment_rows, by="admin", use_pincode=True):
-    """DP = pincode map se, fallback round-robin. TC = round-robin."""
+    """DP = pincode map se, fallback round-robin. TC = round-robin.
+
+    ⚠️ STOCK GATE (06-Dec): out-of-stock order ko delivery boy NAHI
+       milega (core/stockgate.py).
+    """
     mem = team_stats()
     dps = mem["dps"]
     tcs = mem["tcs"]
@@ -605,7 +609,18 @@ def auto_assign(shipment_rows, by="admin", use_pincode=True):
     dp_i = 0
     tc_i = 0
     n = 0
-    for s in shipment_rows:
+    blocked = []
+    rows = list(shipment_rows or [])
+    try:
+        from core import stockgate
+        rows, blocked = stockgate.gate_rows(rows, item_key="item_names")
+    except Exception:
+        blocked = []
+    blocked_by = {}
+    for _b in blocked:
+        _k = _b.get("_stock_reason") or "blocked"
+        blocked_by[_k] = blocked_by.get(_k, 0) + 1
+    for s in rows:
         sid = s.get("shipment_id")
         pin = str(s.get("delivery_pincode") or "").strip()
         dp = ""
@@ -621,7 +636,10 @@ def auto_assign(shipment_rows, by="admin", use_pincode=True):
         assign([sid], dp=dp, tc=tc, by=by)
         n += 1
     return {"ok": True, "assigned": n, "dp_used": len(dps),
-            "tc_used": len(tcs), "pincode_hits": len(pinmap)}
+            "tc_used": len(tcs), "pincode_hits": len(pinmap),
+            "stock_blocked": len(blocked),
+            "stock_blocked_by": blocked_by,
+            "stock_blocked_sample": blocked[:10]}
 
 
 def sync_to_sheet(ids=None, create_rows=True, detail_lookup=None):

@@ -696,7 +696,7 @@ def _tc_list():
 
 
 def assign_rows(rows, by="advance", tc=None, dp_by_pincode=True,
-                pin_map=None, dps=None, keep_tc=False):
+                pin_map=None, dps=None, keep_tc=False, stock_gate=True):
     """Pincode-wise DP assignment + EQUAL call distribution (ek file write).
 
     rows: [{shipment_id, pincode, dp?}]
@@ -707,6 +707,9 @@ def assign_rows(rows, by="advance", tc=None, dp_by_pincode=True,
                      telecaller milega (calls chal rahi hain to disturb
                      nahi hoti); sirf nayi leads ko sabse kam load wale
                      telecaller ke paas bheja jata hai.
+    stock_gate=True -> sirf IN-STOCK orders ko delivery boy milega
+                     (core/stockgate.py). Out-of-stock order ka DP
+                     skip hota hai, telecaller assignment chalti rehti hai.
     Returns {assigned, dp_used, pincode_hits, missing_pincode, tc_split}
     """
     if pin_map is None:
@@ -714,6 +717,36 @@ def assign_rows(rows, by="advance", tc=None, dp_by_pincode=True,
     if dps is None:
         dps = _dp_list()
     tcs = _tc_list()
+
+    # ── STOCK GATE (06-Dec) ────────────────────────────────────────────────
+    # Out-of-stock order ko delivery boy NAHI milega. Telecaller (calls)
+    # assignment chalti rehti hai - sirf DP block hota hai.
+    stock_blocked = []
+    _ok_rows = list(rows or [])
+    if stock_gate:
+        try:
+            from core import stockgate
+            # rows me item name nahi hota (run_rows sirf id+pin deta hai)
+            # - store se ek lookup me bhar lete hain
+            _miss_item = [str(r.get("shipment_id") or "")
+                          for r in (rows or [])
+                          if not (r.get("item") or r.get("item_names"))]
+            if _miss_item:
+                _imap = stockgate.items_for_ids(_miss_item)
+                for _r in (rows or []):
+                    if not (_r.get("item") or _r.get("item_names")):
+                        _v = _imap.get(str(_r.get("shipment_id") or "")) or ""
+                        if _v:
+                            _r["item"] = _v
+            _ok_rows, stock_blocked = stockgate.gate_rows(rows, item_key="item")
+        except Exception:
+            stock_blocked = []
+            _ok_rows = list(rows or [])
+    rows = _ok_rows
+    blocked_by_reason = {}
+    for _b in stock_blocked:
+        _k = _b.get("_stock_reason") or "blocked"
+        blocked_by_reason[_k] = blocked_by_reason.get(_k, 0) + 1
 
     a = leads.assignments()
     now = _stamp()
@@ -774,6 +807,28 @@ def assign_rows(rows, by="advance", tc=None, dp_by_pincode=True,
             rec["pincode"] = pin
         a[sid] = rec
         n += 1
+    # ── STOCK GATE: blocked order ka PURANA delivery boy hatao ───────────
+    # User rule (06-Dec): out-of-stock order par delivery boy nahi rehna
+    # chahiye - jo pehle se laga hai use bhi hata dete hain. Telecaller
+    # (calls) assignment chalti rehti hai.
+    stock_unassigned = 0
+    for _b in stock_blocked:
+        _sid = str(_b.get("shipment_id") or "").strip()
+        if not _sid:
+            continue
+        _rec = a.get(_sid) or {}
+        if _rec.get("dp"):
+            _rec["dp"] = ""
+            stock_unassigned += 1
+        # telecaller assign (calls flow nahi tootni chahiye)
+        if not _rec.get("tc") and tcs:
+            _t = min(tcs, key=lambda x: (load.get(x, 0), tc_order[x]))
+            load[_t] = load.get(_t, 0) + 1
+            _rec["tc"] = _t
+            tc_split[_t] = tc_split.get(_t, 0) + 1
+        _rec["stock_blocked"] = _b.get("_stock_reason") or "blocked"
+        _rec["stock_blocked_at"] = now
+        a[_sid] = _rec
     leads.save_assignments(a)          # ek hi write
     # ── DP CAPACITY LIMIT ────────────────────────────────────────────────
     # Jis DP par aaj ki limit cross ho gayi, uska parcel agle DP ko shift
@@ -799,6 +854,10 @@ def assign_rows(rows, by="advance", tc=None, dp_by_pincode=True,
         "pincode_hits": hits, "missing_pincode": miss,
         "dps": len(dps), "tcs": len(tcs), "dp_changed": dp_changed,
         "fixed_dp": fixed_dp,
+        "stock_blocked": len(stock_blocked),
+        "stock_blocked_by": blocked_by_reason,
+        "stock_blocked_sample": stock_blocked[:10],
+        "stock_unassigned": stock_unassigned,
         "tc_split": tc_split, "dp_split": dp_split}
 
 
@@ -829,6 +888,13 @@ def auto_assign_dp(ids, by="advance-auto", hub_first=False):
     rows = []
     dp_i = 0
     hub_hits = 0
+    # item names (stock gate ke liye) - ek hi lookup
+    _im = {}
+    try:
+        from core import stockgate
+        _im = stockgate.items_for_ids([str(i) for i in (ids or [])])
+    except Exception:
+        _im = {}
     for sid in ids or []:
         sid = str(sid or "").strip()
         if not sid:
@@ -851,7 +917,8 @@ def auto_assign_dp(ids, by="advance-auto", hub_first=False):
         elif not hub_first and rec.get("dp"):
             # normal mode: already assigned hai to chhod do
             continue
-        rows.append({"shipment_id": sid, "pincode": pin, "hub": hub, "dp": dp})
+        rows.append({"shipment_id": sid, "pincode": pin, "hub": hub, "dp": dp,
+                     "item": _im.get(sid) or ""})
     if not rows:
         return {"ok": True, "assigned": 0, "skipped": len(ids or [])}
     # keep_tc=True -> chal rahi call ka telecaller nahi badalta (DP change
@@ -859,6 +926,8 @@ def auto_assign_dp(ids, by="advance-auto", hub_first=False):
     out = assign_rows(rows, by=by, dp_by_pincode=False, keep_tc=True)
     return {"ok": True, "assigned": out["assigned"],
             "pincode_hits": out["pincode_hits"], "hub_hits": hub_hits,
+            "stock_blocked": out.get("stock_blocked") or 0,
+            "stock_blocked_by": out.get("stock_blocked_by") or {},
             "dp_split": out.get("dp_split") or {}}
 
 

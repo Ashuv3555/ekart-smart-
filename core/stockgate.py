@@ -1,0 +1,244 @@
+"""STOCK GATE - out-of-stock order ko delivery boy assign mat karo.
+
+RULE (06-Dec, user confirm): delivery boy sirf un orders ko milega jinka
+product Master Data 'products' tab me IN STOCK hai (C column = yes).
+
+  available == True   -> assign karo
+  available == False  -> BLOCK ("stock me nahi hai")
+  available == None   -> BLOCK ("stock pata nahi" / "product list me nahi")
+
+Policy env var se badal sakta hai (future me rule soft karna ho to):
+  EKART_ASSIGN_STOCK_POLICY=strict             (default - sirf 'yes')
+  EKART_ASSIGN_STOCK_POLICY=block_not_available (sirf 'no' wale block)
+  EKART_ASSIGN_STOCK_POLICY=off                 (gate band - assign sab)
+
+⚠️ SAFETY: agar product list hi KHAALI hai (sheet fail / cache khaali /
+   offline) to gate CHALEGA nahi - warna koi bhi assignment na ho sake.
+   Sirf tab block karte hain jab stock data available hai.
+"""
+import os
+import time
+
+try:
+    from core import products
+except ImportError:                                  # direct module import
+    from . import products                            # type: ignore
+
+POLICY = (os.environ.get("EKART_ASSIGN_STOCK_POLICY", "strict")
+          or "strict").strip().lower()
+
+_IDX_CACHE = {"at": 0.0, "items": None, "idx": None}
+_IDX_TTL = int(os.environ.get("EKART_STOCK_IDX_TTL", "120"))
+
+REASON = {
+    "out_of_stock": "product out of stock",
+    "unknown_stock": "stock status unknown (products sheet me blank)",
+    "not_in_list": "product Master Data list me nahi hai",
+    "no_item": "order me item name nahi hai",
+}
+
+
+def policy():
+    return POLICY
+
+
+def _items():
+    """(items, idx) - cached 120 s (index banane me time lagta hai)."""
+    now = time.time()
+    if (_IDX_CACHE["at"] and now - _IDX_CACHE["at"] < _IDX_TTL
+            and _IDX_CACHE["items"] is not None):
+        return _IDX_CACHE["items"], _IDX_CACHE["idx"]
+    items = products.products()
+    idx = products._index(items) if items else []
+    _IDX_CACHE["at"] = now
+    _IDX_CACHE["items"] = items
+    _IDX_CACHE["idx"] = idx
+    return items, idx
+
+
+def check_item(item_text, items=None, idx=None):
+    """Item name -> {ok, reason, label, available, products}
+
+    `ok=True` matlab is order ko delivery boy assign ho sakta hai.
+    """
+    if POLICY == "off":
+        return {"ok": True, "reason": "", "label": "gate off",
+                "available": None, "products": []}
+    if items is None or idx is None:
+        items, idx = _items()
+    if not items:
+        # ⚠️ stock data hi nahi hai - block mat karo (safety)
+        return {"ok": True, "reason": "", "label": "stock data unavailable",
+                "available": None, "products": []}
+    t = str(item_text or "").strip()
+    if not t:
+        # ⚠️ Item name hi nahi hai - judge karne ke liye data nahi hai.
+        #    Block nahi karte (flow na toote). Production me ye sirf 2
+        #    shipments me hota hai.
+        return {"ok": True, "reason": "", "label": "no item name",
+                "available": None, "products": []}
+    av = products.availability(t, items=items, idx=idx)
+    a = av.get("available")
+    if a is True:
+        return {"ok": True, "reason": "", "label": "in stock",
+                "available": True, "products": av.get("products") or []}
+    if a is False:
+        r = (REASON["out_of_stock"] if POLICY == "strict"
+             else REASON["out_of_stock"])
+        return {"ok": False, "reason": r, "label": "not available",
+                "available": False, "products": av.get("products") or []}
+    # None -> ya to match hi nahi, ya matched product ka stock blank
+    ms = av.get("products") or []
+    r = REASON["unknown_stock"] if ms else REASON["not_in_list"]
+    if POLICY == "block_not_available":
+        # relaxed policy - unknown allowed
+        return {"ok": True, "reason": "", "label": av.get("label") or "",
+                "available": None, "products": ms}
+    return {"ok": False, "reason": r, "label": av.get("label") or "",
+            "available": None, "products": ms}
+
+
+def gate_rows(rows, item_key="item", items=None, idx=None):
+    """Rows -> (allowed_rows, blocked_rows)
+
+    blocked row me "_stock_reason" aur "_stock_label" add hote hain.
+    """
+    if POLICY == "off":
+        return list(rows or []), []
+    if items is None or idx is None:
+        items, idx = _items()
+    if not items:
+        return list(rows or []), []
+    ok_rows = []
+    blocked = []
+    for r in rows or []:
+        item = r.get(item_key)
+        if item is None:
+            item = r.get("item_names") or r.get("item") or ""
+        c = check_item(item, items=items, idx=idx)
+        if c["ok"]:
+            ok_rows.append(r)
+        else:
+            rr = dict(r)
+            rr["_stock_reason"] = c["reason"]
+            rr["_stock_label"] = c["label"]
+            rr["_stock_available"] = c["available"]
+            blocked.append(rr)
+    return ok_rows, blocked
+
+
+def items_for_ids(ids):
+    """Tracking IDs -> {sid: item_names} (store se)."""
+    out = {}
+    try:
+        from core import store
+        store.load()
+        by_id = (store.load() or {}).get("by_id") or {}
+    except Exception:
+        by_id = {}
+    for sid in ids or []:
+        sid = str(sid or "").strip()
+        if not sid:
+            continue
+        s = by_id.get(sid) or {}
+        item = s.get("item_names") or ""
+        if not item:
+            try:
+                s2 = store.get(sid) or {}
+                item = s2.get("item_names") or ""
+            except Exception:
+                item = ""
+        out[sid] = item
+    return out
+
+
+def gate_ids(ids, item_key="item"):
+    """IDs -> (allowed_ids, blocked_rows)"""
+    ids = [str(i).strip() for i in (ids or []) if str(i or "").strip()]
+    if POLICY == "off":
+        return ids, []
+    items, idx = _items()
+    if not items:
+        return ids, []
+    imap = items_for_ids(ids)
+    ok = []
+    blocked = []
+    for sid in ids:
+        c = check_item(imap.get(sid) or "", items=items, idx=idx)
+        if c["ok"]:
+            ok.append(sid)
+        else:
+            blocked.append({"shipment_id": sid, "item": imap.get(sid) or "",
+                            "_stock_reason": c["reason"],
+                            "_stock_label": c["label"]})
+    return ok, blocked
+
+
+def summarize(blocked):
+    """Blocked rows -> counts by reason (UI message ke liye)."""
+    by = {}
+    for b in blocked or []:
+        k = b.get("_stock_reason") or "blocked"
+        by[k] = by.get(k, 0) + 1
+    return by
+
+
+def cleanup(ids=None, by="admin", dry_run=False):
+    """Out-of-stock orders ke purane delivery-boy assignments hatao.
+
+    Telecaller assignment CHHODI jaati hai (sirf delivery boy hataate hain).
+    Har hataane par audit log entry.
+
+    Returns {checked, removed, blocked, by_reason, sample}
+    """
+    try:
+        from core import leads
+    except ImportError:
+        from . import leads                             # type: ignore
+    a = leads.assignments()
+    dp_ids = [sid for sid, rec in a.items() if (rec or {}).get("dp")]
+    if ids:
+        want = set(str(i).strip() for i in ids)
+        dp_ids = [s for s in dp_ids if s in want]
+    if not dp_ids:
+        return {"checked": 0, "removed": 0, "blocked": 0,
+                "by_reason": {}, "sample": []}
+    items, idx = _items()
+    if not items:
+        return {"checked": 0, "removed": 0, "blocked": 0,
+                "by_reason": {}, "sample": [],
+                "error": "product list khaali hai - cleanup skip"}
+    imap = items_for_ids(dp_ids)
+    blocked = []
+    for sid in dp_ids:
+        c = check_item(imap.get(sid) or "", items=items, idx=idx)
+        if not c["ok"]:
+            blocked.append({"shipment_id": sid, "item": imap.get(sid) or "",
+                            "_stock_reason": c["reason"],
+                            "_stock_label": c["label"]})
+    by_reason = summarize(blocked)
+    if dry_run or not blocked:
+        return {"checked": len(dp_ids), "removed": 0,
+                "blocked": len(blocked), "by_reason": by_reason,
+                "sample": blocked[:20]}
+    for b in blocked:
+        sid = b["shipment_id"]
+        rec = a.get(sid) or {}
+        rec["dp"] = ""
+        rec["stock_blocked"] = b.get("_stock_reason") or ""
+        rec["stock_blocked_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        rec["by"] = by
+        a[sid] = rec
+    leads.save_assignments(a)
+    try:
+        leads.log_assignment("stock_unassign",
+                             [b["shipment_id"] for b in blocked], dp="",
+                             tc="", by=by,
+                             note="out of stock - delivery boy removed",
+                             source="stock_gate",
+                             count=len(blocked))
+    except Exception:
+        pass
+    return {"checked": len(dp_ids), "removed": len(blocked),
+            "blocked": len(blocked), "by_reason": by_reason,
+            "sample": blocked[:20]}

@@ -79,6 +79,10 @@ def assign(ids, dp=None, tc=None, by="admin", keep_tc=True, note=""):
     dp="" aur tc="" (auto) -> hub-wise / pincode-wise / equal distribution
     dp="<mobile>"          -> sab par wahi delivery boy
     tc="<mobile>"          -> sab par wahi telecaller
+
+    ⚠️ STOCK GATE (06-Dec): out-of-stock order ko delivery boy NAHI
+       milega (core/stockgate.py). Sirf wahi assign hota hai jiska
+       product Master Data 'products' tab me IN STOCK hai.
     """
     ids = [str(i).strip() for i in (ids or []) if str(i or "").strip()]
     if not ids:
@@ -88,6 +92,20 @@ def assign(ids, dp=None, tc=None, by="admin", keep_tc=True, note=""):
         return {"ok": False, "error": "No matching shipments"}
     dp = str(dp or "").strip()
     tc = str(tc or "").strip()
+
+    # ── STOCK GATE ────────────────────────────────────────────────────────
+    blocked = []
+    if dp:
+        try:
+            from core import stockgate
+            ok_rows, blocked = stockgate.gate_rows(rows, item_key="item")
+            rows = ok_rows
+        except Exception:
+            blocked = []
+    blocked_by = {}
+    for _b in blocked:
+        _k = _b.get("_stock_reason") or "blocked"
+        blocked_by[_k] = blocked_by.get(_k, 0) + 1
 
     if dp or tc:
         # manual assignment - ek hi write
@@ -114,7 +132,10 @@ def assign(ids, dp=None, tc=None, by="admin", keep_tc=True, note=""):
         except Exception:
             pass
         return {"ok": True, "assigned": len(rows), "dp": dp, "tc": tc,
-                "mode": "manual"}
+                "mode": "manual",
+                "stock_blocked": len(blocked),
+                "stock_blocked_by": blocked_by,
+                "stock_blocked_sample": blocked[:10]}
 
     # auto: hub-wise DP pehle, phir pincode, phir route order
     hm = advance.hub_dp_map()
@@ -133,6 +154,8 @@ def assign(ids, dp=None, tc=None, by="admin", keep_tc=True, note=""):
             "tc_split": out.get("tc_split") or {},
             "pincode_hits": out.get("pincode_hits") or 0,
             "missing_pincode": out.get("missing_pincode") or 0,
+            "stock_blocked": out.get("stock_blocked") or len(blocked),
+            "stock_blocked_by": out.get("stock_blocked_by") or blocked_by,
             "capacity": cap}
 
 

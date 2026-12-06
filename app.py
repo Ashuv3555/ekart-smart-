@@ -3590,10 +3590,38 @@ def api_assign():
     if dp is None and tc is None:
         return jsonify({"ok": False,
                         "error": "Select a delivery boy or a telecaller"}), 400
+    # ── STOCK GATE (06-Dec) ────────────────────────────────────────────────
+    # Delivery boy sirf IN-STOCK order ko milega. Telecaller assignment
+    # (calls) block nahi hoti - sirf DP skip hota hai.
+    blocked = []
+    if dp:
+        try:
+            from core import stockgate
+            ok_ids, blocked = stockgate.gate_ids(ids)
+            ids = ok_ids
+        except Exception:
+            blocked = []
+    blocked_by = {}
+    for _b in blocked:
+        _k = _b.get("_stock_reason") or "blocked"
+        blocked_by[_k] = blocked_by.get(_k, 0) + 1
+    if not ids:
+        return jsonify({
+            "ok": False,
+            "assigned": 0,
+            "error": ("No order is in stock - delivery boy was not assigned. "
+                      "Fill the Master Data 'products' tab (Yes/No) so the "
+                      "item can be matched."),
+            "stock_blocked": len(blocked),
+            "stock_blocked_by": blocked_by,
+            "stock_blocked_sample": blocked[:10]}), 400
     n = leads.assign(ids, dp=dp, tc=tc,
                      by=(auth.session.get("admin_id") or "admin"),
                      note=p.get("note") or "")
-    return jsonify({"ok": True, "assigned": n})
+    return jsonify({"ok": True, "assigned": n,
+                    "stock_blocked": len(blocked),
+                    "stock_blocked_by": blocked_by,
+                    "stock_blocked_sample": blocked[:10]})
 
 
 @app.route("/api/unassign", methods=["POST"])
@@ -4080,7 +4108,66 @@ def api_bulk_assign_preview():
     ids = p.get("ids") or []
     if isinstance(ids, str):
         ids = [x.strip() for x in ids.replace(",", "\n").split("\n") if x.strip()]
-    return jsonify(bulkassign.preview(ids, dp=p.get("dp"), tc=p.get("tc")))
+    r = bulkassign.preview(ids, dp=p.get("dp"), tc=p.get("tc"))
+    # stock gate preview - kitne order out-of-stock hain (assign nahi honge)
+    try:
+        from core import stockgate
+        _ok, _blocked = stockgate.gate_ids(ids)
+        r["stock_blocked"] = len(_blocked)
+        r["stock_blocked_by"] = stockgate.summarize(_blocked)
+        r["stock_blocked_sample"] = _blocked[:10]
+    except Exception:
+        pass
+    return jsonify(r)
+
+
+# ── STOCK GATE (06-Dec) ───────────────────────────────────────────────────
+@app.route("/api/stock-gate", methods=["GET"])
+def api_stock_gate():
+    """Stock gate ka status - policy + product list health."""
+    try:
+        from core import stockgate, products
+        st = products.status()
+        return jsonify({
+            "ok": True,
+            "policy": stockgate.policy(),
+            "products": st.get("count"),
+            "available": st.get("available"),
+            "not_available": st.get("not_available"),
+            "unknown": st.get("unknown"),
+            "partial": st.get("partial"),
+            "stale": st.get("stale"),
+            "updated": st.get("updated"),
+            "reasons": stockgate.REASON,
+        })
+    except Exception as e:
+        return jsonify({"ok": False, "error": "%s: %s"
+                        % (type(e).__name__, e)}), 500
+
+
+@app.route("/api/stock-gate/cleanup", methods=["POST"])
+def api_stock_gate_cleanup():
+    """Out-of-stock orders ke purane delivery-boy assignments hatao.
+
+    confirm="CLEANUP" zaroori hai (destructive action).
+    """
+    p = request.get_json(silent=True) or {}
+    if p.get("confirm") != "CLEANUP":
+        try:
+            from core import stockgate
+            r = stockgate.cleanup(dry_run=True)
+        except Exception as e:
+            return jsonify({"ok": False, "error": "%s: %s"
+                            % (type(e).__name__, e)}), 500
+        return jsonify({"ok": True, "dry_run": True, "confirm_required":
+                        "CLEANUP", **(r or {})})
+    try:
+        from core import stockgate
+        r = stockgate.cleanup(by=(auth.session.get("admin_id") or "admin"))
+    except Exception as e:
+        return jsonify({"ok": False, "error": "%s: %s"
+                        % (type(e).__name__, e)}), 500
+    return jsonify({"ok": True, **(r or {})})
 
 
 # ── 4 : callback queue ───────────────────────────────────────────────────

@@ -751,6 +751,14 @@
             <a class="btn ghost sm" href="/api/assignments.csv">Export CSV</a>
             <span class="hint" id="leadSelInfo" style="margin-left:auto">0 selected</span>
           </div>
+          <!-- ── STOCK GATE (06-Dec): sirf in-stock order delivery boy ko ── -->
+          <div class="lead-actions" id="stockGateBar"
+               style="border-top:1px solid var(--line);padding-top:8px">
+            <span class="hint" id="stockGateInfo">Stock check: loading…</span>
+            <div class="sep"></div>
+            <button class="btn ghost sm" id="stockGateCleanupBtn">
+              Remove out-of-stock delivery boys</button>
+          </div>
           <div class="list-tools" data-lstools="leads">
             <input id="leadSearch" class="sel ls-q" type="search" autocomplete="off"
                    placeholder="Search shipments… (tracking ID, hub, item, pincode)">

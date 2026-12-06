@@ -5109,6 +5109,122 @@ try:
         bad("csrf worker-offline guard test -> %s: %s"
             % (type(e).__name__, e))
 
+    # ── 8e. STOCK GATE - out-of-stock ko delivery boy assign NAHI ──────
+    #    User rule (06-Dec): delivery boy sirf un orders ko milega jinka
+    #    product Master Data 'products' tab me IN STOCK hai (C = yes).
+    try:
+        from core import products as _prod8e, stockgate as _sg8e
+        _real_prod8e = _prod8e.products
+        _fake_items8e = [
+            {"keyword": "polo tshirt", "key": "polo tshirt",
+             "category": "clothes", "available": True, "qty": 5, "note": ""},
+            {"keyword": "water bottle", "key": "water bottle",
+             "category": "kitchen", "available": False, "qty": 0, "note": ""},
+            {"keyword": "blank stock", "key": "blank stock",
+             "category": "misc", "available": None, "qty": None, "note": ""},
+        ]
+        _prod8e.products = lambda max_age=None: list(_fake_items8e)
+        _sg8e._IDX_CACHE["at"] = 0.0
+        _sg8e._IDX_CACHE["items"] = None
+        _sg8e._IDX_CACHE["idx"] = None
+        _c8e = _sg8e.check_item("Blue Polo TShirt Half Sleeve Men")
+        _c8f = _sg8e.check_item("Stainless Steel Water Bottle 1 Litre")
+        _c8g = _sg8e.check_item("Totally Unrelated Gadget")
+        _c8h = _sg8e.check_item("Blank Stock Product")
+        if _c8e.get("ok") and _c8e.get("available") is True:
+            ok("stock gate -> in-stock product assign ho sakta hai")
+        else:
+            bad("stock gate in-stock -> %s" % _c8e)
+        if (not _c8f.get("ok")
+                and "out of stock" in (_c8f.get("reason") or "")):
+            ok("stock gate -> out-of-stock product BLOCK "
+               "(delivery boy assign nahi hoga)")
+        else:
+            bad("stock gate out-of-stock -> %s" % _c8f)
+        if (not _c8g.get("ok")
+                and "list me nahi" in (_c8g.get("reason") or "").lower()):
+            ok("stock gate -> product list me nahi hai to BLOCK "
+               "(strict rule)")
+        else:
+            bad("stock gate not-in-list -> %s" % _c8g)
+        if (not _c8h.get("ok")
+                and "unknown" in (_c8h.get("reason") or "").lower()):
+            ok("stock gate -> stock status unknown hai to BLOCK (strict rule)")
+        else:
+            bad("stock gate unknown -> %s" % _c8h)
+        # gate_rows: mix
+        _rows8e = [{"shipment_id": "S1", "item": "Polo TShirt"},
+                   {"shipment_id": "S2", "item": "Water Bottle"},
+                   {"shipment_id": "S3", "item": "Gadget"}]
+        _ok8e, _bl8e = _sg8e.gate_rows(_rows8e, item_key="item")
+        if ([r["shipment_id"] for r in _ok8e] == ["S1"]
+                and len(_bl8e) == 2):
+            ok("stock gate rows -> sirf in-stock row pass, baaki 2 blocked")
+        else:
+            bad("stock gate rows -> ok=%s blocked=%s"
+                % ([r["shipment_id"] for r in _ok8e], _bl8e))
+        # SAFETY: product list khaali -> kuch block nahi hona chahiye
+        _prod8e.products = lambda max_age=None: []
+        _sg8e._IDX_CACHE["at"] = 0.0
+        _sg8e._IDX_CACHE["items"] = None
+        _sg8e._IDX_CACHE["idx"] = None
+        _c8i = _sg8e.check_item("Water Bottle")
+        if _c8i.get("ok"):
+            ok("stock gate SAFETY -> product list khaali ho to block nahi "
+               "(assignment chalta rahe)")
+        else:
+            bad("stock gate safety -> %s" % _c8i)
+        _prod8e.products = lambda max_age=None: list(_fake_items8e)
+        _sg8e._IDX_CACHE["at"] = 0.0
+        _sg8e._IDX_CACHE["items"] = None
+        _sg8e._IDX_CACHE["idx"] = None
+
+        # ── integration: advance.assign_rows ────────────────────────────
+        from core import advance as _adv8e
+        _sa8e = {}
+        _orig_asg8e = _adv8e.leads.assignments
+        _orig_save8e = _adv8e.leads.save_assignments
+        _orig_pin8e = _adv8e.pincode_dp_map
+        _orig_dp8e = _adv8e._dp_list
+        _orig_tc8e = _adv8e._tc_list
+        try:
+            _adv8e.leads.assignments = lambda: {"S2": {"dp": "9999999999"}}
+            _adv8e.leads.save_assignments = lambda a: _sa8e.update(a)
+            _adv8e.pincode_dp_map = lambda: {}
+            _adv8e._dp_list = lambda: ["1111111111"]
+            _adv8e._tc_list = lambda: ["2222222222"]
+            _out8e = _adv8e.assign_rows(
+                [{"shipment_id": "S1", "pincode": "722150",
+                  "dp": "1111111111", "item": "Polo TShirt"},
+                 {"shipment_id": "S2", "pincode": "722150",
+                  "dp": "1111111111", "item": "Water Bottle"}],
+                by="test", dp_by_pincode=False)
+            _rec2 = (_sa8e.get("S2") or {})
+            if (_out8e.get("stock_blocked") == 1
+                    and not _rec2.get("dp")
+                    and _rec2.get("tc") == "2222222222"):
+                ok("advance assign_rows -> out-of-stock row ko DP nahi mila, "
+                   "telecaller mila (stock gate)")
+            else:
+                bad("advance assign_rows stock gate -> out=%s rec2=%s"
+                    % (_out8e, _rec2))
+        finally:
+            _adv8e.leads.assignments = _orig_asg8e
+            _adv8e.leads.save_assignments = _orig_save8e
+            _adv8e.pincode_dp_map = _orig_pin8e
+            _adv8e._dp_list = _orig_dp8e
+            _adv8e._tc_list = _orig_tc8e
+    except Exception as e:
+        bad("stock gate test -> %s: %s" % (type(e).__name__, e))
+    finally:
+        try:
+            _prod8e.products = _real_prod8e
+            _sg8e._IDX_CACHE["at"] = 0.0
+            _sg8e._IDX_CACHE["items"] = None
+            _sg8e._IDX_CACHE["idx"] = None
+        except Exception:
+            pass
+
     # ── 9. 205 par koi ID 'missing' nahi hona chahiye ────────────────
     def _fake_api20542(method, path, body=None, timeout=240, **kw):
         return {"status_code": 205,

@@ -1870,6 +1870,17 @@ async function leadAction(url, body, okMsg) {
       body: JSON.stringify(body || {})
     });
     if (r.ok === false) { toast(r.error || 'fail', 'bad'); return false; }
+    // ── STOCK GATE (06-Dec): out-of-stock orders delivery boy nahi milte
+    const sb = r.stock_blocked || 0;
+    if (sb) {
+      const by = r.stock_blocked_by || {};
+      const parts = Object.keys(by).map(k => `${by[k]} ${k}`);
+      toast(okMsg + (r.assigned ? ' (' + r.assigned + ')' : '') +
+        (r.removed ? ' (' + r.removed + ')' : '') +
+        ` — ${sb} order out of stock (delivery boy nahi mila): ` +
+        parts.join(', '), 'warn');
+      return true;
+    }
     toast(okMsg + (r.assigned ? ' (' + r.assigned + ')' : '') +
       (r.removed ? ' (' + r.removed + ')' : ''), 'ok');
     return true;
@@ -5153,9 +5164,20 @@ async function baAssign() {
     if (!r.ok) { adminMsg('baMsg', r.error || 'Could not assign', 'bad show'); return; }
     const tcN = Object.keys(r.tc_split || {}).length;
     const dpN = Object.keys(r.dp_split || {}).length;
-    adminMsg('baMsg', `Assigned ${(r.assigned || 0).toLocaleString('en-IN')} ` +
-      `shipment(s) — ${dpN} delivery boy(ies), ${tcN} telecaller(s).`, 'ok show');
-    toast('Assignment done', 'ok');
+    let msg = `Assigned ${(r.assigned || 0).toLocaleString('en-IN')} ` +
+      `shipment(s) — ${dpN} delivery boy(ies), ${tcN} telecaller(s).`;
+    // ── STOCK GATE (06-Dec): out-of-stock orders ko delivery boy nahi mila
+    const sb = r.stock_blocked || 0;
+    if (sb) {
+      const by = r.stock_blocked_by || {};
+      const parts = Object.keys(by).map(k => `${by[k]} ${k}`);
+      msg += ` ⚠ ${sb.toLocaleString('en-IN')} order out of stock ` +
+        `(delivery boy nahi mila): ${parts.join(', ')}.`;
+      adminMsg('baMsg', msg, 'warn show');
+    } else {
+      adminMsg('baMsg', msg, 'ok show');
+    }
+    toast('Assignment done', sb ? 'warn' : 'ok');
     loadShipments();
     loadLeads();
   } catch (e) { adminMsg('baMsg', e.message, 'bad show'); }
@@ -5174,9 +5196,19 @@ async function baPreview() {
         tc: ($('#baTc') || {}).value || ''
       })
     });
-    adminMsg('baMsg', `${r.total} shipment(s) selected — ` +
+    const sb = r.stock_blocked || 0;
+    let pmsg = `${r.total} shipment(s) selected — ` +
       `${r.dp_change} delivery boy change(s), ${r.tc_change} telecaller ` +
-      `change(s), ${r.already_assigned} already assigned.`, 'show');
+      `change(s), ${r.already_assigned} already assigned.`;
+    if (sb) {
+      const by = r.stock_blocked_by || {};
+      const parts = Object.keys(by).map(k => `${by[k]} ${k}`);
+      pmsg += ` ⚠ ${sb} order out of stock (delivery boy nahi milega): ` +
+        `${parts.join(', ')}.`;
+      adminMsg('baMsg', pmsg, 'warn show');
+    } else {
+      adminMsg('baMsg', pmsg, 'show');
+    }
   } catch (e) { adminMsg('baMsg', e.message, 'bad show'); }
 }
 
@@ -6592,11 +6624,59 @@ function init() {
   };
   $('#autoAssignBtn').onclick = async () => {
     if (!confirm('Auto-assign all shipments?\n' +
-      'DP = from the pincode map, otherwise round-robin. TC = round-robin.')) return;
+      'DP = from the pincode map, otherwise round-robin. TC = round-robin.' +
+      '\nOnly IN-STOCK orders get a delivery boy (others are skipped).')) return;
     if (await leadAction('/api/auto-assign', {}, 'Auto-assigned')) loadLeads();
   };
-  $('#sheetSyncBtn').onclick = async () => {
-    if (!confirm('Write assignments to the Google Sheet "Print" tab?\n' +
+  // ── STOCK GATE bar (06-Dec) ────────────────────────────────────────────
+  const sgCleanup = $('#stockGateCleanupBtn');
+  if (sgCleanup) sgCleanup.onclick = stockGateCleanup;
+  loadStockGate();
+
+/* Stock gate status - in-stock / out-of-stock counts + policy */async function loadStockGate() {
+  const el = $('#stockGateInfo');
+  if (!el) return;
+  try {
+    const r = await api('/api/stock-gate');
+    if (!r.ok) { el.textContent = 'Stock check: unavailable'; return; }
+    el.textContent = `Stock check (${r.policy}): ` +
+      `${r.available || 0} in stock · ${r.not_available || 0} out of stock · ` +
+      `${r.unknown || 0} unknown (${r.products || 0} products)` +
+      (r.stale ? ' · sheet data stale' : '') +
+      (r.partial ? ' · partial read' : '');
+    el.title = 'Delivery boy sirf un orders ko milega jinka product ' +
+      'Master Data "products" tab me in stock (Yes) hai.';
+  } catch (e) { el.textContent = 'Stock check: unavailable'; }
+}
+
+/* Purane out-of-stock delivery-boy assignments hatao (confirm ke saath) */
+async function stockGateCleanup() {
+  let dry = null;
+  try {
+    dry = await api('/api/stock-gate/cleanup', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({})
+    });
+  } catch (e) { toast('Fail: ' + e.message, 'bad'); return; }
+  const n = dry.blocked || 0;
+  if (!n) { toast('No out-of-stock delivery-boy assignment found', 'ok'); return; }
+  const by = dry.by_reason || {};
+  const parts = Object.keys(by).map(k => `${by[k]} ${k}`);
+  if (!confirm(`${n} out-of-stock order(s) par delivery boy laga hai.\n` +
+    `${parts.join(', ')}\n\nUn sab par se delivery boy hata do?` +
+    `\n(Telecaller assignment chalti rahegi.)`)) return;
+  try {
+    const r = await api('/api/stock-gate/cleanup', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ confirm: 'CLEANUP' })
+    });
+    if (!r.ok) { toast(r.error || 'Fail', 'bad'); return; }
+    toast(`Removed ${r.removed || 0} out-of-stock delivery boy assignment(s)`,
+      'ok');
+    loadLeads();
+  } catch (e) { toast('Fail: ' + e.message, 'bad'); }
+}
+  $('#sheetSyncBtn').onclick = async () => {    if (!confirm('Write assignments to the Google Sheet "Print" tab?\n' +
       'Delivery boy -> column K, Telecaller -> column N.\n' +
       'New tracking IDs will be appended as new rows.')) return;
     const r = await leadAction('/api/sheet-sync', { create_rows: true },

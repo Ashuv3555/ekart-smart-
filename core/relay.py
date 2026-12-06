@@ -245,6 +245,18 @@ _CHAL_PAT2 = re.compile(
     r'toNumbers\("([0-9a-fA-F]+)"\),\s*toNumbers\("([0-9a-fA-F]+)"\),\s*'
     r'toNumbers\("([0-9a-fA-F]+)"\)')
 
+# ⚠️ Hosting ka "domain suspended / under construction" page - relay ka
+#    PHP chalta hi nahi hai. Aise page par 50 KB HTML har call me download
+#    hota hai + retry = app bilkul slow. Circuit breaker turant mark karo.
+_BROKEN_MARKERS = ("domain suspended", "under construction", "coming soon",
+                   "this domain", "default web page", "parked free",
+                   "account has been suspended")
+
+
+def _looks_broken(txt):
+    t = (txt or "")[:4000].lower()
+    return any(m in t for m in _BROKEN_MARKERS)
+
 
 def solve_challenge(html):
     """byethost challenge page -> __test cookie value (hex string)."""
@@ -355,8 +367,20 @@ def post(url, payload, timeout=120, retries=3):
         if newck:
             _TEST_COOKIES[host] = newck
             continue
+        # ⚠️ Hosting ka "domain suspended" page -> relay ka PHP nahi chala.
+        #    Turant dead mark karo (har call me 50 KB HTML download na ho).
+        if _looks_broken(txt):
+            _mark_dead(url)
+            raise RelayError("relay %s SUSPENDED/broken (%s)"
+                             % (host, (txt or "")[:120].replace("\n", " ")),
+                             connect=True)
         last_err = "non-json answer: %s" % (txt or "")[:120]
         time.sleep(2)
+    if last_err.startswith("non-json") or last_err == "bad json":
+        # non-JSON / broken JSON -> endpoint kharab hai -> dead mark
+        _mark_dead(url)
+        raise RelayError("relay %s broken (%s)" % (_host(url), last_err),
+                         connect=True)
     raise RelayError("relay %s failed (%s)" % (_host(url), last_err),
                      connect=False)
 
