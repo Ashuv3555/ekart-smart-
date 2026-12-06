@@ -29,10 +29,13 @@ STATE_FILE = os.path.join(PRIVATE_DIR, "contact_bulk_state.json")
 WORKERS = int(os.environ.get("EKART_CONTACT_WORKERS", "6"))
 BATCH = int(os.environ.get("EKART_CONTACT_BATCH", "20"))
 MAX_IDS = int(os.environ.get("EKART_CONTACT_MAX", "5000"))
+# ⚠️ 06-Dec speed fix: ek relay wave me kitni detail calls push kare.
+#    (worker 24 threads me parallel execute karta hai)
+WAVE = int(os.environ.get("EKART_CONTACT_WAVE", "20"))
 # Per-ID detail call ~60-90 s lagti hai - isliye timeout 120 s aur poll sleep
 # 1.5 s (relay se result thoda der aata hai).
 DETAIL_TIMEOUT = int(os.environ.get("EKART_CONTACT_TIMEOUT", "120"))
-POLL_SLEEP = float(os.environ.get("EKART_CONTACT_POLL_SLEEP", "1.5"))
+POLL_SLEEP = float(os.environ.get("EKART_CONTACT_POLL_SLEEP", "0.5"))
 # Kitni baar retry kare (transient error - timeout / relay down)
 MAX_ATTEMPTS = int(os.environ.get("EKART_CONTACT_ATTEMPTS", "3"))
 # Har N batch ke baad VPN laptop worker online hai ya nahi - check karo
@@ -339,7 +342,6 @@ def _is_transient(err):
 
 
 def _run(progress):
-    from concurrent.futures import ThreadPoolExecutor, as_completed
     try:
         from tools.build_data import build_detail
     except ImportError:                     # direct module import
@@ -405,17 +407,34 @@ def _run(progress):
                 chunk = pending[:BATCH]
                 ok_recs = {}
                 failed = []
-                with ThreadPoolExecutor(max_workers=WORKERS) as ex:
-                    futs = {ex.submit(_fetch_one, sid): sid for sid in chunk}
-                    for f in as_completed(futs):
-                        sid = futs[f]
-                        try:
-                            _, rec, err = f.result()
-                        except Exception as e:
-                            rec, err = {}, "%s: %s" % (type(e).__name__, e)
+                # ⚠️ 06-Dec speed fix: pehle har ID ka alag thread + alag
+                #    relay push + alag polling loop tha (6 threads, relay
+                #    pe SQLite lock storm). Ab ek wave me `WAVE` IDs push
+                #    hoti hain (1 HTTP call) + result bhi 1 fetch call me.
+                _wave = max(1, min(int(WAVE or 24), 60))
+                for w0 in range(0, len(chunk), _wave):
+                    if _cancel.is_set():
+                        break
+                    grp = chunk[w0:w0 + _wave]
+                    try:
+                        res = tms.detail_many(grp, timeout=DETAIL_TIMEOUT,
+                                               owner=LANE,
+                                               stop_check=_cancel.is_set,
+                                               poll_sleep=POLL_SLEEP,
+                                               wave=_wave)
+                    except Exception as e:
+                        res = [(sid, {}, "%s: %s" % (type(e).__name__, e))
+                               for sid in grp]
+                    for sid, rec, _secs in res:
+                        # ⚠️ detail_many returns (sid, detail, seconds) -
+                        #    error detail ke andar "_error" me hota hai.
+                        rec = rec or {}
+                        err = str(rec.get("_error") or "")
                         if err:
                             failed.append((sid, err))
                             st["last_error"] = str(err)[:200]
+                        elif not rec:
+                            failed.append((sid, "not found"))
                         else:
                             ok_recs[sid] = rec
                 batches += 1

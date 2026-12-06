@@ -26,7 +26,16 @@ import urllib.request
 
 RELAY_URL = os.environ.get("EKART_RELAY_URL",
                             "https://ekart.byethost7.com/api/relay.php")
-_fallback = os.environ.get("EKART_RELAY_FALLBACKS", "").strip()
+# ⚠️ 06-Dec fix: standby relay (Hostinger, SAME app ke domain) BUILT-IN
+#    default hai. Pehle sirf env var se aata tha - agar env miss ho ya
+#    supervisor ne env na de to app sirf PRIMARY (byethost) use karta,
+#    aur byethost SUSPENDED hone par SAARA traffic mar jata tha
+#    (server bench: CSRF_UNAVAILABLE x 10).
+#    Standby pe apna hi relay.php hai -> koi extra hosting nahi chahiye.
+#    Env var set ho to wahi use hota hai (override).
+DEFAULT_RELAY_FALLBACKS = "https://humanrightswing.in/api/relay.php"
+_fallback = os.environ.get("EKART_RELAY_FALLBACKS", "").strip() \
+    or DEFAULT_RELAY_FALLBACKS
 RELAY_URLS = [RELAY_URL] + ([u.strip() for u in _fallback.split(",") if u.strip()]
                              if _fallback else [])
 

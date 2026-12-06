@@ -1076,6 +1076,29 @@ def _next_size(n):
     return 0
 
 
+def _split_parts(ch, parts=4):
+    """Chunk ko N equal parts me todo (parallel split).
+
+    ⚠️ 06-Dec speed fix: pehle BINARY split tha (2 parts). 300 bags ->
+        150 -> 75 -> 37 -> 18 -> 9 -> 4 -> 2 -> 1 = 8-9 LEVELS, aur har
+        level ek wave (≈15 s) = 82 s sirf 300 bags ke liye.
+        4-way split se depth log4(300) ≈ 4 levels -> ~2x faster, aur
+        worst-case call count bhi kam (2^9=512 vs 4^5=1024 leaves par
+        clustering se bahut kam calls).
+    """
+    n = len(ch)
+    if n <= 1:
+        return []
+    p = max(2, min(int(parts or 4), 8, n))
+    size = n // p
+    if size < 1:
+        size = 1
+    out = []
+    for i in range(0, n, size):
+        out.append(ch[i:i + size])
+    return out
+
+
 # ══ BULK / SINGLE SHIPMENT SEARCH ══════════════════════════════════════
 def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
                 stats=None, missing=None, partial=None, owner="",
@@ -1127,6 +1150,23 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
         if stats is not None:
             stats[k] = stats.get(k, 0) + n
 
+    def _diag(code, r):
+        """Per-response diagnostics (benchmark + future debugging).
+
+        ⚠️ 06-Dec: 3 parallel x 1000 me 1001 IDs gayab ho gaye - kaunsa
+        chunk, kaunsa HTTP code, kya message? Ab stats me code histogram
+        + pehla error sample (digits scrubbed - PII/IDs nahi jaate).
+        """
+        if stats is None:
+            return
+        key = "code_%s" % code
+        stats[key] = stats.get(key, 0) + 1
+        if int(code or 0) != 200 and not stats.get("first_error"):
+            txt = str((r or {}).get("text") or (r or {}).get("error")
+                      or (r or {}).get("detail") or "")[:160]
+            txt = re.sub(r"\d{8,}", "<id>", txt)
+            stats["first_error"] = "HTTP%s: %s" % (code, txt)
+
     def call(ch):
         r = _api("POST", "/hub-ops-routes-api/sal-proxy/v1/shipment/multi-track",
                  body=ch, timeout=timeout, owner=owner,
@@ -1166,6 +1206,7 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
     def solve_response(ch, depth, may_split_empty, r):
         """Response se next-items (split/partial/missing) decide karo."""
         ok = int(r.get("status_code") or 0) == 200
+        _diag(r.get("status_code") or 0, r)
         d = _json(r)
         if ok:
             got = collect(d)
@@ -1219,8 +1260,10 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
                     part.update(ch)
                     return []
                 _bump("split")
-                h = len(ch) // 2
-                return [(ch[:h], depth + 1, True), (ch[h:], depth + 1, True)]
+                # 4-way split (06-Dec speed fix) - depth 8-9 levels ->
+                # 4-5 levels. Wave = 4 parallel calls.
+                parts = _split_parts(ch, 4)
+                return [(p, depth + 1, True) for p in parts]
             miss.update(ch)
             _bump("missing", len(ch))
             return []
@@ -1258,8 +1301,9 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
             return []
         if len(ch) > 1 and depth < BAG_MAX_DEPTH:
             _bump("split")
-            h = len(ch) // 2
-            return [(ch[:h], depth + 1, True), (ch[h:], depth + 1, True)]
+            # 4-way split (06-Dec speed fix)
+            parts = _split_parts(ch, 4)
+            return [(p, depth + 1, True) for p in parts]
         return []
 
     items = [(ids[i:i + chunk], 0, True)
@@ -1504,8 +1548,10 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
                     part.update(ch)
                     return []
                 _bump("split")
-                h = len(ch) // 2
-                return [(ch[:h], depth + 1, True), (ch[h:], depth + 1, True)]
+                # 4-way split (06-Dec speed fix) - depth 8-9 levels ->
+                # 4-5 levels. Wave = 4 parallel calls.
+                parts = _split_parts(ch, 4)
+                return [(p, depth + 1, True) for p in parts]
             miss.update(ch)
             _bump("missing", len(ch))
             return []
@@ -1543,8 +1589,9 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
         nxt = _next_size(len(ch))
         if nxt and nxt < len(ch):
             _bump("split")
-            h = len(ch) // 2
-            return [(ch[:h], depth + 1, True), (ch[h:], depth + 1, True)]
+            # 4-way split (06-Dec speed fix)
+            parts = _split_parts(ch, 4)
+            return [(p, depth + 1, True) for p in parts]
         return []
 
     # ── top level: BATCHED WAVE (06-Dec speed fix) ─────────────────────

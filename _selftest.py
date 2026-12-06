@@ -3385,7 +3385,8 @@ os.makedirs(_t32_priv, exist_ok=True)
 _saved32 = (_cmb2.PRIVATE_DIR, _cmb2.STATE_FILE, _cmb2.tms.secret,
             _cmb2._fetch_one, _cmb2.missing_ids, _cmb2.jobs.start,
             _cmb2.ingest.merge_details, _cmb2._cache_details,
-            _cmb2.store.reload, _cmb2.tms.worker_online)
+            _cmb2.store.reload, _cmb2.tms.worker_online,
+            _cmb2.tms.detail_many)
 _cmb2.PRIVATE_DIR = _t32_priv
 _cmb2.STATE_FILE = os.path.join(_t32_priv, "contact_bulk_state.json")
 _cmb2.tms.secret = lambda: "test-secret"
@@ -3393,6 +3394,16 @@ _cmb2.tms.secret = lambda: "test-secret"
 #    contact usi se nikalta hai (build_detail).
 _cmb2._fetch_one = lambda sid: (
     sid, {"customer_info": {"name": "Test %s" % sid, "pincode": "110001"}}, "")
+
+
+# Batched wave (06-Dec speed fix) - wahi fake data per ID.
+def _fake_detail_many32(ids, **kw):
+    return [(sid, {"customer_info": {"name": "Test %s" % sid,
+                                     "pincode": "110001"}}, 0.1)
+            for sid in (ids or [])]
+
+
+_cmb2.tms.detail_many = _fake_detail_many32
 # PII file likhte mat (test me real data file nahi badalni chahiye)
 _cmb2.ingest.merge_details = lambda recs, **kw: {"pii": len(recs or {}),
                                                  "total": len(recs or {})}
@@ -3436,7 +3447,8 @@ finally:
     (_cmb2.PRIVATE_DIR, _cmb2.STATE_FILE, _cmb2.tms.secret,
      _cmb2._fetch_one, _cmb2.missing_ids, _cmb2.jobs.start,
      _cmb2.ingest.merge_details, _cmb2._cache_details,
-     _cmb2.store.reload, _cmb2.tms.worker_online) = _saved32
+     _cmb2.store.reload, _cmb2.tms.worker_online,
+     _cmb2.tms.detail_many) = _saved32
     _shutil2.rmtree(_t32, ignore_errors=True)
 
 
@@ -3489,7 +3501,7 @@ _t33_priv = os.path.join(_t33, "private")
 os.makedirs(_t33_priv, exist_ok=True)
 _saved33b = (_cmb3.PRIVATE_DIR, _cmb3.STATE_FILE, _cmb3.tms.secret,
              _cmb3._fetch_one, _cmb3.jobs.start, _cmb3.tms.worker_online,
-             _cmb3.store.reload)
+             _cmb3.store.reload, _cmb3.tms.detail_many)
 _cmb3.PRIVATE_DIR = _t33_priv
 _cmb3.STATE_FILE = os.path.join(_t33_priv, "contact_bulk_state.json")
 _cmb3.tms.secret = lambda: "test-secret"
@@ -3502,7 +3514,14 @@ def _no_call33(sid):
     return sid, {}, "should not be called"
 
 
+def _no_call_many33(ids, **kw):
+    for sid in (ids or []):
+        _called33["n"] += 1
+    return [(sid, {}, "should not be called") for sid in (ids or [])]
+
+
 _cmb3._fetch_one = _no_call33
+_cmb3.tms.detail_many = _no_call_many33
 _cmb3.tms.worker_online = lambda *a, **k: {
     "ok": False, "host": "DESKTOP-TEST",
     "reason": "DESKTOP-TEST has not sent a heartbeat for 42 minutes"}
@@ -3524,7 +3543,8 @@ except Exception as _e33:
     bad("worker offline test crash: %s: %s" % (type(_e33).__name__, _e33))
 finally:
     (_cmb3.PRIVATE_DIR, _cmb3.STATE_FILE, _cmb3.tms.secret, _cmb3._fetch_one,
-     _cmb3.jobs.start, _cmb3.tms.worker_online, _cmb3.store.reload) = _saved33b
+     _cmb3.jobs.start, _cmb3.tms.worker_online, _cmb3.store.reload,
+     _cmb3.tms.detail_many) = _saved33b
     _shutil2.rmtree(_t33, ignore_errors=True)
 
 
@@ -5025,7 +5045,10 @@ try:
 
         def _fake_parallel42c(urls, payload, timeout, first_ok=False,
                               post_retries=2):
-            _cnt42c[0] = (_cnt42c[0] or 0) + 1
+            # ⚠️ Background scheduler bhi relay call kar sakta hai - sirf
+            #    apne payload wale rounds count karo (flaky test fix).
+            if payload == {"key": "k", "action": "ping"}:
+                _cnt42c[0] = (_cnt42c[0] or 0) + 1
             if _cnt42c[0] < 2:
                 return [(u, {"_error": "slow"}) for u in urls]
             return [(u, {"ok": True, "request_id": "X"}) for u in urls]
