@@ -12,6 +12,7 @@ Environment:
 import os
 import sys
 import threading
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -55,6 +56,41 @@ def _warm_cache():
         print("[SERVE] cache warm skipped: %s" % e, flush=True)
 
 
+def _warm_tms():
+    """TMS session + CSRF token background me garam karo.
+
+    ⚠️ 06-Dec server benchmark: app restart ke baad PEHLA bulk POST
+       353 s tak CSRF_UNAVAILABLE deta tha (purana/stale session ->
+       page par 36-char token hi nahi mila). Ab app start hote hi
+       background me session + token le kar rakhte hain - to pehla
+       user-visible call turant chalta hai.
+
+    VPN laptop offline ho to koi harm nahi - guard `worker_online()`
+    se skip karta hai (push nahi karte).
+    """
+    try:
+        from core import tms
+    except Exception:
+        return
+    for attempt in range(3):
+        try:
+            w = tms.worker_online()
+            if not w.get("ok"):
+                print("[SERVE] tms warmup skipped (worker offline)", flush=True)
+                return
+            cfg = tms.live_config(force=True)
+            tok = tms.csrf_token(cfg, owner="warmup", for_post=True)
+            ok = bool(tok) and len(str(tok)) >= 30
+            print("[SERVE] tms warmup: token_len=%s usable=%s"
+                  % (len(str(tok or "")), ok), flush=True)
+            if ok:
+                return
+        except Exception as e:
+            print("[SERVE] tms warmup failed: %s: %s"
+                  % (type(e).__name__, e), flush=True)
+        time.sleep(20)
+
+
 def main():
     host = os.environ.get("HOST", "127.0.0.1")
     port = int(os.environ.get("PORT", "5000"))
@@ -64,6 +100,7 @@ def main():
     # EKART_UNIX_SOCKET serves on a unix socket (shared hosting proxy setups)
     sock = (os.environ.get("EKART_UNIX_SOCKET") or "").strip()
     threading.Thread(target=_warm_cache, daemon=True).start()
+    threading.Thread(target=_warm_tms, daemon=True).start()
     if sock:
         print("[SERVE] unix:%s threads=%d" % (sock, threads), flush=True)
         serve(app, unix_socket=sock, unix_socket_perms="666",

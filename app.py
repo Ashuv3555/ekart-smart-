@@ -4046,7 +4046,12 @@ def api_refresh():
 # ── 1 + 2 : bulk customer contact + "contact missing" queue ──────────────
 @app.route("/api/contact-missing")
 def api_contact_missing():
-    """Customer contact nahi mili abhi tak - unki list."""
+    """Customer contact nahi mili abhi tak - unki list.
+
+    ⚠️ 06-Dec user feedback: sirf VISIBLE (filter ke baad bache) rows.
+       `?show_hidden=1` se exclusion ke baad chhupaye rows bhi dikhte
+       hain (Shipments view ke "Show excluded too" toggle jaisa).
+    """
     try:
         limit = int(request.args.get("limit", 100))
     except Exception:
@@ -4055,18 +4060,28 @@ def api_contact_missing():
         page = int(request.args.get("page", 1))
     except Exception:
         page = 1
+    show_hidden = str(request.args.get("show_hidden", "")).lower() in (
+        "1", "true", "yes")
     r = contact_bulk.missing_rows(limit=limit, page=page,
-                                  q=request.args.get("q"))
-    r["all_missing"] = contact_bulk.missing_count()
+                                  q=request.args.get("q"),
+                                  show_hidden=show_hidden)
+    r["all_missing"] = contact_bulk.missing_count(show_hidden=show_hidden)
     return jsonify(r)
 
 
 @app.route("/api/contact-bulk", methods=["GET", "POST"])
 def api_contact_bulk():
-    """Bulk customer contact fetch (background job)."""
+    """Bulk customer contact fetch (background job).
+
+    ⚠️ `with_missing=True` sirf VISIBLE (filter ke baad bache) shipments
+       ke liye - hidden/excluded rows ka contact by default nahi fetch hota.
+    """
     if request.method == "GET":
+        show_hidden = str(request.args.get("show_hidden", "")).lower() in (
+            "1", "true", "yes")
         return jsonify({"ok": True, "follow": contact_bulk.status(),
-                        "missing": contact_bulk.missing_count()})
+                        "missing": contact_bulk.missing_count(
+                            show_hidden=show_hidden)})
     p = request.get_json(silent=True) or {}
     ids = p.get("ids") or []
     if isinstance(ids, str):

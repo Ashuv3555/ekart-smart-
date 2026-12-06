@@ -902,8 +902,28 @@ def _api(method, path, body=None, timeout=240, retries=2, allow_refresh=True,
                 if _csrf_usable(csrf, True):
                     pass                      # niche use ho jayega
                 else:
-                    time.sleep(2)
-                    continue                 # config refresh + naya try
+                    # ── COLD START FIX (06-Dec server bench) ──────────
+                    #   Pehla POST (app restart ke baad) 353 s tak
+                    #   CSRF_UNAVAILABLE deta tha: session purana/stale
+                    #   tha -> us page par 36-char csrf-token hi nahi
+                    #   mila. Page GET dobara karne se kuch nahi hota -
+                    #   NAYA SESSION chahiye (VPN laptop se fresh login).
+                    #   Ab: refresh_session() + ek fresh page GET.
+                    try:
+                        refresh_session()
+                        cfg = live_config(force=True)
+                    except Exception:
+                        pass
+                    try:
+                        csrf = csrf_token(cfg, owner=owner, for_post=is_post,
+                                          attempts=2, page_timeout=90)
+                    except Exception:
+                        csrf = ""
+                    if _csrf_usable(csrf, True):
+                        pass
+                    else:
+                        time.sleep(2)
+                        continue             # config refresh + naya try
             return {"status_code": 0, "text": "",
                     "error": "CSRF_UNAVAILABLE",
                     "detail": _LAST_ERR.get("detail")}
@@ -1024,8 +1044,24 @@ def _api_many(method, path, bodies, timeout=240, retries=2, allow_refresh=True,
                 if _csrf_usable(csrf, True):
                     pass
                 else:
-                    time.sleep(2)
-                    continue
+                    # ── COLD START FIX (06-Dec server bench) ──────────
+                    #   Pehla POST (app restart ke baad) 353 s tak
+                    #   CSRF_UNAVAILABLE deta tha. Naya session chahiye.
+                    try:
+                        refresh_session()
+                        cfg = live_config(force=True)
+                    except Exception:
+                        pass
+                    try:
+                        csrf = csrf_token(cfg, owner=owner, for_post=is_post,
+                                          attempts=2, page_timeout=90)
+                    except Exception:
+                        csrf = ""
+                    if _csrf_usable(csrf, True):
+                        pass
+                    else:
+                        time.sleep(2)
+                        continue
             return [{"status_code": 0, "text": "",
                      "error": "CSRF_UNAVAILABLE",
                      "detail": _LAST_ERR.get("detail")} for _ in bodies]

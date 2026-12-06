@@ -86,7 +86,7 @@ def _save_state(d):
 # 38,000+ shipments scan karne me kuch second lagte hain - isliye list
 # 60 second ke liye cache rehti hai (har list view me turant dikhe).
 _MISS_TTL = int(os.environ.get("EKART_CONTACT_CACHE", "60"))
-_missing_cache = {"at": 0.0, "rows": []}
+_missing_cache = {"at": 0.0, "rows": [], "rows_hidden": []}
 
 
 def _invalidate():
@@ -123,18 +123,39 @@ def _detail_map():
     return store.load().get("detail") or {}
 
 
-def _missing_rows_all():
-    """Har shipment ka contact-missing status (cached)."""
+def _visible_shipments(show_hidden=False):
+    """Sirf wahi shipments jo user ko DIKH rahe hain (exclusion filters).
+
+    ⚠️ 06-Dec user feedback: "customer details kisne bola? abhi itna data
+       filter bhi hua nahi hai - ye data tab chahiye jab sab filter ho."
+       Pehle `store.all_shipments()` se SAARE (78k+) shipments scan hote
+       the -> contact fill 8000+ invisible shipments ke liye TMS calls
+       jala raha tha (pure waste).
+       Ab: sirf visible (exclusion ke baad bacha hua) shipments.
+    """
+    try:
+        r = store.query(per_page=0, show_hidden=bool(show_hidden))
+        return r.get("rows") or []
+    except Exception:
+        try:
+            return store.all_shipments()
+        except Exception:
+            return []
+
+
+def _missing_rows_all(show_hidden=False):
+    """Har VISIBLE shipment ka contact-missing status (cached)."""
     now = time.time()
-    if _missing_cache["rows"] and (now - _missing_cache["at"]) < _MISS_TTL:
-        return _missing_cache["rows"]
+    key = "rows_hidden" if show_hidden else "rows"
+    if _missing_cache.get(key) and (now - _missing_cache["at"]) < _MISS_TTL:
+        return _missing_cache[key]
     # jin IDs ka customer contact mil chuka hai - ek set (fast)
     try:
         have = sq.detail_ids_with_contact()
     except Exception:
         have = set()
     rows = []
-    for s in store.all_shipments():
+    for s in _visible_shipments(show_hidden=show_hidden):
         sid = s.get("shipment_id")
         if not sid:
             continue
@@ -147,27 +168,27 @@ def _missing_rows_all():
                      "status": s.get("status") or "",
                      "status_group": s.get("status_group") or "",
                      "cod": s.get("total_price") or 0})
-    _missing_cache["rows"] = rows
+    _missing_cache[key] = rows
     _missing_cache["at"] = now
     return rows
 
 
-def missing_ids(limit=0):
-    """Jin shipments ka customer contact abhi nahi mila."""
-    rows = _missing_rows_all()
+def missing_ids(limit=0, show_hidden=False):
+    """Jin VISIBLE shipments ka customer contact abhi nahi mila."""
+    rows = _missing_rows_all(show_hidden=show_hidden)
     out = [r["shipment_id"] for r in rows]
     if limit:
         out = out[:limit]
     return out
 
 
-def missing_count():
-    return len(_missing_rows_all())
+def missing_count(show_hidden=False):
+    return len(_missing_rows_all(show_hidden=show_hidden))
 
 
-def missing_rows(limit=100, page=1, q=None):
-    """'Contact missing' queue - list view ke liye."""
-    rows = _missing_rows_all()
+def missing_rows(limit=100, page=1, q=None, show_hidden=False):
+    """'Contact missing' queue - list view ke liye (visible rows only)."""
+    rows = _missing_rows_all(show_hidden=show_hidden)
     ql = (q or "").strip().lower()
     if ql:
         rows = [r for r in rows
@@ -262,7 +283,29 @@ def cancel():
 
 
 def resume():
+    """Admin ne khud Resume dabaya - chalao.
+
+    ⚠️ 06-Dec: pending list ko VISIBLE missing set se REBUILD karte
+       hain. Purani list me 8000+ invisible shipments the (unka contact
+       nahi chahiye). Ab sirf wahi IDs bachte hain jo ab bhi visible
+       hain aur contact missing hai.
+    """
     st = _state()
+    old_pending = list(st.get("pending") or [])
+    try:
+        vis = set(missing_ids(limit=0))
+    except Exception:
+        vis = set(old_pending)
+    if vis:
+        old_pending = [i for i in old_pending if i in vis]
+        keep = set(old_pending)
+        for i in list(vis)[:MAX_IDS]:
+            if i not in keep:
+                old_pending.append(i)
+                keep.add(i)
+        st["pending"] = old_pending
+        st["total"] = len(old_pending) + len(st.get("done_all") or [])
+        _save_state(st)
     if not (st.get("pending") or []):
         return {"ok": False, "error": "Nothing to resume"}
     if _run_lock.locked():
@@ -279,9 +322,18 @@ def resume():
 def resume_if_needed():
     """App boot par chal raha contact-fill job resume karo.
 
-    App har 45 min restart hota hai - state file me "running" pada rahta to
-    user ko har baar Resume dabana padta. Auto-resume se kaap chalta rehta hai.
+    ⚠️ 06-Dec user feedback: contact details apne aap nahi chahiye -
+       "ye data tab chahiye jab sab filter ho". Ab contact fill:
+         * sirf VISIBLE (filter ke baad bache) shipments ke liye,
+         * sirf admin ke explicit click par (auto-resume OFF).
+       `EKART_CONTACT_AUTORESUME=1` se purana behaviour wapas la sakte
+       hain (jo kabhi zaroori lage).
     """
+    if os.environ.get("EKART_CONTACT_AUTORESUME", "0").lower() not in (
+            "1", "true", "yes"):
+        st = _state()
+        return {"ok": True, "skipped": True, "reason": "manual-only",
+                "follow": status()}
     st = _state()
     if st.get("status") not in ("running", "paused"):
         return {"ok": True, "skipped": True, "follow": status()}
