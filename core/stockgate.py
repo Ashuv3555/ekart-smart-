@@ -183,6 +183,55 @@ def summarize(blocked):
     return by
 
 
+def unassign_blocked(blocked, by="admin"):
+    """Blocked (out-of-stock) orders ka delivery boy HATAO.
+
+    User rule (06-Dec): "purane bhi hata do" - out-of-stock order par
+    delivery boy nahi rehna chahiye. Telecaller assignment CHHODI jaati
+    hai (calls flow nahi tootni chahiye).
+
+    Returns {removed, ids}
+    """
+    ids = [str(b.get("shipment_id") or "").strip()
+           for b in (blocked or []) if str(b.get("shipment_id") or "").strip()]
+    if not ids:
+        return {"removed": 0, "ids": []}
+    try:
+        from core import leads
+    except ImportError:
+        from . import leads                             # type: ignore
+    try:
+        a = leads.assignments()
+    except Exception:
+        return {"removed": 0, "ids": []}
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    removed = []
+    for sid in ids:
+        rec = a.get(sid)
+        if not rec:
+            continue
+        if rec.get("dp"):
+            rec["dp"] = ""
+            removed.append(sid)
+        rec["stock_blocked"] = "out of stock"
+        rec["stock_blocked_at"] = now
+        rec["by"] = by
+        a[sid] = rec
+    if removed:
+        try:
+            leads.save_assignments(a)
+        except Exception:
+            return {"removed": 0, "ids": []}
+        try:
+            leads.log_assignment("stock_unassign", removed, dp="", tc="",
+                                 by=by,
+                                 note="out of stock - delivery boy removed",
+                                 source="stock_gate", count=len(removed))
+        except Exception:
+            pass
+    return {"removed": len(removed), "ids": removed}
+
+
 def cleanup(ids=None, by="admin", dry_run=False):
     """Out-of-stock orders ke purane delivery-boy assignments hatao.
 

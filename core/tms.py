@@ -43,6 +43,15 @@ MAX_CHUNK = int(os.environ.get("EKART_MAX_CHUNK", "3000"))
 BAG_MAX_CHUNK = int(os.environ.get("EKART_BAG_MAX_CHUNK", "300"))
 # chunk split hone par kitne halves parallel chalein
 BAG_SPLIT_WORKERS = int(os.environ.get("EKART_BAG_SPLIT_WORKERS", "6"))
+# ⚠️ TOP-LEVEL parallelism (06-Dec speed fix)
+#    Puraha data: 6 parallel x 1000 IDs = 1037 s (347 IDs/min) - relay
+#    ke PUSH_FAIL storm ki wajah se. Fix ke baad 2 parallel x 3000 =
+#    375 IDs/s. Ab 6-12 parallel chunks -> 500+ IDs/s.
+#    Har parallel chunk = 1 relay push + 1 TMS call (batched protocol
+#    me poora wave 1 push + 1 fetch).
+BULK_WORKERS = int(os.environ.get("EKART_BULK_WORKERS", "12"))
+# Ek relay wave me kitne requests push/fetch kare (batched protocol)
+BATCH_MAX = int(os.environ.get("EKART_BATCH_MAX", "60"))
 # kitni split rounds tak jaaye (300 -> 150 -> 75 -> ... 1)
 BAG_MAX_DEPTH = int(os.environ.get("EKART_BAG_MAX_DEPTH", "12"))
 # ⚠️ TMS bade batch me PARTIAL data deta hai - 200 (success) aata hai par
@@ -601,6 +610,227 @@ def _proxy(method, url, headers=None, body=None, timeout=180, poll_sleep=None,
     return {"status_code": 0, "text": "", "error": "TIMEOUT"}
 
 
+def _proxy_batch(requests, timeout=180, poll_sleep=None, owner="",
+                 stop_check=None):
+    """N requests ko 1 PUSH + batched FETCH se execute karo.
+
+    ⚠️ 06-Dec SPEED FIX: pehle har request alag push + alag poll hota
+       tha. 12 parallel chunks = 12 push + 12×N poll HTTP calls (relay
+       par load + SQLite write lock). Ab:
+         * push  -> EK call (proxy_push_many) me saare requests
+         * fetch -> EK call (proxy_fetch_many) me saare results
+       Isse 12-way parallel me bhi relay traffic ~15x kam.
+
+    `requests` = [{method, url, headers, body(bytes|str), timeout}]
+    Returns list of {status_code, text, error, detail} (same order).
+    """
+    import uuid
+
+    reqs = list(requests or [])
+    if not reqs:
+        return []
+    n = len(reqs)
+    rids = [uuid.uuid4().hex for _ in range(n)]
+
+    def _stopped():
+        if stop_check is None:
+            return False
+        try:
+            return bool(stop_check())
+        except Exception:
+            return False
+
+    budget = max(30, int(timeout or 180) * 0.6)
+    if not owner and in_web_request():
+        budget = min(budget, WEB_LANE_WAIT)
+    if not wait_for_lane(owner, budget=budget):
+        who = priority_owner()
+        if who and who != str(owner or "").strip():
+            return [{"status_code": 0, "text": "", "error": "LANE_BUSY",
+                     "lane_owner": who, "detail": who} for _ in reqs]
+    if _stopped():
+        return [{"status_code": 0, "text": "", "error": "STOPPED"}
+                for _ in reqs]
+
+    # ── PUSH (chunked - PHP post_max_size safe) ────────────────────────
+    items = []
+    for i, r in enumerate(reqs):
+        body = r.get("body")
+        if isinstance(body, bytes):
+            body = base64.b64encode(body).decode()
+        elif body is None:
+            body = ""
+        items.append({
+            "request_id": rids[i],
+            "method": str(r.get("method") or "GET").upper(),
+            "url": r.get("url") or "",
+            "headers": r.get("headers") or {},
+            "body": body,
+            "session_key": r.get("session_key") or "",
+            "follow": 1 if r.get("follow") else 0,
+            "prefer_host": PREFER_HOST,
+        })
+    # ⚠️ PHP post_max_size limit - ek call me poora payload mat bhejo.
+    #    BATCH_MAX requests ya 600 KB se zyada -> alag push groups.
+    MAX_GROUP = max(1, int(BATCH_MAX or 60))
+    MAX_BYTES = 600 * 1024
+    groups = []
+    cur = []
+    cur_b = 0
+    for it in items:
+        b = len(it["body"]) + len(it["url"]) + 200
+        if cur and (len(cur) >= MAX_GROUP or cur_b + b > MAX_BYTES):
+            groups.append(cur)
+            cur = []
+            cur_b = 0
+        cur.append(it)
+        cur_b += b
+    if cur:
+        groups.append(cur)
+
+    pushed = False
+    errs = []
+    use_many = True
+    for attempt in range(PUSH_ATTEMPTS):
+        try:
+            for g in groups:
+                if use_many:
+                    for u, p in relay_client.post_all(
+                            {"key": secret(), "action": "proxy_push_many",
+                             "requests": g}, timeout=60, retries=1,
+                            post_retries=1):
+                        if p.get("ok") and (p.get("pushed") or 0) > 0:
+                            pushed = True
+                        else:
+                            e = (p.get("error") or p.get("_error")
+                                 or p.get("detail") or "?")
+                            errs.append("%s:%s" % (
+                                relay_client._host(u), e))
+                            # purana relay (batch action nahi jaanta) ->
+                            # single push pe switch karo
+                            if p.get("error") == "UNKNOWN_ACTION":
+                                use_many = False
+                if not use_many:
+                    # ⚠️ Fallback: purana relay.php (batch nahi jaanta).
+                    #    Ek-ek request push karo (slow par kaam karta hai).
+                    for it in g:
+                        for u, p in relay_client.post_all(
+                                {"key": secret(), "action": "proxy_push",
+                                 "request_id": it["request_id"],
+                                 "method": it["method"], "url": it["url"],
+                                 "headers": it["headers"], "body": it["body"],
+                                 "session_key": it["session_key"],
+                                 "follow": it["follow"],
+                                 "prefer_host": it["prefer_host"]},
+                                timeout=60, retries=1, post_retries=1):
+                            if p.get("ok"):
+                                pushed = True
+                            else:
+                                errs.append("%s:%s" % (
+                                    relay_client._host(u),
+                                    (p.get("error") or p.get("_error")
+                                     or "?")))
+        except Exception as e:
+            errs.append("%s: %s" % (type(e).__name__, str(e)[:80]))
+        if pushed:
+            break
+        if attempt + 1 < PUSH_ATTEMPTS:
+            time.sleep(1.5)
+    if not pushed:
+        return [{"status_code": 0, "text": "", "error": "PUSH_FAIL",
+                 "detail": ("relay push fail: " + "; ".join(errs))[:300]}
+                for _ in reqs]
+
+    # ── FETCH (batch poll) ─────────────────────────────────────────────
+    out = [{"status_code": 0, "text": "", "error": "TIMEOUT"} for _ in reqs]
+    left = set(range(n))
+    ridx = {rids[i]: i for i in range(n)}
+    deadline = time.time() + timeout
+    sleep = poll_sleep or POLL_SLEEP
+    while left and time.time() < deadline:
+        if _stopped():
+            for i in left:
+                out[i] = {"status_code": 0, "text": "", "error": "STOPPED"}
+            break
+        want = sorted(left)
+        # PHP `proxy_fetch_many` max 200 ids ek call me - chhote groups
+        try:
+            results = []
+            for gi in range(0, len(want), 100):
+                results.extend(relay_client.post_all(
+                    {"key": secret(), "action": "proxy_fetch_many",
+                     "request_ids": [rids[i] for i in want[gi:gi + 100]]},
+                    timeout=45, retries=1))
+        except Exception:
+            results = []
+        many_ok = False
+        for u, r in results:
+            if not isinstance(r, dict):
+                continue
+            if r.get("error") == "UNKNOWN_ACTION":
+                continue          # purana relay -> fallback neeche
+            rr = (r.get("results") or {})
+            if not isinstance(rr, dict):
+                continue
+            many_ok = True
+            for rid, val in rr.items():
+                i = ridx.get(rid)
+                if i is None or i not in left:
+                    continue
+                code = int((val or {}).get("status_code") or 0)
+                raw = (val or {}).get("body") or ""
+                try:
+                    text = base64.b64decode(raw).decode("utf-8", "replace") \
+                        if raw else ""
+                except Exception:
+                    text = raw
+                if code == 502 and _is_vpn_off(text):
+                    out[i] = {"status_code": 502, "text": text,
+                              "error": "VPN_OFF"}
+                else:
+                    out[i] = {"status_code": code, "text": text}
+                left.discard(i)
+        # ⚠️ Fallback: purana relay.php (proxy_fetch_many nahi jaanta)
+        if not many_ok and left:
+            for i in sorted(left):
+                try:
+                    singles = relay_client.post_all(
+                        {"key": secret(), "action": "proxy_fetch",
+                         "request_id": rids[i]}, timeout=45, retries=1)
+                except Exception:
+                    continue
+                for u, r in singles:
+                    if not isinstance(r, dict) or not r.get("ready"):
+                        continue
+                    code = int(r.get("status_code") or 0)
+                    raw = r.get("body") or ""
+                    try:
+                        text = base64.b64decode(raw).decode("utf-8", "replace") \
+                            if raw else ""
+                    except Exception:
+                        text = raw
+                    if code == 502 and _is_vpn_off(text):
+                        out[i] = {"status_code": 502, "text": text,
+                                  "error": "VPN_OFF"}
+                    else:
+                        out[i] = {"status_code": code, "text": text}
+                    left.discard(i)
+                    break
+        if not left:
+            break
+        time.sleep(sleep)
+    # pending requests relay se hata do (queue atka na rahe)
+    if left:
+        try:
+            relay_client.post_all(
+                {"key": secret(), "action": "proxy_drop",
+                 "request_ids": [rids[i] for i in sorted(left)]},
+                timeout=20, retries=1)
+        except Exception:
+            pass
+    return out
+
+
 def _is_vpn_off(text):
     t = (text or "").lower()
     return ("connecttimeout" in t or t.startswith("err:") or
@@ -739,6 +969,105 @@ def _api(method, path, body=None, timeout=240, retries=2, allow_refresh=True,
     return last
 
 
+def _api_many(method, path, bodies, timeout=240, retries=2, allow_refresh=True,
+              owner="", wait_cap=None, stop_check=None, poll_sleep=None):
+    """N TMS calls EK relay wave me (batched push + batched fetch).
+
+    ⚠️ 06-Dec SPEED FIX: pehle har chunk apna alag `_api()` call karta
+       tha (alag push + alag polling loop). 12 parallel chunks = 12 push
+       + 12 polling loops. Ab 1 push + 1 fetch per wave.
+
+    Returns list of responses (same order as `bodies`).
+    """
+    bodies = list(bodies or [])
+    if not bodies:
+        return []
+    # 1 body -> normal path (CSRF/session logic ek jagah rehta hai)
+    if len(bodies) == 1:
+        return [_api(method, path, body=bodies[0], timeout=timeout,
+                     retries=retries, allow_refresh=allow_refresh,
+                     poll_sleep=poll_sleep, owner=owner, wait_cap=wait_cap,
+                     stop_check=stop_check)]
+    url = TMS_BASE + path
+    cap = int(wait_cap or PROXY_WAIT)
+    wait = min(int(timeout), cap)
+    is_post = method.upper() == "POST"
+    last = [{"status_code": 0, "text": "", "error": "NO_CALL"}
+            for _ in bodies]
+    for attempt in range(retries):
+        cfg = live_config(force=(attempt > 0))
+        # expired session par POST turant 205 deta hai - pehle hi refresh
+        if is_post and attempt == 0 and allow_refresh and session_expired(cfg):
+            try:
+                refresh_session()
+                cfg = live_config(force=True)
+            except Exception:
+                pass
+        csrf = csrf_token(cfg, owner=owner, for_post=is_post)
+        if is_post and not _csrf_usable(csrf, True):
+            _LAST_ERR.update({"code": 0, "text": "",
+                              "error": "CSRF_UNAVAILABLE",
+                              "detail": ("csrf fetch fail: %s %s"
+                                         % (_CSRF_ERR.get("error") or "?",
+                                            _CSRF_ERR.get("detail") or "")
+                                         )[:300]})
+            # ⚠️ Worker busy hone se page GET timeout ho sakta hai. Ek
+            #    extra chance lo (SAME session - naya login expensive hai).
+            if attempt < retries - 1:
+                _CFG["csrf"] = ""
+                _CFG["csrf_at"] = 0.0
+                try:
+                    csrf = csrf_token(cfg, owner=owner, for_post=is_post,
+                                      attempts=1, page_timeout=90)
+                except Exception:
+                    csrf = ""
+                if _csrf_usable(csrf, True):
+                    pass
+                else:
+                    time.sleep(2)
+                    continue
+            return [{"status_code": 0, "text": "",
+                     "error": "CSRF_UNAVAILABLE",
+                     "detail": _LAST_ERR.get("detail")} for _ in bodies]
+        hdrs = _headers(cfg, csrf)
+        reqs = []
+        for b in bodies:
+            payload = json.dumps(b).encode() if b is not None else None
+            reqs.append({"method": method, "url": url, "headers": hdrs,
+                         "body": payload})
+        last = _proxy_batch(reqs, timeout=wait, poll_sleep=poll_sleep,
+                            owner=owner, stop_check=stop_check)
+        # ── per-response retry (205 csrf / 401 session / 500 session) ──
+        retry_idx = []
+        for i, r in enumerate(last):
+            code = int(r.get("status_code") or 0)
+            txt = (r.get("text") or "").lower()
+            if code == 205 and "csrf" in txt:
+                retry_idx.append(i)
+            elif code == 401:
+                retry_idx.append(i)
+            elif code == 500 and any(k in txt for k in (
+                    "session", "csrf", "token", "expired", "unauthor", "null")):
+                retry_idx.append(i)
+        if not retry_idx:
+            return last
+        # token stale -> naya token le kar dobara try
+        if any(int(last[i].get("status_code") or 0) == 205 for i in retry_idx):
+            _CFG["csrf"] = ""
+            _CFG["csrf_at"] = 0.0
+        for i in retry_idx:
+            try:
+                last[i] = _api(method, path, body=bodies[i], timeout=timeout,
+                               retries=1, allow_refresh=allow_refresh,
+                               owner=owner, wait_cap=wait_cap,
+                               stop_check=stop_check)
+            except Exception as e:
+                last[i] = {"status_code": 0, "text": "",
+                           "error": type(e).__name__, "detail": str(e)[:200]}
+        return last
+    return last
+
+
 def _next_size(n):
     """Chunk size `n` se CHHOTA next size (shrink ladder)."""
     for s in BAG_SHRINK:
@@ -832,6 +1161,12 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
                 stats["deadline_hit"] = True
             return []
         ok, d, r = call(ch)
+        return solve_response(ch, depth, may_split_empty, r)
+
+    def solve_response(ch, depth, may_split_empty, r):
+        """Response se next-items (split/partial/missing) decide karo."""
+        ok = int(r.get("status_code") or 0) == 200
+        d = _json(r)
         if ok:
             got = collect(d)
             leftover = [s for s in ch if s not in out]
@@ -929,7 +1264,6 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
 
     items = [(ids[i:i + chunk], 0, True)
              for i in range(0, len(ids), chunk)]
-    from core.pool import get_pool
     while items:
         if stop_check is not None:
             try:
@@ -944,31 +1278,41 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
                 stats["deadline_hit"] = True
             break
         nxt = []
-        workers = min(BAG_SPLIT_WORKERS, len(items))
-        ex = get_pool("tms", BAG_SPLIT_WORKERS)
-        try:
-            futs = {ex.submit(solve_one, it): it for it in items}
-        except RuntimeError:
-            # Hostinger thread limit - sequential chalao (data safe)
-            _bump("no_threads")
-            for it in items:
+        # ── BATCHED WAVE (06-Dec speed fix) ────────────────────────────
+        # Ek wave = BULK_WORKERS chunks (default 12) - sab ek relay push
+        # + ek relay fetch me. Worker unhe parallel execute karta hai
+        # (24 threads) to wall-clock = sabse slow call.
+        # ⚠️ Wave size limit zaroori: 60 chunks ek saath TMS pe jaate to
+        #    TMS throttle / timeout karta hai.
+        wave_max = max(1, int(BULK_WORKERS or 12))
+        for w0 in range(0, len(items), wave_max):
+            wave = items[w0:w0 + wave_max]
+            try:
+                if len(wave) == 1:
+                    _rs = [_api("POST", "/hub-ops-routes-api/sal-proxy/v1/"
+                                "shipment/multi-track",
+                                body=wave[0][0], timeout=timeout, owner=owner,
+                                wait_cap=BULK_PROXY_WAIT,
+                                stop_check=stop_check)]
+                else:
+                    _rs = _api_many("POST",
+                                    "/hub-ops-routes-api/sal-proxy/v1/"
+                                    "shipment/multi-track",
+                                    [it[0] for it in wave], timeout=timeout,
+                                    owner=owner, wait_cap=BULK_PROXY_WAIT,
+                                    stop_check=stop_check)
+                _bump("calls", len(wave))
+            except TmsSearchError:
+                raise
+            except Exception:
+                _rs = []
+            for it, r in zip(wave, _rs):
                 try:
-                    nxt.extend(solve_one(it))
+                    nxt.extend(solve_response(it[0], it[1], it[2], r))
                 except TmsSearchError:
                     raise
                 except Exception:
                     pass
-            items = nxt
-            continue
-        from concurrent.futures import as_completed
-        for f in as_completed(futs):
-            try:
-                more = f.result()
-            except TmsSearchError:
-                raise
-            except Exception:
-                more = []
-            nxt.extend(more)
         items = nxt
     if miss:
         counters["missing"] = len(miss)
@@ -1110,30 +1454,10 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
                     n += 1
         return n
 
-    def solve_one(item):
-        """Ek chunk try karo.
-
-        item = (ids, depth, may_split_empty)
-        Return: list of naye items jo phir se try karne hain.
-        """
-        ch, depth, may_split_empty = item
-        if not ch:
-            return []
-        if stop_check is not None:
-            try:
-                if stop_check():
-                    # admin ne stop kiya - nayi calls mat karo (jo data
-                    # mila hai wo `out` me safe pada hai)
-                    if stats is not None:
-                        stats["stopped"] = True
-                    return []
-            except Exception:
-                pass
-        if deadline and time.time() >= deadline:
-            if stats is not None:
-                stats["deadline_hit"] = True
-            return []
-        ok, d, r = call(ch)
+    def solve_response(ch, depth, may_split_empty, r):
+        """Response se next-items (split/partial/missing) decide karo."""
+        ok = int(r.get("status_code") or 0) == 200
+        d = _json(r)
         if ok:
             got = collect(d)
             leftover = [b for b in ch if b not in out]
@@ -1223,11 +1547,11 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
             return [(ch[:h], depth + 1, True), (ch[h:], depth + 1, True)]
         return []
 
-    # ── top level: chunks parallel, splits bhi parallel ────────────────
+    # ── top level: BATCHED WAVE (06-Dec speed fix) ─────────────────────
+    # Poora wave EK relay push + EK relay fetch me - thread pool ki
+    # zaroorat nahi (Hostinger thread limit bhi safe).
     items = [(ids[i:i + chunk], 0, True)
              for i in range(0, len(ids), chunk)]
-    from core.pool import get_pool
-    from concurrent.futures import as_completed
     while items:
         if stop_check is not None:
             try:
@@ -1242,30 +1566,36 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
                 stats["deadline_hit"] = True
             break
         nxt = []
-        workers = min(BAG_SPLIT_WORKERS, len(items))
-        ex = get_pool("tms", BAG_SPLIT_WORKERS)
-        try:
-            futs = {ex.submit(solve_one, it): it for it in items}
-        except RuntimeError:
-            # Hostinger thread limit - sequential chalao (data safe)
-            _bump("no_threads")
-            for it in items:
+        wave_max = max(1, int(BULK_WORKERS or 12))
+        for w0 in range(0, len(items), wave_max):
+            wave = items[w0:w0 + wave_max]
+            try:
+                if len(wave) == 1:
+                    _rs = [_api("POST", "/hub-ops-routes-api/sal-proxy/v1/"
+                                "loadservice/bag/multi-track",
+                                body={"bag_tracking_ids": wave[0][0]},
+                                timeout=timeout, owner=owner,
+                                wait_cap=BULK_PROXY_WAIT,
+                                stop_check=stop_check)]
+                else:
+                    _rs = _api_many("POST", "/hub-ops-routes-api/sal-proxy/v1/"
+                                    "loadservice/bag/multi-track",
+                                    [{"bag_tracking_ids": it[0]} for it in wave],
+                                    timeout=timeout, owner=owner,
+                                    wait_cap=BULK_PROXY_WAIT,
+                                    stop_check=stop_check)
+                _bump("calls", len(wave))
+            except TmsSearchError:
+                raise
+            except Exception:
+                _rs = []
+            for it, r in zip(wave, _rs):
                 try:
-                    nxt.extend(solve_one(it))
+                    nxt.extend(solve_response(it[0], it[1], it[2], r))
                 except TmsSearchError:
                     raise
                 except Exception:
                     pass
-            items = nxt
-            continue
-        for f in as_completed(futs):
-            try:
-                more = f.result()
-            except TmsSearchError:
-                raise
-            except Exception:
-                more = []
-            nxt.extend(more)
         items = nxt
     if miss:
         counters["missing"] = len(miss)
@@ -1303,6 +1633,64 @@ def _attrs_of(v):
     for a in ((v or {}).get("attributes") or []):
         if isinstance(a, dict) and a.get("name"):
             out[str(a["name"])] = a.get("value")
+    return out
+
+
+def detail_many(ids, timeout=180, owner="", stop_check=None,
+                poll_sleep=None, wave=24):
+    """N tracking IDs ka per-shipment detail EK relay wave me.
+
+    ⚠️ 06-Dec SPEED FIX - bulk-pull ka ASLI bottleneck yahi tha:
+       detail phase me har ID apna alag `_proxy()` call karta tha
+       (1 push + N poll) aur 10 threads me chalta tha. Relay pe
+       SQLite write lock + polling storm -> ~2 IDs/s (120 IDs/min).
+
+       Ab: ek wave me `wave` IDs push hoti hain (1 HTTP call) aur
+       result bhi ek call me aata hai (proxy_fetch_many). Worker
+       unhe parallel threads me execute karta hai.
+
+    Returns: list of (tracking_id, detail_dict_or_error, seconds).
+    """
+    ids = [str(i).strip() for i in (ids or []) if str(i or "").strip()]
+    if not ids:
+        return []
+    wave = max(1, min(int(wave or 24), 60))
+    out = []
+    for i in range(0, len(ids), wave):
+        grp = ids[i:i + wave]
+        t0 = time.time()
+        cfg = live_config()
+        hdrs = _headers(cfg, cfg.get("csrf") or "")
+        reqs = []
+        for sid in grp:
+            reqs.append({
+                "method": "GET",
+                "url": TMS_BASE + "/hub-ops-routes-api/sal-proxy/v1/"
+                       "shipment/%s/track" % sid,
+                "headers": hdrs, "body": None})
+        try:
+            rs = _proxy_batch(reqs, timeout=timeout, poll_sleep=poll_sleep,
+                              owner=owner, stop_check=stop_check)
+        except Exception as e:
+            rs = [{"status_code": 0, "text": "",
+                   "error": type(e).__name__, "detail": str(e)[:160]}
+                  for _ in grp]
+        el = round(time.time() - t0, 1)
+        for sid, r in zip(grp, rs):
+            code = int(r.get("status_code") or 0)
+            if code != 200:
+                out.append((sid, {"_error": "HTTP %s %s"
+                                  % (code, (r.get("text") or "")[:160])}, el))
+                continue
+            d = _json(r)
+            res = d.get("results")
+            if isinstance(res, list) and res:
+                det = res[0] if isinstance(res[0], dict) else {}
+            elif isinstance(res, dict) and res:
+                det = res
+            else:
+                det = {}
+            out.append((sid, det, el))
     return out
 
 

@@ -3322,7 +3322,7 @@ _t31 = _tempfile2.mkdtemp(prefix="ekart_pulldetail_")
 _t31_priv = os.path.join(_t31, "private")
 os.makedirs(_t31_priv, exist_ok=True)
 _saved31 = (_bp2.STATE_FILE, _bp2.tms._detail_raw, _bp2._import_running,
-            _ing3.paths.PRIVATE_DIR, _sq31.PII_FILE)
+            _ing3.paths.PRIVATE_DIR, _sq31.PII_FILE, _bp2.tms.detail_many)
 _bp2.STATE_FILE = os.path.join(_t31_priv, "pull_state.json")
 _ing3.paths.PRIVATE_DIR = _t31_priv
 _sq31.PII_FILE = os.path.join(_t31_priv, "ekart_pii.db")
@@ -3338,7 +3338,13 @@ def _fake_detail(sid, **kw):
             "events": [], "attributes": []}
 
 
+def _fake_detail_many(ids, **kw):
+    """Batched wave (06-Dec speed fix) - wahi fake detail per ID."""
+    return [(sid, _fake_detail(sid), 0.1) for sid in (ids or [])]
+
+
 _bp2.tms._detail_raw = _fake_detail
+_bp2.tms.detail_many = _fake_detail_many
 try:
     _st31 = {"status": "running", "phase": "detail", "total": 2,
              "detail_pending": ["ZZPULL001", "ZZPULL002"], "detail_done": 0,
@@ -3363,7 +3369,7 @@ except Exception as _e31:
         % (type(_e31).__name__, _e31))
 finally:
     (_bp2.STATE_FILE, _bp2.tms._detail_raw, _bp2._import_running,
-     _ing3.paths.PRIVATE_DIR, _sq31.PII_FILE) = _saved31
+     _ing3.paths.PRIVATE_DIR, _sq31.PII_FILE, _bp2.tms.detail_many) = _saved31
     _sq31.close_all()
     _shutil2.rmtree(_t31, ignore_errors=True)
 
@@ -4762,6 +4768,7 @@ try:
     # ── 5. TMS all-or-nothing fix: 500 'Bags not found' par split ────
     _tms42 = _bb42.tms
     _api42 = _tms42._api
+    _api_many42 = _tms42._api_many
     _exist42 = {"BAGOK-%04d" % i: {"bag_tracking_id": "BAGOK-%04d" % i,
                                    "shipment_ids": ["S%s" % i]}
                 for i in range(300)}
@@ -4781,6 +4788,13 @@ try:
 
     import json as _json42
     _tms42._api = _fake_api42
+
+    def _fake_api_many42(method, path, bodies, timeout=240, **kw):
+        """Batch path (06-Dec speed fix) - har body pe wahi fake `_api`."""
+        return [_fake_api42(method, path, body=b, timeout=timeout, **kw)
+                for b in bodies]
+
+    _tms42._api_many = _fake_api_many42
     _tms42.secret = lambda: "x" * 21
     # asli bag_multi_track (mock wapas original)
     _tms42.bag_multi_track = _real_bmt42
@@ -4818,6 +4832,12 @@ try:
                 "error": ""}
 
     _tms42._api = _fake_api_partial42
+
+    def _fake_api_many_partial42(method, path, bodies, timeout=240, **kw):
+        return [_fake_api_partial42(method, path, body=b, timeout=timeout, **kw)
+                for b in bodies]
+
+    _tms42._api_many = _fake_api_many_partial42
     _tms42.bag_multi_track = _real_bmt42        # asli function (mock nahi)
     _miss42b = set()
     _part42b = set()
@@ -4847,6 +4867,12 @@ try:
                 "error": ""}
 
     _tms42._api = _fake_api_err42
+
+    def _fake_api_many_err42(method, path, bodies, timeout=240, **kw):
+        return [_fake_api_err42(method, path, body=b, timeout=timeout, **kw)
+                for b in bodies]
+
+    _tms42._api_many = _fake_api_many_err42
     _tms42.bag_multi_track = _real_bmt42        # asli function (mock nahi)
     _miss42c = set()
     _part42c = set()
@@ -4860,6 +4886,7 @@ try:
         bad("tms transient -> got=%s missing=%s part=%s"
             % (len(_out42c), _miss42c, len(_part42c)))
     _tms42._api = _api42
+    _tms42._api_many = _api_many42
     _tms42.bag_multi_track = _fake_bmt42
 
     # ── 8. CSRF 205 (invalid csrf token) → naya token + retry ────────
@@ -5289,6 +5316,49 @@ try:
             _adv8e.pincode_dp_map = _orig_pin8e
             _adv8e._dp_list = _orig_dp8e
             _adv8e._tc_list = _orig_tc8e
+
+        # ── integration: leads.auto_assign (UI "Auto-assign all") ───────
+        #     Out-of-stock order ko DP nahi milna chahiye + EK hi file write
+        from core import leads as _leads8e
+        _la8e = {}
+        _writes8e = []
+        _orig_asg8e2 = _leads8e.assignments
+        _orig_save8e2 = _leads8e.save_assignments
+        _orig_team8e = _leads8e.team_stats
+        _orig_pinmap8e = _leads8e.pincode_map
+        try:
+            _leads8e.assignments = lambda: {"S2": {"dp": "9999999999"}}
+            _leads8e.save_assignments = lambda a: (_writes8e.append(1),
+                                                   _la8e.update(a))
+            _leads8e.team_stats = lambda: {
+                "dps": [{"mobile": "1111111111"}], "tcs": []}
+            _leads8e.pincode_map = lambda: {}
+            _out8f = _leads8e.auto_assign(
+                [{"shipment_id": "S1", "delivery_pincode": "722150",
+                  "item_names": "Polo TShirt"},
+                 {"shipment_id": "S2", "delivery_pincode": "722151",
+                  "item_names": "Water Bottle"}], by="test")
+            _r1 = _la8e.get("S1") or {}
+            _r2 = _la8e.get("S2") or {}
+            if (_out8f.get("assigned") == 1
+                    and _out8f.get("stock_blocked") == 1
+                    and _r1.get("dp") == "1111111111"
+                    and not _r2.get("dp")):
+                ok("leads.auto_assign -> out-of-stock order ko DP nahi mila "
+                   "(stock gate)")
+            else:
+                bad("leads.auto_assign stock gate -> out=%s r1=%s r2=%s"
+                    % (_out8f, _r1, _r2))
+            if len(_writes8e) <= 2:
+                ok("leads.auto_assign -> 1-2 file write (fast, no timeout)")
+            else:
+                bad("leads.auto_assign -> %d file writes (1-2 hona chahiye)"
+                    % len(_writes8e))
+        finally:
+            _leads8e.assignments = _orig_asg8e2
+            _leads8e.save_assignments = _orig_save8e2
+            _leads8e.team_stats = _orig_team8e
+            _leads8e.pincode_map = _orig_pinmap8e
     except Exception as e:
         bad("stock gate test -> %s: %s" % (type(e).__name__, e))
     finally:

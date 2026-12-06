@@ -31,16 +31,22 @@ PRIVATE_DIR = paths.PRIVATE_DIR
 STATE_FILE = os.path.join(PRIVATE_DIR, "pull_state.json")
 
 MULTI_CHUNK = int(os.environ.get("EKART_PULL_CHUNK", "1000"))
-DETAIL_WORKERS = int(os.environ.get("EKART_PULL_WORKERS", "10"))
+# ⚠️ 06-Dec speed fix: detail phase ab BATCHED wave me chalta hai
+#    (1 relay push + 1 relay fetch per wave) - pehle har ID ka alag
+#    push + polling loop tha. Worker 24 threads me parallel execute karta
+#    hai, to ek wave = wave-size calls ek saath.
+DETAIL_WORKERS = int(os.environ.get("EKART_PULL_WORKERS", "24"))
+# Ek wave me kitni detail calls push kare (worker threads = 24)
+DETAIL_WAVE = int(os.environ.get("EKART_PULL_WAVE", "24"))
 DETAIL_BATCH = int(os.environ.get("EKART_PULL_BATCH", "100"))
 # State checkpoint har N record par (app 45 min me restart hota hai -
 # checkpoint nahi hua to woh kaam dobara hoga).
 CKPT_EVERY = int(os.environ.get("EKART_PULL_CKPT", "25"))
 RELOAD_EVERY = int(os.environ.get("EKART_PULL_RELOAD_EVERY", "2000"))
 # Relay (free PHP hosting) har poll request me bottleneck hota hai - 0.7s
-# poll se relay saturate ho jata tha aur fetch fail hote the. 1.5s safe hai
-# (worker 2s me claim karta hai).
-POLL_SLEEP = float(os.environ.get("EKART_PULL_POLL_SLEEP", "1.5"))
+# poll se relay saturate ho jata tha aur fetch fail hote the. Batched
+# protocol me ek wave me 1 fetch hota hai, to chhota poll sleep safe hai.
+POLL_SLEEP = float(os.environ.get("EKART_PULL_POLL_SLEEP", "0.5"))
 # Relay priority lane ka naam (admin Stop ke baad release karte hain)
 LANE = "bulk-pull"
 DETAIL_TIMEOUT = int(os.environ.get("EKART_PULL_DETAIL_TIMEOUT", "90"))
@@ -303,10 +309,9 @@ def _phase_detail(st, progress):
                          "is_delivered") != "YES" else 1)
     st["detail_pending"] = pending
     _write_state(st)
-    print("[PULL] detail phase start - %d IDs (%d workers)"
-          % (len(pending), DETAIL_WORKERS), flush=True)
+    print("[PULL] detail phase start - %d IDs (%d per wave)"
+          % (len(pending), DETAIL_WAVE), flush=True)
 
-    from concurrent.futures import ThreadPoolExecutor, as_completed
     done_set = set()
     retry = []
     # ⚠️ batch ek DICT hona chahiye ({tracking_id: detail}) - merge_details
@@ -343,27 +348,38 @@ def _phase_detail(st, progress):
             _write_state(st)
 
     def _pass(ids):
-        """Ek wave - list of ids -> (retry_ids, error_count)."""
+        """Ek wave - list of ids -> (retry_ids, error_count).
+
+        ⚠️ 06-Dec speed fix: pehle har ID ke liye alag thread + alag
+        relay push + alag polling loop tha (10 threads → relay pe
+        SQLite lock storm → ~2 IDs/s). Ab:
+          * ek wave me `DETAIL_WAVE` IDs push hoti hain (1 HTTP call),
+          * worker unhe 24 threads me parallel execute karta hai,
+          * result bhi 1 fetch call me aata hai.
+        Wall-clock per wave ≈ ek TMS call (~5-10s) for 24 IDs.
+        """
         nonlocal batch, errors, empty, last_fail, since_reload, since_ckpt
         retry_ids = []
         err_count = 0
         t_start = time.time()
         n_done = 0
         err_sample = ""
-        ex = ThreadPoolExecutor(max_workers=DETAIL_WORKERS)
-        try:
-            futs = {ex.submit(_detail_one, sid): sid for sid in ids}
-            for f in as_completed(futs):
-                sid = futs[f]
-                if _cancel.is_set():
-                    # admin ne stop kiya - pending list bach jayegi (resume)
-                    ex.shutdown(wait=False, cancel_futures=True)
-                    break
-                try:
-                    _, dt, _sec = f.result()
-                except Exception as e:
-                    dt = {"_error": "%s" % e}
-                err = str(dt.get("_error") or "")
+        wave_size = max(1, min(int(DETAIL_WAVE or 24), 60))
+        for w0 in range(0, len(ids), wave_size):
+            if _cancel.is_set():
+                # admin ne stop kiya - pending list bach jayegi (resume)
+                break
+            grp = ids[w0:w0 + wave_size]
+            try:
+                res = tms.detail_many(grp, timeout=DETAIL_TIMEOUT,
+                                       owner=LANE, stop_check=_cancel.is_set,
+                                       poll_sleep=POLL_SLEEP,
+                                       wave=wave_size)
+            except Exception as e:
+                res = [(sid, {"_error": "%s: %s" % (type(e).__name__, e)}, 0)
+                       for sid in grp]
+            for sid, dt, _sec in res:
+                err = str((dt or {}).get("_error") or "")
                 if dt and not err:
                     batch[sid] = dt
                     done_set.add(sid)
@@ -381,54 +397,41 @@ def _phase_detail(st, progress):
                     done_set.add(sid)
                 since_reload += 1
                 n_done += 1
-                if progress:
-                    progress(st.get("detail_done", 0), len(pending),
-                             "customer detail")
-                # ── naya bulk import chal raha hai to usko priority do ────
-                # 50k-1 lakh tracking ID ka import relay ke liye bada kaam
-                # hai - purana pull (customer detail) peeche ruk jaata hai.
-                # (Bulk customer-contact fill bhi per-ID detail karta hai -
-                #  dono ek saath chale to calls time out hoti hain.)
-                if n_done % 10 == 0 and (_import_running() or
-                                         _contact_running()):
-                    print("[PULL] paused - a bulk import or the customer "
-                          "contact fill is running (it has the relay priority)",
+            if progress:
+                progress(st.get("detail_done", 0), len(pending),
+                         "customer detail")
+            # ── naya bulk import chal raha hai to usko priority do ────
+            if _import_running() or _contact_running():
+                print("[PULL] paused - a bulk import or the customer "
+                      "contact fill is running (it has the relay priority)",
+                      flush=True)
+                break
+            el = time.time() - t_start
+            rate = n_done / el if el else 0
+            print("[PULL] detail %d/%d ok=%d err=%d rate=%.2f/s %s"
+                  % (n_done, len(ids), n_done - err_count, err_count,
+                     rate, ("last_err=" + err_sample) if err_sample
+                     else ""), flush=True)
+            flush()
+            # sab fail ho raha hai (relay/TMS down) - ruk jao, warna
+            # 18k IDs × 90s timeout = kai din ka wait
+            if err_count >= 30 and err_count == n_done:
+                print("[PULL] detail paused - first %d calls all failed: %s"
+                      % (err_count, err_sample), flush=True)
+                break
+            # ── VPN laptop worker offline ho gaya? ───────────────────
+            if n_done % wave_size == 0 and last_fail >= 10:
+                w = tms.worker_online()
+                if not w.get("ok"):
+                    st["status"] = "paused"
+                    st["error"] = (
+                        "the VPN laptop worker is not available (%s) - "
+                        "the pull is paused."
+                        % (w.get("reason") or "offline"))
+                    _write_state(st)
+                    print("[PULL] detail paused - %s" % st["error"],
                           flush=True)
-                    ex.shutdown(wait=False, cancel_futures=True)
                     break
-                if n_done % 25 == 0:
-                    el = time.time() - t_start
-                    rate = n_done / el if el else 0
-                    print("[PULL] detail %d/%d ok=%d err=%d rate=%.2f/s %s"
-                          % (n_done, len(ids), n_done - err_count, err_count,
-                             rate, ("last_err=" + err_sample) if err_sample
-                             else ""), flush=True)
-                flush()
-                # sab fail ho raha hai (relay/TMS down) - ruk jao, warna
-                # 18k IDs × 90s timeout = kai din ka wait
-                if err_count >= 30 and err_count == n_done:
-                    print("[PULL] detail paused - first %d calls all failed: %s"
-                          % (err_count, err_sample), flush=True)
-                    ex.shutdown(wait=False, cancel_futures=True)
-                    break
-                # ── VPN laptop worker offline ho gaya? ───────────────────
-                # 10 consecutive fail + worker stale = laptop band hai.
-                # Ruk jao (ID list safe rehti hai).
-                if n_done % 25 == 0 and last_fail >= 10:
-                    w = tms.worker_online()
-                    if not w.get("ok"):
-                        st["status"] = "paused"
-                        st["error"] = (
-                            "the VPN laptop worker is not available (%s) - "
-                            "the pull is paused."
-                            % (w.get("reason") or "offline"))
-                        _write_state(st)
-                        print("[PULL] detail paused - %s" % st["error"],
-                              flush=True)
-                        ex.shutdown(wait=False, cancel_futures=True)
-                        break
-        finally:
-            ex.shutdown(wait=True)
         return retry_ids, err_count
 
     # ── main pass ────────────────────────────────────────────────────────

@@ -3605,6 +3605,17 @@ def api_assign():
     for _b in blocked:
         _k = _b.get("_stock_reason") or "blocked"
         blocked_by[_k] = blocked_by.get(_k, 0) + 1
+    # ⚠️ Out-of-stock order ka PURANA delivery boy hatao (user rule:
+    #    "purane bhi hata do"). Telecaller assignment chalti rehti hai.
+    stock_unassigned = 0
+    if blocked:
+        try:
+            from core import stockgate
+            stock_unassigned = (stockgate.unassign_blocked(
+                blocked, by=(auth.session.get("admin_id") or "admin"))
+                or {}).get("removed") or 0
+        except Exception:
+            stock_unassigned = 0
     if not ids:
         return jsonify({
             "ok": False,
@@ -3614,6 +3625,7 @@ def api_assign():
                       "item can be matched."),
             "stock_blocked": len(blocked),
             "stock_blocked_by": blocked_by,
+            "stock_unassigned": stock_unassigned,
             "stock_blocked_sample": blocked[:10]}), 400
     n = leads.assign(ids, dp=dp, tc=tc,
                      by=(auth.session.get("admin_id") or "admin"),
@@ -3621,6 +3633,7 @@ def api_assign():
     return jsonify({"ok": True, "assigned": n,
                     "stock_blocked": len(blocked),
                     "stock_blocked_by": blocked_by,
+                    "stock_unassigned": stock_unassigned,
                     "stock_blocked_sample": blocked[:10]})
 
 

@@ -106,6 +106,15 @@ def assign(ids, dp=None, tc=None, by="admin", keep_tc=True, note=""):
     for _b in blocked:
         _k = _b.get("_stock_reason") or "blocked"
         blocked_by[_k] = blocked_by.get(_k, 0) + 1
+    # ⚠️ Out-of-stock order ka PURANA delivery boy hatao (user rule)
+    stock_unassigned = 0
+    if blocked:
+        try:
+            from core import stockgate
+            stock_unassigned = (stockgate.unassign_blocked(blocked, by=by)
+                                or {}).get("removed") or 0
+        except Exception:
+            stock_unassigned = 0
 
     if dp or tc:
         # manual assignment - ek hi write
@@ -135,6 +144,7 @@ def assign(ids, dp=None, tc=None, by="admin", keep_tc=True, note=""):
                 "mode": "manual",
                 "stock_blocked": len(blocked),
                 "stock_blocked_by": blocked_by,
+                "stock_unassigned": stock_unassigned,
                 "stock_blocked_sample": blocked[:10]}
 
     # auto: hub-wise DP pehle, phir pincode, phir route order

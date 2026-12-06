@@ -620,8 +620,16 @@ def auto_assign(shipment_rows, by="admin", use_pincode=True):
     for _b in blocked:
         _k = _b.get("_stock_reason") or "blocked"
         blocked_by[_k] = blocked_by.get(_k, 0) + 1
+    # ⚠️ EK hi file write (pehle har shipment par assign() -> 1,400+
+    #    file writes = web request timeout). Audit bhi ek hi event me.
+    a = assignments()
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    done_ids = []
+    by_dp = {}
     for s in rows:
         sid = s.get("shipment_id")
+        if not sid:
+            continue
         pin = str(s.get("delivery_pincode") or "").strip()
         dp = ""
         if pin and pin in pinmap:
@@ -633,12 +641,41 @@ def auto_assign(shipment_rows, by="admin", use_pincode=True):
         if tcs:
             tc = tcs[tc_i % len(tcs)]["mobile"]
             tc_i += 1
-        assign([sid], dp=dp, tc=tc, by=by)
+        rec = a.get(sid) or {"dp": "", "tc": ""}
+        rec["dp"] = _norm_mobile(dp)
+        if tc:
+            rec["tc"] = _norm_mobile(tc)
+        rec["at"] = now
+        rec["by"] = by
+        a[sid] = rec
+        done_ids.append(sid)
+        by_dp.setdefault(rec["dp"], []).append(sid)
         n += 1
+    if done_ids:
+        save_assignments(a)
+        # audit: har delivery boy ke liye ek event (kitne IDs us par)
+        try:
+            for _dp, _ids in by_dp.items():
+                log_assignment("assign", _ids, dp=_dp, tc="", by=by,
+                               note="auto-assign", source="auto",
+                               count=len(_ids))
+        except Exception:
+            pass
+    # ⚠️ Out-of-stock order ka PURANA delivery boy hatao (user rule:
+    #    "purane bhi hata do"). Telecaller chalti rehti hai.
+    _unassigned = 0
+    if blocked:
+        try:
+            from core import stockgate
+            _unassigned = (stockgate.unassign_blocked(blocked, by=by)
+                           or {}).get("removed") or 0
+        except Exception:
+            _unassigned = 0
     return {"ok": True, "assigned": n, "dp_used": len(dps),
             "tc_used": len(tcs), "pincode_hits": len(pinmap),
             "stock_blocked": len(blocked),
             "stock_blocked_by": blocked_by,
+            "stock_unassigned": _unassigned,
             "stock_blocked_sample": blocked[:10]}
 
 
