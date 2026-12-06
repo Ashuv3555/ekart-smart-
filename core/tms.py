@@ -67,6 +67,8 @@ TERMINAL_DEFAULT = os.environ.get(
 _CFG = {"cfg": None, "at": 0.0, "csrf": "", "csrf_at": 0.0, "csrf_session": ""}
 _REFRESH_LOCK = {"at": 0.0}
 _LAST_ERR = {"code": 0, "text": "", "error": "", "detail": ""}
+# CSRF page fetch ka last failure (reason) - debugging ke liye
+_CSRF_ERR = {"error": "", "detail": ""}
 # Worker online/offline check ka cache (CSRF page fetch se pehle use hota
 # hai - har call par relay hit na ho).
 _WORKER_ST = {"at": 0.0, "ok": True}
@@ -382,7 +384,8 @@ def worker_available(timeout=15, stale_minutes=15):
     return ok
 
 
-def csrf_token(cfg=None, owner="", for_post=False):
+def csrf_token(cfg=None, owner="", for_post=False, attempts=2,
+               page_timeout=120):
     """Asili CSRF token (36 chars) - app page ke meta csrf-token se.
 
     Cache session ke saath bind hota hai. Pehle har config refresh par token
@@ -414,10 +417,12 @@ def csrf_token(cfg=None, owner="", for_post=False):
         old = _CFG.get("csrf", "") or ""
         return old if _csrf_usable(old, for_post) else ""
     # page se 36-char token scrape karo (OWNER ke saath - lane safe)
-    for attempt in range(2):
+    _CSRF_ERR.update({"error": "", "detail": ""})
+    for attempt in range(max(1, int(attempts or 1))):
         try:
             r = _proxy("GET", TMS_BASE + "/hub-ops/runsheet/list-runsheet/active",
-                       headers=_headers(cfg), timeout=120, owner=owner)
+                       headers=_headers(cfg), timeout=page_timeout,
+                       owner=owner)
             if int(r.get("status_code") or 0) == 200:
                 html = r.get("text") or ""
                 m = (re.search(r'<meta[^>]+name=["\']csrf-token["\'][^>]+'
@@ -431,8 +436,15 @@ def csrf_token(cfg=None, owner="", for_post=False):
                         _CFG["csrf_at"] = now
                         _CFG["csrf_session"] = sess
                         return tok
-        except Exception:
-            pass
+                _CSRF_ERR.update({"error": "NO_TOKEN_IN_PAGE",
+                                  "detail": (html or "")[:120]})
+            else:
+                _CSRF_ERR.update({
+                    "error": r.get("error") or ("HTTP_%s" % r.get("status_code")),
+                    "detail": (r.get("detail") or r.get("text") or "")[:200]})
+        except Exception as e:
+            _CSRF_ERR.update({"error": type(e).__name__,
+                              "detail": str(e)[:200]})
         if attempt == 0:
             # cache clear + chhota wait - shayad lane free ho gaya
             _CFG["csrf_at"] = 0.0
@@ -642,9 +654,29 @@ def _api(method, path, body=None, timeout=240, retries=2, allow_refresh=True,
         #    dobara try karegi, "not found" ki tarah split nahi hogi).
         if is_post and not _csrf_usable(csrf, True):
             _LAST_ERR.update({"code": 0, "text": "",
-                              "error": "CSRF_UNAVAILABLE"})
+                              "error": "CSRF_UNAVAILABLE",
+                              "detail": ("csrf fetch fail: %s %s"
+                                         % (_CSRF_ERR.get("error") or "?",
+                                            _CSRF_ERR.get("detail") or "")
+                                         )[:300]})
+            # ⚠️ Worker busy hone se page GET timeout ho sakta hai. Ek
+            #    extra chance lo (SAME session - naya login expensive hai).
+            if attempt < retries - 1:
+                _CFG["csrf"] = ""
+                _CFG["csrf_at"] = 0.0
+                try:
+                    csrf = csrf_token(cfg, owner=owner, for_post=is_post,
+                                      attempts=1, page_timeout=90)
+                except Exception:
+                    csrf = ""
+                if _csrf_usable(csrf, True):
+                    pass                      # niche use ho jayega
+                else:
+                    time.sleep(2)
+                    continue                 # config refresh + naya try
             return {"status_code": 0, "text": "",
-                    "error": "CSRF_UNAVAILABLE"}
+                    "error": "CSRF_UNAVAILABLE",
+                    "detail": _LAST_ERR.get("detail")}
         hdrs = _headers(cfg, csrf)
         payload = json.dumps(body).encode() if body is not None else None
         last = _proxy(method, url, headers=hdrs, body=payload, timeout=wait,
