@@ -30,6 +30,7 @@ import os
 import re
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 
 try:
     from core import dpareas, ingest, jobs, leads, ops, paths, store, tms
@@ -330,8 +331,48 @@ def read_bags_file(run_id):
 
 
 # ── BRIDGE SIDES (telecaller / delivery boy) ─────────────────────────────
+# ⚠️ BRIDGE = DAY-SCOPED (06-Dec user rule)
+#   "raat ke 12 baje hi bridge number and PIN kaam nahi krega - jo aaj
+#    banaya hai wo next day ke liye"
+#   Matlab: bridge number + PIN SIRF us din ka hai. Raat 12 baje (00:00
+#   IST) expire ho jata hai - next day ke liye naya banana padta hai.
+#   Is liye har record me "date" (IST date) store hota hai aur read-time
+#   par check hota hai (expired record "" return karta hai - koi stale
+#   number kabhi dial nahi hoga).
+#
+#   Day boundary IST hai (server UTC hai - 18:30 UTC = 00:00 IST).
+BRIDGE_VALID_DAYS = int(os.environ.get("EKART_BRIDGE_VALID_DAYS", "0"))
+BRIDGE_TZ = timezone(timedelta(hours=5, minutes=30))   # IST (no tzdata needed)
+
+
+def _ist_now():
+    return datetime.now(BRIDGE_TZ)
+
+
+def _today():
+    """Aaj ki date - IST (server UTC hai)."""
+    return _ist_now().strftime("%Y-%m-%d")
+
+
 def bridge_sides():
     return _read(BRIDGE_FILE, {}) or {}
+
+
+def _bridge_expired(rec):
+    """Bridge record expired hai? (day-scoped, IST midnight ke baad)"""
+    if not rec:
+        return True
+    d = str(rec.get("date") or "")
+    if not d:
+        # purana record (date field nahi) - treat as expired (safe)
+        return True
+    try:
+        made = datetime.strptime(d, "%Y-%m-%d").date()
+        today = _ist_now().date()
+    except Exception:
+        return True
+    # 0 = sirf us din valid (raat 12 baje expire). 1 = agle din tak valid.
+    return (today - made).days > BRIDGE_VALID_DAYS
 
 
 def set_bridge(side, mobile, rec):
@@ -346,7 +387,8 @@ def set_bridge(side, mobile, rec):
         d[side][mob] = {"bridge": (rec or {}).get("bridge") or "",
                         "pin": (rec or {}).get("pin") or "",
                         "source": (rec or {}).get("source") or "",
-                        "at": _stamp()}
+                        "at": _stamp(),
+                        "date": _today()}
         d["updated"] = _stamp()
         _write(BRIDGE_FILE, d)
     return {"ok": True, "side": side, "mobile": mob,
@@ -376,34 +418,121 @@ def set_bridges(side, mobile, records):
         d[side][mob] = {"bridge": best.get("bridge") or "",
                         "pin": best.get("pin") or "",
                         "source": best.get("source") or "",
-                        "at": _stamp()}
+                        "at": _stamp(),
+                        "date": _today()}
         d["updated"] = _stamp()
         _write(BRIDGE_FILE, d)
     return {"ok": True, "side": side, "mobile": mob,
             "bridge": best.get("bridge") or ""}
 
 
-def bridge_for(side, mobile):
+def bridge_record(side, mobile):
+    """Full bridge record (expired flag ke saath)."""
     mob = _norm_mobile(mobile)
     rec = (bridge_sides().get(side) or {}).get(mob) or {}
-    return rec.get("bridge") or ""
+    expired = _bridge_expired(rec)
+    out = dict(rec)
+    out["mobile"] = mob
+    out["expired"] = expired
+    out["date"] = rec.get("date") or ""
+    out["display"] = "" if expired else bridge_display_str(
+        rec.get("bridge") or "", rec.get("pin") or "")
+    return out
+
+
+def bridge_display_str(bridge, pin):
+    """Bridge + PIN ek saath: '08069617777,132' (dial-ready)."""
+    b = str(bridge or "").strip()
+    p = str(pin or "").strip()
+    if not b:
+        return ""
+    return "%s,%s" % (b, p) if p else b
+
+
+def bridge_for(side, mobile):
+    """Active (aaj ka) bridge number - expired record EMPTY deta hai."""
+    rec = bridge_record(side, mobile)
+    return "" if rec.get("expired") else (rec.get("bridge") or "")
+
+
+def bridge_display(side, mobile):
+    """Dial-ready bridge string: '08069617777,132' (expired = '')."""
+    return bridge_record(side, mobile).get("display") or ""
 
 
 def bridge_table():
     d = bridge_sides()
     mem = {m["mobile"]: m for m in leads.team()}
-    out = {"tc": [], "dp": []}
+    out = {"tc": [], "dp": [], "expired": 0}
     for side in SIDES:
         for mob, rec in (d.get(side) or {}).items():
+            expired = _bridge_expired(rec)
+            if expired:
+                out["expired"] = out.get("expired", 0) + 1
             out[side].append({
                 "mobile": mob,
                 "name": (mem.get(mob) or {}).get("name", mob),
                 "bridge": rec.get("bridge") or "",
                 "pin": rec.get("pin") or "",
+                "display": ("" if expired else bridge_display_str(
+                    rec.get("bridge") or "", rec.get("pin") or "")),
+                "expired": expired,
+                "date": rec.get("date") or "",
                 "source": rec.get("source") or "",
                 "at": rec.get("at") or "",
             })
     return out
+
+
+def purge_expired_bridges():
+    """Raat 12 baje ke baad purane bridge numbers hata do.
+
+    User rule: "raat ke 12 baje hi bridge number and PIN kaam nahi krega"
+    -> 00:00 IST par purane record DELETE (next day ke liye naya banana
+    hoga).  Return: kitne expire hue.
+    """
+    n = 0
+    with _lock:
+        d = bridge_sides()
+        changed = False
+        for side in SIDES:
+            for mob in list((d.get(side) or {}).keys()):
+                if _bridge_expired((d.get(side) or {}).get(mob)):
+                    del d[side][mob]
+                    n += 1
+                    changed = True
+        if changed:
+            d["updated"] = _stamp()
+            d["purged_at"] = _stamp()
+            _write(BRIDGE_FILE, d)
+    return n
+
+
+def bridge_purge_scheduler(stop_event=None):
+    """Background thread - har raat 00:00 IST par expired bridge delete.
+
+    Read-time par bhi expiry check hota hai (koi stale number kabhi
+    dial nahi hoga) - ye thread sirf storage saaf karta hai.
+    """
+    last_purge_day = ""
+    while True:
+        try:
+            now = _ist_now()
+            day = now.strftime("%Y-%m-%d")
+            # 00:00 IST ke baad, ek baar per day purge
+            if now.hour == 0 and day != last_purge_day:
+                n = purge_expired_bridges()
+                last_purge_day = day
+                if n:
+                    print("[BRIDGE] %d expired bridge record(s) purged"
+                          % n, flush=True)
+        except Exception as e:
+            print("[BRIDGE] purge thread error: %s" % e, flush=True)
+        if stop_event is not None:
+            if stop_event.wait(300):
+                return
+        else:
+            time.sleep(300)
 
 
 # ── FILTERING ────────────────────────────────────────────────────────────

@@ -1130,9 +1130,14 @@ async function openShipment(sid) {
         </div>`;
     }
     if (d.bridge && d.bridge.bridge) {
+      // ⚠️ dial-ready: "08069617777,132" (bridge + PIN ek saath)
+      const bdisp = d.bridge.bridge +
+        (d.bridge.pin ? ',' + d.bridge.pin : '');
       h += `<div class="sec-title">Bridge Number</div><div class="d-grid">
-        <div class="d-item"><div class="d-lab">Bridge</div>
-          <div class="d-val mono">${esc(d.bridge.bridge)}</div></div>
+        <div class="d-item"><div class="d-lab">Bridge + PIN</div>
+          <div class="d-val mono">${esc(bdisp)}
+            <button class="btn sm ghost" data-copy="${esc(bdisp)}">Copy</button>
+            <a class="btn sm ghost" href="tel:${esc(bdisp)}">Dial</a></div></div>
         <div class="d-item"><div class="d-lab">PIN</div>
           <div class="d-val mono">${esc(d.bridge.pin || '—')}</div></div>
       </div>`;
@@ -1198,6 +1203,13 @@ async function openShipment(sid) {
           </div>`).join('') + '</div>';
     }
     $('#mBody').innerHTML = h;
+    // bridge copy button (modal ke andar)
+    $$('#mBody [data-copy]').forEach(b => b.onclick = ev => {
+      ev.stopPropagation();
+      navigator.clipboard.writeText(b.dataset.copy)
+        .then(() => toast('Copied: ' + b.dataset.copy, 'ok'))
+        .catch(() => toast('Copy fail', 'bad'));
+    });
     // ── AUTO CUSTOMER CONTACT: background job chal raha hai to poll karo ──
     if (d.contact_pending) pollContact(sid, 0);
     else stopContactPoll();
@@ -1757,6 +1769,203 @@ async function loadLeads() {
     tb.innerHTML = `<tr><td colspan="9" class="dim pad">${esc(e.message)}</td></tr>`;
   }
   loadAssignmentAudit();
+}
+
+/* ══ LABELS & DELIVERY BOYS (B34) ══════════════════════════════════════ */
+let LBL_DPS = [];          // delivery boy rows
+let LBL_MULTI = [];        // bulk list (mobiles)
+let LBL_HUBS = [];
+
+/* Dial-ready bridge string: "08069617777,132" */
+function bridgeCell(r) {
+  const disp = r.bridge_display ||
+    ((r.bridge ? r.bridge + (r.bridge_pin ? ',' + r.bridge_pin : '') : ''));
+  if (!disp) {
+    if (r.bridge_expired) {
+      return '<span class="dim">expired (raat 12 baje)</span>';
+    }
+    return '<span class="dim">—</span>';
+  }
+  if (r.bridge_expired) {
+    return `<span class="dim" title="Ye bridge number raat 12 baje ke baad
+      expire ho jata hai">${esc(r.bridge || '')} <span class="chip warn">
+      expired</span></span>`;
+  }
+  return `<span class="mono">${esc(disp)}</span>
+    <button class="btn sm ghost" data-copy="${esc(disp)}">Copy</button>
+    <a class="btn sm ghost" href="tel:${esc(disp)}">Dial</a>`;
+}
+
+async function loadLabels() {
+  const tb = $('#lblDpTbl tbody');
+  if (tb) tb.innerHTML = '<tr><td colspan="6" class="dim pad">Loading…</td></tr>';
+  try {
+    const r = await api('/api/dp/orders');
+    LBL_DPS = r.rows || [];
+    $('#lblSub').textContent =
+      `${LBL_DPS.length} delivery boys with assigned orders · ` +
+      `${Number(r.total || 0).toLocaleString('en-IN')} assigned orders total.`;
+    const kp = [
+      ['Delivery Boys', LBL_DPS.length, 'with assigned orders', 'info'],
+      ['Assigned Orders', r.total || 0, 'total', 'ok'],
+      ['With Bridge', LBL_DPS.filter(d => d.bridge_display).length,
+        'bridge + PIN ready', 'purple'],
+      ['Without Bridge', LBL_DPS.filter(d => !d.bridge_display).length,
+        'bridge banana baaki', 'warn'],
+    ];
+    $('#lblKpis').innerHTML = kp.map(c => `
+      <div class="kpi ${c[3]}">
+        <div class="kpi-label">${esc(c[0])}</div>
+        <div class="kpi-val">${esc(c[1])}</div>
+        <div class="kpi-sub">${esc(c[2])}</div>
+      </div>`).join('');
+    renderLblDpTable();
+    // dropdowns
+    const opt = (list, label) => `<option value="">${label}</option>` +
+      list.map(d => `<option value="${esc(d.mobile)}">${esc(d.name)}
+        (${esc(d.mobile)})</option>`).join('');
+    if ($('#lblDp')) $('#lblDp').innerHTML = opt(LBL_DPS, '— Delivery boy —');
+    if ($('#lblDpMulti')) $('#lblDpMulti').innerHTML = opt(LBL_DPS, '— Delivery boy —');
+    // hubs
+    try {
+      const h = await api('/api/hubs?per_page=500');
+      LBL_HUBS = h.hubs || [];
+      if ($('#lblHub')) {
+        $('#lblHub').innerHTML = '<option value="">All hubs</option>' +
+          LBL_HUBS.map(x => `<option value="${esc(x.hub)}">${esc(x.hub)}
+            (${esc(x.shipments || 0)})</option>`).join('');
+      }
+    } catch (e) { /* hubs optional */ }
+  } catch (e) {
+    if (tb) tb.innerHTML =
+      `<tr><td colspan="6" class="dim pad">${esc(e.message)}</td></tr>`;
+  }
+}
+
+function renderLblDpTable() {
+  const tb = $('#lblDpTbl tbody');
+  if (!tb) return;
+  const q = (($('#lblDpSearch') || {}).value || '').trim().toLowerCase();
+  const rows = LBL_DPS.filter(d => !q ||
+    ((d.name || '') + ' ' + (d.mobile || '')).toLowerCase().includes(q));
+  tb.innerHTML = rows.map(d => `<tr>
+    <td><a href="#" data-dpname="${esc(d.mobile)}"
+       class="dp-name-link" title="Click to see all assigned orders">
+       <b>${esc(d.name)}</b></a></td>
+    <td class="mono dim">${esc(d.mobile)}</td>
+    <td class="num">${Number(d.assigned || 0).toLocaleString('en-IN')}</td>
+    <td>${bridgeCell(d)}</td>
+    <td><span class="hint">${Number(d.assigned || 0).toLocaleString('en-IN')}
+      label(s)</span></td>
+    <td>
+      <button class="btn sm primary" data-lblpdf="${esc(d.mobile)}">PDF</button>
+      <button class="btn sm ghost" data-lblzip="${esc(d.mobile)}">ZIP</button>
+    </td>
+  </tr>`).join('') || '<tr><td colspan="6" class="dim pad">No delivery boy has assigned orders</td></tr>';
+  $$('#lblDpTbl tbody a[data-dpname]').forEach(a => a.onclick = ev => {
+    ev.preventDefault();
+    openDpOrders(a.dataset.dpname);
+  });
+  $$('#lblDpTbl tbody button[data-lblpdf]').forEach(b => b.onclick = () =>
+    downloadLabels('/api/labels/pdf?dp=' + encodeURIComponent(b.dataset.lblpdf),
+      b.dataset.lblpdf));
+  $$('#lblDpTbl tbody button[data-lblzip]').forEach(b => b.onclick = () =>
+    downloadLabels('/api/labels/zip?dps=' + encodeURIComponent(b.dataset.lblzip),
+      b.dataset.lblzip));
+  $$('#lblDpTbl tbody [data-copy]').forEach(b => b.onclick = () => {
+    navigator.clipboard.writeText(b.dataset.copy)
+      .then(() => toast('Copied: ' + b.dataset.copy, 'ok'))
+      .catch(() => toast('Copy fail', 'bad'));
+  });
+}
+
+/* Delivery boy ke saare assigned orders -> popup */
+async function openDpOrders(mobile) {
+  const body = $('#dpOrdersBody');
+  const m = $('#dpOrdersModal');
+  if (!m) return;
+  m.classList.remove('hidden');
+  $('#dpOrdersTitle').textContent = 'Assigned orders';
+  $('#dpOrdersSub').textContent = 'Loading…';
+  body.innerHTML = '<div class="muted pad">Loading…</div>';
+  try {
+    const r = await api('/api/dp/orders?dp=' + encodeURIComponent(mobile) +
+      '&per_page=200');
+    const dp = r.dp || {};
+    $('#dpOrdersTitle').textContent = dp.name || mobile;
+    $('#dpOrdersSub').textContent =
+      `${Number(r.total || 0).toLocaleString('en-IN')} assigned orders · ` +
+      `COD ₹${Number((r.stats || {}).cod || 0).toLocaleString('en-IN')}` +
+      (dp.bridge_display ? ` · bridge ${dp.bridge_display}` :
+        ' · bridge nahi hai (raat 12 baje wala naya banana padega)');
+    const rows = r.rows || [];
+    body.innerHTML = `
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;
+           margin-bottom:10px">
+        <button class="btn sm primary" id="dpOrdPdf">Download labels PDF</button>
+        <button class="btn sm ghost" id="dpOrdZip">ZIP (this delivery boy)</button>
+        <span class="hint">${Number(r.total || 0).toLocaleString('en-IN')} rows
+          (max 200 shown)</span>
+      </div>
+      <div class="table-wrap tall"><table class="tbl hover">
+        <thead><tr><th>Tracking ID</th><th>Item</th><th>Hub</th><th>Pin</th>
+          <th class="num">COD</th><th>Status</th></tr></thead>
+        <tbody>${rows.map(o => `<tr data-sid="${esc(o.shipment_id)}">
+          <td class="mono">${esc(o.shipment_id)}</td>
+          <td class="wrap">${esc(o.item || '—')}</td>
+          <td class="dim">${esc(o.hub || '—')}</td>
+          <td>${esc(o.pincode || '—')}</td>
+          <td class="num">${o.cod ? Number(o.cod).toLocaleString('en-IN') : '—'}</td>
+          <td>${groupChip(o.status_group || '')}</td>
+        </tr>`).join('') || '<tr><td colspan="6" class="dim pad">No orders</td></tr>'}
+        </tbody></table></div>`;
+    $$('#dpOrdersBody tbody tr[data-sid]').forEach(tr => tr.onclick = () => {
+      $('#dpOrdersModal').classList.add('hidden');
+      openShipment(tr.dataset.sid);
+    });
+    const pdf = $('#dpOrdPdf'), zip = $('#dpOrdZip');
+    if (pdf) pdf.onclick = () => downloadLabels(
+      '/api/labels/pdf?dp=' + encodeURIComponent(mobile), mobile);
+    if (zip) zip.onclick = () => downloadLabels(
+      '/api/labels/zip?dps=' + encodeURIComponent(mobile), mobile);
+  } catch (e) {
+    body.innerHTML = `<div class="pad"><div class="msg bad show">
+      ${esc(e.message)}</div></div>`;
+  }
+}
+
+function lblQuery() {
+  const p = new URLSearchParams();
+  const dp = ($('#lblDp') || {}).value || '';
+  if (dp) p.set('dp', dp);
+  const hub = ($('#lblHub') || {}).value || '';
+  if (hub) p.set('hub', hub);
+  const st = ($('#lblStatus') || {}).value || '';
+  if (st) p.set('status', st);
+  const lim = ($('#lblLimit') || {}).value || '';
+  if (lim) p.set('limit', lim);
+  if (($('#lblDelivered') || {}).checked) p.set('delivered', '1');
+  return p.toString();
+}
+
+function downloadLabels(url, name) {
+  const msg = $('#lblMsg');
+  if (msg) {
+    msg.className = 'msg show';
+    msg.textContent = 'PDF ban raha hai…';
+  }
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = '';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  if (msg) {
+    setTimeout(() => {
+      msg.className = 'msg ok show';
+      msg.textContent = 'Download shuru ho gaya (' + (name || 'labels') + ')';
+    }, 900);
+  }
 }
 
 /* ── ASSIGNMENT AUDIT (B3) ───────────────────────────────────────────── */
@@ -6061,6 +6270,7 @@ function showView(v) {
   if (v === 'itemlist') { ilRestoreState(); loadItemList(); }
   if (v === 'bulk') loadBulkSection();
   if (v === 'leads') loadLeads();
+  if (v === 'labels') loadLabels();
   if (v === 'team') loadTeamSection();
   if (v === 'routes') { loadRoutes(); loadCreateUsers(); }
   if (v === 'advance') loadAdvance();
@@ -6801,6 +7011,96 @@ function init() {
   if (teamSearch) {
     teamSearch.oninput = () => renderTeam();
   }
+  /* ── LABELS & DELIVERY BOYS (B34) ───────────────────────────────── */
+  const lblDpSearch = $('#lblDpSearch');
+  if (lblDpSearch) lblDpSearch.oninput = () => renderLblDpTable();
+  const lblDpRefresh = $('#lblDpRefresh');
+  if (lblDpRefresh) lblDpRefresh.onclick = () => loadLabels();
+  const lblCheck = $('#lblCheckBtn');
+  if (lblCheck) lblCheck.onclick = async () => {
+    const msg = $('#lblMsg');
+    const dp = ($('#lblDp') || {}).value || '';
+    const multi = LBL_MULTI.length ? LBL_MULTI : [];
+    if (!dp && !multi.length) {
+      toast('Pehle delivery boy chuno (ya list me add karo)', 'bad');
+      return;
+    }
+    try {
+      const q = new URLSearchParams(lblQuery());
+      if (multi.length && !dp) q.set('dps', multi.join(','));
+      const r = await api('/api/labels/rows?' + q.toString());
+      if (msg) {
+        msg.className = 'msg ok show';
+        msg.textContent = `${Number(r.total || 0).toLocaleString('en-IN')} label(s) · ` +
+          ((r.groups || []).map(g => `${g.dp_name}: ${g.count}`).join(', ')
+            || 'koi order nahi');
+      }
+    } catch (e) {
+      if (msg) { msg.className = 'msg bad show'; msg.textContent = e.message; }
+    }
+  };
+  const lblMultiAdd = $('#lblMultiAdd');
+  if (lblMultiAdd) lblMultiAdd.onclick = () => {
+    const v = ($('#lblDpMulti') || {}).value || '';
+    if (!v) { toast('Delivery boy chuno', 'bad'); return; }
+    if (!LBL_MULTI.includes(v)) LBL_MULTI.push(v);
+    const names = LBL_MULTI.map(mob => {
+      const d = LBL_DPS.find(x => x.mobile === mob);
+      return d ? d.name : mob;
+    });
+    const el = $('#lblMultiList');
+    if (el) el.textContent = LBL_MULTI.length
+      ? names.join(', ') + ` (${LBL_MULTI.length})` : 'No delivery boy added';
+  };
+  const lblMultiClear = $('#lblMultiClear');
+  if (lblMultiClear) lblMultiClear.onclick = () => {
+    LBL_MULTI = [];
+    const el = $('#lblMultiList');
+    if (el) el.textContent = 'No delivery boy added';
+  };
+  const lblPdf = $('#lblPdfBtn');
+  if (lblPdf) lblPdf.onclick = () => {
+    const dp = ($('#lblDp') || {}).value || '';
+    if (!dp) { toast('Pehle delivery boy chuno', 'bad'); return; }
+    downloadLabels('/api/labels/pdf?' + lblQuery(), dp);
+  };
+  const lblZip = $('#lblZipBtn');
+  if (lblZip) lblZip.onclick = () => {
+    if (!LBL_MULTI.length) {
+      toast('Pehle delivery boys add karo (Add to list)', 'bad'); return;
+    }
+    const p = new URLSearchParams();
+    p.set('dps', LBL_MULTI.join(','));
+    const lim = ($('#lblLimit') || {}).value || '';
+    if (lim) p.set('limit', lim);
+    const hub = ($('#lblHub') || {}).value || '';
+    if (hub) p.set('hub', hub);
+    const st = ($('#lblStatus') || {}).value || '';
+    if (st) p.set('status', st);
+    if (($('#lblDelivered') || {}).checked) p.set('delivered', '1');
+    downloadLabels('/api/labels/zip?' + p.toString(), 'bulk');
+  };
+  const lblAll = $('#lblAllPdfBtn');
+  if (lblAll) lblAll.onclick = () => {
+    const p = new URLSearchParams();
+    p.set('all', '1');
+    const lim = ($('#lblLimit') || {}).value || '';
+    if (lim) p.set('limit', lim);
+    const hub = ($('#lblHub') || {}).value || '';
+    if (hub) p.set('hub', hub);
+    const st = ($('#lblStatus') || {}).value || '';
+    if (st) p.set('status', st);
+    if (($('#lblDelivered') || {}).checked) p.set('delivered', '1');
+    downloadLabels('/api/labels/pdf?' + p.toString(), 'all');
+  };
+  const lblAllZip = $('#lblAllZipBtn');
+  if (lblAllZip) lblAllZip.onclick = () => {
+    const p = new URLSearchParams();
+    p.set('all', '1');
+    const lim = ($('#lblLimit') || {}).value || '';
+    if (lim) p.set('limit', lim);
+    downloadLabels('/api/labels/zip?' + p.toString(), 'all');
+  };
   const auditDays = $('#auditDays');
   if (auditDays) auditDays.onchange = () => loadAssignmentAudit();
   const auditRefresh = $('#auditRefresh');

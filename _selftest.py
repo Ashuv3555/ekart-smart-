@@ -6243,6 +6243,11 @@ class _BBAdv(object):
     def bridge_for(side, mob):
         return ""
 
+    @staticmethod
+    def bridge_record(side, mob):
+        return {"mobile": mob, "bridge": "", "pin": "", "display": "",
+                "expired": False, "date": ""}
+
 _sb_leads, _sb_dpareas, _sb_advance = _bb.leads, _bb.dpareas, _bb.advance
 try:
     _bb.leads, _bb.dpareas, _bb.advance = _BBLeads, _BBDP, _BBAdv
@@ -6302,10 +6307,166 @@ for _needle, _lbl in (("ilFilterParams", "advanced filter params"),
         bad("JS -> %s missing" % _lbl)
 
 
+# ══════════════════════════════════════════════════════════════════════════
+section("46. CUSTOMER LABELS + DP ORDERS POPUP + BRIDGE DAY-EXPIRY (B34)")
+# ══════════════════════════════════════════════════════════════════════════
+try:
+    from core import labels as _lbl_mod
+    from core import advance as _adv46
+
+    # ── 46.1 bridge display string (dial-ready "08069617777,132") ─────────
+    if _adv46.bridge_display_str("08069617777", "132") == "08069617777,132":
+        ok("bridge_display_str -> bridge + PIN ek string")
+    else:
+        bad("bridge_display_str -> %s"
+            % _adv46.bridge_display_str("08069617777", "132"))
+    if _adv46.bridge_display_str("08069617777", "") == "08069617777":
+        ok("bridge_display_str (no PIN) -> plain number")
+    else:
+        bad("bridge_display_str no PIN")
+
+    # ── 46.2 day-scoped expiry (raat 12 baje IST) ────────────────────────
+    _mob46 = "1111111111"
+    _adv46.set_bridge("dp", _mob46, {"bridge": "08069617777", "pin": "132"})
+    _rec46 = _adv46.bridge_record("dp", _mob46)
+    if (not _rec46.get("expired")
+            and _rec46.get("display") == "08069617777,132"
+            and _rec46.get("date") == _adv46._today()):
+        ok("bridge_record -> aaj ka bridge active + display + date")
+    else:
+        bad("bridge_record -> %s" % _rec46)
+    # kal ka record = expired
+    _d46 = _adv46.bridge_sides()
+    _d46.setdefault("dp", {})[_mob46]["date"] = "2000-01-01"
+    _adv46._write(_adv46.BRIDGE_FILE, _d46)
+    _rec46b = _adv46.bridge_record("dp", _mob46)
+    if (_rec46b.get("expired") is True
+            and _adv46.bridge_for("dp", _mob46) == ""
+            and _adv46.bridge_display("dp", _mob46) == ""
+            and _rec46b.get("bridge") == "08069617777"):
+        ok("expired bridge -> read-back empty (raw audit value bacha)")
+    else:
+        bad("expired bridge -> %s" % _rec46b)
+    _n46 = _adv46.purge_expired_bridges()
+    if (_n46 >= 1
+            and _mob46 not in (_adv46.bridge_sides().get("dp") or {})):
+        ok("purge_expired_bridges -> expired record delete")
+    else:
+        bad("purge_expired_bridges -> %s" % _n46)
+    # legacy record (date field nahi) = expired (safe)
+    _d46 = _adv46.bridge_sides()
+    _d46.setdefault("dp", {})[_mob46] = {"bridge": "08069617777", "pin": "132"}
+    _adv46._write(_adv46.BRIDGE_FILE, _d46)
+    if _adv46.bridge_record("dp", _mob46).get("expired") is True:
+        ok("legacy bridge record (no date) -> expired")
+    else:
+        bad("legacy bridge record (no date) -> active (unsafe)")
+
+    # ── 46.3 labels: rows + grouping + PDF ───────────────────────────────
+    if hasattr(_lbl_mod, "build_pdf") and hasattr(_lbl_mod, "build_zip"):
+        ok("core/labels -> build_pdf + build_zip available")
+    else:
+        bad("core/labels -> build_pdf/build_zip missing")
+    if _lbl_mod.PAGE == 288.0:
+        ok("labels page size -> 4x4 inch (288 pt)")
+    else:
+        bad("labels page size -> %s" % _lbl_mod.PAGE)
+    if _lbl_mod.HAVE_RL:
+        ok("reportlab available -> real PDF (barcode vector)")
+    else:
+        warn("reportlab missing -> fallback plain PDF")
+    _rows46 = [
+        {"shipment_id": "110044000000000000", "name": "TEST CUSTOMER",
+         "addr": "H.NO 12, GREEN PARK, BANGALORE", "pin": "560001",
+         "cod": 1499.0, "item": "TEST ITEM", "hub": "BLR",
+         "order_id": "ORD-1", "bridge": "08069617777",
+         "bridge_pin": "132", "promise": "08-12-2026"},
+    ]
+    try:
+        _pdf46 = _lbl_mod.build_pdf(_rows46, title="selftest")
+        if (_pdf46[:4] == b"%PDF" and len(_pdf46) > 1000
+                and _pdf46.count(b"/Type /Page") >= 1):
+            ok("labels.build_pdf -> valid PDF (%d bytes)" % len(_pdf46))
+        else:
+            bad("labels.build_pdf -> invalid PDF (%d bytes)" % len(_pdf46))
+    except Exception as e:
+        bad("labels.build_pdf raised: %s: %s" % (type(e).__name__, e))
+    try:
+        _zip46 = _lbl_mod.build_zip({"DP A": _rows46})
+        if _zip46[:2] == b"PK" and len(_zip46) > 1000:
+            ok("labels.build_zip -> valid ZIP (%d bytes)" % len(_zip46))
+        else:
+            bad("labels.build_zip -> invalid ZIP")
+    except Exception as e:
+        bad("labels.build_zip raised: %s: %s" % (type(e).__name__, e))
+    # barcode drawing (Code128 vector)
+    try:
+        _bd46 = _lbl_mod._barcode_drawing("110044000000000000")
+        if _bd46 is not None:
+            ok("labels barcode -> Code128 drawing bana")
+        else:
+            bad("labels barcode -> None")
+    except Exception as e:
+        bad("labels barcode raised: %s: %s" % (type(e).__name__, e))
+    # file name safety (path traversal nahi hona chahiye)
+    if "/" not in _lbl_mod._safe_name("A/B:C*") and ".." not in _lbl_mod._safe_name("../../x"):
+        ok("labels._safe_name -> path traversal blocked")
+    else:
+        bad("labels._safe_name -> unsafe")
+
+    # ── 46.4 API endpoints present ───────────────────────────────────────
+    _html46 = open(os.path.join(ROOT, "templates", "index.html"),
+                   encoding="utf-8").read()
+    for _id, _lbl in (("view-labels", "Labels view (separate menu)"),
+                      ("lblDpTbl", "delivery boy list table"),
+                      ("lblPdfBtn", "single DP PDF button"),
+                      ("lblZipBtn", "bulk ZIP button"),
+                      ("lblAllPdfBtn", "all-orders PDF button"),
+                      ("lblDpMulti", "multi DP selector"),
+                      ("dpOrdersModal", "DP orders popup modal")):
+        if (_id in _html46):
+            ok("UI46 -> %s present" % _lbl)
+        else:
+            bad("UI46 -> %s missing" % _lbl)
+    _js46 = open(os.path.join(ROOT, "static", "js", "app.js"),
+                 encoding="utf-8").read()
+    for _needle, _lbl in (("loadLabels", "labels loader"),
+                          ("openDpOrders", "DP orders popup"),
+                          ("downloadLabels", "label download"),
+                          ("bridgeCell", "bridge+PIN cell"),
+                          ("/api/labels/pdf", "labels PDF API"),
+                          ("/api/labels/zip", "labels ZIP API"),
+                          ("/api/dp/orders", "DP orders API")):
+        if _needle in _js46:
+            ok("JS46 -> %s wired" % _lbl)
+        else:
+            bad("JS46 -> %s missing" % _lbl)
+
+    # ── 46.5 app.py routes exist ─────────────────────────────────────────
+    _app46 = open(os.path.join(ROOT, "app.py"), encoding="utf-8").read()
+    for _rt, _lbl in (("/api/labels/rows", "labels rows API"),
+                      ("/api/labels/pdf", "labels PDF API"),
+                      ("/api/labels/zip", "labels ZIP API"),
+                      ("/api/dp/orders", "DP assigned-orders API")):
+        if _rt in _app46:
+            ok("APP46 -> %s present" % _lbl)
+        else:
+            bad("APP46 -> %s missing" % _lbl)
+    if "bridge_display" in _app46 and "bridge_expired" in _app46:
+        ok("APP46 -> bridge display + expired flag exposed")
+    else:
+        bad("APP46 -> bridge display/expired missing")
+except Exception as e:
+    bad("section 46 raised: %s: %s" % (type(e).__name__, e))
+
+
 section("8. SECRET SCAN")
 import re as _re
 SECRET_PAT = ["Ekart@" + "Lavaka", "Lavaka" + "#2026"]
 MOBILE_RE = _re.compile(r"(?<![0-9])[6-9][0-9]{9}(?![0-9])")
+# eKart ka official customer-care helpline - har label par print hota
+# hai (public company number, customer PII nahi).
+PUBLIC_NUMBERS = {"6233312341"}
 skip_dirs = {".git", "__pycache__", "data"}
 hits = 0
 scanned = 0
@@ -6330,6 +6491,8 @@ for dirpath, dirnames, filenames in os.walk(ROOT):
                 bad("%s me relay secret pattern" % os.path.relpath(p, ROOT))
                 hits += 1
         for m in MOBILE_RE.finditer(txt):
+            if m.group(0) in PUBLIC_NUMBERS:
+                continue
             bad("%s me 10-digit mobile %s" % (os.path.relpath(p, ROOT),
                                               m.group(0)))
             hits += 1

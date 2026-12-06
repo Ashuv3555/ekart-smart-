@@ -40,6 +40,11 @@ DEFAULT_SHEET_ID = "1lBo4JQRdefOSTroyWVCg_TijT4J-Hk5tBKkRhx8N3eg"
 _lock = threading.Lock()
 _sheet_cache = {"sh": None, "at": 0}
 _pin_cache = {"map": None, "at": 0}
+# DP name map (Delivery_partners sheet tab) - background refresh + cache
+_dpn_cache = {"map": None, "at": 0, "busy": False}
+DPN_CACHE_FILE = os.path.join(PRIVATE_DIR, "dp_names.json")
+DPN_TTL = 1800                 # 30 min cache
+DPN_TIMEOUT = 40               # sheet read timeout (seconds)
 
 
 # ── file helpers ────────────────────────────────────────────────────────
@@ -568,6 +573,111 @@ def import_team_from_sheet():
     save_team(mem)
     return {"ok": True, "added": added, "total": len(mem),
             "dp": len(dps), "tc": len(tcs)}
+
+
+# ── DELIVERY PARTNER NAMES (Delivery_partners sheet tab) ────────────────────
+# Sheet ka "Delivery_partners" tab har delivery boy ka phone + naam deta
+# hai. Ye tab kabhi kabhi 503 / hang deta hai - is liye:
+#   * web request KABHI sheet read par block nahi karta
+#   * background thread refresh karti hai (TTL 30 min)
+#   * private file cache fallback hai (sheet down par bhi naam mile)
+def _read_dpn_file():
+    d = _read(DPN_CACHE_FILE, {}) or {}
+    return d.get("map") or {}
+
+
+def _write_dpn_file(m):
+    try:
+        _write(DPN_CACHE_FILE, {"updated": time.strftime("%Y-%m-%d %H:%M:%S"),
+                                "count": len(m), "map": m}, indent=1)
+    except Exception:
+        pass
+
+
+def _read_dpn_sheet():
+    """Delivery_partners tab se {mobile: name} (blocking - background me)."""
+    sh = _sheet()
+    ws = sh.worksheet("Delivery_partners")
+    out = {}
+    # ek hi BIG range call (chunked nahi - 503 kam hote hain)
+    try:
+        vals = ws.get_all_values()
+    except Exception:
+        vals = []
+    for r in (vals or []):
+        if not r:
+            continue
+        phone = ""
+        name = ""
+        for cell in r:
+            p = _norm_mobile(cell)
+            if p and len(p) == 10 and not phone:
+                phone = p
+            elif (not p and str(cell or "").strip() and not name
+                  and not str(cell).strip().isdigit()):
+                name = str(cell).strip()
+        if phone and name:
+            out[phone] = name
+    return out
+
+
+def dp_name_map(max_age=None):
+    """{mobile: delivery-partner name} - NON-BLOCKING (cached).
+
+    Pehli call par cache/file se turant return karta hai; background
+    thread sheet se refresh karta hai (sheet 503 de to purana cache
+    chalta rahta hai).
+    """
+    now = time.time()
+    ttl = DPN_TTL if max_age is None else max_age
+    c = _dpn_cache
+    with _lock:
+        fresh = (c.get("map") is not None
+                 and now - (c.get("at") or 0) < ttl)
+    if fresh:
+        return c["map"]
+    # stale cache ya file cache turant use karo
+    m = c.get("map")
+    if m is None:
+        m = _read_dpn_file()
+        if m:
+            with _lock:
+                c["map"] = m
+    else:
+        m = dict(m)
+    # background refresh (sirf ek thread)
+    with _lock:
+        if not c.get("busy"):
+            c["busy"] = True
+            threading.Thread(target=_dpn_refresh, daemon=True).start()
+    return m
+
+
+def _dpn_refresh():
+    """Background thread - Delivery_partners tab read + cache write."""
+    try:
+        m = _read_dpn_sheet()
+        if m:
+            with _lock:
+                _dpn_cache["map"] = m
+                _dpn_cache["at"] = time.time()
+            _write_dpn_file(m)
+    except Exception as e:
+        print("[LEADS] DP name refresh failed: %s" % e, flush=True)
+    finally:
+        with _lock:
+            _dpn_cache["busy"] = False
+
+
+def dp_names():
+    """Alias - {mobile: name} (team + sheet merged)."""
+    out = {}
+    for m in team():
+        if m.get("name"):
+            out[m["mobile"]] = m["name"]
+    for mob, nm in (dp_name_map() or {}).items():
+        out.setdefault(mob, nm)
+    return out
 
 
 def pincode_map():

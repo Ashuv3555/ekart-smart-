@@ -44,6 +44,10 @@
         <span class="nav-ico">⚑</span> Leads
         <span class="nav-badge" id="badgeLead">0</span>
       </button>
+      <button class="nav-item" data-view="labels">
+        <span class="nav-ico">🖨</span> Labels & Delivery Boys
+        <span class="nav-badge" id="badgeLabels">0</span>
+      </button>
 
       <div class="nav-group">Items</div>
       <button class="nav-item" data-view="items">
@@ -844,6 +848,95 @@
               <th>Delivery Boy</th><th>Telecaller</th><th class="num">IDs</th>
               <th>Mode</th><th>Note</th></tr></thead>
             <tbody></tbody></table></div>
+        </div>
+      </section>
+
+      <!-- ─── LABELS & DELIVERY BOYS (customer label printing) ─── -->
+      <section class="view hidden" id="view-labels">
+        <div class="page-head">
+          <h1>Labels & Delivery Boys</h1>
+          <p id="lblSub">Delivery boys ke assigned orders ki list, aur unke
+             customer labels (4×4 inch thermal) ki printing — har delivery boy
+             ka alag PDF, ya sab ek saath.</p>
+        </div>
+        <div class="kpi-row" id="lblKpis"></div>
+
+        <!-- 1 · delivery boys list (name click → popup with their orders) -->
+        <div class="card" style="padding:14px 16px;margin-bottom:14px">
+          <div class="card-head"><h2>1 · Delivery boys & their orders</h2>
+            <span class="hint" style="display:flex;gap:7px">
+              <input id="lblDpSearch" class="sel" style="max-width:200px"
+                     placeholder="Search delivery boy…">
+              <button class="btn sm ghost" id="lblDpRefresh">↻ Refresh</button>
+            </span>
+          </div>
+          <p class="hint" style="margin:0 0 11px">
+            Har delivery boy ka <b>naam</b> par click karo → popup me uske
+            saare assigned orders (tracking ID, item, hub, pincode, COD,
+            status) dikhenge. Har delivery boy ke saamne <b>Print labels</b>
+            button se uska apna label PDF (4×4 inch) banta hai.
+            Bridge number + PIN ek saath dikhta hai — <span
+            class="mono">08069617777,132</span> — isiliye dial karte hi
+            bridge aur PIN dono chale jaate hain.
+          </p>
+          <div class="table-wrap"><table class="tbl hover" id="lblDpTbl">
+            <thead><tr><th>Delivery Boy</th><th>Mobile</th>
+              <th class="num">Assigned orders</th>
+              <th>Bridge + PIN</th><th>Labels</th><th></th></tr></thead>
+            <tbody></tbody></table></div>
+        </div>
+
+        <!-- 2 · label printing -->
+        <div class="card" style="padding:14px 16px;margin-bottom:14px">
+          <div class="card-head"><h2>2 · Customer label printing</h2>
+            <span class="hint">4×4 inch thermal · same layout as DK_Arora</span>
+          </div>
+          <p class="hint" style="margin:0 0 11px">
+            <b>Option A — ek delivery boy:</b> upar list se ek delivery boy
+            chuno, phir uska <b>PDF</b> download karo (sirf uske labels).
+            <br>
+            <b>Option B — bulk:</b> multiple delivery boys chuno → <b>ZIP</b>
+            me har delivery boy ka <b>alag PDF</b> + ek combined PDF
+            (<i>ALL_LABELS.pdf</i>) milega. Isse aap har delivery boy ko
+            uska alag label bundle de sakte hain.
+            <br>
+            <b>Option C — sab:</b> “All assigned orders” → saare labels ek
+            hi PDF me.
+          </p>
+          <div class="list-tools" style="flex-wrap:wrap">
+            <select id="lblDp" class="sel" style="max-width:260px"></select>
+            <select id="lblHub" class="sel" style="max-width:220px">
+              <option value="">All hubs</option>
+            </select>
+            <select id="lblStatus" class="sel" style="max-width:200px">
+              <option value="">All statuses</option>
+              <option value="InTransit">InTransit</option>
+              <option value="Pending">Pending</option>
+              <option value="Dispatched">Dispatched</option>
+              <option value="OutForDelivery">OutForDelivery</option>
+              <option value="Delivered">Delivered</option>
+            </select>
+            <input id="lblLimit" class="sel" style="max-width:130px"
+                   type="number" min="0" placeholder="Max per DP (0=all)">
+            <label class="chk"><input type="checkbox" id="lblDelivered">
+              Include delivered</label>
+            <button class="btn sm ghost" id="lblCheckBtn">Check count</button>
+          </div>
+          <div class="list-tools" style="flex-wrap:wrap;border-top:1px solid var(--line)">
+            <span class="hint">Bulk (multiple delivery boys):</span>
+            <select id="lblDpMulti" class="sel" style="max-width:260px"></select>
+            <button class="btn sm ghost" id="lblMultiAdd">Add to list</button>
+            <button class="btn sm ghost" id="lblMultiClear">Clear list</button>
+            <span class="hint" id="lblMultiList">No delivery boy added</span>
+          </div>
+          <div style="display:flex;gap:9px;align-items:center;flex-wrap:wrap;
+               margin-top:11px">
+            <button class="btn primary" id="lblPdfBtn">Download PDF (one delivery boy)</button>
+            <button class="btn ghost" id="lblZipBtn">Download ZIP (each delivery boy separate PDF)</button>
+            <button class="btn ghost" id="lblAllPdfBtn">All assigned orders (single PDF)</button>
+            <button class="btn ghost" id="lblAllZipBtn">All assigned orders (ZIP: each delivery boy separate)</button>
+          </div>
+          <div id="lblMsg" class="msg"></div>
         </div>
       </section>
 
@@ -1969,6 +2062,21 @@
         <button class="btn ghost" data-close>Cancel</button>
         <button class="btn primary" id="tmSave">Save</button>
       </div>
+    </div>
+  </div>
+</div>
+
+<!-- ══ DELIVERY BOY ORDERS MODAL (name click → his orders) ══ -->
+<div class="modal hidden" id="dpOrdersModal">
+  <div class="modal-bg" data-close></div>
+  <div class="modal-box">
+    <div class="modal-head">
+      <div><h2 id="dpOrdersTitle">Delivery boy orders</h2>
+        <div class="sub" id="dpOrdersSub"></div></div>
+      <button class="icon-btn" data-close>✕</button>
+    </div>
+    <div class="modal-body" id="dpOrdersBody">
+      <div class="muted pad">Loading…</div>
     </div>
   </div>
 </div>

@@ -38,12 +38,18 @@ def dp_info(mobile):
     if not m and not area:
         return {"ok": False,
                 "error": "%s team me nahi hai (Team Members me add karo)" % mob}
+    brec = advance.bridge_record("dp", mob)
     return {"ok": True, "mobile": mob,
             "name": m.get("name") or area.get("name") or mob,
             "role": m.get("role") or "dp",
             "active": m.get("active", True) is not False,
             "pincodes": area.get("pincodes") or [],
             "bridge": advance.bridge_for("dp", mob),
+            # ⚠️ dial-ready: "08069617777,132" (bridge + PIN ek saath)
+            "bridge_display": brec.get("display") or "",
+            "bridge_pin": brec.get("pin") or "",
+            "bridge_expired": bool(brec.get("expired")),
+            "bridge_date": brec.get("date") or "",
             "in_team": bool(m)}
 
 
@@ -148,7 +154,12 @@ def target_ids(mobile, scope="assigned", hub="", limit=300,
             "delivered_skipped": delivered,
             "need_bridge": len(keep), "taking": len(capped),
             "ids": capped,
-            "existing_bridge": info.get("bridge") or ""}
+            "existing_bridge": info.get("bridge") or "",
+            # ⚠️ dial-ready: "08069617777,132" (bridge + PIN ek saath)
+            "existing_bridge_display": info.get("bridge_display") or "",
+            "existing_bridge_pin": info.get("bridge_pin") or "",
+            "existing_bridge_expired": bool(info.get("bridge_expired")),
+            "existing_bridge_date": info.get("bridge_date") or ""}
 
 
 def run_bridge_bulk(mobile, scope="assigned", hub="", limit=300,
@@ -185,10 +196,16 @@ def run_bridge_bulk(mobile, scope="assigned", hub="", limit=300,
             advance.set_bridges("dp", t["mobile"], good)
         except Exception:
             pass
+    brec = advance.bridge_record("dp", t["mobile"])
     return {"ok": True, "made": len(good), "failed": len(ids) - len(good),
             "total": len(ids), "target": {k: v for k, v in t.items()
                                          if k != "ids"},
             "bridge": (advance.bridge_for("dp", t["mobile"]) or ""),
+            # ⚠️ dial-ready: "08069617777,132"
+            "bridge_display": brec.get("display") or "",
+            "bridge_pin": brec.get("pin") or "",
+            "bridge_expired": bool(brec.get("expired")),
+            "bridge_date": brec.get("date") or "",
             "sample": [{"shipment_id": k, "bridge": v.get("bridge"),
                         "pin": v.get("pin") or ""}
                        for k, v in list(good.items())[:10]]}

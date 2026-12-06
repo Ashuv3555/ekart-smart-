@@ -1,0 +1,506 @@
+"""CUSTOMER LABELS - 4x4 inch thermal (eKart, DK_Arora.pdf format).
+
+Pehle labels `generate_labels.py` se banti thi (Google Sheet 'Print' tab
+se, local PC par Chrome headless se PDF). Ab ye app ke andar hai:
+
+  * data LIVE app se (SQLite shipments + private PII detail)
+  * delivery boy wise grouping (assignments se)
+  * 1 PDF per delivery boy + 1 combined PDF (ZIP download)
+  * barcode OFFLINE - reportlab Code128 (koi webfont nahi)
+
+Label layout (DK_Arora.pdf ka 1:1):
+  header    eKart brand + delivery pincode
+  address   customer name + address + pincode
+  shipment  order id + delivery date
+  COD       amount (agar hai)
+  product   item description
+  care      customer care line
+  footer    tracking id + barcode + "Delivery Through EKART"
+
+Barcode: reportlab graphics Code128 -> PDF me vector (scan hota hai).
+reportlab na ho to bhi PDF banti hai (barcode text fallback).
+
+Use:
+    from core import labels
+    pdf_bytes = labels.build_pdf(rows, title="...")
+    zip_bytes = labels.build_zip(groups)   # {dp_name: rows}
+"""
+import io
+import os
+import re
+import zipfile
+from datetime import datetime
+
+try:
+    from core import advance, leads, paths, sq, store
+except ImportError:                     # direct module import
+    from . import advance, leads, paths, sq, store  # type: ignore
+
+
+# ── PAGE (4 inch = 288 pt) ────────────────────────────────────────────────
+PAGE = 288.0                           # 4in x 4in (72 pt/inch)
+MARGIN = 8.0
+
+# reportlab optional hai (labels ke liye chahiye, app ke liye nahi)
+try:
+    from reportlab.graphics.barcode import createBarcodeDrawing
+    from reportlab.pdfgen import canvas as rl_canvas
+    HAVE_RL = True
+except Exception:                       # pragma: no cover
+    HAVE_RL = False
+
+# Barcode drawing cache (per tracking id)
+_BAR_CACHE = {}
+
+# Label data me se customer PII - sirf PRIVATE file se aata hai
+PRIVATE_DIR = paths.PRIVATE_DIR
+
+
+# ── helpers ───────────────────────────────────────────────────────────────
+def esc(s):
+    """Text ko plain string me rakho (label PDF me HTML nahi chahiye)."""
+    return str(s or "")
+
+
+def _norm_phone(v):
+    d = "".join(c for c in str(v or "") if c.isdigit())
+    if len(d) == 12 and d.startswith("91"):
+        d = d[2:]
+    return d
+
+
+def _safe_name(s):
+    """File name sanitize (path traversal + special chars block)."""
+    s = str(s or "").strip()
+    s = re.sub(r'[\\/:*?"<>|]+', "_", s)
+    s = re.sub(r"\s+", "_", s)
+    # ".." hata do (zip slip / path traversal safety)
+    while ".." in s:
+        s = s.replace("..", "_")
+    s = s.strip("._") or "unassigned"
+    return s
+
+
+def _f(v, default=0.0):
+    try:
+        return float(v)
+    except Exception:
+        return default
+
+
+# ── DATA: label rows ──────────────────────────────────────────────────────
+def _detail(sid):
+    """Customer contact (PII) - private SQLite se."""
+    try:
+        return sq.get_detail(sid) or {}
+    except Exception:
+        return {}
+
+
+def _addr_of(d):
+    parts = []
+    for k in ("address1", "address2", "city", "state"):
+        v = (d.get(k) or "").strip()
+        if v:
+            parts.append(v)
+    return ", ".join(parts)
+
+
+def label_rows(dp=None, ids=None, limit=0, hub=None, status=None,
+               with_contact_only=False, exclude_delivered=True,
+               bridges=None, all_assigned=False):
+    """Label rows banao (1 label per shipment).
+
+    `dp`       : delivery boy mobile (sirf uske assigned orders)
+    `ids`      : explicit tracking IDs (dp ke saath combine hota hai)
+    `all_assigned` : True = SAARE assigned orders (kisi bhi DP ke)
+    `hub`      : hub filter
+    `status`   : status filter (exact, case-insensitive)
+    `limit`    : 0 = sab
+    `bridges`  : {tracking_id: {bridge, pin}} - label par bridge dikhane ke liye
+    """
+    store.load()
+    a = leads.assignments() or {}
+    mem = {m["mobile"]: m for m in leads.team()}
+    # DP names - team + Delivery_partners sheet (cached, non-blocking)
+    try:
+        for _mob, _nm in (leads.dp_names() or {}).items():
+            if _mob not in mem:
+                mem[_mob] = {"mobile": _mob, "name": _nm, "role": "dp"}
+            elif not mem[_mob].get("name"):
+                mem[_mob]["name"] = _nm
+    except Exception:
+        pass
+    wanted = set()
+    if dp:
+        mob = _norm_phone(dp)
+        for sid, rec in a.items():
+            if str((rec or {}).get("dp") or "") == mob:
+                wanted.add(str(sid))
+    if all_assigned:
+        for sid, rec in a.items():
+            if str((rec or {}).get("dp") or ""):
+                wanted.add(str(sid))
+    if ids:
+        for i in ids:
+            i = str(i or "").strip()
+            if i:
+                wanted.add(i)
+    if not wanted:
+        return []
+    rows = []
+    for sid in sorted(wanted):
+        s = store.get(sid) or {}
+        if not s:
+            continue
+        st = str(s.get("status") or "")
+        if status and st.lower() != str(status).lower():
+            continue
+        if hub and str(s.get("delivery_hub") or "") != str(hub):
+            continue
+        # ⚠️ Delivered / Delivery_Update default se exclude hote hain -
+        #    LEKIN user ne explicitly wo status filter me chuna hai to
+        #    include karo (warna "Delivered" select karne par 0 labels).
+        _stl = st.lower()
+        _delivered_status = _stl in ("delivered", "delivery_update")
+        _want_delivered = bool(status) and str(status).lower() in (
+            "delivered", "delivery_update")
+        if exclude_delivered and _delivered_status and not _want_delivered:
+            continue
+        d = _detail(sid)
+        if with_contact_only and not (d.get("customer_name")
+                                      or d.get("address1")):
+            continue
+        rec_a = a.get(sid) or {}
+        dp_mob = str(rec_a.get("dp") or "")
+        br = (bridges or {}).get(sid) or {}
+        rows.append({
+            "shipment_id": sid,
+            "name": d.get("customer_name") or "",
+            "addr": _addr_of(d),
+            "pin": s.get("delivery_pincode") or d.get("pincode") or "",
+            "cod": s.get("total_price") or 0,
+            "item": s.get("item_names") or "",
+            "hub": s.get("delivery_hub") or "",
+            "order_id": s.get("order_ids") or "",
+            "dp": dp_mob,
+            "dp_name": (mem.get(dp_mob) or {}).get("name", dp_mob),
+            "status": st,
+            "bridge": br.get("bridge") or "",
+            "bridge_pin": br.get("pin") or "",
+            "promise": s.get("customer_promise_date")
+            or s.get("logistics_promise_date") or "",
+        })
+        if limit and len(rows) >= int(limit):
+            break
+    return rows
+
+
+def group_by_dp(rows):
+    """rows -> [(dp_name, dp_mobile, rows), ...] (sorted)."""
+    groups = {}
+    for r in rows:
+        key = (r.get("dp_name") or r.get("dp") or "UNASSIGNED",
+               r.get("dp") or "")
+        groups.setdefault(key, []).append(r)
+    out = []
+    for (name, mob), rs in groups.items():
+        rs.sort(key=lambda x: str(x.get("shipment_id")))
+        out.append((name, mob, rs))
+    out.sort(key=lambda x: (x[0] == "UNASSIGNED", x[0].lower()))
+    return out
+
+
+# ── BARCODE ───────────────────────────────────────────────────────────────
+# Barcode ka target box (label ke andar) - pt
+# DK_Arora.pdf reference: bars x=14.2-96.8 (82.6 wide), y=264.8-283.0
+# (PDF top-down) -> label bottom-left, tracking id ke neeche.
+BAR_MAX_W = 84.0
+BAR_MAX_H = 19.0
+
+
+def _barcode_drawing(code):
+    """Code128 drawing (cached) - reportlab vector, already SCALED.
+
+    reportlab ka `drawOn(canvas, x, y)` me 'scale' keyword nahi hota,
+    is liye drawing banate waqt hi `scale()` call kar dete hain (cached,
+    is liye baar baar scale nahi hota).
+    """
+    code = str(code or "").strip()
+    if not code:
+        return None
+    if code in _BAR_CACHE:
+        return _BAR_CACHE[code]
+    d = None
+    if HAVE_RL:
+        try:
+            d = createBarcodeDrawing("Code128", value=code, barWidth=1.4,
+                                     barHeight=55, humanReadable=False)
+            bw = float(d.width or 220)
+            bh = float(d.height or 55)
+            sc = min(BAR_MAX_W / bw, BAR_MAX_H / bh)
+            if sc < 1.0:
+                d.scale(sc, sc)
+        except Exception:
+            d = None
+    _BAR_CACHE[code] = d
+    return d
+
+
+# ── PDF ───────────────────────────────────────────────────────────────────
+def _fit(text, size, maxw, font="Helvetica"):
+    """Text ko box me fit karo (shrink / truncate)."""
+    from reportlab.pdfbase.pdfmetrics import stringWidth
+    t = str(text or "")
+    while size > 5 and stringWidth(t, font, size) > maxw:
+        size -= 0.5
+    if stringWidth(t, font, size) > maxw:
+        while t and stringWidth(t + "...", font, size) > maxw:
+            t = t[:-1]
+        t = t + "..."
+    return t, size
+
+
+def _wrap(c, text, font, size, maxw, maxlines=2):
+    """Text ko 2 lines me wrap karo (reportlab nahi chahiye)."""
+    from reportlab.pdfbase.pdfmetrics import stringWidth
+    words = str(text or "").split()
+    lines = []
+    cur = ""
+    for w in words:
+        t = (cur + " " + w).strip()
+        if stringWidth(t, font, size) <= maxw or not cur:
+            cur = t
+        else:
+            lines.append(cur)
+            cur = w
+            if len(lines) >= maxlines:
+                break
+    if cur and len(lines) < maxlines:
+        lines.append(cur)
+    if len(lines) == maxlines and words:
+        last = lines[-1]
+        if stringWidth(last + " ...", font, size) > maxw:
+            while last and stringWidth(last + "...", font, size) > maxw:
+                last = last[:-1]
+            lines[-1] = last + "..."
+    return lines
+
+
+def _draw_label(c, r, date_str):
+    """Ek 4x4 inch label draw karo (reportlab canvas).
+
+    Layout = DK_Arora.pdf (purane label) ka 1:1:
+      header  : eKart (bold) + DELIVERY PINCODE (right)
+      box 1   : DELIVER TO -> name + address + delivery pincode
+      box 2   : SHIPMENT DETAILS -> ORDER ID | DELIVERY DATE
+      COD     : COD AMOUNT Rs. xxx
+      box 3   : ITEM DESCRIPTION -> product
+      care    : customer care line
+      footer  : tracking id + barcode | DELIVERY THROUGH EKART
+    """
+    from reportlab.lib.colors import black, white
+    # DK_Arora.pdf reference geometry (PDF top-down coordinates):
+    #   outer border 0.4..287.6
+    #   box1 DELIVER TO       y 37.9..92.6
+    #   box2 SHIPMENT DETAILS y 96.4..127.9
+    #   box3 COD              y 131.6..152.6
+    #   box4 ITEM DESCRIPTION y 156.4..237.4
+    #   care line             y 240.4..250.7
+    #   tracking id           y 255.9..264.4   x 8.2
+    #   barcode bars          y 264.8..283.0   x 14.2..96.8
+    #   DELIVERY THROUGH EKART y 267.6..274.3  x 196.5
+    # Y coordinate PDF top-down hai -> reportlab bottom-up me flip karte hain.
+    def _y(top):
+        """PDF top-down y -> reportlab bottom-up y."""
+        return PAGE - top
+
+    L = 8.6
+    W = 270.8
+    c.setFillColor(black)
+    c.setStrokeColor(black)
+
+    # ── outer border ──
+    c.setLineWidth(0.6)
+    c.rect(0.4, 0.4, 287.2, 287.2, stroke=1, fill=0)
+
+    # ── header: eKart + delivery pincode ──
+    c.setFont("Helvetica-Bold", 15)
+    c.drawString(8.2, _y(27.9), "eKart")
+    c.setFont("Helvetica", 5.25)
+    c.drawRightString(278.8, _y(13.1), "D E L I V E R Y  P I N C O D E")
+    c.setFont("Helvetica-Bold", 10.5)
+    c.drawRightString(280.0, _y(28.0), str(r.get("pin") or ""))
+
+    # ── BOX 1: DELIVER TO (y 37.9..92.6) ──
+    c.setLineWidth(0.7)
+    c.rect(L, _y(92.6), W, 92.6 - 37.9, stroke=1, fill=0)
+    name = str(r.get("name") or "").strip().upper()
+    c.setFont("Helvetica-Bold", 5.25)
+    c.drawString(15.0, _y(49.6), "D E L I V E R  T O")
+    if name:
+        t, sz = _fit(name, 9.75, W - 14, "Helvetica-Bold")
+        c.setFont("Helvetica-Bold", sz)
+        c.drawString(15.0, _y(65.3), t)
+    else:
+        c.setFont("Helvetica-Oblique", 8)
+        c.drawString(15.0, _y(65.3), "Customer name not available")
+    addr = r.get("addr") or ""
+    addr_lines = _wrap(c, addr, "Helvetica", 7.5, W - 14, maxlines=2)
+    if not addr_lines:
+        addr_lines = ["Address not available"]
+    c.setFont("Helvetica", 7.5)
+    for i, ln in enumerate(addr_lines):
+        c.drawString(15.0, _y(75.8 + i * 9.5), ln)
+    c.setFont("Helvetica-Bold", 6.75)
+    c.drawString(15.0, _y(88.3),
+                 "Delivery Pincode: %s" % (r.get("pin") or ""))
+
+    # ── BOX 2: SHIPMENT DETAILS (y 96.4..127.9) ──
+    c.rect(L, _y(127.9), W, 127.9 - 96.4, stroke=1, fill=0)
+    c.setFont("Helvetica-Bold", 5.25)
+    c.drawString(15.0, _y(108.1), "S H I P M E N T  D E T A I L S")
+    c.setFont("Helvetica-Bold", 5.25)
+    c.drawString(15.0, _y(115.9), "O R D E R  I D")
+    c.drawString(147.8, _y(115.9), "D E L I V E R Y  D A T E")
+    oi, _os = _fit(str(r.get("order_id") or "-"), 6.75, 125, "Helvetica-Bold")
+    c.setFont("Helvetica-Bold", 6.75)
+    c.drawString(15.0, _y(123.7), oi)
+    dtext = str(r.get("promise") or date_str)
+    dt, _ds = _fit(dtext, 6.75, 125, "Helvetica-Bold")
+    c.drawString(147.8, _y(123.7), dt)
+
+    # ── BOX 3: COD AMOUNT (y 131.6..152.6) ──
+    c.rect(L, _y(152.6), W, 152.6 - 131.6, stroke=1, fill=0)
+    cod = _f(r.get("cod"))
+    c.setFont("Helvetica", 5.25)
+    c.drawString(16.5, _y(145.1), "C O D  A M O U N T")
+    if cod > 0:
+        c.setFont("Helvetica-Bold", 10.5)
+        c.drawString(66.8, _y(149.5),
+                     "Rs. %s" % ("%.2f" % cod).rstrip("0").rstrip("."))
+
+    # ── BOX 4: ITEM DESCRIPTION (y 156.4..237.4) ──
+    c.rect(L, _y(237.4), W, 237.4 - 156.4, stroke=1, fill=0)
+    c.setFont("Helvetica-Bold", 5.25)
+    c.drawString(15.0, _y(168.1), "I T E M  D E S C R I P T I O N")
+    item = r.get("item") or "-"
+    item_lines = _wrap(c, item, "Helvetica", 7.5, W - 14, maxlines=6)
+    c.setFont("Helvetica", 7.5)
+    for i, ln in enumerate(item_lines):
+        c.drawString(15.0, _y(178.6 + i * 9.5), ln)
+
+    # ── customer care line (y 240.4..250.7) ──
+    care = ("Customer Care: For any queries on Product or return request, "
+            "reach out to our customer care at 6233312341 "
+            "(Mon-Sat : 10 AM - 7PM )")
+    care_lines = _wrap(c, care, "Helvetica-Bold", 4.5, W - 6, maxlines=2)
+    c.setFont("Helvetica-Bold", 4.5)
+    for i, ln in enumerate(care_lines):
+        c.drawString(8.6, _y(245.5 + i * 5.3), ln)
+
+    # ── footer: tracking id + barcode (y 255.9..283.0) ──
+    tid = str(r.get("shipment_id") or "")
+    c.setFont("Helvetica-Bold", 6)
+    c.drawString(8.2, _y(264.4), tid)
+    # bridge + PIN (dial-ready) - tracking id ke RIGHT side, same line
+    if r.get("bridge"):
+        bdisp = "%s%s" % (r.get("bridge"),
+                          ("," + str(r.get("bridge_pin")) if r.get("bridge_pin")
+                           else ""))
+        c.setFont("Helvetica-Bold", 5.4)
+        c.drawRightString(279.7, _y(264.4), "Bridge: %s" % bdisp)
+    c.setFont("Helvetica-Bold", 6)
+    c.drawRightString(279.7, _y(274.3), "DELIVERY THROUGH EKART")
+    # barcode (vector Code128) - bottom-left, tracking id ke neeche
+    d = _barcode_drawing(tid)
+    if d is not None:
+        try:
+            # drawOn(canvas, x, y) - drawing already scaled hai
+            d.drawOn(c, 14.2, _y(283.0))
+        except Exception as e:
+            print("[LABELS] barcode draw failed (%s): %s"
+                  % (tid, e), flush=True)
+    else:
+        c.setFont("Courier-Bold", 7)
+        c.drawString(14.2, _y(280.0), tid)
+    c.showPage()
+
+
+def build_pdf(rows, title="eKart Labels", date_str=None):
+    """rows -> PDF bytes (4x4 inch, ek label per page).
+
+    reportlab na ho to ek plain-text PDF ban jaata hai (fallback).
+    """
+    rows = rows or []
+    date_str = date_str or datetime.now().strftime("%d-%m-%Y")
+    if not HAVE_RL:
+        return _fallback_pdf(rows)
+    buf = io.BytesIO()
+    c = rl_canvas.Canvas(buf, pagesize=(PAGE, PAGE))
+    c.setTitle(str(title or "eKart Labels"))
+    for r in rows:
+        try:
+            _draw_label(c, r, date_str)
+        except Exception as e:
+            print("[LABELS] draw failed (%s): %s"
+                  % (r.get("shipment_id"), e), flush=True)
+    try:
+        c.save()
+    except Exception:
+        pass
+    return buf.getvalue()
+
+
+def _fallback_pdf(rows):
+    """reportlab ke bina bhi ek valid PDF (plain text list)."""
+    lines = ["eKart Labels", ""]
+    for r in rows or []:
+        lines.append("%s | %s | %s | Rs %s" % (
+            r.get("shipment_id"), r.get("name") or "-",
+            r.get("pin") or "-", r.get("cod") or 0))
+    txt = "\\n".join(lines).replace("\\", "\\\\").replace("(", "\\(").replace(
+        ")", "\\)")
+    objs = [
+        "1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj",
+        "2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj",
+        "3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]"
+        "/Resources<</Font<</F1 4 0 R>>>>/Contents 5 0 R>>endobj",
+        "4 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj",
+        "5 0 obj<</Length %d>>stream\nBT /F1 9 Tf 40 750 Td (%s) Tj ET\n"
+        "endstream endobj" % (len(txt) + 40, txt),
+    ]
+    out = "%PDF-1.4\n"
+    offsets = []
+    for o in objs:
+        offsets.append(len(out))
+        out += o + "\n"
+    xref = len(out)
+    out += "xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1)
+    for off in offsets:
+        out += "%010d 00000 n \n" % off
+    out += ("trailer<</Size %d/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF"
+            % (len(objs) + 1, xref))
+    return out.encode("latin-1", "replace")
+
+
+def build_zip(groups, combined=True, date_str=None):
+    """{dp_name: rows} -> ZIP bytes (1 PDF per DP + optional combined)."""
+    date_str = date_str or datetime.now().strftime("%d-%m-%Y")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        all_rows = []
+        for name, rows in groups.items():
+            all_rows.extend(rows or [])
+            data = build_pdf(rows or [], title="eKart Labels - %s" % name,
+                             date_str=date_str)
+            z.writestr("%s.pdf" % _safe_name(name), data)
+        if combined and all_rows:
+            data = build_pdf(all_rows, title="eKart Labels - ALL",
+                             date_str=date_str)
+            z.writestr("ALL_LABELS.pdf", data)
+    return buf.getvalue()
+
+
+def label_filename(dp_name=""):
+    return "eKart_labels_%s.pdf" % _safe_name(dp_name or "ALL")

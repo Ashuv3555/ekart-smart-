@@ -1018,15 +1018,37 @@ def api_bridge_bulk():
 
 @app.route("/api/bridge/dp-list", methods=["GET"])
 def api_bridge_dp_list():
-    """Delivery boys ki list + unke bridge numbers (button ke liye)."""
+    """Delivery boys ki list + unke bridge numbers (button ke liye).
+
+    ⚠️ `bridge_display` = "08069617777,132" (bridge + PIN ek saath) -
+       jab dial karoge to number + PIN dono chalenge.
+       Raat 12 baje (00:00 IST) ke baad bridge expire ho jata hai
+       (next day ke liye naya banana padta hai).
+    """
     from core import bridgebulk, dpareas as _dp
     mem = {m["mobile"]: m for m in leads.team()}
+    # DP names - team + Delivery_partners sheet (cached, non-blocking)
+    try:
+        for _mob, _nm in (leads.dp_names() or {}).items():
+            if _mob not in mem:
+                mem[_mob] = {"mobile": _mob, "name": _nm, "role": "dp"}
+            elif not mem[_mob].get("name"):
+                mem[_mob]["name"] = _nm
+    except Exception:
+        pass
     areas = _dp.area_map()
+    assigns = leads.assignments() or {}
+    counts = {}
+    for _r in assigns.values():
+        _d = str((_r or {}).get("dp") or "")
+        if _d:
+            counts[_d] = counts.get(_d, 0) + 1
     out = []
     for mob, m in mem.items():
         if (m.get("role") or "dp") not in ("dp", "both"):
             continue
         area = areas.get(mob) or {}
+        brec = advance.bridge_record("dp", mob)
         out.append({
             "mobile": mob,
             "name": m.get("name") or area.get("name") or mob,
@@ -1035,9 +1057,33 @@ def api_bridge_dp_list():
             "pincodes": area.get("pincodes") or [],
             "pincode_count": len(area.get("pincodes") or []),
             "bridge": advance.bridge_for("dp", mob),
-            "assigned": sum(1 for r in (leads.assignments() or {}).values()
-                            if str((r or {}).get("dp") or "") == mob),
+            # ⚠️ dial-ready: "08069617777,132"
+            "bridge_display": brec.get("display") or "",
+            "bridge_pin": brec.get("pin") or "",
+            "bridge_expired": bool(brec.get("expired")),
+            "bridge_date": brec.get("date") or "",
+            "assigned": counts.get(mob, 0),
         })
+    # ⚠️ Team me sirf 1 DP ho par sheet me ~10 DPs ho sakte hain -
+    #    unka naam bhi dikhao (assigned 0 ho to bhi).
+    for mob, nm in (leads.dp_names() or {}).items():
+        if any(r["mobile"] == mob for r in out):
+            continue
+        brec = advance.bridge_record("dp", mob)
+        area = areas.get(mob) or {}
+        out.append({
+            "mobile": mob, "name": nm or mob, "role": "dp",
+            "active": area.get("active", True) is not False,
+            "pincodes": area.get("pincodes") or [],
+            "pincode_count": len(area.get("pincodes") or []),
+            "bridge": advance.bridge_for("dp", mob),
+            "bridge_display": brec.get("display") or "",
+            "bridge_pin": brec.get("pin") or "",
+            "bridge_expired": bool(brec.get("expired")),
+            "bridge_date": brec.get("date") or "",
+            "assigned": counts.get(mob, 0),
+        })
+    out.sort(key=lambda r: (-r["assigned"], str(r["name"]).lower()))
     return jsonify({"ok": True, "rows": out,
                     "bridge_table": advance.bridge_table()})
 
@@ -2207,6 +2253,271 @@ def api_hubs():
     pg["summary"] = {"assigned_hubs": len(rows),
                      "total_hubs": len(counts),
                      "unassigned_hubs": len(unassigned)}
+    return jsonify(pg)
+
+
+# ── CUSTOMER LABELS (4x4 inch thermal PDF) ───────────────────────────────
+@app.route("/api/labels/rows", methods=["GET"])
+def api_labels_rows():
+    """Label rows preview (count + DP-wise split).
+
+    Query:
+      dp      : ek delivery boy (mobile) - sirf uske orders
+      dps     : comma separated multiple delivery boys
+      ids     : comma separated tracking IDs (extra)
+      hub     : hub filter
+      status  : status filter
+      limit   : max rows per delivery boy
+    """
+    from core import labels as labels_mod
+    a = request.args
+    dps = [x.strip() for x in (a.get("dps") or "").split(",") if x.strip()]
+    dp = (a.get("dp") or "").strip()
+    if dp and dp not in dps:
+        dps.insert(0, dp)
+    ids = [x.strip() for x in (a.get("ids") or "").split(",") if x.strip()]
+    try:
+        limit = int(a.get("limit") or 0)
+    except Exception:
+        limit = 0
+    hub = (a.get("hub") or "").strip()
+    status = (a.get("status") or "").strip()
+    all_flag = str(a.get("all") or "").lower() in ("1", "true", "yes")
+    rows = []
+    if all_flag:
+        rows = labels_mod.label_rows(
+            ids=ids, limit=limit, hub=hub, status=status,
+            all_assigned=True,
+            exclude_delivered=str(a.get("delivered", "")).lower()
+            not in ("1", "true", "yes"))
+    else:
+        for d in dps:
+            rows.extend(labels_mod.label_rows(
+                dp=d, ids=ids if d == dps[0] else [], limit=limit, hub=hub,
+                status=status,
+                exclude_delivered=str(a.get("delivered", "")).lower()
+                not in ("1", "true", "yes")))
+    groups = labels_mod.group_by_dp(rows)
+    return jsonify({
+        "ok": True,
+        "total": len(rows),
+        "groups": [{"dp": m, "dp_name": n, "count": len(rs)}
+                   for (n, m, rs) in groups],
+    })
+
+
+@app.route("/api/labels/pdf", methods=["GET"])
+def api_labels_pdf():
+    """Ek delivery boy (ya all) ka customer label PDF (4x4 inch thermal).
+
+    `?dp=<mobile>`  - us delivery boy ke labels
+    `?dps=a,b`      - multiple (ek hi PDF me)
+    `?ids=x,y`      - specific tracking IDs
+    `?all=1`        - saare assigned orders
+    """
+    from core import labels as labels_mod
+    a = request.args
+    dps = [x.strip() for x in (a.get("dps") or "").split(",") if x.strip()]
+    dp = (a.get("dp") or "").strip()
+    if dp and dp not in dps:
+        dps.insert(0, dp)
+    ids = [x.strip() for x in (a.get("ids") or "").split(",") if x.strip()]
+    all_flag = str(a.get("all") or "").lower() in ("1", "true", "yes")
+    if not dps and not ids and not all_flag:
+        return jsonify({"ok": False,
+                        "error": "Select a delivery boy first"}), 400
+    try:
+        limit = int(a.get("limit") or 0)
+    except Exception:
+        limit = 0
+    bridges = {}
+    try:
+        bridges = ingest.read_bridge(store.DATA_DIR) or {}
+    except Exception:
+        bridges = {}
+    rows = []
+    if all_flag:
+        rows = labels_mod.label_rows(
+            ids=ids, limit=limit, hub=(a.get("hub") or "").strip(),
+            status=(a.get("status") or "").strip(), bridges=bridges,
+            all_assigned=True,
+            exclude_delivered=str(a.get("delivered", "")).lower()
+            not in ("1", "true", "yes"))
+    else:
+        for i, d in enumerate(dps):
+            rows.extend(labels_mod.label_rows(
+                dp=d, ids=ids if i == 0 else [], limit=limit,
+                hub=(a.get("hub") or "").strip(),
+                status=(a.get("status") or "").strip(), bridges=bridges,
+                exclude_delivered=str(a.get("delivered", "")).lower()
+                not in ("1", "true", "yes")))
+    if not rows:
+        return jsonify({"ok": False, "error": "No labels found"}), 404
+    pdf = labels_mod.build_pdf(rows, title="eKart Labels")
+    fname = labels_mod.label_filename(
+        (labels_mod.group_by_dp(rows) or [("ALL", "", [])])[0][0])
+    return send_file(io.BytesIO(pdf), mimetype="application/pdf",
+                     as_attachment=True, download_name=fname)
+
+
+@app.route("/api/labels/zip", methods=["GET"])
+def api_labels_zip():
+    """ZIP - har delivery boy ka alag PDF + combined PDF (bulk print).
+
+    `?dps=a,b,c` - ye delivery boys (har ek ka apna PDF)
+    `?all=1`     - saare assigned orders
+    """
+    from core import labels as labels_mod
+    a = request.args
+    dps = [x.strip() for x in (a.get("dps") or "").split(",") if x.strip()]
+    ids = [x.strip() for x in (a.get("ids") or "").split(",") if x.strip()]
+    all_flag = str(a.get("all") or "").lower() in ("1", "true", "yes")
+    if not dps and not ids and not all_flag:
+        return jsonify({"ok": False,
+                        "error": "Select at least one delivery boy"}), 400
+    try:
+        limit = int(a.get("limit") or 0)
+    except Exception:
+        limit = 0
+    bridges = {}
+    try:
+        bridges = ingest.read_bridge(store.DATA_DIR) or {}
+    except Exception:
+        bridges = {}
+    rows = []
+    if all_flag:
+        rows = labels_mod.label_rows(
+            ids=ids, limit=limit, bridges=bridges, all_assigned=True,
+            hub=(a.get("hub") or "").strip(),
+            status=(a.get("status") or "").strip(),
+            exclude_delivered=str(a.get("delivered", "")).lower()
+            not in ("1", "true", "yes"))
+    else:
+        for i, d in enumerate(dps):
+            rows.extend(labels_mod.label_rows(
+                dp=d, ids=ids if i == 0 else [], limit=limit,
+                hub=(a.get("hub") or "").strip(),
+                status=(a.get("status") or "").strip(), bridges=bridges,
+                exclude_delivered=str(a.get("delivered", "")).lower()
+                not in ("1", "true", "yes")))
+    if not rows:
+        return jsonify({"ok": False, "error": "No labels found"}), 404
+    groups = {}
+    for name, mob, rs in labels_mod.group_by_dp(rows):
+        groups[name] = rs
+    data = labels_mod.build_zip(groups, combined=True)
+    return send_file(io.BytesIO(data), mimetype="application/zip",
+                     as_attachment=True,
+                     download_name="eKart_labels_by_delivery_boy.zip")
+
+
+@app.route("/api/dp/orders", methods=["GET"])
+def api_dp_orders():
+    """Delivery boy ke assigned orders (popup ke liye).
+
+    `?dp=<mobile>`       - us DP ke saare assigned orders
+    `?dp=` (empty)       - sabhi DP ka summary (counts ke saath)
+    """
+    from core import bridgebulk, dpareas as _dp
+    store.load()
+    a = leads.assignments() or {}
+    mem = {m["mobile"]: m for m in leads.team()}
+    # DP names - team + Delivery_partners sheet (cached, non-blocking)
+    try:
+        for _mob, _nm in (leads.dp_names() or {}).items():
+            if _mob not in mem:
+                mem[_mob] = {"mobile": _mob, "name": _nm, "role": "dp"}
+            elif not mem[_mob].get("name"):
+                mem[_mob]["name"] = _nm
+    except Exception:
+        pass
+    dp = (request.args.get("dp") or "").strip()
+    if not dp:
+        # summary - har DP ka count + bridge + pin
+        counts = {}
+        for sid, rec in a.items():
+            d = str((rec or {}).get("dp") or "")
+            if not d:
+                continue
+            counts[d] = counts.get(d, 0) + 1
+        # ⚠️ Team + areas ke saare DPs bhi dikhao (0 assigned ke saath) -
+        #    list kabhi khali nahi lagegi, admin ko pura roster dikhega.
+        areas = _dp.area_map()
+        all_mob = set(counts) | set(mem) | set(areas)
+        rows = []
+        for mob in all_mob:
+            n = counts.get(mob, 0)
+            rec = advance.bridge_record("dp", mob)
+            m = mem.get(mob) or {}
+            ar = areas.get(mob) or {}
+            role = m.get("role") or "dp"
+            if role not in ("dp", "both"):
+                continue
+            rows.append({
+                "mobile": mob,
+                "name": m.get("name") or ar.get("name") or mob,
+                "assigned": n,
+                "role": role,
+                "active": (m.get("active", True) is not False
+                           and ar.get("active", True) is not False),
+                "pincodes": ar.get("pincodes") or [],
+                "in_team": bool(m),
+                "bridge": rec.get("bridge") or "",
+                "bridge_pin": rec.get("pin") or "",
+                "bridge_display": rec.get("display") or "",
+                "bridge_expired": bool(rec.get("expired")),
+                "bridge_date": rec.get("date") or "",
+            })
+        rows.sort(key=lambda r: (-r["assigned"], str(r["name"]).lower()))
+        return jsonify({"ok": True, "rows": rows,
+                        "total": sum(r["assigned"] for r in rows),
+                        "with_orders": sum(1 for r in rows if r["assigned"]),
+                        "dps": len(rows)})
+    # ek DP ke orders
+    ids = [str(sid) for sid, rec in a.items()
+           if str((rec or {}).get("dp") or "") == dp]
+    rows = []
+    for sid in ids:
+        s = store.get(sid) or {}
+        if not s:
+            continue
+        if store.is_excluded(sid):
+            continue
+        rec_a = a.get(sid) or {}
+        rows.append({
+            "shipment_id": sid,
+            "item": s.get("item_names") or "",
+            "hub": s.get("delivery_hub") or "",
+            "pincode": s.get("delivery_pincode") or "",
+            "cod": s.get("total_price") or 0,
+            "status": s.get("status") or "",
+            "status_group": s.get("status_group") or "",
+            "bag_id": s.get("bag_id") or "",
+            "at": rec_a.get("at") or "",
+            "by": rec_a.get("by") or "",
+            "tc": rec_a.get("tc") or "",
+        })
+    rows.sort(key=lambda r: str(r.get("shipment_id")))
+    pg = _paginate(rows, default_per=100, max_per=1000)
+    brec = advance.bridge_record("dp", dp)
+    m = mem.get(dp) or {}
+    pg["ok"] = True
+    pg["dp"] = {
+        "mobile": dp,
+        "name": m.get("name") or dp,
+        "bridge": brec.get("bridge") or "",
+        "bridge_pin": brec.get("pin") or "",
+        "bridge_display": brec.get("display") or "",
+        "bridge_expired": bool(brec.get("expired")),
+        "bridge_date": brec.get("date") or "",
+    }
+    pg["stats"] = {
+        "assigned": len(rows),
+        "cod": round(sum(float(r.get("cod") or 0) for r in rows), 2),
+        "delivered": sum(1 for r in rows
+                         if str(r.get("status") or "").lower()
+                         in ("delivered", "delivery_update")),
+    }
     return jsonify(pg)
 
 
@@ -4780,6 +5091,14 @@ def _start_schedulers():
         print("[SCHED] job watchdog started", flush=True)
     except Exception as e:
         print("[SCHED] job watchdog failed: %s" % (name, e), flush=True)
+    # ⚠️ BRIDGE = DAY-SCOPED: raat 12 baje (00:00 IST) expired bridge
+    #    numbers delete (next day ke liye naya banana padta hai).
+    try:
+        threading.Thread(target=advance.bridge_purge_scheduler,
+                         daemon=True).start()
+        print("[SCHED] BRIDGE-PURGE scheduler started (00:00 IST)", flush=True)
+    except Exception as e:
+        print("[SCHED] BRIDGE-PURGE scheduler failed: %s" % e, flush=True)
 
 
 _start_schedulers()
