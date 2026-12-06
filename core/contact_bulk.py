@@ -347,11 +347,16 @@ def _run(progress):
     with _run_lock:
         st = _state()
         try:
-            done = int(st.get("done") or 0)
             found = int(st.get("found") or 0)
             errors = int(st.get("errors") or 0)
             no_contact = int(st.get("no_contact") or 0)
             done_all = set(st.get("done_all") or [])
+            # ⚠️ `done` UNIQUE processed IDs ka count hona chahiye.
+            #    Retry wale IDs dobara process hote hain - pehle
+            #    `done += len(chunk)` unhe 2 baar gin leta tha
+            #    (progress 100% se upar chala jata tha: done 9937
+            #    vs total 8176).
+            done = len(done_all)
             attempts = dict(st.get("attempts") or {})
             batches = int(st.get("batches") or 0)
             pause_reason = ""
@@ -432,7 +437,7 @@ def _run(progress):
                         found += 1
                     else:
                         no_contact += 1
-                done += len(chunk)
+                done = len(done_all)
                 errors += len(failed)
                 # fail hue IDs ek dobara try honge (transient error)
                 retry = []
