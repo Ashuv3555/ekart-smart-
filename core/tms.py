@@ -136,6 +136,65 @@ WEB_LANE_WAIT = int(os.environ.get("EKART_WEB_LANE_WAIT", "8"))
 _LOCAL = threading.local()
 
 
+# ── GLOBAL IN-FLIGHT BUDGET (06-Dec) ─────────────────────────────────────
+# ⚠️ Ye zaroori hai: bulk-bags queue 24 chunks ek saath chala sakta hai,
+#    aur har chunk apna wave (BULK_WORKERS=24 items) banata hai ->
+#    24 x 24 = 576 concurrent TMS calls ek hi moment me. Relay SQLite
+#    (write lock) + worker (32 threads) dono overload ho jate the ->
+#    PUSH_FAIL / timeout / data loss ka risk.
+#
+#    Is liye ek GLOBAL budget: app ke POORE process me in-flight TMS
+#    calls <= EKART_MAX_INFLIGHT (default 100). Relay ka claim limit
+#    (120) aur worker threads (32) dono se match karta hai.
+#
+#    Wave chhota kar ke chalao - data safe, speed thodi kam par
+#    RELIABLE (jo zaroori hai - 5000 bags/daily chalna hai).
+MAX_INFLIGHT = int(os.environ.get("EKART_MAX_INFLIGHT", "100"))
+
+
+class _InflightBudget(object):
+    """Threads ke beech shared in-flight TMS-call budget."""
+
+    def __init__(self, cap):
+        self.cap = max(1, int(cap or 1))
+        self.cur = 0
+        self.cv = threading.Condition()
+
+    def acquire(self, want, timeout=30.0, grace=1.5):
+        """Kam se kam 1 permit le kar max `want` le lo.
+
+        Poora `want` mile tab tak wait karta hai (grace = 1.5 s). Phir
+        jo bhi available hai utna le lo (wave chhota ho jayega).
+        Returns: permit count (0 = timeout).
+        """
+        want = max(1, int(want or 1))
+        end = time.time() + max(0.5, float(timeout or 30.0))
+        grace_end = time.time() + max(0.0, float(grace or 0.0))
+        with self.cv:
+            while True:
+                free = self.cap - self.cur
+                if free > 0 and (free >= want or time.time() >= grace_end):
+                    take = min(want, free)
+                    self.cur += take
+                    return take
+                left = end - time.time()
+                if left <= 0:
+                    return 0
+                self.cv.wait(min(0.05, left))
+
+    def release(self, n):
+        with self.cv:
+            self.cur = max(0, self.cur - max(0, int(n or 0)))
+            self.cv.notify_all()
+
+    def stats(self):
+        with self.cv:
+            return {"cap": self.cap, "cur": self.cur}
+
+
+_INFLIGHT = _InflightBudget(MAX_INFLIGHT)
+
+
 def set_web_request(flag=True):
     """Ye thread web request handle kar raha hai (background nahi)."""
     _LOCAL.web = bool(flag)
@@ -1392,34 +1451,52 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
         # ⚠️ Wave size limit zaroori: 60 chunks ek saath TMS pe jaate to
         #    TMS throttle / timeout karta hai.
         wave_max = max(1, int(BULK_WORKERS or 12))
-        for w0 in range(0, len(items), wave_max):
-            wave = items[w0:w0 + wave_max]
+        # ── GLOBAL in-flight budget (24 chunks x 24 wave = 576 calls
+        #    nahi bhejne) ────────────────────────────────────────────────
+        w0 = 0
+        waits = 0
+        while w0 < len(items):
+            want = min(wave_max, len(items) - w0)
+            got = _INFLIGHT.acquire(want, timeout=30.0)
+            if got <= 0:
+                waits += 1
+                if waits > 20:
+                    raise TmsSearchError(503, "INFLIGHT_BUSY",
+                                         "too many parallel TMS calls")
+                time.sleep(0.25)
+                continue
+            waits = 0
+            wave = items[w0:w0 + got]
+            w0 += got
             try:
-                if len(wave) == 1:
-                    _rs = [_api("POST", "/hub-ops-routes-api/sal-proxy/v1/"
-                                "shipment/multi-track",
-                                body=wave[0][0], timeout=timeout, owner=owner,
-                                wait_cap=BULK_PROXY_WAIT,
-                                stop_check=stop_check)]
-                else:
-                    _rs = _api_many("POST",
-                                    "/hub-ops-routes-api/sal-proxy/v1/"
-                                    "shipment/multi-track",
-                                    [it[0] for it in wave], timeout=timeout,
-                                    owner=owner, wait_cap=BULK_PROXY_WAIT,
-                                    stop_check=stop_check)
-                _bump("calls", len(wave))
-            except TmsSearchError:
-                raise
-            except Exception:
-                _rs = []
-            for it, r in zip(wave, _rs):
                 try:
-                    nxt.extend(solve_response(it[0], it[1], it[2], r))
+                    if len(wave) == 1:
+                        _rs = [_api("POST", "/hub-ops-routes-api/sal-proxy/v1/"
+                                    "shipment/multi-track",
+                                    body=wave[0][0], timeout=timeout, owner=owner,
+                                    wait_cap=BULK_PROXY_WAIT,
+                                    stop_check=stop_check)]
+                    else:
+                        _rs = _api_many("POST",
+                                        "/hub-ops-routes-api/sal-proxy/v1/"
+                                        "shipment/multi-track",
+                                        [it[0] for it in wave], timeout=timeout,
+                                        owner=owner, wait_cap=BULK_PROXY_WAIT,
+                                        stop_check=stop_check)
+                    _bump("calls", len(wave))
                 except TmsSearchError:
                     raise
                 except Exception:
-                    pass
+                    _rs = []
+                for it, r in zip(wave, _rs):
+                    try:
+                        nxt.extend(solve_response(it[0], it[1], it[2], r))
+                    except TmsSearchError:
+                        raise
+                    except Exception:
+                        pass
+            finally:
+                _INFLIGHT.release(len(wave))
         items = nxt
     if miss:
         counters["missing"] = len(miss)
@@ -1684,35 +1761,55 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
             break
         nxt = []
         wave_max = max(1, int(BULK_WORKERS or 12))
-        for w0 in range(0, len(items), wave_max):
-            wave = items[w0:w0 + wave_max]
+        # ── GLOBAL in-flight budget (24 chunks x 24 wave = 576 calls
+        #    nahi bhejne) ────────────────────────────────────────────────
+        w0 = 0
+        waits = 0
+        while w0 < len(items):
+            want = min(wave_max, len(items) - w0)
+            got = _INFLIGHT.acquire(want, timeout=30.0)
+            if got <= 0:
+                waits += 1
+                if waits > 20:
+                    raise TmsSearchError(503, "INFLIGHT_BUSY",
+                                         "too many parallel TMS calls")
+                time.sleep(0.25)
+                continue
+            waits = 0
+            wave = items[w0:w0 + got]
+            w0 += got
             try:
-                if len(wave) == 1:
-                    _rs = [_api("POST", "/hub-ops-routes-api/sal-proxy/v1/"
-                                "loadservice/bag/multi-track",
-                                body={"bag_tracking_ids": wave[0][0]},
-                                timeout=timeout, owner=owner,
-                                wait_cap=BULK_PROXY_WAIT,
-                                stop_check=stop_check)]
-                else:
-                    _rs = _api_many("POST", "/hub-ops-routes-api/sal-proxy/v1/"
+                try:
+                    if len(wave) == 1:
+                        _rs = [_api("POST", "/hub-ops-routes-api/sal-proxy/v1/"
                                     "loadservice/bag/multi-track",
-                                    [{"bag_tracking_ids": it[0]} for it in wave],
+                                    body={"bag_tracking_ids": wave[0][0]},
                                     timeout=timeout, owner=owner,
                                     wait_cap=BULK_PROXY_WAIT,
-                                    stop_check=stop_check)
-                _bump("calls", len(wave))
-            except TmsSearchError:
-                raise
-            except Exception:
-                _rs = []
-            for it, r in zip(wave, _rs):
-                try:
-                    nxt.extend(solve_response(it[0], it[1], it[2], r))
+                                    stop_check=stop_check)]
+                    else:
+                        _rs = _api_many("POST",
+                                        "/hub-ops-routes-api/sal-proxy/v1/"
+                                        "loadservice/bag/multi-track",
+                                        [{"bag_tracking_ids": it[0]}
+                                         for it in wave],
+                                        timeout=timeout, owner=owner,
+                                        wait_cap=BULK_PROXY_WAIT,
+                                        stop_check=stop_check)
+                    _bump("calls", len(wave))
                 except TmsSearchError:
                     raise
                 except Exception:
-                    pass
+                    _rs = []
+                for it, r in zip(wave, _rs):
+                    try:
+                        nxt.extend(solve_response(it[0], it[1], it[2], r))
+                    except TmsSearchError:
+                        raise
+                    except Exception:
+                        pass
+            finally:
+                _INFLIGHT.release(len(wave))
         items = nxt
     if miss:
         counters["missing"] = len(miss)

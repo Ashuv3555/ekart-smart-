@@ -64,7 +64,8 @@ Random secret: `python -c "import secrets;print(secrets.token_hex(32))"`
 Optional (bina inke bhi app chalta hai):
 
 ```
-EKART_RELAY_URL     = https://ekart.byethost7.com/api/relay.php
+EKART_RELAY_URL     = https://humanrightswing.in/api/relay.php
+EKART_RELAY_FALLBACKS = https://ekart.byethost7.com/api/relay.php
 EKART_PREFER_HOST   = DESKTOP-3631OUD
 EKART_TMS_BASE      = http://10.24.1.71
 EKART_MAX_CHUNK     = 3000

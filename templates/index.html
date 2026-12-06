@@ -379,6 +379,41 @@
               <thead><tr><th>Name</th><th>Bag IDs</th><th>Saved</th>
                 <th></th></tr></thead>
               <tbody></tbody></table></div>
+
+          <!-- ─── DAILY 5K AUTO-RUN ─────────────────────────────────── -->
+          <div style="margin-top:18px;padding-top:15px;
+                      border-top:1px solid var(--line)">
+            <div class="card-head"><h2>4 · Daily automatic run — 5,000 bags
+                every day</h2>
+              <span class="hint" id="bbDailyHint">Scheduler: 08:30 IST</span>
+            </div>
+            <p class="hint" style="margin:0 0 11px">
+              Paste your <b>master bag list</b> once. Every day the server
+              automatically takes the next <b>5,000 unprocessed bag IDs</b>,
+              checks them in the queue and also fetches their
+              <b>shipments</b> into All Shipments. IDs already checked are
+              skipped, so each day only fresh bags are processed. You do
+              not need to press anything.
+            </p>
+            <div class="field">
+              <label for="bbDailyIds">Master bag list (paste, or upload a
+                .txt / .csv / .xlsx file)</label>
+              <textarea id="bbDailyIds" class="ta" rows="5"
+                placeholder="EAACWNR-937856&#10;EAACWNR-937857"></textarea>
+            </div>
+            <div class="row-end" style="justify-content:flex-start;
+                 align-items:center;gap:14px;flex-wrap:wrap">
+              <input type="file" id="bbDailyFile"
+                     accept=".txt,.csv,.xlsx,.xlsm,text/plain,text/csv"
+                     style="max-width:280px;font-size:12px">
+              <button class="btn primary" id="bbDailySave">
+                Save master list</button>
+              <button class="btn ghost" id="bbDailyRun">
+                Run the next 5,000 now</button>
+              <span class="hint" id="bbDailyStats"></span>
+            </div>
+            <div id="bbDailyMsg" class="msg"></div>
+          </div>
         </div>
       </section>
 

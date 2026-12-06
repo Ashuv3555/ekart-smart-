@@ -4266,8 +4266,14 @@ let BB_TIMER = null;
 let BB_SAVE_TIMER = null;
 let BB_LAST_SAVED = '';
 
-function bbIdsFromText() {
-  const raw = ($('#bbIds') || {}).value || '';
+function bbIdsFromText(src) {
+  let raw;
+  if (typeof src === 'string' && src) {
+    const el = (src.charAt(0) === '#') ? $(src) : null;
+    raw = el ? (el.value || '') : src;
+  } else {
+    raw = ($('#bbIds') || {}).value || '';
+  }
   let parts;
   if (raw.indexOf('\n') === -1 && raw.indexOf('\r') === -1 &&
       raw.indexOf('\t') !== -1) {
@@ -4549,6 +4555,155 @@ async function bbClear() {
     msg.textContent = 'Bulk bag search history cleared.';
   } catch (e) {
     msg.className = 'msg bad show'; msg.textContent = e.message;
+  }
+}
+
+// ── DAILY 5K AUTO-RUN ───────────────────────────────────────────────────
+async function bbDailyStatus() {
+  const st = $('#bbDailyStats');
+  if (!st) return;
+  try {
+    const r = await api('/api/bulk-bags/daily');
+    if (!r.ok) {
+      st.textContent = r.error || 'could not read the daily status';
+      return;
+    }
+    st.textContent = 'Master list: ' + (r.master || 0).toLocaleString('en-IN') +
+      ' · processed: ' + (r.done || 0).toLocaleString('en-IN') +
+      ' · pending: ' + (r.pending || 0).toLocaleString('en-IN') +
+      ' · per day: ' + (r.daily || 5000).toLocaleString('en-IN') +
+      (r.last_run ? ' · last run: ' + r.last_run : '');
+    const hint = $('#bbDailyHint');
+    if (hint) {
+      const h = r.hour;
+      let when = 'Scheduler: every hour check';
+      if (typeof h === 'number') {
+        const ist = (h + 5) % 24;
+        when = 'Scheduler: ' + String(ist).padStart(2, '0') + ':30 IST';
+      }
+      hint.textContent = when;
+    }
+  } catch (e) { /* status fail - UI silently */ }
+}
+
+async function bbDailySave() {
+  const msg = $('#bbDailyMsg');
+  const btn = $('#bbDailySave');
+  const ids = bbIdsFromText('#bbDailyIds');
+  if (!ids.length) {
+    msg.className = 'msg bad show';
+    msg.textContent = 'The master bag list is empty — paste bag IDs or upload a file.';
+    return;
+  }
+  btn.disabled = true;
+  msg.className = 'msg show';
+  msg.textContent = 'Saving the master list (' +
+    ids.length.toLocaleString('en-IN') + ' bag IDs)…';
+  try {
+    const r = await api('/api/bulk-bags/daily', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bag_ids: ids }),
+    });
+    if (!r.ok) {
+      msg.className = 'msg bad show';
+      msg.textContent = r.error || 'The master list could not be saved';
+      btn.disabled = false;
+      return;
+    }
+    msg.className = 'msg ok show';
+    msg.textContent = 'Master list saved — ' +
+      (r.count || ids.length).toLocaleString('en-IN') +
+      ' bag IDs. Every day ' + (r.daily || 5000).toLocaleString('en-IN') +
+      ' fresh bags will be checked automatically (with their shipments).';
+    await bbDailyStatus();
+  } catch (e) {
+    msg.className = 'msg bad show'; msg.textContent = e.message;
+  }
+  btn.disabled = false;
+}
+
+async function bbDailyRun() {
+  const msg = $('#bbDailyMsg');
+  const btn = $('#bbDailyRun');
+  btn.disabled = true;
+  msg.className = 'msg show';
+  msg.textContent = 'Starting the next 5,000 bags now…';
+  try {
+    const r = await api('/api/bulk-bags/daily?run=1', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    if (!r.ok) {
+      msg.className = 'msg bad show';
+      msg.textContent = r.error || 'The daily run could not be started';
+      btn.disabled = false;
+      return;
+    }
+    if (r.skipped) {
+      msg.className = 'msg warn show';
+      msg.textContent = 'Nothing to run: ' + (r.reason || 'skipped') +
+        (r.hour ? ' (scheduler hour ' + r.hour + ')' : '');
+    } else {
+      msg.className = 'msg ok show';
+      msg.textContent = 'Daily run started — ' +
+        (r.taken || 0).toLocaleString('en-IN') +
+        ' bag IDs are being checked now (with their shipments).';
+    }
+    await bbDailyStatus();
+    startBbPoll();
+  } catch (e) {
+    msg.className = 'msg bad show'; msg.textContent = e.message;
+  }
+  btn.disabled = false;
+}
+
+async function bbDailyFilePicked(ev) {
+  const f = (ev.target.files || [])[0];
+  if (!f) return;
+  const ta = $('#bbDailyIds');
+  const msg = $('#bbDailyMsg');
+  const isExcel = /\.(xlsx|xlsm)$/i.test(f.name);
+  try {
+    if (isExcel) {
+      if (msg) {
+        msg.className = 'msg show';
+        msg.textContent = 'Reading ' + f.name + '…';
+      }
+      const r = await fetch('/api/bulk-bags/file?filename=' +
+        encodeURIComponent(f.name), {
+        method: 'POST',
+        body: f,
+        credentials: 'same-origin',
+        headers: {'Content-Type': 'application/octet-stream'},
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok || j.ok === false) {
+        if (msg) {
+          msg.className = 'msg bad show';
+          msg.textContent = 'The file could not be read: ' +
+            (j.error || ('HTTP ' + r.status));
+        }
+        return;
+      }
+      if (ta) ta.value = (j.ids || []).join('\n');
+      if (msg) {
+        msg.className = 'msg show';
+        msg.textContent = f.name + ' — ' +
+          Number(j.count || 0).toLocaleString('en-IN') +
+          ' bag IDs loaded. Press "Save master list" to store it.';
+      }
+      return;
+    }
+    const txt = await f.text();
+    if (ta) ta.value = txt;
+    const n = bbIdsFromText('#bbDailyIds').length;
+    if (msg) {
+      msg.className = 'msg show';
+      msg.textContent = f.name + ' — ' + n.toLocaleString('en-IN') +
+        ' bag IDs loaded. Press "Save master list" to store it.';
+    }
+  } catch (e) {
+    if (msg) { msg.className = 'msg bad show'; msg.textContent = e.message; }
   }
 }
 
@@ -5987,6 +6142,16 @@ function init() {
   if (bbSaveBtn) bbSaveBtn.onclick = bbSaveList;
   const bbForgetBtn = $('#bbForget');
   if (bbForgetBtn) bbForgetBtn.onclick = bbForget;
+
+  /* ── DAILY 5K AUTO-RUN ── */
+  const bbDailySaveBtn = $('#bbDailySave');
+  if (bbDailySaveBtn) bbDailySaveBtn.onclick = bbDailySave;
+  const bbDailyRunBtn = $('#bbDailyRun');
+  if (bbDailyRunBtn) bbDailyRunBtn.onclick = bbDailyRun;
+  const bbDailyFile = $('#bbDailyFile');
+  if (bbDailyFile) bbDailyFile.onchange = bbDailyFilePicked;
+  bbDailyStatus();
+  setInterval(bbDailyStatus, 60000);
 
   /* ── DELETE BY PREFIX (modal) ── */
   const pgPrev = $('#pgPreview');

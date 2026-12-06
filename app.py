@@ -1821,7 +1821,7 @@ def api_bulk_bags_daily():
         if request.args.get("run") not in ("1", "true", "yes"):
             return jsonify(r)
     try:
-        r = bulkbags.daily_tick()
+        r = bulkbags.daily_tick(force=True)
     except Exception as e:
         return jsonify({"ok": False,
                         "error": "%s: %s" % (type(e).__name__, e)}), 500

@@ -50,6 +50,11 @@ IDS_FILE = os.path.join(PRIVATE_DIR, "bulk_bags_ids.txt")
 FOUND_FILE = os.path.join(PRIVATE_DIR, "bulk_bags_found.txt")
 MISSING_FILE = os.path.join(PRIVATE_DIR, "bulk_bags_missing.txt")
 SHIPMENTS_FILE = os.path.join(PRIVATE_DIR, "bulk_bags_shipments.txt")
+# ⚠️ 06-Dec: jin shipment IDs ka check COMPLETE ho chuka hai (found ya
+#    confirmed-missing) unka ledger. Bina iske DAILY run har din purane
+#    shipments dobara TMS pe bhejta (315K extra calls/day!). Is file se
+#    already-checked IDs skip hote hain.
+SHIPMENTS_DONE_FILE = os.path.join(PRIVATE_DIR, "bulk_bags_ship_done.txt")
 # "Next" list - jab ek search chal rahi ho aur admin nayi list deta hai,
 # to wo list yahan rakh di jati hai aur current search khatam hone par
 # apne aap chalu ho jati hai (results usi set me add hote hain).
@@ -67,9 +72,13 @@ MASTER_FILE = os.path.join(PRIVATE_DIR, "bulk_bags_master.txt")
 DAILY_STATE = os.path.join(PRIVATE_DIR, "bulk_bags_daily.json")
 # Roz kitne bag IDs (user: 5K)
 DAILY_BAGS = int(os.environ.get("EKART_BAGB_DAILY", "5000"))
-# Kin local hour pe chalao (server UTC hai - 3 UTC = 08:30 IST).
-# EKART_BAGB_DAILY_HOUR=0 -> kisi bhi waqt check karo (manual trigger).
-DAILY_HOUR = int(os.environ.get("EKART_BAGB_DAILY_HOUR", "3"))
+# Kin local hour se chalao (server UTC hai - 4 UTC = 09:30 IST).
+# ⚠️ CATCH-UP: agar is ghante me laptop offline tha to run SKIP hota hai
+#    (last_day likha nahi jata) - jaise hi laptop wapas aata hai (09:00
+#    IST ke baad), scheduler usi din ka run KAR DETA hai. Isliye ek
+#    din ka koi bhi hissa miss nahi hota.
+#    EKART_BAGB_DAILY_HOUR=0 -> kisi bhi waqt check karo (manual trigger).
+DAILY_HOUR = int(os.environ.get("EKART_BAGB_DAILY_HOUR", "4"))
 
 # ── PREVIOUS LIST ARCHIVE ────────────────────────────────────────────────
 # Nayi list start hone se pehle purani list ke results (found / missing /
@@ -93,7 +102,7 @@ BAG_CHUNK = int(os.environ.get("EKART_BAGB_CHUNK", "300"))
 BAG_SIZES = tuple(int(x) for x in os.environ.get(
     "EKART_BAGB_SIZES", "300,75,15,1").split(",") if str(x).strip())
 SHIP_SIZES = tuple(int(x) for x in os.environ.get(
-    "EKART_BAGB_SHIP_SIZES", "300,75,15,1").split(",") if str(x).strip())
+    "EKART_BAGB_SHIP_SIZES", "1000,250,60,1").split(",") if str(x).strip())
 # queue se kitne chunks ek saath chalein
 # ⚠️ 06-Dec speed fix: 6 -> 24. Worker ke paas 24 proxy threads hain -
 #    6 chunks par hum worker ka sirf 25% use kar rahe the (6 concurrent
@@ -105,10 +114,18 @@ MAX_TRIES = int(os.environ.get("EKART_BAGB_MAX_TRIES", "3"))
 # likhna padta hai - har chunk par nahi karna)
 MERGE_EVERY = int(os.environ.get("EKART_BAGB_MERGE_EVERY", "6"))
 # shipments phase: 1 call me kitne tracking IDs
-SHIP_CHUNK = int(os.environ.get("EKART_BAGB_SHIP_CHUNK", "300"))
+# ⚠️ 06-Dec: 300 -> 1000. TMS multi-track 3000 tak ek call me deta hai
+#    (bench: 12 x 3000 = 5997 IDs in 10.4 s). 300 per call me 5,000 bags
+#    ke ~50,000 shipments ke liye 167 calls lagte the - 1000 par sirf 50.
+SHIP_CHUNK = int(os.environ.get("EKART_BAGB_SHIP_CHUNK", "1000"))
 DETAIL_WORKERS = int(os.environ.get("EKART_BAGB_WORKERS", "6"))
 DETAIL_BATCH = int(os.environ.get("EKART_BAGB_DETAIL_BATCH", "100"))
 DETAIL_TIMEOUT = int(os.environ.get("EKART_BAGB_DETAIL_TIMEOUT", "90"))
+# ⚠️ 06-Dec speed fix: ek relay wave me kitne shipment details.
+#    Pehle har ID ka apna alag `_proxy()` call tha (1 push + N poll) ->
+#    ~2.5 IDs/s. Ab `tms.detail_many` ek push + ek fetch me wave IDs
+#    laata hai (worker 32 threads me parallel execute karta hai).
+DETAIL_WAVE = int(os.environ.get("EKART_BAGB_DETAIL_WAVE", "24"))
 
 MAX_BAGS = int(os.environ.get("EKART_BAGB_MAX_BAGS", "100000"))
 
@@ -1002,10 +1019,28 @@ def _phase_shipments(st, progress):
             seen.add(i)
             uniq.append(i)
     ids = uniq
+    # ⚠️ 06-Dec: pehle se check ho chuke shipments SKIP (daily run me
+    #    har din purani list dobara TMS pe jaati thi - 315K calls/day
+    #    ka pure waste). Ab sirf naye shipments check hote hain.
+    ship_done = set(_read_lines(SHIPMENTS_DONE_FILE))
+    done_new = set()
+    if ship_done:
+        before = len(ids)
+        ids = [i for i in ids if i not in ship_done]
+        st["ship_skipped_done"] = before - len(ids)
+        if before != len(ids):
+            _write_state(st)
     st["ship_total"] = len(ids)
     queue = st.get("ship_queue") or []
     if not queue:
-        queue = _build_queue(len(ids), SHIP_CHUNK)
+        # ⚠️ Explicit IDs rakhna zaroori hai (range nahi) - app restart
+        #    ke baad `ids` list badal sakti hai (ship_done ledger bharne
+        #    se filtered hoti hai) -> range shift se GALAT IDs check hote.
+        queue = []
+        for i in range(0, len(ids), SHIP_CHUNK):
+            queue.append({"ids": ids[i:i + SHIP_CHUNK], "step": 0,
+                          "tries": 0, "state": "pending", "found": 0,
+                          "missing": 0})
         st["ship_queue"] = queue
         _write_state(st)
     known_missing = set(_read_lines(os.path.join(PRIVATE_DIR,
@@ -1030,6 +1065,15 @@ def _phase_shipments(st, progress):
             if recs:
                 pending_merge.update(recs)
                 st["ship_found"] = (st.get("ship_found") or 0) + len(recs)
+            # ⚠️ 06-Dec: chunk COMPLETE ho gaya -> sirf RESOLVED shipment
+            #    IDs "done" (found + confirmed-missing). PARTIAL leftover
+            #    dobara check hoga -> usko done mat mark karo.
+            try:
+                cids = set(recs.keys()) | set(miss or [])
+                if cids:
+                    done_new.update(cids)
+            except Exception:
+                pass
             if part:
                 # partial data - chhote chunk me dobara check
                 step = int(c.get("step") or 0)
@@ -1112,6 +1156,14 @@ def _phase_shipments(st, progress):
             progress(st["ship_done"], st.get("ship_total") or 0, "shipments")
         print("[BULKBAGS] shipments %s/%s"
               % (st["ship_done"], st.get("ship_total")), flush=True)
+        # ── done-ledger flush (har 25 chunk) ────────────────────────────
+        #    Dedupe rakhte hain - file roz 315K lines bhar jaati.
+        if done_new:
+            try:
+                _write_lines(SHIPMENTS_DONE_FILE,
+                             sorted(ship_done | done_new))
+            except Exception:
+                pass
         if fatal is not None:
             st["status"] = "paused"
             st["phase"] = "paused"
@@ -1125,6 +1177,12 @@ def _phase_shipments(st, progress):
             ingest.merge_shipments(pending_merge, store.DATA_DIR)
         except Exception:
             pass
+    # ── done-ledger FINAL flush ──────────────────────────────────────────
+    if done_new:
+        try:
+            _write_lines(SHIPMENTS_DONE_FILE, sorted(ship_done | done_new))
+        except Exception:
+            pass
     try:
         store.clear_cache()
     except Exception:
@@ -1134,7 +1192,13 @@ def _phase_shipments(st, progress):
 
 
 def _phase_detail(st, progress):
-    """Optional phase - customer contact (PII), bahut slow."""
+    """Optional phase - customer contact (PII), bahut slow.
+
+    ⚠️ 06-Dec speed fix: pehle har ID ke liye alag thread + alag relay
+       push + alag polling loop (6 threads) = ~2.5 IDs/s. Ab batched
+       wave: `tms.detail_many` ek push + ek fetch me 24 IDs laata hai
+       (worker 32 threads me parallel execute karta hai).
+    """
     ids = _read_lines(SHIPMENTS_FILE)
     if not ids:
         st["phase"] = "done"
@@ -1142,20 +1206,13 @@ def _phase_detail(st, progress):
         return
     st["phase"] = "detail"
     _write_state(st)
-    from concurrent.futures import ThreadPoolExecutor, as_completed
     batch = []
     done = int(st.get("detail_done") or 0)
     errors = int(st.get("errors") or 0)
     todo = ids[done:]
     st["detail_pending"] = len(todo)
     _write_state(st)
-
-    def one(sid):
-        try:
-            dt = tms._detail_raw(sid, timeout=DETAIL_TIMEOUT, circuit=False)
-        except Exception as e:
-            dt = {"_error": "%s: %s" % (type(e).__name__, e)}
-        return sid, (dt or {})
+    wave = max(1, min(int(DETAIL_WAVE or 24), 60))
 
     def flush(force=False):
         nonlocal batch
@@ -1166,29 +1223,30 @@ def _phase_detail(st, progress):
                 pass
             batch = []
 
-    with ThreadPoolExecutor(max_workers=DETAIL_WORKERS) as ex:
-        futs = {ex.submit(one, sid): sid for sid in todo}
-        for f in as_completed(futs):
-            if _cancel.is_set():
-                break
-            sid = futs[f]
-            try:
-                _, dt = f.result()
-            except Exception:
-                dt = {"_error": "failed"}
+    for w0 in range(0, len(todo), wave):
+        if _cancel.is_set():
+            break
+        grp = todo[w0:w0 + wave]
+        try:
+            res = tms.detail_many(grp, timeout=DETAIL_TIMEOUT, owner=LANE,
+                                  stop_check=_cancel.is_set, wave=wave)
+        except Exception as e:
+            res = [(sid, {"_error": "%s: %s" % (type(e).__name__, e)}, 0)
+                   for sid in grp]
+        for sid, dt, _secs in res:
+            dt = dt or {}
             if dt and not dt.get("_error"):
                 batch.append({sid: dt})
             else:
                 errors += 1
             done += 1
-            flush()
-            if done % 25 == 0:
-                st["detail_done"] = done
-                st["detail_pending"] = max(0, len(ids) - done)
-                st["errors"] = errors
-                _write_state(st)
-            if progress:
-                progress(done, len(ids), "customer contact")
+        flush()
+        st["detail_done"] = done
+        st["detail_pending"] = max(0, len(ids) - done)
+        st["errors"] = errors
+        _write_state(st)
+        if progress:
+            progress(done, len(ids), "customer contact")
     flush(force=True)
     st["detail_done"] = done
     st["detail_pending"] = 0
@@ -1228,18 +1286,20 @@ def master_status():
             "job_running": _run_lock.locked()}
 
 
-def daily_tick(now=None):
+def daily_tick(now=None, force=False):
     """Roz ka auto-run (agar is time par list bachi hai to chala do).
 
-    Manual trigger bhi yahi se hota hai (force=True).
+    Manual trigger bhi yahi se hota hai (force=True) - force se "aaj
+    already chala" wali check aur DAILY_HOUR check skip ho jate hain
+    (admin "abhi chala do" dabaye to turant start hona chahiye).
     """
     now = float(now or time.time())
     lt = time.localtime(now)
     day = time.strftime("%Y-%m-%d", lt)
     ds = _read_json(DAILY_STATE, {})
-    if ds.get("last_day") == day:
+    if not force and ds.get("last_day") == day:
         return {"ok": True, "skipped": True, "reason": "already ran today"}
-    if DAILY_HOUR and lt.tm_hour != DAILY_HOUR:
+    if not force and DAILY_HOUR and lt.tm_hour < DAILY_HOUR:
         return {"ok": True, "skipped": True, "reason": "not the scheduled hour",
                 "hour": DAILY_HOUR, "now": lt.tm_hour}
     master = _read_lines(MASTER_FILE)
@@ -1252,7 +1312,11 @@ def daily_tick(now=None):
         return {"ok": True, "skipped": True, "reason": "master list complete"}
     # already koi job chal rahi hai? - chhedte nahi
     st = _read_state()
-    if st.get("status") in ("running", "paused") and not st.get("admin_stopped"):
+    err = str(st.get("error") or "")
+    if (st.get("status") in ("running", "paused")
+            and not st.get("admin_stopped")
+            and "cancelled by admin" not in err
+            and "stopped by the admin" not in err):
         return {"ok": True, "skipped": True, "reason": "a job is already active"}
     # worker (VPN laptop) online nahi to queue me maar ke nahi rakhenge
     try:

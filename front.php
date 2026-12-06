@@ -239,8 +239,10 @@ function ekart_start_app(
         'EKART_UNIX_SOCKET' => $socket,
         'EKART_DATA_DIR'    => $appDir . '/data',
         'EKART_PRIVATE_DIR' => $domainDir . '/private',
-        // standby relay (byethost down ho to ye chalta hai)
-        'EKART_RELAY_FALLBACKS' => 'https://humanrightswing.in/api/relay.php',
+        // Relay priority (06-Dec): PRIMARY = Hostinger (is hi domain),
+        // FALLBACK = byethost (suspended - sirf last resort).
+        'EKART_RELAY_URL' => 'https://humanrightswing.in/api/relay.php',
+        'EKART_RELAY_FALLBACKS' => 'https://ekart.byethost7.com/api/relay.php',
     ));
 }
 

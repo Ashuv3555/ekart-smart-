@@ -36,8 +36,22 @@ RELAY_URL = os.environ.get("EKART_RELAY_URL",
 DEFAULT_RELAY_FALLBACKS = "https://ekart.byethost7.com/api/relay.php"
 _fallback = os.environ.get("EKART_RELAY_FALLBACKS", "").strip() \
     or DEFAULT_RELAY_FALLBACKS
-RELAY_URLS = [RELAY_URL] + ([u.strip() for u in _fallback.split(",") if u.strip()]
-                             if _fallback else [])
+# ── SAFE FALLBACK LIST ───────────────────────────────────────────────────
+# ⚠️ Server par purana env `EKART_RELAY_FALLBACKS=humanrightswing.in`
+#    pada tha (jab humanrightswing STANDBY tha). Ab wo env PRIMARY ke
+#    barabar hai -> fallback list me duplicate URL aa jata aur byethost
+#    list se gayab ho jata. Is liye:
+#      * duplicate URLs hatao
+#      * env fallback me primary hai ya list khaali hai -> DEFAULT
+#        (byethost) use karo
+# Yaani fallback KABHI khaali nahi rahega - relay fail hone par app
+# dubara try kar sake.
+_fb_list = [u.strip() for u in _fallback.split(",") if u.strip()]
+_fb_list = [u for u in _fb_list if u and u != RELAY_URL]
+if not _fb_list:
+    _fb_list = [u.strip() for u in DEFAULT_RELAY_FALLBACKS.split(",")
+                if u.strip() and u.strip() != RELAY_URL]
+RELAY_URLS = [RELAY_URL] + _fb_list
 
 INSECURE = os.environ.get("EKART_RELAY_INSECURE", "1").lower() not in (
     "0", "false", "no")
