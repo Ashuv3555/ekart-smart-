@@ -6634,6 +6634,39 @@ try:
             bad("labels -> confirmed_only parameter missing")
     except Exception as e:
         bad("section 46.10 raised: %s: %s" % (type(e).__name__, e))
+
+    # ── 46.11 WORKER RELAY ORDER (07-Dec) - hostinger PRIMARY ───────────
+    # ⚠️ ROOT CAUSE: worker/watchdog/vpn_monitor/telegram_helper me
+    #    RELAY_URL = byethost (PRIMARY) tha, aur byethost hosting
+    #    SUSPENDED hai -> worker update fetch fail -> OLD code chalta
+    #    raha (no batched proxy protocol) -> har TMS call slow.
+    #    Ye check regression rokta hai.
+    try:
+        _wr_dir = os.path.join(os.path.dirname(ROOT), "hosting_relay")
+        _wr_files = ("relay_worker.py", "watchdog.py", "vpn_monitor.py",
+                     "telegram_helper.py")
+        _wr_new = "https://humanrightswing.in/api/relay.php"
+        _wr_old = "https://ekart.byethost7.com/api/relay.php"
+        if not os.path.isdir(_wr_dir):
+            ok("worker relay order -> check skipped (hosting_relay absent)")
+        else:
+            for _wf in _wr_files:
+                _wp = os.path.join(_wr_dir, _wf)
+                if not os.path.exists(_wp):
+                    ok("worker relay order -> %s absent (skip)" % _wf)
+                    continue
+                _wt = open(_wp, encoding="utf-8", errors="ignore").read()
+                _wi = _wt.find('RELAY_URL = "%s"' % _wr_new)
+                _wo = _wt.find('RELAY_URL = "%s"' % _wr_old)
+                if _wi < 0:
+                    bad("worker %s -> hostinger PRIMARY missing" % _wf)
+                elif _wo >= 0 and _wo < _wi:
+                    bad("worker %s -> byethost is still PRIMARY" % _wf)
+                else:
+                    ok("worker %s -> hostinger primary, byethost fallback"
+                       % _wf)
+    except Exception as e:
+        bad("section 46.11 raised: %s: %s" % (type(e).__name__, e))
 except Exception as e:
     bad("section 46 raised: %s: %s" % (type(e).__name__, e))
 
