@@ -133,6 +133,25 @@ BULK_PROXY_WAIT = int(os.environ.get("EKART_BULK_PROXY_WAIT", "300"))
 # wait karne se nginx 60s par request kat deta hai (307) - user ko
 # "Loading..." atak dikhta hai. 8s ke baad clear error message.
 WEB_LANE_WAIT = int(os.environ.get("EKART_WEB_LANE_WAIT", "8"))
+# ── LANE PREEMPT (07-Dec) ────────────────────────────────────────────────
+# Purana rule: relay lane EXCLUSIVE hai - dusra job wait kare, phir
+# LANE_BUSY error (180 s tak wait = bench/queue dono fail).
+#
+# Ab relay me proper request QUEUE hai (SQLite proxy_queue + 24 worker
+# threads + 120 claim batch) - matlab relay ek hi waqt me 120 requests
+# handle kar sakta hai. Is liye lane ko "starvation" ka reason banana
+# galat hai: bench + daily job + contact job ek saath chal sakte hain.
+#
+# Naya rule:
+#   * wait Bounded hai (LANE_WAIT_MAX) - 45 s se zyada koi nahi rukta,
+#   * uske baad named owner (queue job / bench) lane PREEMPT kar leta
+#     hai aur apna kaam chala deta hai (relay queue sambhal leta hai),
+#   * anonymous (owner="") web request preempt nahi karta - useko
+#     8 s baad saaf "background job relay use kar raha hai" message.
+LANE_WAIT_MAX = int(os.environ.get("EKART_LANE_WAIT_MAX", "45"))
+LANE_PREEMPT = str(os.environ.get("EKART_LANE_PREEMPT", "1")).lower() \
+    not in ("0", "false", "no")
+LANE_PREEMPT_AFTER = float(os.environ.get("EKART_LANE_PREEMPT_AFTER", "8"))
 _LOCAL = threading.local()
 
 
@@ -252,34 +271,77 @@ def release_priority(owner):
             pass
 
 
-def wait_for_lane(owner="", budget=0):
-    """Dusre job ne relay reserve kiya hai to uske liye wait karo.
+# Ek owner ne lane "share" kar liya hai -> is window me usse dobara
+# wait nahi karna (warna har wave me 45 s lag jayenge).
+_LANE_SHARED = {}
+_LANE_SHARED_TTL = float(os.environ.get("EKART_LANE_SHARED_TTL", "900"))
 
-    Returns True agar is call ko relay mila (ya lane free thi).
+
+def lane_shared_now(owner):
+    """Ye owner abhi lane share kar raha hai? (cache hit)"""
+    me = str(owner or "").strip()
+    if not me:
+        return False
+    exp = _LANE_SHARED.get(me) or 0
+    if exp and time.time() < exp:
+        return True
+    if exp:
+        _LANE_SHARED.pop(me, None)
+    return False
+
+
+def wait_for_lane(owner="", budget=0):
+    """Relay lane wait - BOUNDED + starvation-proof.
+
+    Purana behaviour: lane exclusive, 180 s wait, phir LANE_BUSY error
+    (bench + daily job dono fail ho jate the).
+
+    Naya behaviour:
+      * lane free ya same owner  -> turant chalo,
+      * doosra NAMED job (queue / bench) lane hold kare -> chhota wait
+        (LANE_PREEMPT_AFTER) ke baad relay ka request QUEUE sambhal
+        leta hai, is liye call chali jaati hai (starvation nahi),
+      * ANONYMOUS (owner="") web request -> WEB_LANE_WAIT (8 s) baad
+        saaf LANE_BUSY message (user ko pata chale background job
+        relay use kar raha hai).
+
+    Returns True = call chala sakte hain, False = nahi (LANE_BUSY).
     """
     me = str(owner or "").strip()
     t0 = time.time()
     waited = 0
-    # Lane kisi aur ka hai to zyada der mat ruko - web request 60s me
-    # kat jati hai. 30s baad chalo (queue me ek request extra - theek hai).
-    # Background jobs (pull/import/contact) zyada der wait karte hain -
-    # bulk job ko relay chahiye.
+    # ── budget: hamesha bounded (koi 180 s nahi rukega) ────────────────
     if not me:
         if in_web_request():
-            budget = min(int(budget or 0), 30)
+            budget = min(int(budget or 0) or WEB_LANE_WAIT, WEB_LANE_WAIT)
         else:
-            budget = min(int(budget or 0), 240)
+            budget = min(int(budget or 0) or LANE_WAIT_MAX, LANE_WAIT_MAX)
+    else:
+        budget = min(int(budget or 0) or LANE_WAIT_MAX, LANE_WAIT_MAX)
+    # Already share kar raha hai? turant chalo
+    if me and lane_shared_now(me):
+        return True
     while True:
         who = priority_owner()
         if not who or who == me:
             if me:
                 hold_priority(me)          # timestamp refresh
             return True
+        # ── bounded wait ────────────────────────────────────────────────
+        if me and LANE_PREEMPT and \
+                (time.time() - t0) >= LANE_PREEMPT_AFTER:
+            # Named background job: relay me request queue hai - doosre
+            # job ke saath parallel push safe hai. Thoda wait karke apna
+            # kaam chalao (starvation nahi, progress hai).
+            # NOTE: priority file ka holder CHANGE nahi karte - original
+            # holder (jaise daily bulk job) ko priority milegi.
+            _LANE_SHARED[me] = time.time() + _LANE_SHARED_TTL
+            return True
         if budget and (time.time() - t0) >= budget:
             return False
-        time.sleep(3)
-        waited = 3
-        if waited > 300:                   # max 5 min wait
+        time.sleep(2)
+        waited += 2
+        if waited > 300:                   # max 5 min wait (safety)
             return False
 
 
@@ -473,6 +535,18 @@ def csrf_cache_clear():
         return False
 
 
+def _session_sig(sess):
+    """Session ka short signature (cache key ke liye).
+
+    ⚠️ Pehle sirf `len(session)` compare hota tha - naya session agar
+       same length ka hua to purana (galat) token accept ho jata tha
+       -> 205 EBADCSRFTOKEN. Ab SHA1 prefix use karte hain.
+    """
+    import hashlib
+    return hashlib.sha1(str(sess or "").encode("utf-8",
+                                               "replace")).hexdigest()[:16]
+
+
 def _csrf_file_read(sess):
     """File cache se 36-char token (same session + fresh hona chahiye)."""
     if not CSRF_FILE_OK:
@@ -486,7 +560,12 @@ def _csrf_file_read(sess):
         tok = str(d.get("token") or "").strip()
         if not _csrf_usable(tok, True):
             return ""
-        if int(d.get("session_len") or 0) != len(str(sess or "")):
+        sig = str(d.get("session_sig") or "")
+        if not sig:
+            # purana format (sirf length) - backward compat
+            if int(d.get("session_len") or 0) != len(str(sess or "")):
+                return ""
+        elif sig != _session_sig(sess):
             return ""                      # naya session -> purana token bekaar
         if time.time() - float(d.get("at") or 0) > CSRF_TTL:
             return ""                      # stale
@@ -506,6 +585,7 @@ def _csrf_file_write(tok, sess):
         p = paths.private_file(CSRF_FILE)
         d = {"token": tok, "at": time.time(),
              "session_len": len(str(sess or "")),
+             "session_sig": _session_sig(sess),
              "ts": time.strftime("%Y-%m-%d %H:%M:%S")}
         tmp = p + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -694,7 +774,12 @@ def _proxy(method, url, headers=None, body=None, timeout=180, poll_sleep=None,
     # ko "Loading..." atak dikhta tha. Ab 8s baad clear error milta hai.
     if _stopped():
         return {"status_code": 0, "text": "", "error": "STOPPED"}
-    budget = max(30, int(timeout or 180) * 0.6)
+    # ⚠️ 07-Dec: pehle budget = timeout*0.6 (180 s) tha - isse ek
+    #    background job pure 180 s tak block karta tha (LANE_BUSY).
+    #    Ab wait Bounded hai (LANE_WAIT_MAX = 45 s) aur named owner
+    #    8 s baad preempt karke chala jaata hai (relay queue sambhal
+    #    leta hai) - starvation nahi.
+    budget = min(max(30, int(timeout or 180) * 0.6), LANE_WAIT_MAX)
     if not owner and in_web_request():
         budget = min(budget, WEB_LANE_WAIT)
     if not wait_for_lane(owner, budget=budget):
@@ -811,7 +896,7 @@ def _proxy_batch(requests, timeout=180, poll_sleep=None, owner="",
         except Exception:
             return False
 
-    budget = max(30, int(timeout or 180) * 0.6)
+    budget = min(max(30, int(timeout or 180) * 0.6), LANE_WAIT_MAX)
     if not owner and in_web_request():
         budget = min(budget, WEB_LANE_WAIT)
     if not wait_for_lane(owner, budget=budget):
@@ -1344,13 +1429,16 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
     part = set() if partial is None else partial
     budget = int(call_budget) if call_budget else CALL_BUDGET
     counters = {"calls": 0, "split": 0, "failed": 0, "missing": 0,
-                "partial": 0, "auth_retry": 0}
+                "partial": 0, "auth_retry": 0, "lane_retry": 0,
+                "lane_busy": 0}
     if stats is not None:
         stats.setdefault("calls", 0)
         stats.setdefault("split", 0)
         stats.setdefault("failed", 0)
         stats.setdefault("missing", 0)
         stats.setdefault("partial", 0)
+        stats.setdefault("lane_retry", 0)
+        stats.setdefault("lane_busy", 0)
 
     def _bump(k, n=1):
         counters[k] = counters.get(k, 0) + n
@@ -1493,14 +1581,22 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
         if err == "VPN_OFF":
             raise TmsSearchError(502, "VPN_OFF", r.get("text") or "")
         if err == "LANE_BUSY":
-            # relay kisi bulk job ke liye reserved hai - user ko clear
-            # message (chhota wait ke baad), 60s hang nahi.
+            # Relay kisi background job ke liye busy hai. 07-Dec fix:
+            #   * ye HARD FAIL nahi - chunk ko 3 baar chhota wait ke
+            #     saath dobara try karo (retry same chunk),
+            #   * phir bhi nahi hua to chunk "unconfirmed" (partial) me
+            #     chala jaye - agle round me dobara try hoga. Job
+            #     PAUSE nahi hoga, data nahi kho jayega.
             who = r.get("lane_owner") or "a background search"
-            raise TmsSearchError(503, "LANE_BUSY",
-                                 "A background search (%s) is using the relay "
-                                 "right now. It continues automatically - "
-                                 "please try again in a few minutes, or stop "
-                                 "it from the Queues menu." % who)
+            if counters.get("lane_retry", 0) < 3:
+                counters["lane_retry"] = counters.get("lane_retry", 0) + 1
+                time.sleep(5)
+                return [(ch, depth, may_split_empty)]
+            _bump("lane_busy", len(ch))
+            part.update(ch)
+            if stats is not None:
+                stats["lane_owner"] = who
+            return []
         if code == 0:
             _bump("failed", len(ch))
             raise TmsSearchError(0, err or "RELAY_FAIL",
@@ -1700,13 +1796,16 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
     # par confirm bhi nahi kiya ki wo exist nahi karte (partial response).
     part = set() if partial is None else partial
     counters = {"calls": 0, "split": 0, "failed": 0, "missing": 0,
-                "partial": 0, "auth_retry": 0}
+                "partial": 0, "auth_retry": 0, "lane_retry": 0,
+                "lane_busy": 0}
     if stats is not None:
         stats.setdefault("calls", 0)
         stats.setdefault("split", 0)
         stats.setdefault("failed", 0)
         stats.setdefault("missing", 0)
         stats.setdefault("partial", 0)
+        stats.setdefault("lane_retry", 0)
+        stats.setdefault("lane_busy", 0)
 
     def _bump(k, n=1):
         counters[k] = counters.get(k, 0) + n
@@ -1808,12 +1907,18 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
         if err == "VPN_OFF":
             raise TmsSearchError(502, "VPN_OFF", r.get("text") or "")
         if err == "LANE_BUSY":
+            # 07-Dec: LANE_BUSY = retry (chunk ko 3 baar dobara try),
+            # phir "unconfirmed" (partial) - job PAUSE nahi hota.
             who = r.get("lane_owner") or "a background search"
-            raise TmsSearchError(503, "LANE_BUSY",
-                                 "A background search (%s) is using the relay "
-                                 "right now. It continues automatically - "
-                                 "please try again in a few minutes, or stop "
-                                 "it from the Queues menu." % who)
+            if counters.get("lane_retry", 0) < 3:
+                counters["lane_retry"] = counters.get("lane_retry", 0) + 1
+                time.sleep(5)
+                return [(ch, depth, may_split_empty)]
+            _bump("lane_busy", len(ch))
+            part.update(ch)
+            if stats is not None:
+                stats["lane_owner"] = who
+            return []
         if code == 0:
             _bump("failed", len(ch))
             raise TmsSearchError(0, err or "RELAY_FAIL",

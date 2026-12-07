@@ -32,9 +32,9 @@ import zipfile
 from datetime import datetime
 
 try:
-    from core import advance, leads, paths, sq, store
+    from core import advance, barcode, leads, ops, paths, sq, store
 except ImportError:                     # direct module import
-    from . import advance, leads, paths, sq, store  # type: ignore
+    from . import advance, barcode, leads, ops, paths, sq, store  # type: ignore
 
 
 # ── PAGE (4 inch = 288 pt) ────────────────────────────────────────────────
@@ -108,7 +108,8 @@ def _addr_of(d):
 
 def label_rows(dp=None, ids=None, limit=0, hub=None, status=None,
                with_contact_only=False, exclude_delivered=True,
-               bridges=None, all_assigned=False, stats=None):
+               bridges=None, all_assigned=False, stats=None,
+               confirmed_only=False):
     """Label rows banao (1 label per shipment).
 
     `dp`       : delivery boy mobile (sirf uske assigned orders)
@@ -118,6 +119,8 @@ def label_rows(dp=None, ids=None, limit=0, hub=None, status=None,
     `status`   : status filter (exact, case-insensitive)
     `limit`    : 0 = sab
     `bridges`  : {tracking_id: {bridge, pin}} - label par bridge dikhane ke liye
+    `confirmed_only` : True = sirf wo orders jise TELECALLER ne "confirmed"
+                       mark kiya hai (app se confirm kiye gaye orders)
     `stats`    : optional dict - {wanted, labels, missing, filtered} bhar
                  jaata hai (UI ko batata hai ki assigned vs labels ka
                  difference kyun hai).
@@ -134,6 +137,13 @@ def label_rows(dp=None, ids=None, limit=0, hub=None, status=None,
                 mem[_mob]["name"] = _nm
     except Exception:
         pass
+    # Telecaller-confirmed orders (app se "confirmed" mark)
+    smap = {}
+    if confirmed_only:
+        try:
+            smap = ops.status_map() or {}
+        except Exception:
+            smap = {}
     wanted = set()
     if dp:
         mob = _norm_phone(dp)
@@ -168,6 +178,12 @@ def label_rows(dp=None, ids=None, limit=0, hub=None, status=None,
             missing += 1
             continue
         st = str(s.get("status") or "")
+        # ⚠️ Telecaller-confirmed filter: sirf wo orders jise TC ne
+        #    "confirmed" mark kiya hai (app se).
+        lead_rec = (smap.get(sid) or {}) if smap else {}
+        if confirmed_only and (lead_rec.get("status") or "") != "confirmed":
+            filtered += 1
+            continue
         if status and st.lower() != str(status).lower():
             filtered += 1
             continue
@@ -204,6 +220,10 @@ def label_rows(dp=None, ids=None, limit=0, hub=None, status=None,
             "dp": dp_mob,
             "dp_name": (mem.get(dp_mob) or {}).get("name", dp_mob),
             "status": st,
+            "lead_status": lead_rec.get("status") or "",
+            "confirmed_by": lead_rec.get("name") or "",
+            "confirmed_at": lead_rec.get("at") or "",
+            "tc": rec_a.get("tc") or "",
             "bridge": br.get("bridge") or "",
             "bridge_pin": br.get("pin") or "",
             "promise": s.get("customer_promise_date")
@@ -238,20 +258,34 @@ def group_by_dp(rows):
 
 
 # ── BARCODE ───────────────────────────────────────────────────────────────
-# Barcode ka target box (label ke andar) - pt
-# DK_Arora.pdf reference: bars x=14.2-96.8 (82.6 wide), y=264.8-283.0
-# (PDF top-down) -> label bottom-left, tracking id ke neeche.
-BAR_MAX_W = 84.0
-BAR_MAX_H = 19.0
+# DK_Arora.pdf reference (PDF top-down coords):
+#   bars x 14.21..96.79 (82.58 wide), y 264.75..282.97 (18.22 tall)
+#   tracking id text baseline y 261.33  -> bars ke upar CLEAR gap
+#
+# ⚠️ reportlab ka `createBarcodeDrawing()` use NAHI karte:
+#    usme 18pt ka quiet zone EMBEDDED hota hai jo scale hone par
+#    6.2pt ka x-shift de deta hai (bars 14.21 ke bajaye 20.42 pe).
+#    Is liye hum apna exact Code128 renderer use karte hain
+#    (core/barcode.py) - zero quiet-zone, exact x control.
+#
+# Module width: reference 0.465pt hai, lekin 203 dpi thermal printer pe
+#   0.465pt = sirf 1.31 pixel  -> SCAN FAIL (reference bhi fail hota hai!)
+#   Is liye module 0.90pt (2.54 px @203dpi) target karte hain - width
+#   badhke barcode reliably scan hota hai.
+BAR_X0 = 14.21                 # left edge (PDF x)
+BAR_BOTTOM = 288.0 - 282.97    # 5.03 (PDF bottom-up y)
+BAR_HEIGHT = 18.22             # bar height (reference)
+BAR_TARGET_MODULE = 0.90       # 2.54 px @203 dpi - scan safe
+BAR_MIN_MODULE = 0.60          # absolute floor (bahut lamba ID ke liye)
+BAR_MAX_W = 150.0              # max total width (x1 <= 164.2)
+BAR_QUIET = 6.0                # white space left of bars (quiet zone)
+
+# reportlab drawing fallback (agar apna renderer na chale)
+_BAR_CACHE = {}
 
 
 def _barcode_drawing(code):
-    """Code128 drawing (cached) - reportlab vector, already SCALED.
-
-    reportlab ka `drawOn(canvas, x, y)` me 'scale' keyword nahi hota,
-    is liye drawing banate waqt hi `scale()` call kar dete hain (cached,
-    is liye baar baar scale nahi hota).
-    """
+    """Fallback: reportlab Code128 drawing (scaled) - old behaviour."""
     code = str(code or "").strip()
     if not code:
         return None
@@ -264,7 +298,7 @@ def _barcode_drawing(code):
                                      barHeight=55, humanReadable=False)
             bw = float(d.width or 220)
             bh = float(d.height or 55)
-            sc = min(BAR_MAX_W / bw, BAR_MAX_H / bh)
+            sc = min(BAR_MAX_W / bw, BAR_HEIGHT / bh)
             if sc < 1.0:
                 d.scale(sc, sc)
         except Exception:
@@ -437,28 +471,45 @@ def _draw_label(c, r, date_str):
     # ── footer: tracking id + barcode (y 255.9..283.0) ──
     tid = str(r.get("shipment_id") or "")
     c.setFont("Helvetica-Bold", 6)
-    c.drawString(8.2, _y(264.4), tid)
+    # ⚠️ tracking id baseline reference = 261.33 (top-down) -> bars
+    #    (264.75) se upar CLEAR rehta hai. Pehle 264.4 tha -> bars me
+    #    text intrude karta tha (scan fail).
+    c.drawString(8.2, _y(261.33), tid)
     # bridge + PIN (dial-ready) - tracking id ke RIGHT side, same line
     if r.get("bridge"):
         bdisp = "%s%s" % (r.get("bridge"),
                           ("," + str(r.get("bridge_pin")) if r.get("bridge_pin")
                            else ""))
         c.setFont("Helvetica-Bold", 5.4)
-        c.drawRightString(279.7, _y(264.4), "Bridge: %s" % bdisp)
+        c.drawRightString(279.7, _y(261.33), "Bridge: %s" % bdisp)
     c.setFont("Helvetica-Bold", 6)
-    c.drawRightString(279.7, _y(274.3), "DELIVERY THROUGH EKART")
+    c.drawRightString(279.7, _y(273.0), "DELIVERY THROUGH EKART")
     # barcode (vector Code128) - bottom-left, tracking id ke neeche
-    d = _barcode_drawing(tid)
-    if d is not None:
-        try:
-            # drawOn(canvas, x, y) - drawing already scaled hai
-            d.drawOn(c, 14.2, _y(283.0))
-        except Exception as e:
-            print("[LABELS] barcode draw failed (%s): %s"
-                  % (tid, e), flush=True)
-    else:
-        c.setFont("Courier-Bold", 7)
-        c.drawString(14.2, _y(280.0), tid)
+    _bar_ok = False
+    try:
+        # target width: module 0.90pt rakho, but total width BAR_MAX_W se
+        # zyada na ho (x1 <= 164.2 - "DELIVERY THROUGH EKART" se pehle)
+        _mods = barcode.module_count(tid) if tid else 0
+        _tw = min(BAR_MAX_W, _mods * BAR_TARGET_MODULE) if _mods else None
+        _info = barcode.draw(c, tid, BAR_X0, BAR_BOTTOM,
+                             target_w=_tw, bar_h=BAR_HEIGHT,
+                             min_module=BAR_MIN_MODULE)
+        _bar_ok = bool(_info)
+    except Exception as e:
+        print("[LABELS] barcode draw failed (%s): %s"
+              % (tid, e), flush=True)
+    if not _bar_ok:
+        # fallback: reportlab drawing (purana behaviour)
+        d = _barcode_drawing(tid)
+        if d is not None:
+            try:
+                d.drawOn(c, 14.2, _y(283.0))
+            except Exception as e:
+                print("[LABELS] barcode fallback failed (%s): %s"
+                      % (tid, e), flush=True)
+        else:
+            c.setFont("Courier-Bold", 7)
+            c.drawString(14.2, _y(280.0), tid)
     c.showPage()
 
 

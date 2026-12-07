@@ -1840,6 +1840,49 @@ async function loadLabels() {
     if (tb) tb.innerHTML =
       `<tr><td colspan="6" class="dim pad">${esc(e.message)}</td></tr>`;
   }
+  // telecaller-confirmed orders (app se marked)
+  try { loadLblConfirmed(); } catch (e) { /* optional */ }
+}
+
+/* ── telecaller-confirmed orders (app se "confirmed" mark) ───────────── */
+let LBL_CONF = [];
+async function loadLblConfirmed() {
+  const tb = $('#lblConfTbl tbody');
+  if (!tb) return;
+  tb.innerHTML = '<tr><td colspan="7" class="dim pad">Loading…</td></tr>';
+  try {
+    const r = await api('/api/confirmed?per_page=500');
+    LBL_CONF = r.rows || [];
+    renderLblConfirmed();
+  } catch (e) {
+    tb.innerHTML = `<tr><td colspan="7" class="dim pad">${esc(e.message)}</td></tr>`;
+  }
+}
+
+function renderLblConfirmed() {
+  const tb = $('#lblConfTbl tbody');
+  if (!tb) return;
+  const q = (($('#lblConfSearch') || {}).value || '').trim().toLowerCase();
+  const rows = LBL_CONF.filter(r => !q ||
+    ((r.tracking_id || '') + ' ' + (r.item || '') + ' ' +
+     (r.confirmed_by_name || '') + ' ' + (r.dp_name || '')).toLowerCase().includes(q));
+  tb.innerHTML = rows.map(r => `<tr data-sid="${esc(r.tracking_id)}">
+    <td class="mono">${esc(r.tracking_id)}</td>
+    <td class="wrap">${esc(r.item || '—')}</td>
+    <td>${esc(r.pincode || '—')}</td>
+    <td class="num">${r.cod ? Number(r.cod).toLocaleString('en-IN') : '—'}</td>
+    <td>${esc(r.confirmed_by_name || r.confirmed_by || '—')}</td>
+    <td class="dim">${esc(r.at || '')}</td>
+    <td>${esc(r.dp_name || '—')}</td>
+  </tr>`).join('') || '<tr><td colspan="7" class="dim pad">No telecaller-confirmed order</td></tr>';
+  $$('#lblConfTbl tbody tr[data-sid]').forEach(tr => tr.onclick = () => {
+    openShipment(tr.dataset.sid);
+  });
+  const msg = $('#lblConfMsg');
+  if (msg) {
+    msg.className = 'msg show';
+    msg.textContent = `${LBL_CONF.length} telecaller-confirmed order(s)`;
+  }
 }
 
 function renderLblDpTable() {
@@ -1906,12 +1949,14 @@ async function openDpOrders(mobile) {
            margin-bottom:10px">
         <button class="btn sm primary" id="dpOrdPdf">Download labels PDF</button>
         <button class="btn sm ghost" id="dpOrdZip">ZIP (this delivery boy)</button>
+        <button class="btn sm ghost" id="dpOrdConfirmed">Only telecaller-confirmed</button>
         <span class="hint">${Number(r.total || 0).toLocaleString('en-IN')} rows
           (max 200 shown)</span>
       </div>
       <div class="table-wrap tall"><table class="tbl hover">
-        <thead><tr><th>Tracking ID</th><th>Item</th><th>Hub</th><th>Pin</th>
-          <th class="num">COD</th><th>Status</th></tr></thead>
+        <thead><tr><th>Tracking ID</th><th>Item</th><th>Hub</th>
+          <th>Delivery Pincode</th>
+          <th class="num">COD</th><th>Status</th><th>TC</th></tr></thead>
         <tbody>${rows.map(o => `<tr data-sid="${esc(o.shipment_id)}"
           ${o.missing ? 'style="opacity:.55"' : ''}>
           <td class="mono">${esc(o.shipment_id)}</td>
@@ -1923,17 +1968,25 @@ async function openDpOrders(mobile) {
           <td class="num">${o.cod ? Number(o.cod).toLocaleString('en-IN') : '—'}</td>
           <td>${o.missing ? '<span class="dim">—</span>'
             : groupChip(o.status_group || '')}</td>
-        </tr>`).join('') || '<tr><td colspan="6" class="dim pad">No orders</td></tr>'}
+          <td>${o.lead_status === 'confirmed'
+            ? `<span class="chip ok" title="${esc(o.confirmed_by || '')}">✓ confirmed</span>`
+            : (o.lead_status ? `<span class="chip">${esc(o.lead_status)}</span>`
+              : '<span class="dim">—</span>')}</td>
+        </tr>`).join('') || '<tr><td colspan="7" class="dim pad">No orders</td></tr>'}
         </tbody></table></div>`;
     $$('#dpOrdersBody tbody tr[data-sid]').forEach(tr => tr.onclick = () => {
       $('#dpOrdersModal').classList.add('hidden');
       openShipment(tr.dataset.sid);
     });
     const pdf = $('#dpOrdPdf'), zip = $('#dpOrdZip');
+    const conf = $('#dpOrdConfirmed');
     if (pdf) pdf.onclick = () => downloadLabels(
       '/api/labels/pdf?dp=' + encodeURIComponent(mobile), mobile);
     if (zip) zip.onclick = () => downloadLabels(
       '/api/labels/zip?dps=' + encodeURIComponent(mobile), mobile);
+    if (conf) conf.onclick = () => downloadLabels(
+      '/api/labels/pdf?dp=' + encodeURIComponent(mobile) + '&confirmed=1',
+      mobile + '_confirmed');
   } catch (e) {
     body.innerHTML = `<div class="pad"><div class="msg bad show">
       ${esc(e.message)}</div></div>`;
@@ -1951,6 +2004,7 @@ function lblQuery() {
   const lim = ($('#lblLimit') || {}).value || '';
   if (lim) p.set('limit', lim);
   if (($('#lblDelivered') || {}).checked) p.set('delivered', '1');
+  if (($('#lblConfirmed') || {}).checked) p.set('confirmed', '1');
   return p.toString();
 }
 
@@ -3304,11 +3358,12 @@ async function loadBridgeDp() {
   const sel = $('#brDp');
   if (!sel) return;
   try {
-    const r = await api('/api/bridge/dp-list');
+    const side = (($('#brSide') || {}).value || 'dp');
+    const r = await api('/api/bridge/dp-list?side=' + encodeURIComponent(side));
     BR_ROWS = r.rows || [];
     const cur = sel.value;
     if (!BR_ROWS.length) {
-      sel.innerHTML = '<option value="">— koi delivery boy nahi —</option>';
+      sel.innerHTML = `<option value="">— koi ${side === 'tc' ? 'telecaller' : 'delivery boy'} nahi —</option>`;
       return;
     }
     sel.innerHTML = BR_ROWS.map(d => {
@@ -3324,6 +3379,7 @@ async function loadBridgeDp() {
 function brParams() {
   return {
     dp: ($('#brDp') || {}).value || '',
+    side: ($('#brSide') || {}).value || 'dp',
     scope: ($('#brScope') || {}).value || 'assigned',
     hub: ($('#brHub') || {}).value || '',
     limit: parseInt((($('#brLimit') || {}).value || '300'), 10) || 300,
@@ -3333,7 +3389,10 @@ function brParams() {
 async function brPreview() {
   const msg = $('#brMsg'), info = $('#brInfo');
   const p = brParams();
-  if (!p.dp) { toast('Delivery boy select karo', 'bad'); return; }
+  if (!p.dp) {
+    toast(p.side === 'tc' ? 'Telecaller select karo' : 'Delivery boy select karo', 'bad');
+    return;
+  }
   if (msg) msg.textContent = 'Preview…';
   try {
     const r = await api('/api/bridge/bulk?' + new URLSearchParams(p).toString());
@@ -3361,7 +3420,10 @@ async function brPreview() {
 async function brRun() {
   const msg = $('#brMsg'), box = $('#brMsgBox');
   const p = brParams();
-  if (!p.dp) { toast('Delivery boy select karo', 'bad'); return; }
+  if (!p.dp) {
+    toast(p.side === 'tc' ? 'Telecaller select karo' : 'Delivery boy select karo', 'bad');
+    return;
+  }
   const pv = await brPreview();
   if (!pv) return;
   if (!pv.taking) {
@@ -6689,6 +6751,11 @@ function init() {
   if (brSel) brSel.onchange = () => brPreview();
   const brSc = $('#brScope');
   if (brSc) brSc.onchange = () => brPreview();
+  const brSide = $('#brSide');
+  if (brSide) brSide.onchange = async () => {
+    await loadBridgeDp();
+    brPreview();
+  };
   const cuCreate = $('#cuCreateBtn');
   if (cuCreate) cuCreate.onclick = createUserProfile;
   const goRoutes = $('#advGoRoutes');
@@ -7135,6 +7202,35 @@ function init() {
     const lim = ($('#lblLimit') || {}).value || '';
     if (lim) p.set('limit', lim);
     downloadLabels('/api/labels/zip?' + p.toString(), 'all');
+  };
+  // ── telecaller-confirmed orders table + print ──
+  const lblConfRefresh = $('#lblConfRefresh');
+  if (lblConfRefresh) lblConfRefresh.onclick = () => loadLblConfirmed();
+  const lblConfSearch = $('#lblConfSearch');
+  if (lblConfSearch) lblConfSearch.oninput = () => renderLblConfirmed();
+  const lblConfPdf2 = $('#lblConfPdfBtn2');
+  if (lblConfPdf2) lblConfPdf2.onclick = () => {
+    const p = new URLSearchParams(lblQuery());
+    p.set('all', '1');
+    p.set('confirmed', '1');
+    downloadLabels('/api/labels/pdf?' + p.toString(), 'confirmed');
+  };
+  // ── telecaller-confirmed labels (app se "confirmed" mark) ──
+  const lblConfPdf = $('#lblConfirmedPdfBtn');
+  if (lblConfPdf) lblConfPdf.onclick = () => {
+    const dp = ($('#lblDp') || {}).value || '';
+    if (!dp) { toast('Pehle delivery boy chuno', 'bad'); return; }
+    const p = new URLSearchParams(lblQuery());
+    p.set('dp', dp);
+    p.set('confirmed', '1');
+    downloadLabels('/api/labels/pdf?' + p.toString(), dp + '_confirmed');
+  };
+  const lblConfAll = $('#lblConfirmedAllBtn');
+  if (lblConfAll) lblConfAll.onclick = () => {
+    const p = new URLSearchParams(lblQuery());
+    p.set('all', '1');
+    p.set('confirmed', '1');
+    downloadLabels('/api/labels/pdf?' + p.toString(), 'confirmed');
   };
   const auditDays = $('#auditDays');
   if (auditDays) auditDays.onchange = () => loadAssignmentAudit();

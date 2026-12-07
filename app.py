@@ -976,7 +976,10 @@ def api_bridge_bulk():
     p = request.get_json(silent=True) or {}
     if request.method == "GET":
         p = request.args.to_dict()
-    dp = str(p.get("dp") or "").strip()
+    dp = str(p.get("dp") or p.get("mobile") or "").strip()
+    # ⚠️ side = "dp" (delivery boy) ya "tc" (telecaller) - DONO ko
+    #    bridge number chahiye (telecaller bhi customer ko call karta hai).
+    side = "tc" if str(p.get("side") or "dp").lower() == "tc" else "dp"
     scope = str(p.get("scope") or "assigned").lower()
     hub = str(p.get("hub") or "").strip()
     try:
@@ -986,11 +989,12 @@ def api_bridge_bulk():
     limit = max(1, min(limit, 2000))
     if not dp:
         return jsonify({"ok": False,
-                        "error": "Delivery boy select karo"}), 400
+                        "error": "Delivery boy / telecaller select karo"}), 400
     if not tms.secret():
         return jsonify({"ok": False,
                         "error": "EKART_RELAY_SECRET is not configured"}), 503
-    preview = bridgebulk.target_ids(dp, scope=scope, hub=hub, limit=limit)
+    preview = bridgebulk.target_ids(dp, scope=scope, hub=hub, limit=limit,
+                                    side=side)
     if not preview.get("ok"):
         return jsonify(preview), 400
     if not str(p.get("confirm") or "").lower() in ("1", "true", "yes"):
@@ -1006,13 +1010,15 @@ def api_bridge_bulk():
 
     def work(progress):
         return bridgebulk.run_bridge_bulk(
-            dp, scope=scope, hub=hub, limit=limit, progress=progress)
+            dp, scope=scope, hub=hub, limit=limit, progress=progress,
+            side=side)
 
     job_id = jobs.start(work, kind="bridge-bulk",
                         meta={"dp": dp, "scope": scope, "hub": hub,
+                              "side": side,
                               "total": preview.get("taking")})
     return jsonify({"ok": True, "started": True, "job_id": job_id,
-                    "total": preview.get("taking"),
+                    "total": preview.get("taking"), "side": side,
                     "dp": preview.get("name") or dp})
 
 
@@ -1026,29 +1032,34 @@ def api_bridge_dp_list():
        (next day ke liye naya banana padta hai).
     """
     from core import bridgebulk, dpareas as _dp
+    # ⚠️ side = "dp" (delivery boy) ya "tc" (telecaller) - DONO ko
+    #    bridge number chahiye (telecaller bhi customer ko call karta hai).
+    side = "tc" if str(request.args.get("side") or "dp").lower() == "tc" else "dp"
     mem = {m["mobile"]: m for m in leads.team()}
     # DP names - team + Delivery_partners sheet (cached, non-blocking)
-    try:
-        for _mob, _nm in (leads.dp_names() or {}).items():
-            if _mob not in mem:
-                mem[_mob] = {"mobile": _mob, "name": _nm, "role": "dp"}
-            elif not mem[_mob].get("name"):
-                mem[_mob]["name"] = _nm
-    except Exception:
-        pass
+    if side == "dp":
+        try:
+            for _mob, _nm in (leads.dp_names() or {}).items():
+                if _mob not in mem:
+                    mem[_mob] = {"mobile": _mob, "name": _nm, "role": "dp"}
+                elif not mem[_mob].get("name"):
+                    mem[_mob]["name"] = _nm
+        except Exception:
+            pass
     areas = _dp.area_map()
     assigns = leads.assignments() or {}
     counts = {}
     for _r in assigns.values():
-        _d = str((_r or {}).get("dp") or "")
+        _d = str((_r or {}).get(side) or "")
         if _d:
             counts[_d] = counts.get(_d, 0) + 1
+    want_roles = ("dp", "both") if side == "dp" else ("tc", "both")
     out = []
     for mob, m in mem.items():
-        if (m.get("role") or "dp") not in ("dp", "both"):
+        if (m.get("role") or side) not in want_roles:
             continue
         area = areas.get(mob) or {}
-        brec = advance.bridge_record("dp", mob)
+        brec = advance.bridge_record(side, mob)
         out.append({
             "mobile": mob,
             "name": m.get("name") or area.get("name") or mob,
@@ -1056,7 +1067,7 @@ def api_bridge_dp_list():
             "active": m.get("active", True) is not False,
             "pincodes": area.get("pincodes") or [],
             "pincode_count": len(area.get("pincodes") or []),
-            "bridge": advance.bridge_for("dp", mob),
+            "bridge": advance.bridge_for(side, mob),
             # ⚠️ dial-ready: "08069617777,132"
             "bridge_display": brec.get("display") or "",
             "bridge_pin": brec.get("pin") or "",
@@ -1066,25 +1077,26 @@ def api_bridge_dp_list():
         })
     # ⚠️ Team me sirf 1 DP ho par sheet me ~10 DPs ho sakte hain -
     #    unka naam bhi dikhao (assigned 0 ho to bhi).
-    for mob, nm in (leads.dp_names() or {}).items():
-        if any(r["mobile"] == mob for r in out):
-            continue
-        brec = advance.bridge_record("dp", mob)
-        area = areas.get(mob) or {}
-        out.append({
-            "mobile": mob, "name": nm or mob, "role": "dp",
-            "active": area.get("active", True) is not False,
-            "pincodes": area.get("pincodes") or [],
-            "pincode_count": len(area.get("pincodes") or []),
-            "bridge": advance.bridge_for("dp", mob),
-            "bridge_display": brec.get("display") or "",
-            "bridge_pin": brec.get("pin") or "",
-            "bridge_expired": bool(brec.get("expired")),
-            "bridge_date": brec.get("date") or "",
-            "assigned": counts.get(mob, 0),
-        })
+    if side == "dp":
+        for mob, nm in (leads.dp_names() or {}).items():
+            if any(r["mobile"] == mob for r in out):
+                continue
+            brec = advance.bridge_record("dp", mob)
+            area = areas.get(mob) or {}
+            out.append({
+                "mobile": mob, "name": nm or mob, "role": "dp",
+                "active": area.get("active", True) is not False,
+                "pincodes": area.get("pincodes") or [],
+                "pincode_count": len(area.get("pincodes") or []),
+                "bridge": advance.bridge_for("dp", mob),
+                "bridge_display": brec.get("display") or "",
+                "bridge_pin": brec.get("pin") or "",
+                "bridge_expired": bool(brec.get("expired")),
+                "bridge_date": brec.get("date") or "",
+                "assigned": counts.get(mob, 0),
+            })
     out.sort(key=lambda r: (-r["assigned"], str(r["name"]).lower()))
-    return jsonify({"ok": True, "rows": out,
+    return jsonify({"ok": True, "rows": out, "side": side,
                     "bridge_table": advance.bridge_table()})
 
 
@@ -2183,6 +2195,30 @@ def _lead_row(sid, s=None, a=None, mem=None, status_map=None, calls_map=None,
     br = (bridge_map or {}).get(sid) or {}
     if not br.get("bridge"):
         br = ops.bridge_for_hub(hub)
+    dp = a.get("dp") or ""
+    tc = a.get("tc") or ""
+    # ⚠️ Delivery boy / telecaller ka APNA bridge (aaj ka, midnight pe
+    #    expire) - app me yahi dikhta hai: "08069617777,132"
+    side_bridge = {}
+    try:
+        if dp:
+            _sr = advance.bridge_record("dp", dp)
+            if _sr.get("bridge") and not _sr.get("expired"):
+                side_bridge = {"bridge": _sr.get("bridge"),
+                               "pin": _sr.get("pin") or "",
+                               "source": "dp-side"}
+        if not side_bridge and tc:
+            _sr = advance.bridge_record("tc", tc)
+            if _sr.get("bridge") and not _sr.get("expired"):
+                side_bridge = {"bridge": _sr.get("bridge"),
+                               "pin": _sr.get("pin") or "",
+                               "source": "tc-side"}
+    except Exception:
+        side_bridge = {}
+    if side_bridge:
+        br = side_bridge
+    bridge_display = advance.bridge_display_str(br.get("bridge") or "",
+                                                 br.get("pin") or "")
     lst = calls_map.get(sid) or []
     last = lst[-1] if lst else {}
     dp = a.get("dp") or ""
@@ -2213,6 +2249,7 @@ def _lead_row(sid, s=None, a=None, mem=None, status_map=None, calls_map=None,
         "feedback": last.get("feedback") or "",
         "bridge": br.get("bridge") or "",
         "bridge_pin": br.get("pin") or "",
+        "bridge_display": bridge_display,
         "bridge_source": br.get("source") or "",
         "dp": dp, "dp_name": (mem.get(dp) or {}).get("name", dp),
         "tc": tc, "tc_name": (mem.get(tc) or {}).get("name", tc),
@@ -2283,12 +2320,14 @@ def api_labels_rows():
     hub = (a.get("hub") or "").strip()
     status = (a.get("status") or "").strip()
     all_flag = str(a.get("all") or "").lower() in ("1", "true", "yes")
+    confirmed = str(a.get("confirmed") or "").lower() in ("1", "true", "yes")
     rows = []
     st_tot = {"wanted": 0, "labels": 0, "missing": 0, "filtered": 0}
     if all_flag:
         rows = labels_mod.label_rows(
             ids=ids, limit=limit, hub=hub, status=status,
             all_assigned=True, stats=st_tot,
+            confirmed_only=confirmed,
             exclude_delivered=str(a.get("delivered", "")).lower()
             not in ("1", "true", "yes"))
     else:
@@ -2296,7 +2335,7 @@ def api_labels_rows():
             _st = {}
             rows.extend(labels_mod.label_rows(
                 dp=d, ids=ids if d == dps[0] else [], limit=limit, hub=hub,
-                status=status, stats=_st,
+                status=status, stats=_st, confirmed_only=confirmed,
                 exclude_delivered=str(a.get("delivered", "")).lower()
                 not in ("1", "true", "yes")))
             for _k in ("wanted", "missing", "filtered"):
@@ -2348,6 +2387,8 @@ def api_labels_pdf():
             ids=ids, limit=limit, hub=(a.get("hub") or "").strip(),
             status=(a.get("status") or "").strip(), bridges=bridges,
             all_assigned=True,
+            confirmed_only=str(a.get("confirmed") or "").lower()
+            in ("1", "true", "yes"),
             exclude_delivered=str(a.get("delivered", "")).lower()
             not in ("1", "true", "yes"))
     else:
@@ -2356,6 +2397,8 @@ def api_labels_pdf():
                 dp=d, ids=ids if i == 0 else [], limit=limit,
                 hub=(a.get("hub") or "").strip(),
                 status=(a.get("status") or "").strip(), bridges=bridges,
+                confirmed_only=str(a.get("confirmed") or "").lower()
+                in ("1", "true", "yes"),
                 exclude_delivered=str(a.get("delivered", "")).lower()
                 not in ("1", "true", "yes")))
     if not rows:
@@ -2399,6 +2442,8 @@ def api_labels_zip():
             ids=ids, limit=limit, bridges=bridges, all_assigned=True,
             hub=(a.get("hub") or "").strip(),
             status=(a.get("status") or "").strip(),
+            confirmed_only=str(a.get("confirmed") or "").lower()
+            in ("1", "true", "yes"),
             exclude_delivered=str(a.get("delivered", "")).lower()
             not in ("1", "true", "yes"))
     else:
@@ -2407,6 +2452,8 @@ def api_labels_zip():
                 dp=d, ids=ids if i == 0 else [], limit=limit,
                 hub=(a.get("hub") or "").strip(),
                 status=(a.get("status") or "").strip(), bridges=bridges,
+                confirmed_only=str(a.get("confirmed") or "").lower()
+                in ("1", "true", "yes"),
                 exclude_delivered=str(a.get("delivered", "")).lower()
                 not in ("1", "true", "yes")))
     if not rows:
@@ -2512,10 +2559,21 @@ def api_dp_orders():
            if str((rec or {}).get("dp") or "") == dp]
     rows = []
     missing = 0
+    # Telecaller confirmation (app se "confirmed" mark) - taaki admin ko
+    # dikhe ki kaun se orders TC ne confirm kiye hain.
+    try:
+        _sm = ops.status_map() or {}
+    except Exception:
+        _sm = {}
+    confirmed_n = 0
     for sid in ids:
         if store.is_excluded(sid):
             continue
         rec_a = a.get(sid) or {}
+        _lrec = _sm.get(sid) or {}
+        _lstat = _lrec.get("status") or ""
+        if _lstat == "confirmed":
+            confirmed_n += 1
         s = store.get(sid) or {}
         if not s:
             # Assigned hai par shipment record store me nahi (data fetch
@@ -2534,6 +2592,9 @@ def api_dp_orders():
                 "at": rec_a.get("at") or "",
                 "by": rec_a.get("by") or "",
                 "tc": rec_a.get("tc") or "",
+                "lead_status": _lstat,
+                "confirmed_by": _lrec.get("name") or "",
+                "confirmed_at": _lrec.get("at") or "",
                 "missing": True,
             })
             continue
@@ -2549,6 +2610,9 @@ def api_dp_orders():
             "at": rec_a.get("at") or "",
             "by": rec_a.get("by") or "",
             "tc": rec_a.get("tc") or "",
+            "lead_status": _lstat,
+            "confirmed_by": _lrec.get("name") or "",
+            "confirmed_at": _lrec.get("at") or "",
             "missing": False,
         })
     rows.sort(key=lambda r: str(r.get("shipment_id")))
@@ -2572,6 +2636,7 @@ def api_dp_orders():
                          if str(r.get("status") or "").lower()
                          in ("delivered", "delivery_update")),
         "missing": missing,
+        "confirmed": confirmed_n,
     }
     return jsonify(pg)
 

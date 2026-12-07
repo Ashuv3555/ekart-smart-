@@ -920,6 +920,9 @@
                    type="number" min="0" placeholder="Max per DP (0=all)">
             <label class="chk"><input type="checkbox" id="lblDelivered">
               Include delivered</label>
+            <label class="chk" title="Sirf wo orders jo TELECALLER ne app se
+              'confirmed' mark kiye hain"><input type="checkbox" id="lblConfirmed">
+              Only telecaller-confirmed</label>
             <button class="btn sm ghost" id="lblCheckBtn">Check count</button>
           </div>
           <div class="list-tools" style="flex-wrap:wrap;border-top:1px solid var(--line)">
@@ -936,7 +939,41 @@
             <button class="btn ghost" id="lblAllPdfBtn">All assigned orders (single PDF)</button>
             <button class="btn ghost" id="lblAllZipBtn">All assigned orders (ZIP: each delivery boy separate)</button>
           </div>
+          <div style="display:flex;gap:9px;align-items:center;flex-wrap:wrap;
+               margin-top:9px;padding-top:9px;border-top:1px solid var(--line)">
+            <span class="hint"><b>Telecaller-confirmed orders</b> — jo orders
+              telecaller ne app se “confirmed” mark kiye hain, unke labels
+              alag se print karo:</span>
+            <button class="btn sm primary" id="lblConfirmedPdfBtn">
+              Confirmed labels PDF (selected DP)</button>
+            <button class="btn sm ghost" id="lblConfirmedAllBtn">
+              Confirmed labels PDF (all DPs)</button>
+          </div>
           <div id="lblMsg" class="msg"></div>
+        </div>
+
+        <!-- 3 · telecaller-confirmed orders (app se marked) -->
+        <div class="card" style="padding:14px 16px;margin-bottom:14px">
+          <div class="card-head"><h2>3 · Telecaller-confirmed orders</h2>
+            <span class="hint" style="display:flex;gap:7px">
+              <input id="lblConfSearch" class="sel" style="max-width:200px"
+                     placeholder="Search tracking ID / customer…">
+              <button class="btn sm ghost" id="lblConfRefresh">↻ Refresh</button>
+              <button class="btn sm primary" id="lblConfPdfBtn2">
+                Print confirmed labels</button>
+            </span>
+          </div>
+          <p class="hint" style="margin:0 0 11px">
+            Jo orders <b>telecaller ne app se “confirmed” mark kiye hain</b>,
+            wo yahan dikhte hain (kinne, kaun, kab). Inke labels alag se
+            print karne ke liye upar “Print confirmed labels” dabao.
+          </p>
+          <div class="table-wrap"><table class="tbl hover" id="lblConfTbl">
+            <thead><tr><th>Tracking ID</th><th>Item</th><th>Delivery Pincode</th>
+              <th class="num">COD</th><th>Confirmed by</th><th>When</th>
+              <th>Delivery Boy</th></tr></thead>
+            <tbody></tbody></table></div>
+          <div id="lblConfMsg" class="msg"></div>
         </div>
       </section>
 
@@ -1162,6 +1199,10 @@
             dabao.
           </p>
           <div style="display:flex;gap:9px;align-items:center;flex-wrap:wrap">
+            <select id="brSide" class="sel" style="max-width:190px">
+              <option value="dp">Delivery boy</option>
+              <option value="tc">Telecaller</option>
+            </select>
             <select id="brDp" class="sel" style="max-width:260px"></select>
             <select id="brScope" class="sel" style="max-width:250px">
               <option value="assigned">Assigned shipments</option>

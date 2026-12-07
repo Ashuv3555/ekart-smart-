@@ -26,11 +26,16 @@ def _norm_mobile(m):
     return d
 
 
-def dp_info(mobile):
-    """Delivery boy ki info (name, role, pincodes, existing bridge)."""
+def dp_info(mobile, side="dp"):
+    """Delivery boy / telecaller ki info (name, role, pincodes, bridge).
+
+    `side` = "dp" (delivery boy) ya "tc" (telecaller) - dono ko bridge
+    number chahiye (telecaller bhi customer ko call karta hai).
+    """
     mob = _norm_mobile(mobile)
     if not mob:
-        return {"ok": False, "error": "delivery boy mobile number required"}
+        return {"ok": False, "error": "mobile number required"}
+    side = "tc" if str(side or "dp").lower() == "tc" else "dp"
     mem = {m["mobile"]: m for m in leads.team()}
     m = mem.get(mob) or {}
     areas = dpareas.area_map()
@@ -38,13 +43,13 @@ def dp_info(mobile):
     if not m and not area:
         return {"ok": False,
                 "error": "%s team me nahi hai (Team Members me add karo)" % mob}
-    brec = advance.bridge_record("dp", mob)
-    return {"ok": True, "mobile": mob,
+    brec = advance.bridge_record(side, mob)
+    return {"ok": True, "mobile": mob, "side": side,
             "name": m.get("name") or area.get("name") or mob,
-            "role": m.get("role") or "dp",
+            "role": m.get("role") or side,
             "active": m.get("active", True) is not False,
             "pincodes": area.get("pincodes") or [],
-            "bridge": advance.bridge_for("dp", mob),
+            "bridge": advance.bridge_for(side, mob),
             # ⚠️ dial-ready: "08069617777,132" (bridge + PIN ek saath)
             "bridge_display": brec.get("display") or "",
             "bridge_pin": brec.get("pin") or "",
@@ -53,11 +58,12 @@ def dp_info(mobile):
             "in_team": bool(m)}
 
 
-def _assigned_ids(mob):
-    """Us delivery boy ke assigned shipments."""
+def _assigned_ids(mob, side="dp"):
+    """Us delivery boy / telecaller ke assigned shipments."""
+    key = "tc" if str(side or "dp").lower() == "tc" else "dp"
     out = []
     for sid, rec in (leads.assignments() or {}).items():
-        if str((rec or {}).get("dp") or "") == mob:
+        if str((rec or {}).get(key) or "") == mob:
             out.append(str(sid))
     return out
 
@@ -95,15 +101,16 @@ def _pincode_ids(pins):
 
 
 def target_ids(mobile, scope="assigned", hub="", limit=300,
-               skip_existing=True, include_delivered=False):
+               skip_existing=True, include_delivered=False, side="dp"):
     """Target shipments + counts (preview ke liye)."""
-    info = dp_info(mobile)
+    info = dp_info(mobile, side=side)
     if not info.get("ok"):
         return info
     mob = info["mobile"]
+    side = info.get("side") or "dp"
     scope = (scope or "assigned").lower()
     if scope == "assigned":
-        ids = _assigned_ids(mob)
+        ids = _assigned_ids(mob, side=side)
     elif scope == "pincodes":
         ids = _pincode_ids(info.get("pincodes") or [])
     elif scope == "hub":
@@ -148,6 +155,7 @@ def target_ids(mobile, scope="assigned", hub="", limit=300,
     keep.sort()
     capped = keep[:max(1, int(limit or 300))]
     return {"ok": True, "mobile": mob, "name": info.get("name"),
+            "side": side,
             "scope": scope, "hub": hub,
             "pincodes": info.get("pincodes") or [],
             "matched": len(ids), "already_have_bridge": already,
@@ -163,10 +171,14 @@ def target_ids(mobile, scope="assigned", hub="", limit=300,
 
 
 def run_bridge_bulk(mobile, scope="assigned", hub="", limit=300,
-                    progress=None, include_delivered=False):
-    """Bridge numbers banao (blocking - background job me chalta hai)."""
+                    progress=None, include_delivered=False, side="dp"):
+    """Bridge numbers banao (blocking - background job me chalta hai).
+
+    `side` = "dp" (delivery boy) ya "tc" (telecaller) - dono ke liye
+    bridge + PIN banaya jaata hai.
+    """
     t = target_ids(mobile, scope=scope, hub=hub, limit=limit,
-                   include_delivered=include_delivered)
+                   include_delivered=include_delivered, side=side)
     if not t.get("ok"):
         return t
     ids = t["ids"]
@@ -190,17 +202,19 @@ def run_bridge_bulk(mobile, scope="assigned", hub="", limit=300,
             ingest.merge_bridge(good, store.DATA_DIR)
         except Exception:
             pass
-    # delivery boy ka APNA bridge number save karo (dp side)
+    # delivery boy / telecaller ka APNA bridge number save karo
+    _side = t.get("side") or "dp"
     if good:
         try:
-            advance.set_bridges("dp", t["mobile"], good)
+            advance.set_bridges(_side, t["mobile"], good)
         except Exception:
             pass
-    brec = advance.bridge_record("dp", t["mobile"])
+    brec = advance.bridge_record(_side, t["mobile"])
     return {"ok": True, "made": len(good), "failed": len(ids) - len(good),
-            "total": len(ids), "target": {k: v for k, v in t.items()
-                                         if k != "ids"},
-            "bridge": (advance.bridge_for("dp", t["mobile"]) or ""),
+            "total": len(ids), "side": _side,
+            "target": {k: v for k, v in t.items()
+                       if k != "ids"},
+            "bridge": (advance.bridge_for(_side, t["mobile"]) or ""),
             # ⚠️ dial-ready: "08069617777,132"
             "bridge_display": brec.get("display") or "",
             "bridge_pin": brec.get("pin") or "",

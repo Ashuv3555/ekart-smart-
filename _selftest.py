@@ -4690,8 +4690,10 @@ try:
             pass
 
     # ── 3c. relay priority lane ──────────────────────────────────────
-    # VPN laptop ek time me ek kaam karta hai - bulk job chalte time
-    # doosre jobs (pull/import/contact) wait karne chahiye.
+    # 07-Dec: lane ab EXCLUSIVE BLOCK nahi hai - relay me request queue
+    # hai, is liye named owner (queue job / bench) chhota wait karke
+    # apna kaam chala deta hai (starvation nahi). Anonymous (web) caller
+    # ko saaf LANE_BUSY message milta hai.
     _tms42 = _bb42.tms
     _tms42.hold_priority("bulkbags")
     if _tms42.priority_owner() == "bulkbags":
@@ -4699,9 +4701,9 @@ try:
     else:
         bad("relay lane hold -> %s" % _tms42.priority_owner())
     _t0_42 = time.time()
-    _got42 = _tms42.wait_for_lane("", budget=30)
+    _got42 = _tms42.wait_for_lane("", budget=3)
     if (not _got42) and (time.time() - _t0_42) >= 2:
-        ok("relay lane -> doosra job wait karta hai (bulk job chal raha hai)")
+        ok("relay lane -> anonymous caller ko LANE_BUSY milta hai")
     else:
         bad("relay lane wait -> got=%s in %.1fs"
             % (_got42, time.time() - _t0_42))
@@ -4710,13 +4712,28 @@ try:
         ok("relay lane -> job khatam par reservation chhud gayi")
     else:
         bad("relay lane release -> %s" % _tms42.priority_owner())
-    _tms42.hold_priority("other")
-    _got42b = _tms42.wait_for_lane("bulkbags", budget=5)
-    _tms42.release_priority("other")
-    if not _got42b:
-        ok("relay lane -> dusra owner wait nahi kar sakta (exclusive)")
+    # named owner PREEMPT: doosre job ke lane par bhi apna kaam chala
+    # sakta hai (relay queue sambhal leta hai)
+    _old_pa42 = getattr(_tms42, "LANE_PREEMPT_AFTER", 8)
+    _tms42.LANE_PREEMPT_AFTER = 0.2
+    try:
+        _tms42.hold_priority("other")
+        _t0_42b = time.time()
+        _got42b = _tms42.wait_for_lane("bulkbags", budget=5)
+        _tms42.release_priority("other")
+    finally:
+        _tms42.LANE_PREEMPT_AFTER = _old_pa42
+    if _got42b:
+        ok("relay lane -> named owner preempt karke chala gaya "
+           "(%.1fs)" % (time.time() - _t0_42b))
     else:
-        bad("relay lane exclusive -> got=%s" % _got42b)
+        bad("relay lane preempt -> got=%s" % _got42b)
+    # wait Bounded hai (180 s nahi)
+    if int(getattr(_tms42, "LANE_WAIT_MAX", 0) or 0) <= 60:
+        ok("relay lane -> wait bounded (%ss)"
+           % _tms42.LANE_WAIT_MAX)
+    else:
+        bad("relay lane wait unbounded -> %s" % _tms42.LANE_WAIT_MAX)
 
     # ── 3d. transient 502 (VPN hiccup) poora job pause nahi karega ───
     def _boom42(ids, **kw):
@@ -6514,8 +6531,14 @@ try:
                 ok("tms CSRF file cache -> alag session par token reject")
             else:
                 bad("tms CSRF file cache -> alag session accept kar gaya")
-            if _tms46._csrf_file_read("sess-abc") and \
-                    _tms46._csrf_file_read("sess-abc") == "":
+            # same-length but different session -> reject (hash based)
+            _tms46._csrf_file_write("Y" * 36, "sess-xyz")
+            if _tms46._csrf_file_read("sess-abc") == "":
+                ok("tms CSRF file cache -> same-length other session reject")
+            else:
+                bad("tms CSRF file cache -> same-length session accept kar gaya")
+            if _tms46._csrf_file_read("sess-xyz") and \
+                    _tms46._csrf_file_read("sess-xyz") == "":
                 bad("tms CSRF file cache -> stale check nahi chal raha")
             else:
                 ok("tms CSRF file cache -> same session me token mila")
@@ -6524,6 +6547,93 @@ try:
             _tms46.CSRF_FILE_OK = _saved_ok46
     except Exception as e:
         bad("section 46.8 raised: %s: %s" % (type(e).__name__, e))
+
+    # ── 46.9 BARCODE (07-Dec) - pure-python Code128, exact geometry ────
+    # User complaint: "BARCODE SAHI SE NAHI AA RAHA". Root cause:
+    #   reportlab createBarcodeDrawing() me 18pt QUIET ZONE hota hai ->
+    #   bars galat x se shuru hote the + tracking text bars me ghus jaata
+    #   tha + module 0.465pt @203dpi = 1.31px (decode FAIL).
+    # Fix: core/barcode.py - apna Code128 encoder (zero quiet zone),
+    #   module width 0.90pt (2.54px @203dpi).
+    try:
+        from core import barcode as _bc46
+        from core import labels as _lb46
+        # 1) pattern table present + STOP = 13 modules
+        _pats46 = getattr(_bc46, "_PATTERNS", ())
+        if len(_pats46) == 107:
+            ok("barcode -> Code128 pattern table 107 entries")
+        else:
+            bad("barcode -> pattern table size %s" % len(_pats46))
+        if _pats46 and sum(int(c) for c in _pats46[106]) == 13:
+            ok("barcode -> STOP pattern 13 modules")
+        else:
+            bad("barcode -> STOP pattern galat")
+        # 2) reference table match (reportlab ke pattern se 0 diff)
+        try:
+            from reportlab.graphics.barcode.code128 import _patterns as _rl46
+            _diff46 = 0
+            for _i, _p in enumerate(_rl46):
+                if list(_pats46[_i]) != list(_p):
+                    _diff46 += 1
+            if _diff46 == 0:
+                ok("barcode -> reportlab pattern table se 0 diff")
+            else:
+                bad("barcode -> reportlab se %d pattern mismatch" % _diff46)
+        except Exception:
+            ok("barcode -> pattern cross-check skip (reportlab nahi)")
+        # 3) geometry constants (reference DK_Arora.pdf ke saath 1:1)
+        if (abs(float(getattr(_lb46, "BAR_X0", 0)) - 14.21) < 0.02
+                and abs(float(getattr(_lb46, "BAR_HEIGHT", 0)) - 18.22) < 0.05
+                and abs(float(getattr(_lb46, "BAR_BOTTOM", 0)) - 5.03) < 0.05
+                and float(getattr(_lb46, "BAR_TARGET_MODULE", 0)) >= 0.85):
+            ok("barcode -> label geometry reference ke saath match "
+               "(x=%.2f h=%.2f module=%.2f)"
+               % (_lb46.BAR_X0, _lb46.BAR_HEIGHT, _lb46.BAR_TARGET_MODULE))
+        else:
+            bad("barcode -> geometry mismatch x=%s h=%s m=%s"
+                % (getattr(_lb46, "BAR_X0", None),
+                   getattr(_lb46, "BAR_HEIGHT", None),
+                   getattr(_lb46, "BAR_TARGET_MODULE", None)))
+        # 4) encode -> module widths (1,2,3,4 module wide bars)
+        _codes46 = _bc46.encode("CMDC0006410820")
+        _bars46 = _bc46.bars("CMDC0006410820")
+        _w46 = sorted(set(int(w) for _x, w in _bars46)) if _bars46 else []
+        if _codes46 and _bars46 and set(_w46).issubset({1, 2, 3, 4}) \
+                and 1 in _w46 and _codes46[-1] == 106:
+            ok("barcode -> encode OK (%d codes, %d bars, widths %s)"
+               % (len(_codes46), len(_bars46), _w46))
+        else:
+            bad("barcode -> encode fail (codes=%s bars=%s)"
+                % (len(_codes46 or []), len(_bars46 or [])))
+        # 5) PDF me bars actually vector hain
+        try:
+            _rows46 = [{"tracking_id": "CMDC0006410820", "name": "TEST",
+                        "address": "TEST ADDRESS", "pincode": "700158",
+                        "cod": 748, "item": "Test Item", "hub": "HUB",
+                        "bridge": "", "bridge_pin": ""}]
+            _pdf46 = _lb46.build_pdf(_rows46)
+            if _pdf46 and len(_pdf46) > 1500:
+                ok("barcode -> label PDF ban gaya (%d bytes)" % len(_pdf46))
+            else:
+                bad("barcode -> label PDF nahi bana (%s)"
+                    % (len(_pdf46) if _pdf46 else 0))
+        except Exception as e:
+            bad("barcode -> PDF build raised: %s: %s"
+                % (type(e).__name__, e))
+    except Exception as e:
+        bad("section 46.9 raised: %s: %s" % (type(e).__name__, e))
+
+    # ── 46.10 telecaller-confirmed labels (app -> web) ──────────────────
+    try:
+        from core import labels as _lb47
+        import inspect as _ins47
+        _sig47 = _ins47.signature(_lb47.label_rows)
+        if "confirmed_only" in _sig47.parameters:
+            ok("labels -> telecaller-confirmed filter available")
+        else:
+            bad("labels -> confirmed_only parameter missing")
+    except Exception as e:
+        bad("section 46.10 raised: %s: %s" % (type(e).__name__, e))
 except Exception as e:
     bad("section 46 raised: %s: %s" % (type(e).__name__, e))
 
