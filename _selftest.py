@@ -6839,6 +6839,82 @@ except Exception as e:
     bad("section 48 raised: %s: %s" % (type(e).__name__, e))
 
 
+# ── 49. DAY-SCOPED BRIDGE (stale bridge skip nahi hona chahiye) ───────────
+# ⚠️ ROOT CAUSE (08-Dec): bridge DAY-SCOPED hai (IST midnight ke baad
+#    expire). Shipment-level `bridge.json` me `date` SAVE hi nahi hota
+#    tha - sirf `advance` ke per-DP record me tha. Is liye naye din
+#    `bridgebulk.target_ids()` un records ko "already have bridge" count
+#    karke SKIP kar deta tha -> delivery boy ko expired number milta.
+#
+# FIX: `ingest.merge_bridge()` har record me IST `date` likhta hai, aur
+#      `target_ids()` sirf AAJ ka bridge skip karta hai (purana ->
+#      `expired_bridge` count + dobara fetch).
+try:
+    import tempfile as _tf49
+    from core import ingest as _ing49, bridgebulk as _bb49
+    _t49 = _tf49.mkdtemp(prefix="ekart_bridge_")
+    _saved49 = {"priv": _ing49.paths.PRIVATE_DIR}
+    _ing49.paths.PRIVATE_DIR = _t49
+    try:
+        # 1) merge_bridge me date save ho
+        _ing49.merge_bridge({"ZZB1": {"bridge": "08069617777", "pin": "132"}},
+                             _t49)
+        _hv = _ing49.read_bridge(_t49)
+        _rec49 = _hv.get("ZZB1") or {}
+        if not _rec49.get("bridge"):
+            bad("bridge -> merge_bridge did not save the bridge")
+        elif not _rec49.get("date"):
+            bad("bridge -> merge_bridge did not save the IST date")
+        else:
+            ok("bridge -> merge_bridge saves bridge + IST date")
+
+        # 2) target_ids: AAJ ka bridge skip, PURANA bridge re-fetch
+        _orig_read49 = _bb49.ingest.read_bridge
+        _today49 = None
+        try:
+            from core import advance as _adv49
+            _today49 = _adv49._today()
+        except Exception:
+            _today49 = "2026-01-01"
+        _stale49 = {"ZZB1": {"bridge": "01140052777", "pin": "104",
+                             "date": "2000-01-01"}}
+        _bb49.ingest.read_bridge = lambda _d: dict(_stale49)
+        _orig_info49 = _bb49.dp_info
+        _bb49.dp_info = lambda m, side="dp": {
+            "ok": True, "mobile": m, "side": side, "name": "T",
+            "pincodes": [], "bridge": "", "bridge_display": "",
+            "bridge_pin": "", "bridge_expired": True, "bridge_date": "",
+            "in_team": True}
+        _orig_asg49 = _bb49._assigned_ids
+        _bb49._assigned_ids = lambda m, side="dp": ["ZZB1", "ZZB2"]
+        _orig_del49 = _bb49.sq.iter_shipments
+        _bb49.sq.iter_shipments = lambda *a, **k: iter([])
+        try:
+            _tgt49 = _bb49.target_ids("9999999999", scope="assigned",
+                                       limit=10, side="dp")
+            _ids49 = _tgt49.get("ids") or []
+            _exp49 = _tgt49.get("expired_bridge") or 0
+            if "ZZB1" not in _ids49:
+                bad("bridge -> stale (yesterday) bridge was SKIPPED "
+                    "instead of re-fetched: ids=%s" % _ids49)
+            elif _exp49 < 1:
+                bad("bridge -> expired_bridge count missing: %s" % _tgt49)
+            elif "ZZB2" not in _ids49:
+                bad("bridge -> new shipment missing from ids: %s" % _ids49)
+            else:
+                ok("bridge -> stale bridge re-fetched, new shipment added "
+                   "(expired=%d)" % _exp49)
+        finally:
+            _bb49.dp_info = _orig_info49
+            _bb49._assigned_ids = _orig_asg49
+            _bb49.sq.iter_shipments = _orig_del49
+            _bb49.ingest.read_bridge = _orig_read49
+    finally:
+        _ing49.paths.PRIVATE_DIR = _saved49["priv"]
+except Exception as e:
+    bad("section 49 raised: %s: %s" % (type(e).__name__, e))
+
+
 section("8. SECRET SCAN")
 import re as _re
 SECRET_PAT = ["Ekart@" + "Lavaka", "Lavaka" + "#2026"]

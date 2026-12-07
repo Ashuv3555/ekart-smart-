@@ -2368,6 +2368,15 @@ def bridge_one(shipment_id, phone="", timeout=180, owner=""):
             out["source"] = "shipment/bridge-number"
     out["shipment_id"] = sid
     out["at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    # ⚠️ (08-Dec) IST date - bridge DAY-SCOPED hai (raat 12 baje expire).
+    #    Bina date ke naye din ka bridge fetch skip ho jata tha.
+    try:
+        from datetime import datetime as _dt49, timezone as _tz49, \
+            timedelta as _td49
+        out["date"] = _dt49.now(_tz49(_td49(hours=5, minutes=30))
+                                ).strftime("%Y-%m-%d")
+    except Exception:
+        out["date"] = time.strftime("%Y-%m-%d")
     return out
 
 

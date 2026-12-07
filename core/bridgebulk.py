@@ -144,13 +144,30 @@ def target_ids(mobile, scope="assigned", hub="", limit=300,
         except Exception:
             delivered_ids = set()
     keep = []
+    expired_cnt = 0
+    # ⚠️ (08-Dec) Bridge DAY-SCOPED hai (IST midnight ke baad expire).
+    #    Shipment-level `bridge.json` me ab `date` bhi hota hai - purane
+    #    din ka bridge "already have" count karke naye bridge fetch ko
+    #    SKIP kar deta tha (delivery boy ko expired number milta).
+    #    Is liye: sirf AAJ ka bridge skip hoga.
+    try:
+        from core import advance as _adv8d
+        _today_ist = _adv8d._today()
+    except Exception:
+        _today_ist = time.strftime("%Y-%m-%d")
     for sid in ids:
         if sid in delivered_ids:
             delivered += 1
             continue
-        if skip_existing and (have.get(sid) or {}).get("bridge"):
-            already += 1
-            continue
+        _rec = have.get(sid) or {}
+        if skip_existing and _rec.get("bridge"):
+            _d = str(_rec.get("date") or "")
+            if _d and _d != _today_ist:
+                # purane din ka bridge - dobara fetch karna hai
+                expired_cnt += 1
+            else:
+                already += 1
+                continue
         keep.append(sid)
     keep.sort()
     capped = keep[:max(1, int(limit or 300))]
@@ -159,6 +176,7 @@ def target_ids(mobile, scope="assigned", hub="", limit=300,
             "scope": scope, "hub": hub,
             "pincodes": info.get("pincodes") or [],
             "matched": len(ids), "already_have_bridge": already,
+            "expired_bridge": expired_cnt,
             "delivered_skipped": delivered,
             "need_bridge": len(keep), "taking": len(capped),
             "ids": capped,

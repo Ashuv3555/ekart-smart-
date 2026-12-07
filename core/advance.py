@@ -1128,8 +1128,11 @@ def bridges_missing(rows, sides=("tc", "dp")):
                                         m))
         for mob in mobiles:
             cur = (sides_data.get(side) or {}).get(mob) or {}
-            if cur.get("bridge"):
-                continue          # bridge pehle se hai - chhod do
+            # ⚠️ (08-Dec) Bridge DAY-SCOPED hai (IST midnight ke baad
+            #    expire). Purana bridge "already hai" maan ke skip karne
+            #    se delivery boy ko expired number milta tha.
+            if cur.get("bridge") and not _bridge_expired(cur):
+                continue          # AAJ ka bridge hai - chhod do
             ids = by[side][mob]
             bm = tms.bridge_many(ids, phone=mob, timeout=120, workers=6,
                                  owner="advance-bridge-%s" % side)

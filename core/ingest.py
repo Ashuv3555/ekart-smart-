@@ -439,16 +439,37 @@ def merge_bags(records, data_dir):
 
 
 def merge_bridge(bridge_map, data_dir):
-    """bridge_map: {tracking_id: {bridge, pin, source, at}} -> private file."""
+    """bridge_map: {tracking_id: {bridge, pin, source, at}} -> private file.
+
+    ⚠️ (08-Dec) HAR record me `date` (IST) bhi save hota hai - day-scoped
+       bridge rule: raat 12 baje (IST midnight) purana bridge expire ho
+       jata hai. Bina date ke stale bridge "already have" count hokar
+       naye din ke bridge fetch ko SKIP kar deta tha (delivery boy ko
+       expired number mil raha tha).
+    """
     bridge_map = bridge_map or {}
     if not bridge_map:
         return 0
     p = os.path.join(paths.PRIVATE_DIR, "bridge.json")
     old = (_read(p, {}) or {}).get("bridge") or {}
-    old.update(bridge_map)
+    _date = _bridge_date_ist()
+    for _sid, _rec in bridge_map.items():
+        _r = dict(_rec or {})
+        _r.setdefault("date", _date)
+        old[_sid] = _r
     _write_json(p, {"updated": time.strftime("%Y-%m-%d %H:%M:%S"),
                     "count": len(old), "bridge": old}, indent=1)
     return len(bridge_map)
+
+
+def _bridge_date_ist():
+    """Aaj ki date - IST (day-scoped bridge expiry ke liye)."""
+    try:
+        from datetime import datetime, timezone, timedelta
+        return datetime.now(timezone(timedelta(hours=5, minutes=30))
+                            ).strftime("%Y-%m-%d")
+    except Exception:
+        return time.strftime("%Y-%m-%d")
 
 
 def read_bridge(data_dir):

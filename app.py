@@ -426,6 +426,17 @@ def api_shipment(sid):
     d = store.detail(sid)
     out = {"shipment": s}
     br = ingest.read_bridge(store.DATA_DIR).get(sid)
+    # ⚠️ (08-Dec) Bridge DAY-SCOPED hai (IST midnight ke baad expire).
+    #    Purana bridge dikhana galat hai - delivery boy expired number
+    #    dial kar lega. Sirf AAJ ka bridge dikhao.
+    if br:
+        try:
+            from core import advance as _adv8d
+            _bd = str(br.get("date") or "")
+            if _bd and _bd != _adv8d._today():
+                br = None
+        except Exception:
+            pass
     if not br:
         # hub-wise delivery partner ka bridge number (instant, no TMS call)
         hb = ops.bridge_for_hub(s.get("delivery_hub") or "")
@@ -2247,6 +2258,16 @@ def _lead_row(sid, s=None, a=None, mem=None, status_map=None, calls_map=None,
     det = store.detail(sid) or {}
     hub = s.get("delivery_hub") or det.get("hub_display_name") or ""
     br = (bridge_map or {}).get(sid) or {}
+    # ⚠️ (08-Dec) shipment-level bridge bhi DAY-SCOPED hai - purane din
+    #    ka record expired hai, use mat dikhao.
+    if br.get("bridge"):
+        try:
+            from core import advance as _adv8d
+            _bd = str(br.get("date") or "")
+            if _bd and _bd != _adv8d._today():
+                br = {}
+        except Exception:
+            pass
     if not br.get("bridge"):
         br = ops.bridge_for_hub(hub)
     dp = a.get("dp") or ""

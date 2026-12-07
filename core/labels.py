@@ -210,6 +210,16 @@ def label_rows(dp=None, ids=None, limit=0, hub=None, status=None,
         rec_a = a.get(sid) or {}
         dp_mob = str(rec_a.get("dp") or "")
         br = (bridges or {}).get(sid) or {}
+        # ⚠️ (08-Dec) Bridge DAY-SCOPED hai (IST midnight ke baad expire).
+        #    Label par expired bridge number print karna galat hai.
+        if br.get("bridge"):
+            try:
+                from core import advance as _adv8d
+                _bd = str(br.get("date") or "")
+                if _bd and _bd != _adv8d._today():
+                    br = {}
+            except Exception:
+                pass
         rows.append({
             "shipment_id": sid,
             "name": d.get("customer_name") or "",
