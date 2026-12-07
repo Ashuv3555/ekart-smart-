@@ -433,7 +433,7 @@ def api_shipment(sid):
         try:
             from core import advance as _adv8d
             _bd = str(br.get("date") or "")
-            if _bd and _bd != _adv8d._today():
+            if _bd != _adv8d._today():
                 br = None
         except Exception:
             pass
@@ -2264,7 +2264,7 @@ def _lead_row(sid, s=None, a=None, mem=None, status_map=None, calls_map=None,
         try:
             from core import advance as _adv8d
             _bd = str(br.get("date") or "")
-            if _bd and _bd != _adv8d._today():
+            if _bd != _adv8d._today():
                 br = {}
         except Exception:
             pass

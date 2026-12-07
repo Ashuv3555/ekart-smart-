@@ -6877,7 +6877,10 @@ try:
         except Exception:
             _today49 = "2026-01-01"
         _stale49 = {"ZZB1": {"bridge": "01140052777", "pin": "104",
-                             "date": "2000-01-01"}}
+                             "date": "2000-01-01"},
+                    # purana format - date nahi hai -> bhi expired (trust
+                    # nahi kar sakte day-scoped rule me)
+                    "ZZB2": {"bridge": "09999999999", "pin": "999"}}
         _bb49.ingest.read_bridge = lambda _d: dict(_stale49)
         _orig_info49 = _bb49.dp_info
         _bb49.dp_info = lambda m, side="dp": {
@@ -6886,7 +6889,7 @@ try:
             "bridge_pin": "", "bridge_expired": True, "bridge_date": "",
             "in_team": True}
         _orig_asg49 = _bb49._assigned_ids
-        _bb49._assigned_ids = lambda m, side="dp": ["ZZB1", "ZZB2"]
+        _bb49._assigned_ids = lambda m, side="dp": ["ZZB1", "ZZB2", "ZZB3"]
         _orig_del49 = _bb49.sq.iter_shipments
         _bb49.sq.iter_shipments = lambda *a, **k: iter([])
         try:
@@ -6901,9 +6904,12 @@ try:
                 bad("bridge -> expired_bridge count missing: %s" % _tgt49)
             elif "ZZB2" not in _ids49:
                 bad("bridge -> new shipment missing from ids: %s" % _ids49)
+            elif "ZZB3" not in _ids49:
+                bad("bridge -> no-date (old format) bridge was skipped: "
+                    "ids=%s" % _ids49)
             else:
-                ok("bridge -> stale bridge re-fetched, new shipment added "
-                   "(expired=%d)" % _exp49)
+                ok("bridge -> stale + no-date bridge re-fetched, new "
+                   "shipment added (expired=%d)" % _exp49)
         finally:
             _bb49.dp_info = _orig_info49
             _bb49._assigned_ids = _orig_asg49

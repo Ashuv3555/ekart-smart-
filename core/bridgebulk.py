@@ -162,8 +162,10 @@ def target_ids(mobile, scope="assigned", hub="", limit=300,
         _rec = have.get(sid) or {}
         if skip_existing and _rec.get("bridge"):
             _d = str(_rec.get("date") or "")
-            if _d and _d != _today_ist:
-                # purane din ka bridge - dobara fetch karna hai
+            if _d != _today_ist:
+                # Purana bridge (ya purana format - date nahi hai) ->
+                # dobara fetch karna hai. Bina date ke record ka trust
+                # nahi kar sakte (day-scoped rule).
                 expired_cnt += 1
             else:
                 already += 1

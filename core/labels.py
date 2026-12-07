@@ -216,7 +216,7 @@ def label_rows(dp=None, ids=None, limit=0, hub=None, status=None,
             try:
                 from core import advance as _adv8d
                 _bd = str(br.get("date") or "")
-                if _bd and _bd != _adv8d._today():
+                if _bd != _adv8d._today():
                     br = {}
             except Exception:
                 pass
