@@ -171,10 +171,12 @@ def label_rows(dp=None, ids=None, limit=0, hub=None, status=None,
     missing = 0
     filtered = 0
     for sid in sorted(wanted):
-        s = store.get(sid) or {}
+        # ⚠️ `get_full` - shipments row na ho to items se pseudo row
+        #    (legacy items.json ⊃ shipments.json artifact - 37K orphans).
+        s = store.get_full(sid) or {}
         if not s:
-            # Assigned hai par shipment record abhi store me nahi
-            # (data abhi fetch nahi hua / fragmented store)
+            # Assigned hai par na shipment record na item rows
+            # (data abhi fetch nahi hua)
             missing += 1
             continue
         st = str(s.get("status") or "")

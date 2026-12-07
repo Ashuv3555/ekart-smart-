@@ -276,7 +276,7 @@ def _phase_multi(st, progress):
             return
         chunk = pending[:MULTI_CHUNK]
         recs = tms.multi_track(chunk, chunk=MULTI_CHUNK, timeout=280,
-                               stop_check=_cancel.is_set)
+                               stop_check=_cancel.is_set, owner="bag-follow")
         if recs:
             ingest.merge_shipments(recs, store.DATA_DIR)
             st["found"] = (st.get("found") or 0) + len(recs)
@@ -328,7 +328,8 @@ def _phase_detail(st, progress):
 
     def one(sid):
         try:
-            dt = tms._detail_raw(sid, timeout=DETAIL_TIMEOUT, circuit=False)
+            dt = tms._detail_raw(sid, timeout=DETAIL_TIMEOUT, circuit=False,
+                                 owner="bag-follow")
         except Exception as e:
             dt = {"_error": "%s: %s" % (type(e).__name__, e)}
         return sid, (dt or {})

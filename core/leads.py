@@ -761,26 +761,37 @@ def auto_assign(shipment_rows, by="admin", use_pincode=True):
         done_ids.append(sid)
         by_dp.setdefault(rec["dp"], []).append(sid)
         n += 1
-    if done_ids:
-        save_assignments(a)
-        # audit: har delivery boy ke liye ek event (kitne IDs us par)
-        try:
-            for _dp, _ids in by_dp.items():
-                log_assignment("assign", _ids, dp=_dp, tc="", by=by,
-                               note="auto-assign", source="auto",
-                               count=len(_ids))
-        except Exception:
-            pass
     # ⚠️ Out-of-stock order ka PURANA delivery boy hatao (user rule:
     #    "purane bhi hata do"). Telecaller chalti rehti hai.
-    _unassigned = 0
+    # ⚠️ SAME dict me - alag se save karne se 2 file writes + lost
+    #    update hota tha (beech me koi aur assignment overwrite).
+    _removed = []
     if blocked:
         try:
             from core import stockgate
-            _unassigned = (stockgate.unassign_blocked(blocked, by=by)
-                           or {}).get("removed") or 0
+            _removed = (stockgate.unassign_blocked_in(a, blocked, by=by)
+                        or [])
         except Exception:
-            _unassigned = 0
+            _removed = []
+    if done_ids or _removed:
+        save_assignments(a)
+    # audit: har delivery boy ke liye ek event (kitne IDs us par)
+    try:
+        for _dp, _ids in by_dp.items():
+            log_assignment("assign", _ids, dp=_dp, tc="", by=by,
+                           note="auto-assign", source="auto",
+                           count=len(_ids))
+    except Exception:
+        pass
+    if _removed:
+        try:
+            log_assignment("stock_unassign", _removed, dp="", tc="",
+                           by=by,
+                           note="out of stock - delivery boy removed",
+                           source="stock_gate", count=len(_removed))
+        except Exception:
+            pass
+    _unassigned = len(_removed)
     return {"ok": True, "assigned": n, "dp_used": len(dps),
             "tc_used": len(tcs), "pincode_hits": len(pinmap),
             "stock_blocked": len(blocked),

@@ -72,11 +72,13 @@ def _fetch(sid):
     build nahi karte (warna bag_shipments_in_batch jaise fields reset ho
     jaate). Agar shipment app me hi nahi hai to nayi row bana dete hain.
     """
-    rec = tms.track_one(sid, with_detail=True) or {}
+    rec = tms.track_one(sid, with_detail=True, owner="web-contact-fill") or {}
     if not rec or rec.get("_error"):
         return {"ok": False, "shipment_id": sid,
                 "error": (rec or {}).get("_error") or "not found"}
     store.load()
+    # ⚠️ `get` (not `get_full`) - agar shipments row hi nahi hai to nayi
+    #    row banao (items-only pseudo row se PII merge nahi karna).
     known = (store.get(sid) or {})
     if not known:
         # shipment app data me nahi hai - nayi row bana do

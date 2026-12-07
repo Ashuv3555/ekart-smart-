@@ -203,6 +203,35 @@ def _recalc_meta(rows, meta):
     return meta
 
 
+def _record_has_data(v):
+    """Raw TMS record me koi MEANINGFUL data hai ya sab null/empty?
+
+    ⚠️ (07-Dec) multi-track kabhi-kabir ek ID ke liye poora null record
+       deta hai (`status: null, delivery_hub: null, ...`). Usse merge
+       ek KHAALI shipments row bana deta tha - aur items table ka asli
+       data us row ke peeche chhup jata tha.
+
+       ⚠️ BUT customer detail (address) phir bhi save karna hai - is liye
+       PII-only records alag se rakhte hain (sirf detail merge hoga).
+    """
+    for k in ("status", "shipment_items", "delivery_hub", "bag_id",
+              "customer_info", "receiver_info", "seller_info", "pickup_info",
+              "hub_info", "source_hub_info", "assigned_hub_info", "events",
+              "attributes", "eta_info", "number_of_attempts",
+              "number_of_cd_attempts", "number_of_ncd_attempts",
+              "obd_details", "doorstep_payment_details", "fe_app_notes",
+              "shipment_type", "tier_type"):
+        if v.get(k):
+            return True
+    if v.get("total_price") is not None:
+        try:
+            if float(v.get("total_price") or 0) > 0:
+                return True
+        except Exception:
+            return True
+    return False
+
+
 def merge_shipments(records, data_dir):
     """records: {tracking_id: raw TMS shipment record} -> merge into app data.
 
@@ -216,6 +245,42 @@ def merge_shipments(records, data_dir):
     records = records or {}
     if not records:
         return {"shipments": 0, "items": 0, "new": 0, "updated": 0}
+
+    # ⚠️ EMPTY records skip karo (07-Dec): multi-track kabhi-kabir
+    #    LANE_BUSY / relay issue ke karan ek ID ke liye `{"status": null,
+    #    "delivery_hub": null, ...}` DETA HAI (record mila par fields null
+    #    - ya multi-track empty aaya). Usse merge ek KHAALI shipments row
+    #    bana deta tha - aur items table ka asli data (status / hub / COD)
+    #    us row ke peeche chhup jata tha.
+    #    Aisi row se behtar hai ki row bane hi na - `store.get_full()`
+    #    items se pseudo row bana dega.
+    #    ⚠️ BUT customer detail (address) phir bhi save karna hai - is liye
+    #    PII-only records alag se rakhte hain (sirf detail merge hoga).
+    _ship_recs = {}
+    _pii_recs = {}
+    for _k, _v in (records or {}).items():
+        _v = _v or {}
+        if not isinstance(_v, dict):
+            continue
+        if _record_has_data(_v):
+            _ship_recs[_k] = _v
+        else:
+            _pii_recs[_k] = _v
+    _empty = len(_pii_recs)
+    if _empty:
+        print("[INGEST] %d record(s) me shipment data nahi - "
+              "sirf customer detail save hoga" % _empty, flush=True)
+    records = _ship_recs
+    if not records:
+        # koi shipment row nahi - par customer detail save karo
+        try:
+            _det_only = build_detail({"results": _pii_recs})
+            _pii_n = _merge_pii(_det_only)
+        except Exception:
+            _pii_n = 0
+        return {"shipments": sq.shipment_count(), "items": sq.item_count(),
+                "new": 0, "updated": 0, "pii": _pii_n,
+                "skipped_empty": _empty}
 
     mt = {"shipments": records, "ids": sorted(records.keys())}
     new_rows = build_shipments(mt)
@@ -243,7 +308,11 @@ def merge_shipments(records, data_dir):
         pass
 
     # PII detail (private DB - web root ke bahar)
-    det_new = build_detail({"results": records})
+    # ⚠️ PII-only records bhi include karo (multi-track fail hua par
+    #    detail aaya tha) - customer address save ho jaayega.
+    _all_det = dict(records)
+    _all_det.update(_pii_recs)
+    det_new = build_detail({"results": _all_det})
     pii = _merge_pii(det_new)
     try:
         paths.trim_memory()
@@ -256,7 +325,7 @@ def merge_shipments(records, data_dir):
         pass
     return {"shipments": meta["total"], "items": sq.item_count(),
             "new": res.get("new", 0), "updated": res.get("updated", 0),
-            "pii": pii}
+            "pii": pii, "skipped_empty": _empty}
 
 
 def _merge_pii(det_new):

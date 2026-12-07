@@ -1039,6 +1039,10 @@ _adv.PRIVATE_DIR = _adv_dir
 _adv.STATE_FILE = os.path.join(_adv_dir, "advance.json")
 _adv.ADVANCE_DIR = os.path.join(_adv_dir, "advance")
 _adv.ASSET_DIR = os.path.join(_adv_dir, "advance", "assets")
+# ⚠️ WORK_DIR bhi temp me hona chahiye - warna checkpoint file REAL
+#    private folder me chhoot jati hai (aur agla selftest run usi stale
+#    state se start hota hai - "bulk search chunk" skip ho jata tha).
+_adv.WORK_DIR = os.path.join(_adv_dir, "advance", "work")
 _adv.BRIDGE_FILE = os.path.join(_adv_dir, "bridge_sides.json")
 # delivery-boy areas bhi temp folder me (real private data touch nahi hota)
 _dpa_state_saved = _dpa.STATE_FILE
@@ -1248,7 +1252,8 @@ try:
         _sr_saved = _adv.store.reload
         _calls = {"multi": 0, "single": 0, "bridge": 0}
         try:
-            def _fake_multi(ids, chunk=None, timeout=300, progress=None):
+            def _fake_multi(ids, chunk=None, timeout=300, progress=None,
+                            **kw):
                 _calls["multi"] += 1
                 return {i: {"shipment_id": i, "status": "OUT_FOR_DELIVERY",
                             "delivery_pincode": "722150",
@@ -1257,7 +1262,7 @@ try:
                         for i in ids}
 
             def _fake_single(ids, workers=None, timeout=300, progress=None,
-                             deadline=None):
+                             deadline=None, owner=""):
                 _calls["single"] += 1
                 return {i: {"shipment_id": i, "status": "OUT_FOR_DELIVERY",
                             "delivery_pincode": "722150", "customer_name": "X",
@@ -1265,7 +1270,8 @@ try:
                         for i in ids}
 
             def _fake_bridge(ids, phone="", timeout=180, progress=None,
-                             workers=None, deadline=None, stats=None):
+                             workers=None, deadline=None, stats=None,
+                             owner=""):
                 _calls["bridge"] += 1
                 return {i: {"bridge": "1800000%04d" % (n % 10000),
                             "pin": "9999", "source": "mock",
@@ -1302,6 +1308,8 @@ try:
                                        "tc_mobile": "3333333333",
                                        "exclude_prefixes": ""})
             _adv.update_run("adv_pipe", status="running")
+            # stale checkpoint se start mat ho (resumed run = chunk skip)
+            _adv.clear_work("adv_pipe")
             _out = _adv._pipeline("adv_pipe", [_test_bag], _cfg3, None)
             _pr = _adv.run_info("adv_pipe")
             if (_pr.get("status") == "done"
@@ -1615,7 +1623,8 @@ try:
         try:
             _calls_b = {"n": 0}
 
-            def _fake_bridge(ids, phone=None, timeout=None, workers=None):
+            def _fake_bridge(ids, phone=None, timeout=None, workers=None,
+                            **kw):
                 _calls_b["n"] += 1
                 return {i: {"bridge": "0111222333", "pin": "1"}
                         for i in (ids or [])}
@@ -6669,6 +6678,92 @@ try:
         bad("section 46.11 raised: %s: %s" % (type(e).__name__, e))
 except Exception as e:
     bad("section 46 raised: %s: %s" % (type(e).__name__, e))
+
+
+# ── 47. ORPHAN SHIPMENT FALLBACK (items se pseudo row) ────────────────────
+# ⚠️ ROOT CAUSE (07-Dec): legacy `data/items.json` ka shipment-ID set
+#    `data/shipments.json` se BADA tha (105,988 vs 68,104). SQLite
+#    migration ne dono alag import kiye -> 37,217 orphan IDs jinme items
+#    hain par shipments row NAHI hai. UI me ye "missing" dikhti thi
+#    (assigned orders gayab, labels nahi bante).
+#
+# FIX: `sq.shipment_from_items()` + `store.get_full()` - items se minimal
+#       shipment row bana ke UI ko deta hai (`_from_items=True`).
+try:
+    import tempfile as _tf47
+    from core import sq as _sq47, store as _store47
+    _t47 = _tf47.mkdtemp(prefix="ekart_orphan_")
+    _d47 = os.path.join(_t47, "data")
+    _p47 = os.path.join(_t47, "private")
+    os.makedirs(_d47, exist_ok=True)
+    os.makedirs(_p47, exist_ok=True)
+    _saved47 = {"sq_db": _sq47.DB_FILE, "sq_pii": _sq47.PII_FILE,
+                "sq_data": _sq47.DATA_DIR, "sq_priv": _sq47.PRIVATE_DIR}
+    _sq47.DB_FILE = os.path.join(_d47, "ekart.db")
+    _sq47.PII_FILE = os.path.join(_p47, "ekart_pii.db")
+    _sq47.DATA_DIR = _d47
+    _sq47.PRIVATE_DIR = _p47
+    try:
+        _sq47.init()
+        # items row - par NO shipments row (orphan)
+        _sq47.upsert_items([{
+            "shipment_id": "ZZORPHAN0001", "item_id": "9911",
+            "order_id": "ORD-1", "status": "Out_For_Delivery",
+            "status_group": "OUT_FOR_DELIVERY",
+            "item_type": "Test Item", "item_description": "Test Item",
+            "item_price": 100.0, "total_price": 250.0,
+            "delivery_hub": "TestHub_DEL"}])
+        # normal shipments row
+        _sq47.upsert_shipments([{
+            "shipment_id": "ZZNORMAL0001", "status": "Delivered",
+            "status_group": "DELIVERED", "is_delivered": "YES",
+            "delivery_hub": "Hub2_DEL", "total_price": 99.0,
+            "item_names": "Normal Item"}])
+
+        # 1) orphan shipments row nahi hai
+        if _sq47.get_shipment("ZZORPHAN0001") is not None:
+            bad("orphan -> shipments row should NOT exist")
+        else:
+            ok("orphan -> no shipments row (as expected)")
+
+        # 2) item rows se pseudo shipment row banta hai
+        _pr = _sq47.shipment_from_items("ZZORPHAN0001")
+        if not _pr:
+            bad("orphan -> shipment_from_items returned nothing")
+        elif _pr.get("shipment_id") != "ZZORPHAN0001":
+            bad("orphan -> wrong shipment_id in pseudo row")
+        elif not _pr.get("_from_items"):
+            bad("orphan -> _from_items flag missing")
+        elif _pr.get("status") != "Out_For_Delivery":
+            bad("orphan -> status not carried from items")
+        elif abs(float(_pr.get("total_price") or 0) - 250.0) > 0.01:
+            bad("orphan -> total_price wrong (%s)" % _pr.get("total_price"))
+        elif "Test Item" not in str(_pr.get("item_names") or ""):
+            bad("orphan -> item_names missing")
+        else:
+            ok("orphan -> pseudo shipment row from items (status/COD/item)")
+
+        # 3) orphan_shipment_ids me sirf orphan (normal nahi)
+        _orph = _sq47.orphan_shipment_ids()
+        if "ZZORPHAN0001" not in _orph:
+            bad("orphan -> orphan_shipment_ids missing the orphan id")
+        elif "ZZNORMAL0001" in _orph:
+            bad("orphan -> orphan_shipment_ids contains a normal id")
+        else:
+            ok("orphan -> orphan_shipment_ids correct")
+
+        # 4) non-orphan ID ke liye pseudo row NAHI banna chahiye
+        if _sq47.shipment_from_items("ZZNORMAL0001") is not None:
+            bad("orphan -> normal id must NOT get a pseudo row")
+        else:
+            ok("orphan -> normal id not affected")
+    finally:
+        _sq47.DB_FILE = _saved47["sq_db"]
+        _sq47.PII_FILE = _saved47["sq_pii"]
+        _sq47.DATA_DIR = _saved47["sq_data"]
+        _sq47.PRIVATE_DIR = _saved47["sq_priv"]
+except Exception as e:
+    bad("section 47 raised: %s: %s" % (type(e).__name__, e))
 
 
 section("8. SECRET SCAN")

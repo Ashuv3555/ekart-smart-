@@ -1131,7 +1131,8 @@ def bridges_missing(rows, sides=("tc", "dp")):
             if cur.get("bridge"):
                 continue          # bridge pehle se hai - chhod do
             ids = by[side][mob]
-            bm = tms.bridge_many(ids, phone=mob, timeout=120, workers=6)
+            bm = tms.bridge_many(ids, phone=mob, timeout=120, workers=6,
+                                 owner="advance-bridge-%s" % side)
             good = sum(1 for rec in (bm or {}).values() if rec.get("bridge"))
             if good:
                 set_bridges(side, mob, bm)
@@ -1408,7 +1409,8 @@ def _pipeline(run_id, bags, cfg, progress):
             for i in range(search_done, len(chunks)):
                 ch = chunks[i]
                 try:
-                    got = tms.multi_track(ch, chunk=chunk, timeout=280)
+                    got = tms.multi_track(ch, chunk=chunk, timeout=280,
+                                          owner="advance-multi")
                 except Exception as e:
                     got = {}
                     _log(run_id, "bulk search chunk %d failed: %s"
@@ -1484,7 +1486,8 @@ def _pipeline(run_id, bags, cfg, progress):
                 def prog(done, total, msg):
                     progress(done, total, "single search %s" % msg)
 
-                recs2 = tms.track_many(sel, workers=workers, progress=prog)
+                recs2 = tms.track_many(sel, workers=workers, progress=prog,
+                                       owner="advance-single-search")
                 if recs2:
                     try:
                         ingest.merge_shipments(recs2, store.DATA_DIR)
@@ -1609,7 +1612,8 @@ def _run_bridges(run_id, rows, cfg, sides=("tc", "dp")):
             update_run(run_id, step="Telecaller bridge number")
             _log(run_id, "telecaller bridge number for %s (%d IDs)"
                  % (tc, len(ids)))
-            bm = tms.bridge_many(ids, phone=tc, timeout=120, workers=6)
+            bm = tms.bridge_many(ids, phone=tc, timeout=120, workers=6,
+                                 owner="advance-bridge-tc")
             good = sum(1 for rec in (bm or {}).values() if rec.get("bridge"))
             if good:
                 set_bridges("tc", tc, bm)
@@ -1638,7 +1642,8 @@ def _run_bridges(run_id, rows, cfg, sides=("tc", "dp")):
             update_run(run_id, step="Delivery boy bridge number")
             _log(run_id, "delivery-boy bridge number for %s (%d IDs)"
                  % (dp, len(ids)))
-            bm = tms.bridge_many(ids, phone=dp, timeout=120, workers=6)
+            bm = tms.bridge_many(ids, phone=dp, timeout=120, workers=6,
+                                 owner="advance-bridge-dp")
             good = sum(1 for rec in (bm or {}).values() if rec.get("bridge"))
             if good:
                 set_bridges("dp", dp, bm)

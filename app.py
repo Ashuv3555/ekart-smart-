@@ -420,7 +420,7 @@ def api_shipment(sid):
     store.load()
     if store.is_excluded(sid):
         return jsonify({"error": "not found", "shipment_id": sid}), 404
-    s = store.get(sid)
+    s = store.get_full(sid)
     if not s:
         return jsonify({"error": "not found", "shipment_id": sid}), 404
     d = store.detail(sid)
@@ -481,7 +481,7 @@ def api_shipment_contact(sid):
     if store.is_excluded(sid):
         return jsonify({"error": "not found", "shipment_id": sid}), 404
     st = contact.status(sid)
-    st["shipment"] = store.get(sid) or {}
+    st["shipment"] = store.get_full(sid) or {}
     return jsonify(st)
 
 
@@ -698,7 +698,8 @@ def api_smart_search():
 
         if mode == "bag_bulk":
             ids = ids[:3000]
-            recs = tms.bag_multi_track(ids, deadline=deadline, stats=stats)
+            recs = tms.bag_multi_track(ids, deadline=deadline, stats=stats,
+                                       owner="web-bag-bulk")
             if stats.get("deadline_hit"):
                 note = ("Time limit reached - showing results for %d of %d bags. "
                         "Search the remaining bags in a second batch."
@@ -799,7 +800,7 @@ def api_smart_search():
                     d["pin"] = b.get("pin")
         else:   # shipment_bulk
             ids = ids[:3000]
-            recs = tms.multi_track(ids)
+            recs = tms.multi_track(ids, owner="web-bulk-search")
             details = [_ship_card(sid, recs[sid]) for sid in ids
                        if sid in recs]
             missing = [sid for sid in ids if sid not in recs]
@@ -817,7 +818,7 @@ def api_smart_search():
                 # jayenge. Isliye batch chhota rakha gaya hai.
                 need = need[:24]
                 br = tms.bridge_many(need, phone=bridge_phone, deadline=deadline,
-                                     stats=stats)
+                                     stats=stats, owner="web-bridge-bulk")
                 for d in details:
                     b = br.get(d.get("shipment_id"))
                     if b:
@@ -954,7 +955,7 @@ def api_bridge(sid):
     if not phone:
         return jsonify({"ok": False,
                         "error": "Enter the telecaller mobile number"}), 400
-    b = tms.bridge_one(sid, phone=phone)
+    b = tms.bridge_one(sid, phone=phone, owner="web-bridge-one")
     if b.get("bridge"):
         ingest.merge_bridge({sid: b}, store.DATA_DIR)
     return jsonify({"ok": bool(b.get("bridge")), "shipment_id": sid, **b})
@@ -1020,6 +1021,36 @@ def api_bridge_bulk():
     return jsonify({"ok": True, "started": True, "job_id": job_id,
                     "total": preview.get("taking"), "side": side,
                     "dp": preview.get("name") or dp})
+
+
+@app.route("/api/orphan-shipments", methods=["GET"])
+def api_orphan_shipments():
+    """Jin tracking IDs ke items hain par shipments row nahi (orphan).
+
+    ⚠️ ROOT CAUSE: legacy `data/items.json` ka shipment-ID set
+       `data/shipments.json` se BADA tha (105,988 vs 68,104). SQLite
+       migration ne dono alag import kiye -> 37,217 orphan IDs.
+
+       Ab `store.get_full()` inke liye items se pseudo row banata hai,
+       is liye UI me "missing" nahi dikhta. Ye endpoint admin ko
+       batata hai ki kitne IDs ko TMS se wapas fetch karna hai
+       (proper shipment row + customer detail chahiye).
+    """
+    from core import sq as _sq
+    try:
+        limit = int(request.args.get("limit") or 200)
+    except Exception:
+        limit = 200
+    limit = max(1, min(limit, 5000))
+    ids = _sq.orphan_shipment_ids(limit=limit)
+    # total count (thoda mehna - LIMIT ke bina)
+    total = 0
+    try:
+        total = len(_sq.orphan_shipment_ids(limit=0))
+    except Exception:
+        total = len(ids)
+    return jsonify({"ok": True, "ids": ids, "count": len(ids),
+                    "total": total, "limit": limit})
 
 
 @app.route("/api/bridge/dp-list", methods=["GET"])
@@ -1161,7 +1192,7 @@ def api_bag(bid):
     ship_rows = []
     cod = 0.0
     for sid in sids:
-        s = store.get(sid) or {}
+        s = store.get_full(sid) or {}
         if not s:
             ship_rows.append({"shipment_id": sid, "error": "not in local data"})
             continue
@@ -1468,7 +1499,9 @@ def api_job_single_search():
     ids = ids[:3000]
 
     def work(progress):
-        recs = tms.track_many(ids, progress=progress)
+        # ⚠️ NAMED owner - anonymous (owner="") caller ko LANE_BUSY milta
+        #    tha aur search chup-chaap "not found" dikha deta tha.
+        recs = tms.track_many(ids, progress=progress, owner="web-single-search")
         rows = []
         for sid in ids:
             r = recs.get(sid)
@@ -1531,7 +1564,8 @@ def api_job_bag_shipments():
                         "error": "Relay secret is not configured"}), 503
 
     def work(progress):
-        recs = tms.track_many(missing, progress=progress)
+        recs = tms.track_many(missing, progress=progress,
+                              owner="web-bag-shipments")
         if recs:
             ingest.merge_shipments(recs, store.DATA_DIR)
             store.reload()
@@ -2183,7 +2217,9 @@ def _lead_row(sid, s=None, a=None, mem=None, status_map=None, calls_map=None,
               bridge_map=None):
     """Lead + customer contact + bridge + status (apps aur web dono ke liye)."""
     store.load()
-    s = s if s is not None else (store.get(sid) or {})
+    # ⚠️ `get_full` - shipments row na ho to items se pseudo row
+    #    (legacy items.json ⊃ shipments.json artifact - 37K orphans).
+    s = s if s is not None else (store.get_full(sid) or {})
     a = a if a is not None else (leads.assignments().get(sid) or {})
     mem = mem if mem is not None else {m["mobile"]: m for m in leads.team()}
     status_map = status_map if status_map is not None else ops.status_map()
@@ -2346,6 +2382,7 @@ def api_labels_rows():
         "total": len(rows),
         "groups": [{"dp": m, "dp_name": n, "count": len(rs)}
                    for (n, m, rs) in groups],
+        "labels": len(rows),
         "missing": st_tot.get("missing", 0),
         "wanted": st_tot.get("wanted", 0),
         "filtered": st_tot.get("filtered", 0),
@@ -2574,11 +2611,11 @@ def api_dp_orders():
         _lstat = _lrec.get("status") or ""
         if _lstat == "confirmed":
             confirmed_n += 1
-        s = store.get(sid) or {}
+        s = store.get_full(sid) or {}
         if not s:
-            # Assigned hai par shipment record store me nahi (data fetch
-            # nahi hua / fragmented store) - chhupa mat do, admin ko
-            # dikhao taki count aur rows match karein.
+            # Assigned hai par na shipment record na item rows
+            # (data fetch nahi hua) - chhupa mat do, admin ko dikhao
+            # taki count aur rows match karein.
             missing += 1
             rows.append({
                 "shipment_id": sid,
@@ -2673,7 +2710,7 @@ def api_calls_summary():
     for sid, lst in cm.items():
         if store.is_excluded(sid):
             continue
-        s = store.get(sid) or {}
+        s = store.get_full(sid) or {}
         rec = sm.get(sid) or {}
         last = lst[-1] if lst else {}
         rows.append({
@@ -2752,7 +2789,7 @@ def api_cancelled():
             continue
         if store.is_excluded(sid):
             continue
-        s = store.get(sid) or {}
+        s = store.get_full(sid) or {}
         lst = cm.get(sid) or []
         last = lst[-1] if lst else {}
         rows.append({
@@ -2793,7 +2830,7 @@ def api_confirmed():
             continue
         if store.is_excluded(sid):
             continue
-        s = store.get(sid) or {}
+        s = store.get_full(sid) or {}
         lst = cm.get(sid) or []
         last = lst[-1] if lst else {}
         ar = a.get(sid) or {}
@@ -3233,7 +3270,8 @@ def api_advance_bridge():
     if not mobile:
         return jsonify({"ok": False,
                         "error": "a mobile number is required"}), 400
-    bm = tms.bridge_many(ids, phone=mobile, timeout=120, workers=6)
+    bm = tms.bridge_many(ids, phone=mobile, timeout=120, workers=6,
+                         owner="web-bridge-%s" % side)
     good = 0
     for sid, rec in (bm or {}).items():
         if rec.get("bridge"):
@@ -3978,7 +4016,7 @@ def api_assignments():
     for sid, rec in a.items():
         if store.is_excluded(sid):
             continue
-        s = store.get(sid) or {}
+        s = store.get_full(sid) or {}
         dp = rec.get("dp") or ""
         tc = rec.get("tc") or ""
         rows.append({
@@ -4479,7 +4517,7 @@ def api_refresh():
         ids = ids[:3000]
         if not ids:
             return jsonify({"ok": False, "error": "Bag IDs are required"}), 400
-        recs = tms.bag_multi_track(ids)
+        recs = tms.bag_multi_track(ids, owner="web-bags-search")
         if not recs:
             return jsonify({"ok": False,
                             "error": "No data came back from the relay "
@@ -4497,7 +4535,7 @@ def api_refresh():
     ids = ids[:3000]
     if not ids:
         return jsonify({"ok": False, "error": "Tracking IDs are required"}), 400
-    recs = tms.multi_track(ids)
+    recs = tms.multi_track(ids, owner="web-bulk-search-2")
     if not recs:
         return jsonify({"ok": False,
                         "error": "No data came back from the relay "
@@ -4919,7 +4957,7 @@ def api_app_delivery_one(sid):
     expected = rec.get("cod_expected")
     if expected is None:
         store.load()
-        s = store.get(sid) or {}
+        s = store.get_full(sid) or {}
         expected = s.get("total_price")
     return jsonify({"ok": True, "tracking_id": sid, "delivery": rec,
                     "cod_expected": expected,

@@ -400,6 +400,30 @@ def get(shipment_id):
     return sq.get_shipment(shipment_id)
 
 
+def get_full(shipment_id):
+    """Shipment record - missing/empty fields items se bhar do.
+
+    ⚠️ Legacy `items.json` ka ID set `shipments.json` se bada tha ->
+       37,217 orphan IDs (items hain, shipments row nahi). Un IDs ko
+       "missing" dikhane se labels / DP popup me order gayab hota tha.
+
+    ⚠️ Doosra case: TMS multi-track ne kabhi-kabhi EMPTY record return
+       kiya (status/hub/COD sab null) -> merge ne khali shipments row
+       bana di aur items ka data chhup gaya. Ab `fill_from_items()`
+       un fields ko items se bhar deta hai.
+    """
+    load()
+    row = sq.get_shipment(shipment_id)
+    if row and (row.get("status") or row.get("status_group")
+                or row.get("delivery_hub")):
+        # asli row hai - bas khali fields items se fill karo
+        return sq.fill_from_items(row, shipment_id)
+    pseudo = sq.shipment_from_items(shipment_id)
+    if pseudo:
+        return pseudo
+    return row or {}
+
+
 def detail(shipment_id):
     load()
     return sq.get_detail(shipment_id)

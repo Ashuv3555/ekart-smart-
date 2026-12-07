@@ -192,7 +192,8 @@ def run_bridge_bulk(mobile, scope="assigned", hub="", limit=300,
             progress(done, total, msg)
 
     res = tms.bridge_many(ids, phone=t["mobile"], timeout=180,
-                          progress=_prog, stats=stats)
+                          progress=_prog, stats=stats,
+                          owner="bridge-bulk-%s" % (t.get("side") or "dp"))
     good = {}
     for sid, rec in (res or {}).items():
         if (rec or {}).get("bridge"):

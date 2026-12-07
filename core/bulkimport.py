@@ -294,7 +294,8 @@ def clear():
 def _detail_one(sid):
     t0 = time.time()
     try:
-        dt = tms._detail_raw(sid, timeout=DETAIL_TIMEOUT, circuit=False)
+        dt = tms._detail_raw(sid, timeout=DETAIL_TIMEOUT, circuit=False,
+                             owner="bulk-import")
     except Exception as e:
         dt = {"_error": "%s: %s" % (type(e).__name__, e)}
     return sid, (dt or {}), round(time.time() - t0, 1)
@@ -386,7 +387,8 @@ def _phase_multi(st, ids, progress):
             chunk = ids[cur:cur + MULTI_CHUNK]
             try:
                 recs = tms.multi_track(chunk, chunk=MULTI_CHUNK, timeout=280,
-                                       stop_check=_cancel.is_set)
+                                       stop_check=_cancel.is_set,
+                                       owner="bulk-import")
             except Exception as e:
                 st["errors"] = st.get("errors", 0) + len(chunk)
                 st["error"] = "%s: %s" % (type(e).__name__, e)

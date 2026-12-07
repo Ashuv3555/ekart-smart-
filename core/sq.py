@@ -798,6 +798,123 @@ def get_detail(sid):
         return None
 
 
+def get_items_for_shipment(sid):
+    """Us shipment ke item rows (list of dict)."""
+    conn = connect(DB_FILE)
+    out = []
+    try:
+        for r in conn.execute(
+                "SELECT row_json FROM items WHERE shipment_id=? "
+                "ORDER BY item_key", (str(sid),)):
+            try:
+                out.append(json.loads(r[0]))
+            except Exception:
+                continue
+    except Exception:
+        return out
+    return out
+
+
+def fill_from_items(row, sid):
+    """Shipment row ke KHAALI fields items table se bhar do.
+
+    ⚠️ CASE (07-Dec): TMS multi-track ne ek ID ke liye empty record
+       return kiya (`status: null, delivery_hub: null, ...`). Usse
+       merge ne ek KHALI shipments row bana diya - aur items table ka
+       asli data (status / hub / COD / item) us row ke peeche chhup
+       gaya. Ab khali fields items se fill ho jaate hain.
+    """
+    its = get_items_for_shipment(sid)
+    if not its:
+        return row
+    st = its[0].get("status") or ""
+    grp = its[0].get("status_group") or ""
+    hub = ""
+    total = 0.0
+    names = []
+    orders = []
+    for it in its:
+        if not hub:
+            hub = it.get("delivery_hub") or ""
+        try:
+            total += float(it.get("total_price") or 0)
+        except Exception:
+            pass
+        nm = it.get("item_description") or it.get("item_type") or ""
+        if nm and nm not in names:
+            names.append(str(nm))
+        oid = str(it.get("order_id") or "")
+        if oid and oid not in orders:
+            orders.append(oid)
+    row = dict(row or {})
+    if not row.get("shipment_id"):
+        row["shipment_id"] = str(sid or "")
+    if not row.get("status") and st:
+        row["status"] = st
+    if not row.get("status_group") and grp:
+        row["status_group"] = grp
+    if not row.get("delivery_hub") and hub:
+        row["delivery_hub"] = hub
+    if not row.get("total_price") and total:
+        row["total_price"] = round(total, 2)
+    if not row.get("item_names") and names:
+        row["item_names"] = " | ".join(names)
+    if not row.get("order_ids") and orders:
+        row["order_ids"] = ", ".join(orders)
+    if not row.get("items_count"):
+        row["items_count"] = len(its)
+    if not row.get("is_delivered"):
+        row["is_delivered"] = ("YES" if str(row.get("status") or "").lower()
+                               in ("delivered", "delivery_update") else "NO")
+    row["_from_items"] = True
+    return apply_status_rules(row)
+
+
+def shipment_from_items(sid):
+    """Shipment row NAHI hai par item rows hain -> pseudo shipment row.
+
+    ⚠️ ROOT CAUSE (07-Dec): legacy `data/items.json` ka shipment-ID set
+       `data/shipments.json` se BADA tha (105,988 vs 68,104). SQLite
+       migration ne dono alag-alag import kiye -> 37,217 orphan
+       shipment-IDs jinme items hain par shipments row nahi. Un IDs ka
+       data UI me "missing" dikhta tha.
+
+       Ab un IDs ke liye item rows se ek minimal shipment row banaya
+       jaata hai (status / hub / COD / item names / order ids). Isse:
+         * Shipments view me ID dikhti hai
+         * Labels / DP popup me order aata hai
+       `_from_items=True` flag lagta hai - caller ko pata rehta hai ki
+       ye row item data se bani hai (PII detail alag se aati hai).
+    """
+    sid = str(sid or "").strip()
+    if not sid:
+        return None
+    if not get_items_for_shipment(sid):
+        return None
+    return fill_from_items({}, sid)
+
+
+def orphan_shipment_ids(limit=0):
+    """Item rows jinke liye shipments row NAHI hai (list of IDs).
+
+    Ye "missing" IDs hain - inme items data hai par shipment record
+    nahi (legacy items.json ⊃ shipments.json artifact).
+    """
+    conn = connect(DB_FILE)
+    sql = ("SELECT DISTINCT i.shipment_id FROM items i "
+           "LEFT JOIN shipments s ON s.shipment_id = i.shipment_id "
+           "WHERE s.shipment_id IS NULL AND i.shipment_id != ''")
+    if limit:
+        sql += " LIMIT %d" % int(limit)
+    out = []
+    try:
+        for r in conn.execute(sql):
+            out.append(r[0])
+    except Exception:
+        return out
+    return out
+
+
 def facets_sql(where="", params=()):
     """status / group / hub / tier / type / bag counts (derived status)."""
     conn = connect(DB_FILE)

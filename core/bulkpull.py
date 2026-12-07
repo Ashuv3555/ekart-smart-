@@ -206,7 +206,7 @@ def _detail_one(sid):
     t0 = time.time()
     try:
         dt = tms._detail_raw(sid, timeout=DETAIL_TIMEOUT, circuit=False,
-                             poll_sleep=POLL_SLEEP)
+                             poll_sleep=POLL_SLEEP, owner="bulk-pull")
     except Exception as e:
         dt = {"_error": "%s: %s" % (type(e).__name__, e)}
     return sid, (dt or {}), round(time.time() - t0, 1)
@@ -273,7 +273,7 @@ def _phase_multi(st, progress):
             return
         chunk = pending[:MULTI_CHUNK]
         recs = tms.multi_track(chunk, chunk=MULTI_CHUNK, timeout=280,
-                               stop_check=_cancel.is_set)
+                               stop_check=_cancel.is_set, owner="bulk-pull")
         if recs:
             ingest.merge_shipments(recs, store.DATA_DIR)
         pending = pending[MULTI_CHUNK:]

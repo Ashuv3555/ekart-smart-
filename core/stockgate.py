@@ -144,7 +144,7 @@ def items_for_ids(ids):
         item = s.get("item_names") or ""
         if not item:
             try:
-                s2 = store.get(sid) or {}
+                s2 = store.get_full(sid) or {}
                 item = s2.get("item_names") or ""
             except Exception:
                 item = ""
@@ -183,6 +183,37 @@ def summarize(blocked):
     return by
 
 
+def unassign_blocked_in(a, blocked, by="admin"):
+    """Blocked (out-of-stock) orders ka delivery boy HATAO - DIKHAYE GAYE
+    assignments dict ke andar (koi file write NAHI).
+
+    ⚠️ (07-Dec) `unassign_blocked()` alag se `assignments()` padh ke
+       dobara save karta tha -> 2 file writes + beech me kisi aur writer
+       ka change overwrite ho jata tha (lost update) + test me flaky
+       result. Is liye `auto_assign` me same dict me hi hata dete hain.
+
+    Returns list of removed shipment IDs.
+    """
+    ids = [str(b.get("shipment_id") or "").strip()
+           for b in (blocked or []) if str(b.get("shipment_id") or "").strip()]
+    if not ids or not a:
+        return []
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    removed = []
+    for sid in ids:
+        rec = a.get(sid)
+        if not rec:
+            continue
+        if rec.get("dp"):
+            rec["dp"] = ""
+            removed.append(sid)
+        rec["stock_blocked"] = "out of stock"
+        rec["stock_blocked_at"] = now
+        rec["by"] = by
+        a[sid] = rec
+    return removed
+
+
 def unassign_blocked(blocked, by="admin"):
     """Blocked (out-of-stock) orders ka delivery boy HATAO.
 
@@ -204,19 +235,7 @@ def unassign_blocked(blocked, by="admin"):
         a = leads.assignments()
     except Exception:
         return {"removed": 0, "ids": []}
-    now = time.strftime("%Y-%m-%d %H:%M:%S")
-    removed = []
-    for sid in ids:
-        rec = a.get(sid)
-        if not rec:
-            continue
-        if rec.get("dp"):
-            rec["dp"] = ""
-            removed.append(sid)
-        rec["stock_blocked"] = "out of stock"
-        rec["stock_blocked_at"] = now
-        rec["by"] = by
-        a[sid] = rec
+    removed = unassign_blocked_in(a, blocked, by=by)
     if removed:
         try:
             leads.save_assignments(a)

@@ -1699,6 +1699,17 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
         counters["partial"] = len(part)
         if stats is not None:
             stats["partial"] = len(part)
+    # ⚠️ 07-Dec: LANE_BUSY ki wajah se KUCH nahi mila to CHUP-CHAP empty
+    #    mat do - caller ko "infra fail" pata hona chahiye. Warna
+    #    `ingest.merge_shipments` un IDs ke liye KHAALI shipment rows bana
+    #    deta tha (items ka data chhup jata tha) - ye hi "9 assigned
+    #    orders ka data nahi aaya" wala bug tha.
+    if not out and counters.get("lane_busy"):
+        raise TmsSearchError(
+            503, "LANE_BUSY",
+            "relay lane busy (%s) - %d ID fetch nahi hua, retry karo"
+            % (counters.get("lane_owner") or "background job",
+               len(part or ())))
     return out
 
 
@@ -2108,7 +2119,7 @@ def detail_many(ids, timeout=180, owner="", stop_check=None,
 
 
 def _detail_raw(sid, timeout=300, circuit=True, poll_sleep=None,
-                stop_check=None):
+                stop_check=None, owner=""):
     """Per-ID full detail (events, customer, hubs) - raw.
 
     Ye endpoint aksar 500 deta hai (multi-track chalta hai). Do fail ke baad
@@ -2120,6 +2131,11 @@ def _detail_raw(sid, timeout=300, circuit=True, poll_sleep=None,
 
     `stop_check` -> callable; admin ne queue stop ki to relay poll turant
     ruk jata hai (us call ka wait nahi hota).
+
+    ⚠️ `owner` (07-Dec): background job ke liye NAMED owner dena zaroori
+       hai - anonymous (owner="") caller ko LANE_BUSY milta hai aur
+       `_detail_raw` chup-chaap `{}` return kar deta tha (customer data
+       "aa gaya" dikhta tha par hota nahi tha).
     """
     now = time.time()
     if circuit and now < (_DETAIL_STATE.get("broken_until") or 0):
@@ -2127,7 +2143,7 @@ def _detail_raw(sid, timeout=300, circuit=True, poll_sleep=None,
     _DETAIL_STATE["last_try"] = now
     r = _api("GET", "/hub-ops-routes-api/sal-proxy/v1/shipment/%s/track" % sid,
              timeout=timeout, allow_refresh=False, retries=1,
-             poll_sleep=poll_sleep, stop_check=stop_check)
+             poll_sleep=poll_sleep, stop_check=stop_check, owner=owner)
     if r.get("status_code") != 200:
         if r.get("error") == "STOPPED":
             return {"_error": "stopped"}
@@ -2197,11 +2213,15 @@ def merge_shipment(mt_s, dt):
     return rec
 
 
-def track_one(shipment_id, timeout=300, with_detail=True):
+def track_one(shipment_id, timeout=300, with_detail=True, owner=""):
     """SINGLE tracking ID - complete record.
 
     2 calls (parallel): multi-track (status/items/hubs) + per-ID track
     (customer/events/timeline).  Merge karke ek record return hota hai.
+
+    ⚠️ `owner` (07-Dec): background job ke liye NAMED owner dena zaroori
+       hai - anonymous caller ko LANE_BUSY milta tha aur record chup-chaap
+       khaali aa jata tha.
     """
     sid = str(shipment_id or "").strip()
     if not sid or not secret():
@@ -2212,8 +2232,8 @@ def track_one(shipment_id, timeout=300, with_detail=True):
     skip_detail = time.time() < (_DETAIL_STATE.get("broken_until") or 0)
     try:
         with ThreadPoolExecutor(max_workers=2) as ex:
-            f1 = ex.submit(multi_track, [sid], None, timeout, None)
-            f2 = (ex.submit(_detail_raw, sid, timeout)
+            f1 = ex.submit(multi_track, [sid], None, timeout, None, owner=owner)
+            f2 = (ex.submit(_detail_raw, sid, timeout, owner=owner)
                   if (with_detail and not skip_detail) else None)
             mts = f1.result() or {}
             dt = f2.result() if f2 is not None else {}
@@ -2228,19 +2248,23 @@ def track_one(shipment_id, timeout=300, with_detail=True):
     return rec
 
 
-def track_many(ids, workers=None, timeout=300, progress=None, deadline=None):
+def track_many(ids, workers=None, timeout=300, progress=None, deadline=None,
+               owner=""):
     """BULK single search - full customer record for every tracking ID.
 
     1 multi-track call (status/items/hubs for all IDs) + per-ID detail call
     (customer name/address/events) in parallel. Yahi "single search" hai -
     bas ek request me, background job ke andar.
+
+    ⚠️ `owner` (07-Dec): background job NAMED owner de - anonymous caller
+       ko LANE_BUSY milta tha (search chup-chaap "0 found" ban jata tha).
     """
     ids = [i.strip() for i in ids if i and i.strip()]
     if not ids or not secret():
         return {}
     n = workers or int(os.environ.get("EKART_DETAIL_WORKERS", "6"))
     n = max(1, min(n, len(ids)))
-    mts = multi_track(ids, timeout=timeout)
+    mts = multi_track(ids, timeout=timeout, owner=owner)
     if progress:
         progress(0, len(ids), "status fetched")
 
@@ -2248,7 +2272,7 @@ def track_many(ids, workers=None, timeout=300, progress=None, deadline=None):
         if deadline and time.time() >= deadline:
             return sid, {"_error": "skipped - time limit"}
         try:
-            dt = _detail_raw(sid, timeout=timeout)
+            dt = _detail_raw(sid, timeout=timeout, owner=owner)
         except Exception as e:
             dt = {"_error": "%s: %s" % (type(e).__name__, e)}
         return sid, dt
@@ -2277,7 +2301,7 @@ def bag_one(bag_id, timeout=300):
     bid = str(bag_id or "").strip()
     if not bid or not secret():
         return {}
-    recs = bag_multi_track([bid], chunk=1, timeout=timeout)
+    recs = bag_multi_track([bid], chunk=1, timeout=timeout, owner="bag-one")
     b = recs.get(bid)
     if b:
         return b
@@ -2300,11 +2324,15 @@ def bag_one(bag_id, timeout=300):
     return {}
 
 
-def bridge_one(shipment_id, phone="", timeout=180):
+def bridge_one(shipment_id, phone="", timeout=180, owner=""):
     """Bridge number + PIN (single shipment ke liye).
 
     1) GET /v1/get-bridge-details/{id}?number={phone}  -> {bridge_number, pin}
     2) fallback GET /v1/shipment/{id}/bridge-number
+
+    ⚠️ `owner` (07-Dec): background job ke liye NAMED owner dena zaroori
+       hai - anonymous caller ko LANE_BUSY milta tha aur bridge number
+       CHUP-CHAUP khaali aa jata tha (UI me "expired" dikhta raha).
     """
     sid = str(shipment_id or "").strip()
     if not sid or not secret():
@@ -2313,7 +2341,7 @@ def bridge_one(shipment_id, phone="", timeout=180):
     out = {"bridge": "", "pin": "", "source": ""}
     if ph:
         r = _api("GET", "/hub-ops-routes-api/sal-proxy/v1/get-bridge-details/"
-                 "%s?number=%s" % (sid, ph), timeout=timeout)
+                 "%s?number=%s" % (sid, ph), timeout=timeout, owner=owner)
         d = _json(r)
         res = d.get("results")
         if isinstance(res, list) and res and isinstance(res[0], dict):
@@ -2327,7 +2355,7 @@ def bridge_one(shipment_id, phone="", timeout=180):
             out["source"] = "get-bridge-details"
     if not out["bridge"]:
         r = _api("GET", "/hub-ops-routes-api/sal-proxy/v1/"
-                 "shipment/%s/bridge-number" % sid, timeout=timeout)
+                 "shipment/%s/bridge-number" % sid, timeout=timeout, owner=owner)
         d = _json(r)
         v = (d.get("bridge_number") or d.get("bridge")
              or d.get("phone_number") or "")
@@ -2344,7 +2372,7 @@ def bridge_one(shipment_id, phone="", timeout=180):
 
 
 def bridge_many(shipment_ids, phone="", timeout=180, progress=None,
-                workers=None, deadline=None, stats=None):
+                workers=None, deadline=None, stats=None, owner=""):
     """Multiple bridge numbers (parallel - 6 at a time, server safe).
 
     Worker side bhi parallel proxy execution karta hai (EKART_PROXY_WORKERS),
@@ -2370,7 +2398,7 @@ def bridge_many(shipment_ids, phone="", timeout=180, progress=None,
                 skipped = len(ids) - i
                 break
             wave = ids[i:i + n]
-            futs = {ex.submit(bridge_one, sid, phone, timeout): sid
+            futs = {ex.submit(bridge_one, sid, phone, timeout, owner): sid
                     for sid in wave}
             for f in as_completed(futs):
                 sid = futs[f]
