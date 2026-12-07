@@ -1624,6 +1624,24 @@ def api_queues_resume():
     return jsonify(r) if r.get("ok") else (jsonify(r), 400)
 
 
+@app.route("/api/queue-flags", methods=["GET"])
+def api_queue_flags():
+    """Durable admin-stop flags (alag files me) - debug / UI.
+
+    ⚠️ (07-Dec) ye flags state JSON me NAHI hain - running thread ka
+       stale state write unhe wipe kar deta tha. Isliye ye alag files
+       me hain (`private/flags/*.flag`).
+    """
+    try:
+        from core import flags as flags_mod
+        fl = flags_mod.list_flags()
+    except Exception as e:
+        return jsonify({"ok": False,
+                        "error": "%s: %s" % (type(e).__name__, e)}), 500
+    return jsonify({"ok": True, "flags": fl,
+                    "set": sorted([k for k, v in fl.items() if v])})
+
+
 # ── SHEET PAIRS (Google Sheet ke liye bag + tracking IDs) ───────────────
 @app.route("/api/sheet-pairs")
 def api_sheet_pairs():

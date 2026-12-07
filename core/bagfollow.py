@@ -39,6 +39,8 @@ DETAIL_TIMEOUT = int(os.environ.get("EKART_BAGF_DETAIL_TIMEOUT", "90"))
 RELOAD_EVERY = int(os.environ.get("EKART_BAGF_RELOAD_EVERY", "10000"))
 # Relay priority lane ka naam (admin Stop ke baad release karte hain)
 LANE = "bag-follow"
+# ⚠️ (07-Dec) DURABLE admin-stop flag (separate file - state JSON se safe)
+FLAG = "bag-follow.stopped"
 
 _lock = threading.Lock()
 _run_lock = threading.Lock()
@@ -125,6 +127,15 @@ def status():
     st.pop("detail_pending", None)
     st["running"] = _run_lock.locked()
     st["cancelled"] = _cancel.is_set()
+    # ⚠️ (07-Dec) durable flag (separate file) se admin_stopped confirm karo
+    try:
+        from core import flags
+        if flags.is_set(FLAG):
+            st["admin_stopped"] = True
+            if st.get("status") == "running":
+                st["status"] = "paused"
+    except Exception:
+        pass
     st.setdefault("status", "idle")
     st.setdefault("phase", "idle")
     st.setdefault("total", 0)
@@ -190,6 +201,14 @@ def cancel():
         st["status"] = "paused"
         st["error"] = "cancelled by admin"
     _write_state(st)
+    # ⚠️ (07-Dec BUG FIX) durable flag SEPARATE FILE me - state JSON ka
+    #    stale in-memory dict ise wipe kar deta tha -> auto-resume queue
+    #    ko wapas chala deta tha.
+    try:
+        from core import flags
+        flags.set_flag(FLAG, True, note="admin stopped the bag-follow queue")
+    except Exception:
+        pass
     try:
         tms.release_priority(LANE)
     except Exception:
@@ -209,6 +228,11 @@ def resume():
     st["error"] = ""
     st["admin_stopped"] = False        # admin ne khud resume bola -> OK
     _write_state(st)
+    try:
+        from core import flags
+        flags.clear_flag(FLAG)          # durable flag hatao
+    except Exception:
+        pass
     job_id = jobs.start(_run, kind="bag-follow", meta={"resume": True})
     return {"ok": True, "job_id": job_id, "follow": status()}
 
@@ -222,7 +246,13 @@ def _run(progress):
             _phase_detail(st, progress)
             left = len(st.get("pending") or []) + \
                 len(st.get("detail_pending") or [])
-            if left:
+            if _cancel.is_set():
+                # ⚠️ (07-Dec) admin ne stop kiya - sahi reason dikhao
+                st["status"] = "paused"
+                st["phase"] = "paused"
+                st["error"] = "cancelled by admin"
+                st["admin_stopped"] = True
+            elif left:
                 st["status"] = "paused"
                 st["phase"] = "paused"
                 st["error"] = "relay/TMS unavailable - %d shipment(s) pending" % left
@@ -392,6 +422,15 @@ def resume_if_needed():
     if _run_lock.locked():
         return {"ok": True, "already": True}
     # admin ne stop kiya hai - auto-resume NAHI (Resume button se chalega)
+    # ⚠️ (07-Dec) SEPARATE FILE flag bhi check karo - state JSON ka stale
+    #    in-memory dict `admin_stopped` ko wipe kar deta tha.
+    try:
+        from core import flags
+        if flags.is_set(FLAG):
+            return {"ok": True, "skipped": True, "reason": "cancelled",
+                    "follow": status()}
+    except Exception:
+        pass
     if st.get("admin_stopped") or st.get("error") == "cancelled by admin":
         return {"ok": True, "skipped": True, "reason": "cancelled",
                 "follow": status()}

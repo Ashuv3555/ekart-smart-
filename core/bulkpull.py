@@ -50,6 +50,8 @@ POLL_SLEEP = float(os.environ.get("EKART_PULL_POLL_SLEEP", "0.5"))
 # Relay priority lane ka naam (admin Stop ke baad release karte hain)
 LANE = "bulk-pull"
 DETAIL_TIMEOUT = int(os.environ.get("EKART_PULL_DETAIL_TIMEOUT", "90"))
+# ⚠️ (07-Dec) DURABLE admin-stop flag (separate file - state JSON se safe)
+FLAG = "bulk-pull.stopped"
 
 _lock = threading.Lock()
 _run_lock = threading.Lock()
@@ -123,6 +125,15 @@ def status():
     st = _read_state()
     st["pending_multi"] = len(st.get("multi_pending") or [])
     st["pending_detail"] = len(st.get("detail_pending") or [])
+    # ⚠️ (07-Dec) durable flag (separate file) se admin_stopped confirm karo
+    try:
+        from core import flags
+        if flags.is_set(FLAG):
+            st["admin_stopped"] = True
+            if st.get("status") == "running":
+                st["status"] = "paused"
+    except Exception:
+        pass
     # full list nahi bhejo (18k IDs = 400KB response)
     st.pop("multi_pending", None)
     st.pop("detail_pending", None)
@@ -145,6 +156,11 @@ def cancel():
        `st["error"] = ""` wipe NAHI kar sakta. Isse auto-resume /
        watchdog job ko dobara nahi chala sakta jab tak admin khud
        Resume na dabaye.
+
+    ⚠️ (07-Dec BUG FIX) Flag ab SEPARATE FILE me hai (`core/flags.py`).
+       Pehle ye state JSON me tha - aur running thread ka stale
+       in-memory dict usse OVERWRITE kar deta tha -> auto-resume queue
+       ko wapas chala deta tha (stop ke 5 s baad hi).
     """
     _cancel.set()
     st = _read_state()
@@ -154,6 +170,11 @@ def cancel():
     st["admin_stopped"] = True
     st["updated"] = _stamp()
     _write_state(st)
+    try:
+        from core import flags
+        flags.set_flag(FLAG, True, note="admin stopped the bulk-pull queue")
+    except Exception:
+        pass
     try:
         tms.release_priority(LANE)
     except Exception:
@@ -178,6 +199,11 @@ def resume():
     st = _read_state()
     st["admin_stopped"] = False        # admin ne khud resume bola -> OK
     _write_state(st)
+    try:
+        from core import flags
+        flags.clear_flag(FLAG)          # durable flag hatao
+    except Exception:
+        pass
     job_id = jobs.start(_run, kind="bulk-pull", meta={})
     return {"ok": True, "job_id": job_id, "pull": status()}
 
@@ -224,7 +250,16 @@ def _run(progress):
             _phase_detail(st, progress)
             left = len(st.get("detail_pending") or []) \
                 + len(st.get("multi_pending") or [])
-            if left:
+            if _cancel.is_set():
+                # ⚠️ (07-Dec) admin ne stop kiya - "cancelled by admin" likho
+                #    (relay/TMS wala message NAHI - warna admin ko galat
+                #    reason dikhta hai).
+                st["status"] = "paused"
+                st["phase"] = "paused"
+                st["error"] = "cancelled by admin"
+                st["admin_stopped"] = True
+                print("[PULL] stopped by the admin", flush=True)
+            elif left:
                 # kuch IDs abhi pending hain (relay/TMS down tha) - DONE mat
                 # mark karo, warna auto-resume ruk jayega
                 st["status"] = "paused"
@@ -443,9 +478,16 @@ def _phase_detail(st, progress):
         remaining = [x for x in pending if x not in done_set]
         if not remaining:
             break
+        if _cancel.is_set():
+            # admin ne stop diya - retry mat karo (pending list bachi rahegi)
+            break
         if last_fail > 20:
             # endpoint lag raha hai - thoda ruko, phir try karo
-            time.sleep(60)
+            # ⚠️ (07-Dec) cancel ho gaya hai to ruko mat - sleep chhota karo
+            for _i in range(60):
+                if _cancel.is_set():
+                    break
+                time.sleep(1)
         st["detail_pending"] = remaining
         st["updated"] = _stamp()
         _write_state(st)
@@ -520,6 +562,15 @@ def resume_if_needed():
         return {"ok": True, "already": True}
     # admin ne stop kiya hai - auto-resume NAHI karna (Resume button se chalega)
     # ⚠️ durable flag check karo - `error` field kisi phase me wipe ho jata hai
+    # ⚠️ (07-Dec) SEPARATE FILE flag bhi check karo - state JSON ka stale
+    #    in-memory dict `admin_stopped` ko wipe kar deta tha.
+    try:
+        from core import flags
+        if flags.is_set(FLAG):
+            return {"ok": True, "skipped": True, "reason": "cancelled",
+                    "pull": status()}
+    except Exception:
+        pass
     if st.get("admin_stopped") or st.get("error") == "cancelled by admin":
         return {"ok": True, "skipped": True, "reason": "cancelled",
                 "pull": status()}

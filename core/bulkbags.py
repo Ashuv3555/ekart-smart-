@@ -135,6 +135,8 @@ MAX_BAGS = int(os.environ.get("EKART_BAGB_MAX_BAGS", "100000"))
 # Relay priority lane ka naam - jab ye job chalti hai to VPN laptop ka
 # relay isi ke liye reserved hota hai (doosre jobs wait karti hain).
 LANE = "bulkbags"
+# ⚠️ (07-Dec) DURABLE admin-stop flag (separate file - state JSON se safe)
+FLAG = "bulk-bags.stopped"
 
 _lock = threading.Lock()
 _run_lock = threading.Lock()
@@ -366,6 +368,15 @@ def status():
     st = _read_state()
     st["running"] = _run_lock.locked()
     st["cancelled"] = _cancel.is_set()
+    # ⚠️ (07-Dec) durable flag (separate file) se admin_stopped confirm karo
+    try:
+        from core import flags
+        if flags.is_set(FLAG):
+            st["admin_stopped"] = True
+            if st.get("status") == "running":
+                st["status"] = "paused"
+    except Exception:
+        pass
     st.setdefault("status", "idle")          # idle|running|paused|done|error
     st.setdefault("phase", "idle")           # multi|follow|detail|done
     st.setdefault("total", 0)
@@ -509,6 +520,14 @@ def cancel():
         st["status"] = "paused"
         st["error"] = "cancelled by admin"
     _write_state(st)
+    # ⚠️ (07-Dec BUG FIX) durable flag SEPARATE FILE me - state JSON ka
+    #    stale in-memory dict ise wipe kar deta tha -> auto-resume queue
+    #    ko wapas chala deta tha.
+    try:
+        from core import flags
+        flags.set_flag(FLAG, True, note="admin stopped the bulk-bags queue")
+    except Exception:
+        pass
     try:
         tms.release_priority(LANE)
     except Exception:
@@ -530,6 +549,11 @@ def resume():
     st["error"] = ""
     st["admin_stopped"] = False        # admin ne khud resume bola -> OK
     _write_state(st)
+    try:
+        from core import flags
+        flags.clear_flag(FLAG)          # durable flag hatao
+    except Exception:
+        pass
     _cancel.clear()
     job_id = jobs.start(_run, kind="bulk-bags",
                         meta={"bags": st.get("total") or 0, "resumed": True})
@@ -589,6 +613,7 @@ def _run(progress):
                 if _cancel.is_set():
                     st["status"] = "paused"
                     st["error"] = "cancelled by admin"
+                    st["admin_stopped"] = True
                 elif st.get("phase") == "done":
                     st["status"] = "done"
                     st["finished"] = _stamp()
@@ -1403,6 +1428,14 @@ def resume_if_needed():
         return {"ok": True, "skipped": True, "bags": status()}
     if _run_lock.locked():
         return {"ok": True, "already": True}
+    # ⚠️ (07-Dec) SEPARATE FILE flag bhi check karo - state JSON ka stale
+    #    in-memory dict `admin_stopped` ko wipe kar deta tha.
+    try:
+        from core import flags
+        if flags.is_set(FLAG):
+            return {"ok": True, "skipped": True, "reason": "cancelled"}
+    except Exception:
+        pass
     if st.get("admin_stopped") or st.get("error") == "cancelled by admin":
         return {"ok": True, "skipped": True, "reason": "cancelled"}
     if st.get("status") == "paused":

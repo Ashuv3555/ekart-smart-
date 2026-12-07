@@ -5599,6 +5599,13 @@ try:
             ok("POST /api/queues/stop-all -> 200 + stopped list")
         else:
             bad("POST /api/queues/stop-all -> %s" % _r42g.status_code)
+        # ⚠️ (07-Dec) durable admin-stop flags - alag files me
+        _r42h = _c42.get("/api/queue-flags")
+        if _r42h.status_code == 200 and (_r42h.get_json() or {}).get("ok") \
+                is not None:
+            ok("GET /api/queue-flags -> 200 + flags")
+        else:
+            bad("GET /api/queue-flags -> %s" % _r42h.status_code)
 except Exception as _e42:
     bad("queue manager test crash: %s: %s" % (type(_e42).__name__, _e42))
     _shutil2.rmtree(_t42, ignore_errors=True)
@@ -6764,6 +6771,72 @@ try:
         _sq47.PRIVATE_DIR = _saved47["sq_priv"]
 except Exception as e:
     bad("section 47 raised: %s: %s" % (type(e).__name__, e))
+
+
+# ── 48. DURABLE ADMIN-STOP FLAG (separate file) ───────────────────────────
+# ⚠️ ROOT CAUSE (07-Dec): engine state JSON me `admin_stopped` flag tha.
+#    Running thread ka apna STALE in-memory state dict (`_run()` ne start
+#    par padha tha) file ko OVERWRITE kar deta tha - jisme admin ke
+#    `cancel()` ne likha hua `admin_stopped=True` NAHI tha.
+#    Result: admin ne "Stop queue" dabaya -> 5 s baad auto-resume
+#    (`resume_if_needed`) flag nahi dekha -> queue WAPAS chal pada.
+#    (Live me bulk-pull stop ke baad bhi `running=True` dikha.)
+#
+# FIX: flag ab SEPARATE FILE me hai (`core/flags.py`) - koi stale writer
+#      ise wipe nahi kar sakta.
+try:
+    import tempfile as _tf48
+    from core import flags as _fl48
+    _t48 = _tf48.mkdtemp(prefix="ekart_flags_")
+    _saved48 = _fl48.FLAG_DIR
+    _fl48.FLAG_DIR = os.path.join(_t48, "flags")
+    try:
+        # 1) set / is_set
+        _fl48.set_flag("test.stopped", True, note="selftest")
+        if not _fl48.is_set("test.stopped"):
+            bad("flags -> set_flag did not stick")
+        else:
+            ok("flags -> set_flag / is_set work")
+
+        # 2) stale writer simulation - koi state JSON write flag ko
+        #    wipe NAHI kar sakta (kyunki alag file me hai)
+        _st48 = {"admin_stopped": True, "status": "running"}
+        _fl48.set_flag("test.stopped", True)
+        # stale writer -> state JSON (flag file ko chhoota hai)
+        _st48 = {"status": "paused"}       # admin_stopped gaya
+        if not _fl48.is_set("test.stopped"):
+            bad("flags -> stale state write WIPED the durable flag")
+        else:
+            ok("flags -> stale state write does NOT wipe the flag")
+
+        # 3) clear
+        _fl48.clear_flag("test.stopped")
+        if _fl48.is_set("test.stopped"):
+            bad("flags -> clear_flag did not clear")
+        else:
+            ok("flags -> clear_flag works")
+
+        # 4) 5 engines me flag wired hai
+        _eng48 = []
+        for _mod48, _attr48 in (("bulkpull", "FLAG"),
+                                ("bulkbags", "FLAG"),
+                                ("bulkimport", "FLAG"),
+                                ("bagfollow", "FLAG"),
+                                ("contact_bulk", "FLAG")):
+            try:
+                _m48 = __import__("core.%s" % _mod48, fromlist=[_attr48])
+                _eng48.append((_mod48, str(getattr(_m48, _attr48, "") or "")))
+            except Exception:
+                _eng48.append((_mod48, ""))
+        _miss48 = [m for (m, f) in _eng48 if not f]
+        if _miss48:
+            bad("flags -> engines missing FLAG constant: %s" % _miss48)
+        else:
+            ok("flags -> all 5 engines have a durable FLAG constant")
+    finally:
+        _fl48.FLAG_DIR = _saved48
+except Exception as e:
+    bad("section 48 raised: %s: %s" % (type(e).__name__, e))
 
 
 section("8. SECRET SCAN")

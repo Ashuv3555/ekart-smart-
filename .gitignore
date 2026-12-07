@@ -32,6 +32,8 @@ data/*.sqlite3
 private/*.db
 private/*.db-wal
 private/*.db-shm
+private/flags/
+private/flags/**
 
 # ── python ──
 __pycache__/

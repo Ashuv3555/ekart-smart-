@@ -42,6 +42,8 @@ FOUND_FILE = os.path.join(PRIVATE_DIR, "bulk_import_found.txt")
 MULTI_CHUNK = int(os.environ.get("EKART_IMPORT_CHUNK", "1000"))
 # Relay priority lane ka naam (admin Stop ke baad release karte hain)
 LANE = "bulk-import"
+# ⚠️ (07-Dec) DURABLE admin-stop flag (separate file - state JSON se safe)
+FLAG = "bulk-import.stopped"
 DETAIL_WORKERS = int(os.environ.get("EKART_IMPORT_WORKERS", "6"))
 DETAIL_BATCH = int(os.environ.get("EKART_IMPORT_BATCH", "100"))
 DETAIL_TIMEOUT = int(os.environ.get("EKART_IMPORT_DETAIL_TIMEOUT", "90"))
@@ -160,6 +162,15 @@ def status():
     st = _read_state()
     st["running"] = _run_lock.locked()
     st["cancelled"] = _cancel.is_set()
+    # ⚠️ (07-Dec) durable flag (separate file) se admin_stopped confirm karo
+    try:
+        from core import flags
+        if flags.is_set(FLAG):
+            st["admin_stopped"] = True
+            if st.get("status") == "running":
+                st["status"] = "paused"
+    except Exception:
+        pass
     st.setdefault("status", "idle")          # idle|running|paused|done|error
     # App restart ho gaya to state file me "running" likha reh jaata hai par
     # koi thread nahi hota - use "paused" dikhao taaki user Resume kare.
@@ -245,6 +256,14 @@ def cancel():
         st["status"] = "paused"
         st["error"] = "cancelled by admin"
     _write_state(st)
+    # ⚠️ (07-Dec BUG FIX) durable flag SEPARATE FILE me - state JSON ka
+    #    stale in-memory dict ise wipe kar deta tha -> auto-resume queue
+    #    ko wapas chala deta tha.
+    try:
+        from core import flags
+        flags.set_flag(FLAG, True, note="admin stopped the bulk-import queue")
+    except Exception:
+        pass
     try:
         tms.release_priority(LANE)
     except Exception:
@@ -271,6 +290,11 @@ def resume():
     st["error"] = ""
     st["admin_stopped"] = False        # admin ne khud resume bola -> OK
     _write_state(st)
+    try:
+        from core import flags
+        flags.clear_flag(FLAG)          # durable flag hatao
+    except Exception:
+        pass
     _cancel.clear()
     job_id = jobs.start(_run, kind="bulk-import",
                         meta={"total": st.get("total") or len(ids),
@@ -322,6 +346,7 @@ def _run(progress):
             if _cancel.is_set():
                 st["status"] = "paused"
                 st["error"] = "cancelled by admin"
+                st["admin_stopped"] = True
             elif (st.get("cursor_multi", 0) >= len(ids)
                     and (not st.get("with_detail")
                          or st.get("cursor_detail", 0) >=
@@ -539,6 +564,14 @@ def resume_if_needed():
         return {"ok": True, "skipped": True, "import": status()}
     if _run_lock.locked():
         return {"ok": True, "already": True}
+    # ⚠️ (07-Dec) SEPARATE FILE flag bhi check karo - state JSON ka stale
+    #    in-memory dict `admin_stopped` ko wipe kar deta tha.
+    try:
+        from core import flags
+        if flags.is_set(FLAG):
+            return {"ok": True, "skipped": True, "reason": "cancelled"}
+    except Exception:
+        pass
     if st.get("status") == "paused":
         if st.get("admin_stopped") or st.get("error") == "cancelled by admin":
             return {"ok": True, "skipped": True, "reason": "cancelled"}
