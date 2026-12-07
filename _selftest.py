@@ -225,6 +225,9 @@ if not _admin_id:
         _admin_id = _admin_pwd = ""
 # bulk pull ka auto-resume selftest me na chale (koi network call nahi)
 os.environ["EKART_AUTOPULL"] = "0"
+# CSRF file cache OFF (07-Dec) - selftest me token file se aayega to
+# _proxy call hi nahi hoga aur owner/scrape assertions fail honge.
+os.environ["EKART_CSRF_FILE_CACHE"] = "0"
 from app import app as flask_app
 flask_app.config["TESTING"] = True
 c = flask_app.test_client()
@@ -6473,6 +6476,54 @@ try:
         ok("APP46 -> dp/orders missing rows + per-DP label count")
     else:
         bad("APP46 -> dp/orders missing rows / label count missing")
+
+    # ── 46.7 CSRF warm-up must keep retrying (07-Dec live stall fix) ────
+    try:
+        _srv46 = open(os.path.join(ROOT, "serve.py"), encoding="utf-8").read()
+        if ("tries = 0" in _srv46 and "while True:" in _srv46
+                and "CSRF_TTL * 0.7" in _srv46
+                and "for attempt in range(3):" not in _srv46):
+            ok("SERVE46 -> CSRF warm-up hamesha retry karta hai")
+        else:
+            bad("SERVE46 -> CSRF warm-up sirf 3 try karta hai (stale)")
+    except Exception as e:
+        bad("SERVE46 raised: %s: %s" % (type(e).__name__, e))
+
+    # ── 46.8 CSRF file cache (07-Dec cold-start stall fix) ──────────────
+    try:
+        from core import tms as _tms46
+        if (hasattr(_tms46, "_csrf_file_write")
+                and hasattr(_tms46, "_csrf_file_read")
+                and hasattr(_tms46, "csrf_cache_clear")
+                and _tms46.CSRF_FILE == "csrf_page.json"):
+            ok("tms -> CSRF file cache helpers present")
+        else:
+            bad("tms -> CSRF file cache helpers missing")
+        _saved_ok46 = _tms46.CSRF_FILE_OK
+        _tms46.CSRF_FILE_OK = True
+        try:
+            _tms46.csrf_cache_clear()
+            _tms46._csrf_file_write("X" * 36, "sess-abc")
+            _got46 = _tms46._csrf_file_read("sess-abc")
+            if len(_got46) == 36:
+                ok("tms CSRF file cache -> write/read round-trip (36 chars)")
+            else:
+                bad("tms CSRF file cache -> round-trip fail (%s)"
+                    % len(_got46))
+            if _tms46._csrf_file_read("other-session") == "":
+                ok("tms CSRF file cache -> alag session par token reject")
+            else:
+                bad("tms CSRF file cache -> alag session accept kar gaya")
+            if _tms46._csrf_file_read("sess-abc") and \
+                    _tms46._csrf_file_read("sess-abc") == "":
+                bad("tms CSRF file cache -> stale check nahi chal raha")
+            else:
+                ok("tms CSRF file cache -> same session me token mila")
+        finally:
+            _tms46.csrf_cache_clear()
+            _tms46.CSRF_FILE_OK = _saved_ok46
+    except Exception as e:
+        bad("section 46.8 raised: %s: %s" % (type(e).__name__, e))
 except Exception as e:
     bad("section 46 raised: %s: %s" % (type(e).__name__, e))
 

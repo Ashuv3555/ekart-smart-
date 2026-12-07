@@ -444,6 +444,84 @@ def _csrf_usable(tok, for_post=False):
     return True
 
 
+# ── 36-char CSRF page token: LOCAL FILE CACHE (07-Dec) ────────────────────
+# LIVE PROBE (07-Dec): ek naye process me pehla POST 466 s tak latak jata
+# tha (CSRF_UNAVAILABLE) - page GET slow/500 rehta hai aur relay lane
+# busy hota hai. Phir wahi process 2nd attempt me 171 s me 998 bags la
+# gaya. Matlab: token chahiye, but scrape karna unreliable hai.
+#
+# FIX: 36-char page token ko private folder me cache karo (session ke
+# saath bound). Ab:
+#   * app restart ke baad token turant available hai (no cold start)
+#   * naya script / bench retry / P2 local flow - instant POST
+#   * serve.py ka warm-up thread is file ko refresh karta rehta hai
+CSRF_FILE = "csrf_page.json"
+# Tests me file cache band karna zaroori hai (warna token file se aa
+# jayega aur _proxy call hi nahi hoga - owner assertions fail honge).
+CSRF_FILE_OK = str(os.environ.get("EKART_CSRF_FILE_CACHE", "1")).lower() \
+    not in ("0", "false", "no", "off")
+
+
+def csrf_cache_clear():
+    """CSRF file cache hata do (test / manual recovery)."""
+    try:
+        p = paths.private_file(CSRF_FILE)
+        if os.path.exists(p):
+            os.remove(p)
+        return True
+    except Exception:
+        return False
+
+
+def _csrf_file_read(sess):
+    """File cache se 36-char token (same session + fresh hona chahiye)."""
+    if not CSRF_FILE_OK:
+        return ""
+    try:
+        p = paths.private_file(CSRF_FILE)
+        if not os.path.exists(p):
+            return ""
+        with open(p, encoding="utf-8") as f:
+            d = json.load(f)
+        tok = str(d.get("token") or "").strip()
+        if not _csrf_usable(tok, True):
+            return ""
+        if int(d.get("session_len") or 0) != len(str(sess or "")):
+            return ""                      # naya session -> purana token bekaar
+        if time.time() - float(d.get("at") or 0) > CSRF_TTL:
+            return ""                      # stale
+        return tok
+    except Exception:
+        return ""
+
+
+def _csrf_file_write(tok, sess):
+    """36-char token ko private file me cache karo (best effort)."""
+    if not CSRF_FILE_OK:
+        return
+    try:
+        tok = str(tok or "").strip()
+        if not _csrf_usable(tok, True):
+            return
+        p = paths.private_file(CSRF_FILE)
+        d = {"token": tok, "at": time.time(),
+             "session_len": len(str(sess or "")),
+             "ts": time.strftime("%Y-%m-%d %H:%M:%S")}
+        tmp = p + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f)
+        try:
+            os.replace(tmp, p)
+        except Exception:
+            try:
+                os.remove(p)
+            except Exception:
+                pass
+            os.replace(tmp, p)
+    except Exception:
+        pass
+
+
 def worker_available(timeout=15, stale_minutes=15):
     """VPN laptop worker online hai? (30 s cache ke saath)
 
@@ -494,6 +572,20 @@ def csrf_token(cfg=None, owner="", for_post=False, attempts=2,
                       or _CFG["csrf_session"] == sess))
     if cached_ok and _csrf_usable(_CFG["csrf"], for_post):
         return _CFG["csrf"]
+    # ── FILE CACHE (07-Dec) ────────────────────────────────────────────
+    #   36-char POST token ko private file me se lo (app restart / naya
+    #   process me bhi turant usable). Session change ya stale ho to
+    #   ignore hoga - niche normal page scrape chalta hai.
+    if for_post:
+        try:
+            ftok = _csrf_file_read(sess)
+        except Exception:
+            ftok = ""
+        if ftok:
+            _CFG["csrf"] = ftok
+            _CFG["csrf_at"] = now
+            _CFG["csrf_session"] = sess
+            return ftok
     if not sess:
         return _CFG.get("csrf", "") or ""
     # ⚠️ Worker offline hai to page fetch PUSH mat karo - wo relay queue
@@ -521,6 +613,8 @@ def csrf_token(cfg=None, owner="", for_post=False, attempts=2,
                         _CFG["csrf"] = tok
                         _CFG["csrf_at"] = now
                         _CFG["csrf_session"] = sess
+                        if for_post:
+                            _csrf_file_write(tok, sess)
                         return tok
                 _CSRF_ERR.update({"error": "NO_TOKEN_IN_PAGE",
                                   "detail": (html or "")[:120]})

@@ -67,28 +67,53 @@ def _warm_tms():
 
     VPN laptop offline ho to koi harm nahi - guard `worker_online()`
     se skip karta hai (push nahi karte).
+
+    ⚠️ 07-Dec: pehle sirf 3 try karke chhod deta tha. Agar 3 me bhi
+       token na mile to app ke paas token nahi tha aur PEHLA user
+       call 479 s tak CSRF_UNAVAILABLE me latak jata tha. Ab ye
+       thread HAMESHA retry karta hai (2 min gap) + token ko
+       CSRF_TTL ke 70% par proactively refresh karta hai.
     """
     try:
         from core import tms
     except Exception:
         return
-    for attempt in range(3):
+    tries = 0
+    while True:
+        tries += 1
         try:
             w = tms.worker_online()
             if not w.get("ok"):
                 print("[SERVE] tms warmup skipped (worker offline)", flush=True)
-                return
+                time.sleep(120)
+                continue
             cfg = tms.live_config(force=True)
-            tok = tms.csrf_token(cfg, owner="warmup", for_post=True)
+            # ⚠️ Lane share: relay ka priority lane kisi background job
+            #   ka hota hai (bulk-pull / bulk-bags / contact-bulk).
+            #   Warm-up apna alag owner use karega to wait_for_lane()
+            #   LANE_BUSY de dega aur token kabhi nahi milega.
+            #   Is liye CURRENT priority owner ke naam se call karo -
+            #   wait_for_lane() same-owner ko turant jaan deta hai.
+            own = ""
+            try:
+                own = tms.priority_owner() or ""
+            except Exception:
+                own = ""
+            tok = tms.csrf_token(cfg, owner=own or "warmup", for_post=True)
             ok = bool(tok) and len(str(tok)) >= 30
             print("[SERVE] tms warmup: token_len=%s usable=%s"
                   % (len(str(tok or "")), ok), flush=True)
             if ok:
-                return
+                # token thoda jaldi refresh karo (CSRF_TTL ke 70% par)
+                # -> stale token pehle se replace ho jayega
+                time.sleep(max(120, int(tms.CSRF_TTL * 0.7)))
+                tries = 0
+                continue
         except Exception as e:
             print("[SERVE] tms warmup failed: %s: %s"
                   % (type(e).__name__, e), flush=True)
-        time.sleep(20)
+        # pehle 3 try jaldi (20s), phir 2 min gap se
+        time.sleep(20 if tries <= 3 else 120)
 
 
 def main():
