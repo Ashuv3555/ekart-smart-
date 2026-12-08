@@ -366,7 +366,11 @@ def api_prefix_filter():
         raw = p.get("prefix")
     if raw is None:
         raw = p.get("text")
-    prefs = settings.set_exclude_prefixes(raw)
+    # ⚠️ (09-Dec) SAFETY: agar body me "prefixes" key HAI hi nahi to rules
+    #    WIPE mat karo (ek khali POST se saare prefixes gayab ho gaye the).
+    #    Admin saaf karna chahta hai to "prefixes": "" bhejega.
+    if raw is not None or "prefixes" in p or "prefix" in p or "text" in p:
+        settings.set_exclude_prefixes(raw)
 
     # 4th-position rule
     if "pos4" in p:

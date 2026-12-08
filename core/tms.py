@@ -2615,11 +2615,17 @@ def vpn_ready(target=None, stale_minutes=12, timeout=12):
                                   "(HTTP %s)" % cn.get("code"),
                         "canary": cn}
             reason = vpn or "VPN OFF"
+        elif age_min is not None and age_min > stale_minutes:
+            # ⚠️ (09-Dec) STALE HEARTBEAT ko pehle check karo.
+            #    Pehle "degraded" (VPN ON + server HTTP 500) branch pehle
+            #    aata tha -> 188 min purana heartbeat hone par bhi search
+            #    ALLOW ho jati thi -> relay pe 60 s tak atak jati thi.
+            #    Laptop so gaya hai to seedha block (turant 503).
+            ok = False
+            reason = ("worker %s min se stale - heartbeat nahi aaya "
+                      "(laptop band/sleep hai?)" % age_min)
         elif degraded:
             reason = vpn or "worker degraded"
-        elif age_min is not None and age_min > stale_minutes:
-            ok = False
-            reason = "worker %s min se stale" % age_min
         return {"ok": ok, "host": d.get("host"), "vpn": vpn,
                 "last_seen": d.get("last_seen"), "age_min": age_min,
                 "degraded": degraded, "reason": reason}
