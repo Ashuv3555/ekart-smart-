@@ -461,30 +461,95 @@ _JOB = {"state": "idle", "started": "", "finished": "", "deleted": {},
 def hidden_ids():
     """Current exclusion rules se HIDDEN tracking IDs.
 
-    Shipments table + items table dono se (orphan items bhi cover hote
-    hain - jinke shipment row nahi hai).
+    ⚠️ (08-Dec) BUG FIX - bahut important:
+       Pehle ye function `_legacy_exclusion_sql()` ki where-clause use
+       karta tha - wo clause "VISIBLE rakhne wali" hai
+       (`UPPER(shipment_id) NOT LIKE ?`). Isliye ye VISIBLE IDs return
+       karta tha aur "Delete excluded data" GALAT data mita deta tha
+       (user ne 5 baar try kiya -> 3 lakh+ VISIBLE shipments delete ho
+       gaye - backup se recover kiya gaya).
+
+       Ab HIDDEN-ID side table (`hid_ship`) se padhte hain - jo visible
+       ka EXACT complement hai. Orphan items (jinke shipment row nahi)
+       bhi cover hote hain.
     """
     from core import store as _store
+    if not _store.has_exclusion():
+        return []
+    # side tables fresh karo (rule change par rebuild ho jata hai)
+    try:
+        _store._exclusion_sql("shipments")
+        _store._exclusion_sql("items")
+    except Exception:
+        pass
     ids = set()
-    w, p = _store._legacy_exclusion_sql("shipments")
-    if w:
-        try:
-            for sid in sq.shipment_ids(w, p):
-                if sid:
-                    ids.add(sid)
-        except Exception:
-            pass
-    iw, ip = _store._legacy_exclusion_sql("items")
-    if iw:
-        try:
-            conn = sq.connect(sq.DB_FILE)
-            for r in conn.execute("SELECT DISTINCT shipment_id FROM items "
-                                  "WHERE " + iw, list(ip)):
-                if r[0]:
-                    ids.add(r[0])
-        except Exception:
-            pass
+    try:
+        for sid in sq.hidden_shipment_ids():
+            if sid:
+                ids.add(sid)
+    except Exception:
+        pass
+    # orphan items - jinke shipment row hi nahi hai (unka shipment_id
+    # `shipments` table me nahi hai) -> unka data bhi saaf karna hai
+    try:
+        conn = sq.connect(sq.DB_FILE)
+        for r in conn.execute(
+                "SELECT DISTINCT i.shipment_id FROM hid_item h "
+                "JOIN items i ON i.item_key = h.item_key "
+                "WHERE i.shipment_id != '' AND i.shipment_id NOT IN "
+                "(SELECT shipment_id FROM shipments)"):
+            if r[0]:
+                ids.add(r[0])
+    except Exception:
+        pass
     return sorted(ids)
+
+
+def hidden_item_keys():
+    """HIDDEN item keys (item-level rules se)."""
+    try:
+        return sq.hidden_item_keys()
+    except Exception:
+        return []
+
+
+def visible_overlap(ids):
+    """Ye IDs me se kitne abhi VISIBLE hain? (delete se PEHLE ka safety
+    check - 08-Dec ka bada bug isse rokega).
+
+    Returns (count, sample).
+    """
+    ids = [str(i or "").strip() for i in (ids or []) if str(i or "").strip()]
+    if not ids:
+        return 0, []
+    n = 0
+    sample = []
+    try:
+        conn = sq.connect(sq.DB_FILE)
+        for i in range(0, len(ids), 400):
+            part = ids[i:i + 400]
+            qs = ",".join("?" for _ in part)
+            try:
+                c = conn.execute(
+                    "SELECT COUNT(*) FROM shipments WHERE shipment_id IN (%s) "
+                    "AND shipment_id IN (SELECT shipment_id FROM vis_ship)"
+                    % qs, part).fetchone()[0]
+                n += int(c or 0)
+            except Exception:
+                continue
+            if len(sample) < 8:
+                try:
+                    for r in conn.execute(
+                            "SELECT shipment_id FROM shipments "
+                            "WHERE shipment_id IN (%s) AND shipment_id IN "
+                            "(SELECT shipment_id FROM vis_ship) LIMIT 8" % qs,
+                            part):
+                        sample.append(r[0])
+                except Exception:
+                    pass
+    except Exception:
+        return 0, []
+    return n, sample
 
 
 def preview_hidden():
@@ -501,6 +566,10 @@ def preview_hidden():
             "pos4": store.excluded_pos4(),
             "statuses": store.excluded_statuses(),
             "exclude_rto": store.exclude_rto()}
+        try:
+            r["hidden_items"] = sq.hid_count("items")
+        except Exception:
+            r["hidden_items"] = 0
     return r
 
 
@@ -511,7 +580,8 @@ def job_status():
 
 def _run_hidden_job(ids):
     try:
-        r = purge_ids(ids, confirm="DELETE", backup=True)
+        r = purge_ids(ids, confirm="DELETE", backup=True, guard_visible=True,
+                      drop_hidden_items=True)
         _JOB.update({"state": "done" if r.get("ok") else "failed",
                      "finished": _stamp(), "deleted": r.get("deleted") or {},
                      "error": r.get("error") or "", "ids": len(ids)})
@@ -539,6 +609,17 @@ def purge_hidden(confirm=False, backup=True, background=None):
     if _JOB.get("running"):
         return {"ok": False, "error": "A delete job is already running",
                 "job": job_status()}
+    # ⚠️ SAFETY (08-Dec): ye set RULES se aaya hai - agar galti se koi
+    # VISIBLE ID isme aa gaya to delete mat karo. Isi check ne aaj ka
+    # bada data-loss rok diya hai.
+    vis_n, vis_sample = visible_overlap(ids)
+    if vis_n:
+        return {"ok": False,
+                "error": "Safety stop: %d of the %d excluded tracking IDs are "
+                         "actually VISIBLE - nothing was deleted. The "
+                         "exclusion index needs a refresh (Retry)."
+                         % (vis_n, len(ids)),
+                "visible_overlap": vis_n, "sample": vis_sample[:8]}
     if background is None:
         background = len(ids) > 5000
     if not background:
@@ -546,7 +627,8 @@ def purge_hidden(confirm=False, backup=True, background=None):
                      "deleted": {}, "error": "", "ids": len(ids),
                      "running": True})
         try:
-            r = purge_ids(ids, confirm="DELETE", backup=backup)
+            r = purge_ids(ids, confirm="DELETE", backup=backup,
+                          guard_visible=True, drop_hidden_items=True)
         finally:
             _JOB["running"] = False
         _JOB.update({"state": "done" if r.get("ok") else "failed",
@@ -562,7 +644,43 @@ def purge_hidden(confirm=False, backup=True, background=None):
             "job": job_status()}
 
 
+def _purge_hidden_item_rows():
+    """HIDDEN item rows delete karo (jinke shipment VISIBLE hai).
+
+    ⚠️ (08-Dec) shipment-level hidden shipments to `purge_ids()` me
+    already delete ho jaate hain (unke saare items bhi). Ye function
+    sirf BAAKI hidden items hatata hai - taaki VISIBLE shipment ka
+    data delete na ho.
+    """
+    try:
+        keys = hidden_item_keys()
+    except Exception:
+        return 0
+    if not keys:
+        return 0
+    try:
+        return sq.delete_item_keys(keys)
+    except Exception:
+        return 0
+
+
 # ── EXACT ID DELETE (list se selected tracking IDs) ─────────────────────
+def _count_in(conn, table, col, want, chunk=400):
+    """Kitne rows ka `col` `want` set me hai (chunked IN - index backed)."""
+    n = 0
+    ids = list(want)
+    try:
+        for i in range(0, len(ids), chunk):
+            part = ids[i:i + chunk]
+            qs = ",".join("?" for _ in part)
+            sql = ("SELECT COUNT(*) FROM %s WHERE %s IN (%s)"
+                   % (table, col, qs))
+            n += int(conn.execute(sql, part).fetchone()[0] or 0)
+    except Exception:
+        pass
+    return n
+
+
 def preview_ids(ids):
     """Ye kya kya delete hoga - counts (kuch delete nahi hota)."""
     ids = [str(i or "").strip() for i in (ids or []) if str(i or "").strip()]
@@ -572,9 +690,29 @@ def preview_ids(ids):
     m = lambda sid: sid in want
     store.load()
     st = store.load()
-    shipments = [sid for sid in sq.shipment_ids() if m(sid)]
-    item_ids = [i for i in sq.item_shipment_ids() if m(i)]
-    detail = [k for k in sq.detail_ids() if m(k)]
+    # ⚡ (08-Dec) counts SQL se (index backed) - pehle poori table ke rows
+    # Python me laate the (1M+ rows -> preview 30+ s).
+    try:
+        conn = sq.connect(sq.DB_FILE)
+        n_ship = _count_in(conn, "shipments", "shipment_id", want)
+        n_item = _count_in(conn, "items", "shipment_id", want)
+    except Exception:
+        n_ship = len([s for s in sq.shipment_ids() if m(s)])
+        n_item = len([s for s in sq.item_shipment_ids() if m(s)])
+    try:
+        pconn = sq.connect(sq.PII_FILE)
+        n_detail = _count_in(pconn, "detail", "shipment_id", want)
+    except Exception:
+        n_detail = len([k for k in sq.detail_ids() if m(k)])
+    sample = []
+    try:
+        conn = sq.connect(sq.DB_FILE)
+        q = ",".join("?" for _ in list(want)[:200])
+        sample = [r[0] for r in conn.execute(
+            "SELECT shipment_id FROM shipments WHERE shipment_id IN (%s) "
+            "LIMIT 12" % q, list(list(want)[:200]))]
+    except Exception:
+        pass
     bag_links = 0
     bags_hit = 0
     for b in st["bags"] or []:
@@ -602,23 +740,34 @@ def preview_ids(ids):
     except Exception:
         bridges = {}
     bridge_hit = [k for k in bridges if m(k)]
+    total_ship = sq.shipment_count()
     return {
         "ok": True, "requested": len(ids),
-        "shipments": len(shipments),
-        "shipments_total": sq.shipment_count(),
-        "items": len(item_ids), "detail_pii": len(detail),
+        "shipments": n_ship,
+        "shipments_total": total_ship,
+        "shipments_remaining": max(0, total_ship - n_ship),
+        "items": n_item, "detail_pii": n_detail,
         "bags": bags_hit, "bag_links": bag_links,
         "assignments": len(assign_hit), "lead_status": len(status_hit),
         "calls": call_rows, "bridge": len(bridge_hit),
-        "total_records": (len(shipments) + len(item_ids) + len(detail)
+        "total_records": (n_ship + n_item + n_detail
                           + len(assign_hit) + len(status_hit) + call_rows
                           + len(bridge_hit) + bag_links),
-        "sample": sorted(shipments[:12]),
+        "sample": sorted(sample)[:12],
     }
 
 
-def purge_ids(ids, confirm=False, backup=True):
-    """Ye EXACT tracking IDs sab data se delete karo."""
+def purge_ids(ids, confirm=False, backup=True, guard_visible=False,
+              drop_hidden_items=False):
+    """Ye EXACT tracking IDs sab data se delete karo.
+
+    `guard_visible=True`   -> safety check: agar in IDs me se koi abhi
+                               VISIBLE hai to delete BAND (kuch nahi mita).
+                               Ye "Delete excluded data" path par lagta
+                               hai - 08-Dec ka data-loss yahi check rokega.
+    `drop_hidden_items=True` -> baaki hidden item rows bhi hatao
+                               (sirf hidden-purge path me).
+    """
     ids = [str(i or "").strip() for i in (ids or []) if str(i or "").strip()]
     if not ids:
         return {"ok": False, "error": "No tracking IDs selected"}
@@ -628,17 +777,31 @@ def purge_ids(ids, confirm=False, backup=True):
                          % len(ids)}
     if str(confirm).strip().upper() != "DELETE":
         return {"ok": False, "error": "Type DELETE exactly to confirm"}
+    if guard_visible:
+        vis_n, vis_sample = visible_overlap(ids)
+        if vis_n:
+            return {"ok": False,
+                    "error": "Safety stop: %d of the selected tracking IDs "
+                             "are VISIBLE - nothing was deleted." % vis_n,
+                    "visible_overlap": vis_n, "sample": vis_sample[:8]}
     want = set(ids)
     m = lambda sid: sid in want
     with _lock:
         out = {"ok": True, "deleted": {}, "backup": "", "ids": len(ids)}
-        rows = [sid for sid in sq.shipment_ids() if m(sid)]
+        # ⚡ index-backed fetch (poora table scan nahi - crores of rows
+        # par bhi fast)
+        rows = sq.shipment_ids_in(ids)
         gone_ship = 0
         gone_items = 0
         if rows:
             r = sq.delete_shipment_ids(rows)
             gone_ship = r.get("shipments", 0)
             gone_items = r.get("items", 0)
+        # ⚡ (08-Dec) items jo HIDDEN hain par unke shipment VISIBLE hai
+        # (e.g. shipment ke ek item 'Delivered') -> sirf wo item row hatao,
+        # shipment nahi (shipment to user ko dikhta hai).
+        if drop_hidden_items:
+            gone_items += _purge_hidden_item_rows()
         try:
             from core import store as _store
             _store.clear_cache()

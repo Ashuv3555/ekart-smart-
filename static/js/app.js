@@ -5350,7 +5350,10 @@ async function pePreview() {
     ].filter(Boolean).join('  ·  ');
     const rows = [
       ['Shipments', r.shipments, 'of ' + r.shipments_total + ' — ' +
-        r.shipments_remaining + ' will stay'],
+        (r.shipments_remaining !== undefined && r.shipments_remaining !== null
+          ? r.shipments_remaining.toLocaleString('en-IN')
+          : (r.shipments_total - (r.shipments || 0)).toLocaleString('en-IN'))
+        + ' will stay'],
       ['Items', r.items, 'item rows'],
       ['Bag links', r.bag_links, r.bags + ' bag(s) affected'],
       ['Customer details (PII)', r.detail_pii, 'names / addresses'],

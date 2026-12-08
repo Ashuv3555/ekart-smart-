@@ -1205,9 +1205,11 @@ def api_bags():
     rows, index = store.bag_dataset()
     q = (request.args.get("q") or "").strip().lower()
     active = store.has_exclusion()
-    # ⚡ (08-Dec) visible-ID map EK BAAR banao (12,766 bags ke liye
-    # dobara signature check karne se ~1.5s lag rahe the)
-    vmap = store.visible_map() if active else None
+    # ⚡ (08-Dec) #3 - SCALABLE: poore dataset ka visible-map request me
+    # banana O(total links) tha (crores of rows par minute). Ab:
+    #   1) filter + pagination PEHLE (metadata only - O(bags))
+    #   2) visible IDs sirf PAGE ke bags ke liye (O(page))
+    #   3) summary background me refresh hoti hai (store.bag_summary)
     out = []
     for b in rows:
         if q and q not in (str(b.get("bag_tracking_id")) + " "
@@ -1215,19 +1217,21 @@ def api_bags():
                            + str(b.get("destination_hub_name")) + " "
                            + str(b.get("current_hub_name"))).lower():
             continue
-        bb = dict(b)
-        if active:
-            ids = store.bag_visible_ids(b, vmap)
-            bb["hidden_count"] = len(b.get("shipment_ids") or []) - len(ids)
-            bb["shipment_ids"] = ids
-            bb["shipment_count"] = len(ids)
-        out.append(bb)
+        out.append(dict(b))
     out = _filter_rows(out, ("bag_tracking_id", "source_hub_name",
                              "destination_hub_name", "current_hub_name",
                              "bag_status"))
     pg = _paginate(out)
-    pg["bags"] = pg["rows"]
-    pg["summary"] = store.bag_summary(vmap)
+    page_rows = pg["rows"]
+    if active:
+        for bb in page_rows:
+            # vmap = {} -> direct compute (sirf is bag ke links)
+            ids = store.bag_visible_ids(bb, {})
+            bb["hidden_count"] = len(bb.get("shipment_ids") or []) - len(ids)
+            bb["shipment_ids"] = ids
+            bb["shipment_count"] = len(ids)
+    pg["bags"] = page_rows
+    pg["summary"] = store.bag_summary()
     return jsonify(pg)
 
 
@@ -5299,6 +5303,42 @@ def _auto_resume_pull():
     _resume_scheduler()
 
 
+def _warm_exclusion_index():
+    """Startup par visible/hidden side tables + breakdown BUILD karo.
+
+    ⚠️ (08-Dec) pehle ye kaam PEHLE request par hota tha -> '/api/meta'
+    75 s hang karta tha (poora table scan). Ab app start hone ke baad
+    background me build hota hai - user ko koi request slow nahi milti.
+
+    Side tables ke baad 'Delete excluded data' bhi sahi kaam karta hai
+    (pehle hidden set khali tha).
+    """
+    if os.environ.get("EKART_SCHEDULERS", "1") == "0":
+        return                      # selftest - background kaam band
+    time.sleep(8)
+    try:
+        store.load()
+    except Exception:
+        pass
+    for _tbl in ("shipments", "items"):
+        try:
+            store._exclusion_sql(_tbl)
+        except Exception as e:
+            print("[VIS] warmup %s failed: %s: %s"
+                  % (_tbl, type(e).__name__, e), flush=True)
+    try:
+        store.exclusion_breakdown()
+    except Exception:
+        pass
+    # bags summary bhi warm karo - pehla /api/bags request zero na dikhaye
+    try:
+        store.warm_bag_summary()
+    except Exception as e:
+        print("[VIS] warmup bag summary failed: %s: %s"
+              % (type(e).__name__, e), flush=True)
+    print("[VIS] exclusion index warm-up done", flush=True)
+
+
 def _brief(obj, n=260):
     """Log me state ka CHHOTA summary.
 
@@ -5369,6 +5409,10 @@ def _resume_scheduler():
 
 
 threading.Thread(target=_auto_resume_pull, daemon=True).start()
+# ⚡ (08-Dec) visible/hidden side tables + breakdown background me build
+# (pehla request 75 s hang karta tha - ab koi request slow nahi)
+if os.environ.get("EKART_SCHEDULERS", "1") != "0":
+    threading.Thread(target=_warm_exclusion_index, daemon=True).start()
 
 
 # ── BACKGROUND SCHEDULERS (backup, sheet mirror, daily summary, retry) ───

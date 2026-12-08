@@ -24,9 +24,9 @@ import threading
 import time
 
 try:
-    from core import paths
+    from core import paths, rules
 except ImportError:                     # direct module import
-    from . import paths  # type: ignore
+    from . import paths, rules  # type: ignore
 
 DATA_DIR = paths.DATA_DIR
 PRIVATE_DIR = paths.PRIVATE_DIR
@@ -100,6 +100,19 @@ CREATE INDEX IF NOT EXISTS ix_items_order ON items(order_id);
 -- (COUNT 0.001s, GROUP BY 0.010s -> 100-800x faster).
 CREATE TABLE IF NOT EXISTS vis_ship (shipment_id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS vis_item (item_key TEXT PRIMARY KEY);
+
+-- ⚡ (08-Dec) HIDDEN-ID side tables - visible ke EXACT complement.
+-- "Delete excluded data" feature inhe use karti hai: hidden IDs ko
+-- index-backed tarike se nikalna ho to `shipments NOT IN vis_ship`
+-- (poora table scan) nahi, seedha `hid_ship` se padhna hai.
+-- Ye bhi ingest ke time INCREMENTALLY maintain hote hain.
+CREATE TABLE IF NOT EXISTS hid_ship (shipment_id TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS hid_item (item_key TEXT PRIMARY KEY);
+-- status/RTO-only hidden IDs (bags view ke liye - derived + raw status)
+CREATE TABLE IF NOT EXISTS hidstat_ship (shipment_id TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS hidstat_item (item_key TEXT PRIMARY KEY);
+CREATE INDEX IF NOT EXISTS ix_vis_item_ship ON vis_item(shipment_id);
+CREATE INDEX IF NOT EXISTS ix_hid_item_ship ON hid_item(shipment_id);
 
 CREATE TABLE IF NOT EXISTS meta (
   k TEXT PRIMARY KEY,
@@ -204,21 +217,14 @@ HUB_FIELDS = ("delivery_hub", "current_hub", "bag_source_hub",
               "first_assigned_hub", "first_recieve_hub", "hub_name")
 
 # SQL expression - derived status (filters + facets + counts ke liye)
-STATUS_EXPR = (
-    "CASE WHEN UPPER(IFNULL(delivery_hub,'')) LIKE '%MPHUB%' "
-    "OR UPPER(IFNULL(current_hub,'')) LIKE '%MPHUB%' "
-    "THEN 'Marked RTO' ELSE status END")
-GROUP_EXPR = (
-    "CASE WHEN UPPER(IFNULL(delivery_hub,'')) LIKE '%MPHUB%' "
-    "OR UPPER(IFNULL(current_hub,'')) LIKE '%MPHUB%' "
-    "THEN 'RTO' ELSE status_group END")
+# ⚠️ (08-Dec) definitions `core/rules.py` me hain (single source of truth)
+#    - wahi se row-level evaluation bhi aata hai, to SQL aur Python
+#      kabhi mismatch nahi kar sakte.
+STATUS_EXPR = rules.STATUS_SHIP_SQL
+GROUP_EXPR = rules.GROUP_SHIP_SQL
 # items table me current_hub column nahi hai - sirf delivery_hub
-ITEM_STATUS_EXPR = (
-    "CASE WHEN UPPER(IFNULL(delivery_hub,'')) LIKE '%MPHUB%' "
-    "THEN 'Marked RTO' ELSE status END")
-ITEM_GROUP_EXPR = (
-    "CASE WHEN UPPER(IFNULL(delivery_hub,'')) LIKE '%MPHUB%' "
-    "THEN 'RTO' ELSE status_group END")
+ITEM_STATUS_EXPR = rules.STATUS_ITEM_SQL
+ITEM_GROUP_EXPR = rules.GROUP_ITEM_SQL
 
 
 def is_mphub(row):
@@ -360,7 +366,10 @@ def upsert_shipments(rows):
             "bag_shipments_in_batch=excluded.bag_shipments_in_batch, "
             "q=excluded.q, row_json=excluded.row_json"
             % (SHIP_COLS, ",".join("?" for _ in range(21))), payload)
+        # ⚡ visible/hidden side tables INCREMENTALLY update (O(new rows))
+        vis_sync_shipments(conn, rows)
         bump_data_version(conn)
+        vis_watermark_set(data_version(conn))
         conn.commit()
     new = len([i for i in ids if i not in existing])
     return {"new": new, "updated": len(ids) - new, "total": len(ids)}
@@ -384,7 +393,10 @@ def upsert_items(items):
             "item_price=excluded.item_price, total_price=excluded.total_price, "
             "q=excluded.q, row_json=excluded.row_json"
             % (ITEM_COLS, ",".join("?" for _ in range(13))), payload)
+        # ⚡ visible/hidden side tables INCREMENTALLY update (O(new rows))
+        vis_sync_items(conn, items)
         bump_data_version(conn)
+        vis_watermark_set(data_version(conn))
         conn.commit()
     return {"total": len(items)}
 
@@ -546,12 +558,18 @@ def get_meta(key, default=None):
 # items     vis_item     item_key      (per-ITEM status rule ke liye)
 VIS_TABLES = {"shipments": ("vis_ship", "shipment_id"),
               "items": ("vis_item", "item_key")}
+# hidden-ID side tables (visible ka exact complement)
+HID_TABLES = {"shipments": ("hid_ship", "shipment_id"),
+              "items": ("hid_item", "item_key")}
+# status/RTO-only hidden tables (bags view ke liye)
+HSTAT_TABLES = {"shipments": ("hidstat_ship", "shipment_id"),
+                "items": ("hidstat_item", "item_key")}
 _VIS_SIG_KEY = {"shipments": "vis_ship_sig", "items": "vis_item_sig"}
 
 
-def data_version():
+def data_version(conn=None):
     """Data-change counter (meta table - instant read, no scan)."""
-    conn = connect(DB_FILE)
+    conn = conn or connect(DB_FILE)
     try:
         r = conn.execute("SELECT v FROM meta WHERE k='data_ver'").fetchone()
         return int(r[0]) if r and r[0] else 0
@@ -600,20 +618,217 @@ def vis_rebuild(kind, where="", params=()):
     Ye ek hi transaction me DELETE + INSERT karta hai - readers ko
     purana (ya naya) consistent snapshot dikhta hai (WAL mode).
     """
+    n, _ = vis_rebuild_all(kind, where, params)
+    return n
+
+
+def vis_rebuild_all(kind, where="", params=(), hid_where="", hid_params=(),
+                    stat_where="", stat_params=()):
+    """VISIBLE + HIDDEN side tables ek hi transaction me rebuild.
+
+    ⚠️ Dono ek saath rebuild hote hain warna beech me 'visible' aur
+    'hidden' sets disagree kar sakte hain (aur DELETE galat data
+    mita deta hai - 08-Dec ka bada bug).
+
+    Returns (visible_count, hidden_count).
+    """
     tbl, key = VIS_TABLES[kind]
+    hid_tbl, hid_key = HID_TABLES[kind]
+    stat_tbl, stat_key = HSTAT_TABLES[kind]
     conn = connect(DB_FILE)
     with _write_lock:
         conn.execute("CREATE TABLE IF NOT EXISTS %s (%s TEXT PRIMARY KEY)"
                      % (tbl, key))
+        conn.execute("CREATE TABLE IF NOT EXISTS %s (%s TEXT PRIMARY KEY)"
+                     % (hid_tbl, hid_key))
+        conn.execute("CREATE TABLE IF NOT EXISTS %s (%s TEXT PRIMARY KEY)"
+                     % (stat_tbl, stat_key))
         conn.execute("DELETE FROM %s" % tbl)
+        conn.execute("DELETE FROM %s" % hid_tbl)
+        conn.execute("DELETE FROM %s" % stat_tbl)
         if where:
             conn.execute("INSERT INTO %s (%s) SELECT %s FROM %s WHERE %s"
                          % (tbl, key, key, kind, where), list(params))
         else:
             conn.execute("INSERT INTO %s (%s) SELECT %s FROM %s"
                          % (tbl, key, key, kind))
+        if hid_where:
+            conn.execute("INSERT INTO %s (%s) SELECT %s FROM %s WHERE %s"
+                         % (hid_tbl, hid_key, hid_key, kind, hid_where),
+                         list(hid_params))
+        if stat_where:
+            conn.execute("INSERT INTO %s (%s) SELECT %s FROM %s WHERE %s"
+                         % (stat_tbl, stat_key, stat_key, kind, stat_where),
+                         list(stat_params))
         conn.commit()
-    return vis_count(kind)
+    return vis_count(kind), hid_count(kind)
+
+
+# ── INCREMENTAL side-table maintenance (08-Dec speed fix #2) ────────────
+# Pehle har bulk-ingest ke baad side table PURI tarah rebuild hoti thi
+# (O(total rows)) -> 3 lakh row par 75 s, aur crores of rows par minutes
+# (='/api/meta' 75 s hang). Ab naye rows ka visibility ingest ke time
+# hi decide karke side tables me daal diya jata hai -> O(new rows) only.
+#
+#   vis_ship / vis_item  -> visible IDs   (list queries yahan se filter)
+#   hid_ship / hid_item  -> hidden IDs    ("Delete excluded data" yahan se)
+#
+# Dono tables hamesha ek doosre ka complement rehte hain.
+def _chunks(seq, n=500):
+    seq = list(seq)
+    for i in range(0, len(seq), n):
+        yield seq[i:i + n]
+
+
+def _side_fill(conn, tbl, key, ids):
+    """IDs ko side table me daalo (INSERT OR IGNORE)."""
+    for part in _chunks(ids, 500):
+        if not part:
+            continue
+        try:
+            conn.executemany(
+                "INSERT OR IGNORE INTO %s (%s) VALUES (?)" % (tbl, key),
+                [(x,) for x in part])
+        except Exception as e:
+            # ⚠️ (08-Dec) pehle ye error CHHUPATA tha - side tables
+            # chup-chaap khali reh jaati thi (galat data delete ka risk).
+            print("[VIS] side fill failed (%s.%s): %s" % (tbl, key, e),
+                  flush=True)
+
+
+def _side_drop(conn, tbl, key, ids):
+    """IDs ko side table se hatao."""
+    for part in _chunks(ids, 500):
+        if not part:
+            continue
+        try:
+            qs = ",".join("?" for _ in part)
+            conn.execute("DELETE FROM %s WHERE %s IN (%s)" % (tbl, key, qs),
+                         part)
+        except Exception as e:
+            print("[VIS] side drop failed (%s.%s): %s" % (tbl, key, e),
+                  flush=True)
+
+
+def _side_sync_pair(conn, kind, vis_ids, hid_ids, stat_ids=None):
+    """vis_* aur hid_* tables ko ek hi transaction me update karo.
+
+    `stat_ids` -> status/RTO rule se hidden IDs (hidstat_* table).
+    """
+    tbl, key = VIS_TABLES[kind]
+    hid_tbl, hid_key = HID_TABLES[kind]
+    stat_tbl, stat_key = HSTAT_TABLES[kind]
+    with _write_lock:
+        _side_fill(conn, tbl, key, vis_ids)
+        _side_drop(conn, tbl, key, hid_ids)
+        _side_fill(conn, hid_tbl, hid_key, hid_ids)
+        _side_drop(conn, hid_tbl, hid_key, vis_ids)
+        # status/RTO-only table: sirf status rule se hidden IDs
+        if stat_ids is not None:
+            _side_fill(conn, stat_tbl, stat_key, stat_ids)
+            _side_drop(conn, stat_tbl, stat_key, vis_ids)
+            _side_drop(conn, stat_tbl, stat_key,
+                       [i for i in hid_ids if i not in set(stat_ids)])
+
+
+def vis_sync_shipments(conn, rows):
+    """Upsert hone wale shipment rows -> side tables update (O(new rows))."""
+    vis = []
+    hid = []
+    stat = []
+    for r in (rows or []):
+        sid = str(r.get("shipment_id") or "")
+        if not sid:
+            continue
+        try:
+            ok = rules.shipment_visible(r)
+        except Exception:
+            ok = True          # fail-safe: visible (data dikhega, delete nahi)
+        (vis if ok else hid).append(sid)
+        try:
+            if rules.status_hidden_full(r, item=False):
+                stat.append(sid)
+        except Exception:
+            pass
+    if not vis and not hid:
+        return 0
+    _side_sync_pair(conn, "shipments", vis, hid, stat)
+    return len(vis) + len(hid)
+
+
+def vis_sync_items(conn, items):
+    """Upsert hone wale item rows -> side tables update (O(new rows))."""
+    vis = []
+    hid = []
+    stat = []
+    for it in (items or []):
+        if not it.get("shipment_id"):
+            continue
+        key = "%s|%s" % (str(it.get("shipment_id") or ""),
+                         str(it.get("item_id") or ""))
+        try:
+            ok = rules.item_visible(it)
+        except Exception:
+            ok = True          # fail-safe: visible
+        (vis if ok else hid).append(key)
+        try:
+            if rules.status_hidden_full(it, item=True):
+                stat.append(key)
+        except Exception:
+            pass
+    if not vis and not hid:
+        return 0
+    _side_sync_pair(conn, "items", vis, hid, stat)
+    return len(vis) + len(hid)
+
+
+def vis_watermark_get():
+    """Side tables kis data-version tak sync hain."""
+    conn = connect(DB_FILE)
+    try:
+        r = conn.execute("SELECT v FROM meta WHERE k='vis_watermark'").fetchone()
+        return int(r[0]) if r and r[0] else 0
+    except Exception:
+        return 0
+
+
+def vis_watermark_set(ver, conn=None):
+    own = conn is None
+    conn = conn or connect(DB_FILE)
+    try:
+        conn.execute("INSERT INTO meta (k, v) VALUES ('vis_watermark', ?) "
+                     "ON CONFLICT(k) DO UPDATE SET v=excluded.v", (str(ver),))
+        if own:
+            conn.commit()
+        return True
+    except Exception:
+        return False
+
+
+def hidden_shipment_ids():
+    """HIDDEN shipment IDs (side table se - index backed, O(hidden))."""
+    conn = connect(DB_FILE)
+    try:
+        return [r[0] for r in conn.execute(
+            "SELECT shipment_id FROM hid_ship WHERE shipment_id != ''")]
+    except Exception:
+        return []
+
+
+def hidden_item_shipment_ids():
+    """HIDDEN items ke shipment IDs (orphan items bhi - jinke shipment
+    row nahi hai)."""
+    conn = connect(DB_FILE)
+    out = []
+    try:
+        for r in conn.execute(
+                "SELECT DISTINCT shipment_id FROM hid_item "
+                "WHERE shipment_id != ''"):
+            if r[0]:
+                out.append(r[0])
+    except Exception:
+        pass
+    return out
 
 
 def vis_count(kind):
@@ -626,9 +841,24 @@ def vis_count(kind):
         return 0
 
 
+def hid_count(kind):
+    """Side table me kitne HIDDEN IDs hain."""
+    conn = connect(DB_FILE)
+    try:
+        return int(conn.execute("SELECT COUNT(*) FROM %s"
+                                % HID_TABLES[kind][0]).fetchone()[0])
+    except Exception:
+        return 0
+
+
 # ── deletes ──────────────────────────────────────────────────────────────
 def delete_shipment_ids(ids):
-    """Ye tracking IDs hata do (shipments + items)."""
+    """Ye tracking IDs hata do (shipments + items).
+
+    ⚠️ (08-Dec) visible/hidden side tables bhi saaf karne hain - warna
+    stale IDs rehte hain aur "Delete excluded data" galat set delete
+    karta hai (08-Dec ka bada bug isi wajah se hua tha).
+    """
     ids = [str(i) for i in (ids or []) if str(i or "").strip()]
     if not ids:
         return {"shipments": 0, "items": 0}
@@ -645,9 +875,73 @@ def delete_shipment_ids(ids):
             cur = conn.execute("DELETE FROM items WHERE shipment_id IN (%s)"
                                % qs, part)
             gone_i += cur.rowcount or 0
+            # side tables - deleted IDs ka hisaab hatao
+            for tbl, key in (("vis_ship", "shipment_id"),
+                             ("hid_ship", "shipment_id"),
+                             ("vis_item", "shipment_id"),
+                             ("hid_item", "shipment_id")):
+                try:
+                    conn.execute("DELETE FROM %s WHERE %s IN (%s)"
+                                 % (tbl, key, qs), part)
+                except Exception:
+                    pass
         bump_data_version(conn)
+        vis_watermark_set(data_version(conn), conn)
         conn.commit()
     return {"shipments": gone_s, "items": gone_i}
+
+
+def delete_item_keys(keys):
+    """Ye item keys hata do (sirf item rows - shipment row nahi)."""
+    keys = [str(k) for k in (keys or []) if str(k or "").strip()]
+    if not keys:
+        return 0
+    conn = connect(DB_FILE)
+    gone = 0
+    with _write_lock:
+        for i in range(0, len(keys), 500):
+            part = keys[i:i + 500]
+            qs = ",".join("?" for _ in part)
+            try:
+                cur = conn.execute("DELETE FROM items WHERE item_key IN (%s)"
+                                   % qs, part)
+                gone += cur.rowcount or 0
+            except Exception:
+                pass
+            for tbl in ("vis_item", "hid_item"):
+                try:
+                    conn.execute("DELETE FROM %s WHERE item_key IN (%s)"
+                                 % (tbl, qs), part)
+                except Exception:
+                    pass
+        bump_data_version(conn)
+        vis_watermark_set(data_version(conn), conn)
+        conn.commit()
+    return gone
+
+
+def hidden_item_keys():
+    """HIDDEN item keys (side table se - index backed)."""
+    conn = connect(DB_FILE)
+    try:
+        return [r[0] for r in conn.execute("SELECT item_key FROM hid_item")]
+    except Exception:
+        return []
+
+
+def hidden_status_ids():
+    """STATUS / RTO rule se hidden shipment IDs (index-backed).
+
+    ⚡ (08-Dec) pehle ye poore table ka scan karta tha (STATUS_EXPR
+    expression) -> crores of rows par minutes. Ab `hidstat_ship` side
+    table se padhta hai.
+    """
+    conn = connect(DB_FILE)
+    try:
+        return set(r[0] for r in conn.execute(
+            "SELECT shipment_id FROM hidstat_ship WHERE shipment_id != ''"))
+    except Exception:
+        return set()
 
 
 def delete_detail_ids(ids):
@@ -862,6 +1156,31 @@ def item_shipment_ids():
             yield r[0]
     except Exception:
         return
+
+
+def shipment_ids_in(ids):
+    """Ye tracking IDs jo `shipments` table me hain (index-backed).
+
+    ⚡ (08-Dec) pehle `for sid in sq.shipment_ids() if sid in want` -
+    poora table scan + Python set lookup. Crores of rows par bahut slow.
+    Ab chunked `IN` query -> primary key index use hota hai.
+    """
+    ids = [str(i) for i in (ids or []) if str(i or "").strip()]
+    if not ids:
+        return []
+    out = []
+    conn = connect(DB_FILE)
+    for i in range(0, len(ids), 400):
+        part = ids[i:i + 400]
+        qs = ",".join("?" for _ in part)
+        try:
+            for r in conn.execute(
+                    "SELECT shipment_id FROM shipments WHERE shipment_id IN "
+                    "(%s)" % qs, part):
+                out.append(r[0])
+        except Exception:
+            continue
+    return out
 
 
 def detail_ids():

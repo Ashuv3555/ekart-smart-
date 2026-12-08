@@ -24,17 +24,23 @@ import time
 try:                                    # package import
     from core import match as matcher
     from core import paths
+    from core import rules
     from core import settings as settings_mod
     from core import sq
 except ImportError:                     # direct module import
     from . import match as matcher  # type: ignore
     from . import paths  # type: ignore
+    from . import rules  # type: ignore
     from . import settings as settings_mod  # type: ignore
     from . import sq  # type: ignore
 
 DATA_DIR = paths.DATA_DIR
 
-_lock = threading.Lock()
+# ⚠️ (08-Dec) RLock (re-entrant) zaroori hai: background threads
+# (bag-summary / exclusion-breakdown / warm-up) ke andar `load()` /
+# `bag_dataset()` call hote hain jo dobara `_lock` le lete hain.
+# Plain Lock me -> self-deadlock -> poora app hang (08-Dec incident).
+_lock = threading.RLock()
 _state = {"shipments": None, "items": None, "meta": {}, "detail": None,
           "bags": [], "bag_index": {}, "loaded_at": None, "by_id": None}
 _migrated = {"shipments": False, "pii": False}
@@ -59,29 +65,12 @@ def _legacy_exclusion_sql(table="shipments"):
        (`UPPER(shipment_id) NOT LIKE ?`, `SUBSTR(...)`) -> 3 lakh+ row ka
        FULL SCAN. Sirf side-table BANANE ke liye use hoti hai - normal
        queries `_exclusion_sql()` (fast path) use karti hain.
+
+    Definition `core/rules.py` me hai (single source of truth) - wahi
+    row-level evaluation bhi deta hai, to SQL aur Python kabhi mismatch
+    nahi kar sakte.
     """
-    parts = []
-    params = []
-    prefixes, pos4 = exclusion_rules()
-    for p in prefixes:
-        parts.append("UPPER(shipment_id) NOT LIKE ?")
-        params.append(p + "%")
-    for ch in pos4:
-        parts.append("SUBSTR(UPPER(shipment_id),4,1) <> ?")
-        params.append(ch)
-    expr = sq.STATUS_EXPR if table == "shipments" else sq.ITEM_STATUS_EXPR
-    # status-wise exclusion (admin settings)
-    sts = settings_mod.exclude_statuses()
-    if sts:
-        marks = ",".join("?" for _ in sts)
-        parts.append("%s NOT IN (%s)" % (expr, marks))
-        params.extend(sts)
-    # RTO rule - "Marked RTO" / RTO status wale order kaam ke nahi
-    if settings_mod.exclude_rto():
-        parts.append("UPPER(%s) NOT LIKE '%%RTO%%'" % expr)
-    if not parts:
-        return "", []
-    return " AND ".join(parts), params
+    return rules.legacy_where(table)
 
 
 # ⚡ (08-Dec) WEB-SPEED FIX - index-backed exclusion filtering.
@@ -96,8 +85,12 @@ def _legacy_exclusion_sql(table="shipments"):
 #           (results same rehte hain - sirf speed slow).
 _VIS_LOCK = threading.RLock()
 _VIS_MIN_GAP = 15.0        # do rebuild ke beech kam se kam gap (seconds)
+# side-table format version - isme change = signature badlegi = rebuild.
+# (08-Dec) v2: hid_ship / hid_item / hidstat_* tables add hui.
+_VIS_FORMAT = "v2"
 _VIS_STATE = {"shipments": {"at": 0.0, "sig": ""},
               "items": {"at": 0.0, "sig": ""}}
+_VIS_BG = {"running": False, "at": 0.0, "table": "", "error": ""}
 
 
 def _vis_rules_sig():
@@ -106,29 +99,35 @@ def _vis_rules_sig():
     ⚠️ DB path bhi shaamil hai - test / multi-DB scenarios me same rules
        par do alag DB ho sakte hain (side table per-DB hoti hai).
     """
-    prefixes, pos4 = exclusion_rules()
-    sts = settings_mod.exclude_statuses()
-    rto = settings_mod.exclude_rto()
-    return "|".join([str(sq.DB_FILE), ",".join(prefixes), ",".join(pos4),
-                     ",".join(sts), "1" if rto else "0"])
+    return "%s|%s|%s" % (sq.DB_FILE, _VIS_FORMAT, rules.sig())
 
 
-def _vis_rebuild(table, rules, dver):
-    """Visible side table rebuild (thread-safe - ek thread kare)."""
+def _vis_rebuild(table, rules_sig, dver):
+    """Visible + HIDDEN side tables rebuild (thread-safe - ek thread kare).
+
+    ⚠️ (08-Dec) dono tables EK HI transaction me rebuild hoti hain -
+    warna beech me 'visible' aur 'hidden' sets disagree kar sakte hain
+    aur DELETE galat data mita deta hai.
+    """
     with _VIS_LOCK:
-        full = "%s#%s" % (rules, dver)
+        full = "%s#%s" % (rules_sig, dver)
         st = _VIS_STATE[table]
         if st["sig"] == full:
             return True                   # already fresh (in-process)
-        where, params = _legacy_exclusion_sql(table)
+        where, params = rules.legacy_where(table)
+        hid_where, hid_params = rules.hidden_where(table)
+        stat_where, stat_params = rules.status_hidden_where(table)
         t0 = time.time()
         try:
-            n = sq.vis_rebuild(table, where, params)
+            nv, nh = sq.vis_rebuild_all(table, where, params,
+                                        hid_where, hid_params,
+                                        stat_where, stat_params)
             sq.vis_sig_set(table, full)
+            sq.vis_watermark_set(dver)
             st["sig"] = full
             st["at"] = time.time()
-            print("[VIS] %s visible IDs rebuilt: %d (%.2fs)"
-                  % (table, n, time.time() - t0), flush=True)
+            print("[VIS] %s rebuilt: visible=%d hidden=%d (%.2fs)"
+                  % (table, nv, nh, time.time() - t0), flush=True)
             return True
         except Exception as e:
             print("[VIS] %s rebuild failed (%s) - legacy SQL pe fallback"
@@ -137,27 +136,80 @@ def _vis_rebuild(table, rules, dver):
             return False
 
 
-def _fast_exclusion_sql(table):
+def _vis_background_rebuild(table, rules_sig, dver):
+    """Side table stale hai -> BACKGROUND me rebuild (request block nahi).
+
+    ⚠️ (08-Dec) pehle ye request ke andar hota tha -> '/api/meta' 75 s
+    hang karta tha. Ab background thread me chalta hai - user ko turant
+    response milta hai.
+    """
+    with _VIS_LOCK:
+        if _VIS_BG["running"]:
+            return False
+        _VIS_BG["running"] = True
+        _VIS_BG["at"] = time.time()
+        _VIS_BG["table"] = table
+        _VIS_BG["error"] = ""
+
+    def run():
+        try:
+            _vis_rebuild(table, rules_sig, dver)
+        except Exception as e:
+            _VIS_BG["error"] = "%s: %s" % (type(e).__name__, e)
+        finally:
+            with _VIS_LOCK:
+                _VIS_BG["running"] = False
+
+    try:
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        return True
+    except Exception:
+        with _VIS_LOCK:
+            _VIS_BG["running"] = False
+        return False
+
+
+def _fast_exclusion_sql(table="shipments"):
     """Index-backed exclusion SQL (side table) - ya None (fallback)."""
     if table not in ("shipments", "items"):
         return None
     if not has_exclusion():
         return None                       # koi rule nahi -> koi filter nahi
-    rules = _vis_rules_sig()
+    rules_sig = _vis_rules_sig()
     dver = str(sq.data_version())
     stored = sq.vis_sig_get(table) or ""
     s_rules, _, s_ver = stored.partition("#")
-    if s_rules != rules:
-        # RULE badla -> turant rebuild (sahi data dikhna zaroori hai)
-        if not _vis_rebuild(table, rules, dver):
+    if s_rules != rules_sig:
+        # RULE badla -> side table STALE hai.
+        # ⚠️ (08-Dec) #4: rebuild O(N) hai -> crores of rows par minute.
+        # Isliye rebuild BACKGROUND me chalu karte hain, par IS request
+        # ke liye LEGACY SQL use karte hain (correctness > speed).
+        # Legacy SQL hamesha sahi result deta hai (core/rules.py ka
+        # single source of truth) - rebuild complete hone ke baad
+        # fast (index-backed) path apne aap lag jata hai.
+        if sq.vis_count(table) > 0:
+            _vis_background_rebuild(table, rules_sig, dver)
             return None
-    elif s_ver != dver:
-        # DATA badla (bulk ingest) -> thoda debounce, warna har query
-        # me 2s ka rebuild ho jayega (rebuild storm nahi chahiye)
-        st = _VIS_STATE[table]
-        if (time.time() - st["at"]) >= _VIS_MIN_GAP:
-            if not _vis_rebuild(table, rules, dver):
+        # table khaali hai (first time) -> inline rebuild (warna kuch
+        # dikhega hi nahi)
+        if not _vis_rebuild(table, rules_sig, dver):
+            return None
+    elif s_ver != dver and sq.vis_watermark_get() != dver:
+        # ⚡ (08-Dec) DATA badla - par ab side tables INCREMENTALLY
+        # maintain hoti hain (sq.vis_sync_*), to har ingest par O(N)
+        # rebuild NAHI hota (yehi 75 s hang ki wajah tha).
+        # Rebuild sirf tab chahiye jab kisi bahri writer ne raw SQL se
+        # likha ho (watermark mismatch).
+        if sq.vis_count(table) == 0:
+            # table khaali hai par data hai -> self-heal (inline)
+            if not _vis_rebuild(table, rules_sig, dver):
                 return None
+        else:
+            # background me rebuild + is request ke liye legacy SQL
+            # (stale side table se WRONG data dikhna nahi chahiye)
+            _vis_background_rebuild(table, rules_sig, dver)
+            return None
     tbl, key = sq.VIS_TABLES[table]
     return "%s IN (SELECT %s FROM %s)" % (key, key, tbl), []
 
@@ -769,19 +821,14 @@ def clear_cache():
     _cache["entries"] = {}
 
 
-def exclusion_breakdown():
-    """Kaunsa rule kitne shipments hide kar raha hai (EK scan me).
+_BREAKDOWN = {"value": None, "at": 0.0, "running": False, "error": ""}
 
-    ⚡ (08-Dec) pehle 9 alag-alag queries chalti thi (har ek full table
-    scan) -> ~7s sirf breakdown me. Ab ek hi conditional-aggregate query
-    + 120s cache -> ~0.7s (aur cache hit me 0s).
-    """
+
+def _breakdown_compute():
+    """Breakdown ka asli (O(N)) computation."""
     prefixes, pos4 = exclusion_rules()
     sts = settings_mod.exclude_statuses()
     rto = settings_mod.exclude_rto()
-    hit = _cache_get("exclusion_breakdown")
-    if hit is not None:
-        return hit
     sel = ["COUNT(*) AS total"]
     params = []
     for i, p in enumerate(prefixes or []):
@@ -824,7 +871,73 @@ def exclusion_breakdown():
            "by_prefix": by_prefix, "by_pos4": by_pos4,
            "by_status": by_status,
            "rules": bool(prefixes or pos4 or sts or rto)}
-    return _cache_set("exclusion_breakdown", out)
+    return out
+
+
+def _breakdown_refresh_bg():
+    """Background me breakdown compute karo (request block nahi)."""
+    with _lock:
+        if _BREAKDOWN["running"]:
+            return False
+        _BREAKDOWN["running"] = True
+
+    def run():
+        try:
+            out = _breakdown_compute()
+            _cache_set("exclusion_breakdown", out)
+            with _lock:
+                _BREAKDOWN["value"] = out
+                _BREAKDOWN["at"] = time.time()
+                _BREAKDOWN["error"] = ""
+        except Exception as e:
+            with _lock:
+                _BREAKDOWN["error"] = "%s: %s" % (type(e).__name__, e)
+        finally:
+            with _lock:
+                _BREAKDOWN["running"] = False
+
+    try:
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        return True
+    except Exception:
+        with _lock:
+            _BREAKDOWN["running"] = False
+        return False
+
+
+def exclusion_breakdown():
+    """Kaunsa rule kitne shipments hide kar raha hai.
+
+    ⚡ (08-Dec) #2: ye calculation poore table ka SCAN karti hai
+    (per-rule counts) -> crores of rows par MINUTES. Ye HAR
+    /api/shipments request par call hoti thi -> page hang.
+
+    Ab: cache hit -> turant. Cache stale -> BACKGROUND me refresh +
+    purana (thoda purana) value turant return. Request kabhi block
+    nahi hota.
+    """
+    prefixes, pos4 = exclusion_rules()
+    sts = settings_mod.exclude_statuses()
+    rto = settings_mod.exclude_rto()
+    hit = _cache_get("exclusion_breakdown")
+    if hit is not None:
+        return hit
+    with _lock:
+        old = _BREAKDOWN["value"]
+    if old is not None:
+        _breakdown_refresh_bg()
+        old = dict(old)
+        old["stale"] = True
+        return old
+    # pehli baar - background me compute karo, abhi minimal data do
+    _breakdown_refresh_bg()
+    return {"total": 0, "hidden": 0, "visible": 0,
+            "prefixes": prefixes or [], "pos4": pos4 or [],
+            "statuses": sts or [], "exclude_rto": bool(rto),
+            "by_prefix": {}, "by_pos4": {}, "by_status": {},
+            "rules": bool(prefixes or pos4 or sts or rto),
+            "computing": True}
 
 
 def facets():
@@ -1159,36 +1272,21 @@ def hidden_status_ids():
     SQL query maarata tha (12,766 bags / 508k links -> 2.8s per pass!).
     Ab ek query + 120s cache.
 
-    Raw status AUR derived status (MPHub -> 'Marked RTO') dono check hote
-    hain - taaki purane behaviour ke saath match kare.
+    ⚡ (08-Dec) #2: ye query poora table SCAN karti thi (STATUS_EXPR
+    expression) -> crores of rows par MINUTES. Ab `hidstat_ship` side
+    table se padhti hai (index backed) + ingest ke time incrementally
+    maintain hoti hai.
     """
     hit = _cache_get("hidden_status_ids")
     if hit is not None:
         return hit
-    expr = sq.STATUS_EXPR
-    parts = []
-    params = []
-    sts = excluded_statuses()
-    if sts:
-        marks = ",".join("?" for _ in sts)
-        parts.append("(%s IN (%s) OR status IN (%s))"
-                     % (expr, marks, marks))
-        params.extend(sts)
-        params.extend(sts)
-    if exclude_rto():
-        parts.append("(UPPER(%s) LIKE '%%RTO%%' OR UPPER(status) LIKE '%%RTO%%')"
-                     % expr)
-    if not parts:
+    if not (excluded_statuses() or exclude_rto()):
         return _cache_set("hidden_status_ids", set())
-    sql = "SELECT shipment_id FROM shipments WHERE " + " OR ".join(parts)
     out = set()
     try:
-        conn = sq.connect(sq.DB_FILE)
-        for r in conn.execute(sql, params):
-            if r[0]:
-                out.add(r[0])
+        out = sq.hidden_status_ids()
     except Exception:
-        pass
+        out = set()
     return _cache_set("hidden_status_ids", out)
 
 
@@ -1278,7 +1376,10 @@ def bag_visible_ids(bag, vmap=None):
     return out
 
 
-def bag_summary(vmap=None):
+_BAG_SUMMARY = {"value": None, "sig": None, "running": False}
+
+
+def _bag_summary_compute(vmap=None):
     """Aggregates for the bulk bag dataset (excluded IDs ke bina)."""
     bags, index = bag_dataset()
     if vmap is None:
@@ -1310,3 +1411,80 @@ def bag_summary(vmap=None):
         "dest_hubs": sorted(dst.items(), key=lambda kv: -kv[1]),
         "current_hubs": sorted(cur.items(), key=lambda kv: -kv[1]),
     }
+
+
+def _bag_summary_refresh_bg():
+    with _lock:
+        if _BAG_SUMMARY["running"]:
+            return False
+        _BAG_SUMMARY["running"] = True
+
+    def run():
+        try:
+            out = _bag_summary_compute()
+            # ⚠️ lock ke andar `bag_dataset()` call NAHI karna (deadlock).
+            # signature pehle nikaal lo.
+            try:
+                sig = (sq.data_version(), id(_state.get("bags")))
+            except Exception:
+                sig = None
+            with _lock:
+                _BAG_SUMMARY["value"] = out
+                _BAG_SUMMARY["sig"] = sig
+        except Exception:
+            pass
+        finally:
+            with _lock:
+                _BAG_SUMMARY["running"] = False
+
+    try:
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        return True
+    except Exception:
+        with _lock:
+            _BAG_SUMMARY["running"] = False
+        return False
+
+
+def warm_bag_summary():
+    """Startup par bag summary calculate karo (warm-up thread me, sync).
+
+    Isse pehla `/api/bags` request bhi asli numbers dikhata hai
+    ( warna placeholder "computing" chala jaata).
+    """
+    try:
+        out = _bag_summary_compute()
+        bags = _state.get("bags")
+        with _lock:
+            _BAG_SUMMARY["value"] = out
+            _BAG_SUMMARY["sig"] = (sq.data_version(), id(bags))
+        return True
+    except Exception:
+        return False
+
+
+def bag_summary(vmap=None):
+    """Aggregates for the bulk bag dataset (excluded IDs ke bina).
+
+    ⚡ (08-Dec) #3: ye calculation POORE dataset ka link-count karti hai
+    (O(total links)) -> crores of rows par minute le sakti thi. Ab:
+      * cache hit  -> turant
+      * cache stale -> BACKGROUND me refresh + purana value turant
+    Request kabhi block nahi hota.
+    """
+    bags, _index = bag_dataset()
+    sig = (sq.data_version(), id(bags))
+    with _lock:
+        if _BAG_SUMMARY["sig"] == sig and _BAG_SUMMARY["value"] is not None:
+            return _BAG_SUMMARY["value"]
+        old = _BAG_SUMMARY["value"]
+    if old is not None:
+        _bag_summary_refresh_bg()
+        out = dict(old)
+        out["stale"] = True
+        return out
+    _bag_summary_refresh_bg()
+    return {"bags": len(bags), "links": 0, "unique_shipments": 0,
+            "multi_bag": 0, "status": [], "source_hubs": [], "dest_hubs": [],
+            "current_hubs": [], "computing": True}
