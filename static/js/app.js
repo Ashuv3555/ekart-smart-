@@ -5785,8 +5785,12 @@ async function loadAbiAuto() {
     }
     const parts = [];
     if (a.pending) parts.push(a.pending + ' pending');
-    if (a.total) parts.push(a.total + ' auto-pushed');
+    if (a.total) parts.push(a.total.toLocaleString('en-IN') + ' in sheet');
     else if (a.sent) parts.push((a.sent || 0).toLocaleString('en-IN') + ' in sheet');
+    if (a.swept_at) {
+      parts.push('swept ' + String(a.swept_at).slice(11, 16) +
+                 ' (' + (a.swept_total || 0).toLocaleString('en-IN') + ' bags)');
+    }
     if (a.last_push) parts.push('last ' + a.last_push);
     if (!a.available) parts.push('(sheet credentials missing)');
     if (a.errors) parts.push(a.errors + ' errors');

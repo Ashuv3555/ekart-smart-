@@ -193,6 +193,63 @@ ok("auto-push wrote at A65321 (not A2)",
 ok("nothing written at A2", (2, 1) not in FAKE.cells,
    sorted(FAKE.cells.keys())[:4])
 
+# ── 9. SWEEP (safety net) - koi bhi naya bag ID push ho jaaye ───────────
+# Scenario: ek bag ID bags.json me aa gaya but ingest hook (note_new)
+# chala hi nahi (manual import / restore / future code path).
+# Sweep usse dhoondh kar queue me daalni chahiye.
+from core import sq  # noqa: E402
+
+allbagids._auto_pending.clear()
+allbagids._write_lines(allbagids.PENDING_FILE, [])
+allbagids._sent_invalidate()
+# ledger me sirf pehle wale 3 IDs rakhte hain
+allbagids._write_lines(allbagids.SENT_FILE, ["BAG001", "BAG002", "BAG003"])
+allbagids._sent_invalidate()
+
+with open(os.path.join(d, "bags.json"), "w", encoding="utf-8") as f:
+    json.dump({"generated": "x", "count": 2, "unique_shipments": 2,
+               "bags": [{"bag_tracking_id": "SWEEPBAG001",
+                         "shipment_ids": ["S9"]},
+                        {"bag_tracking_id": "BAG001",
+                         "shipment_ids": ["S1"]}],
+               "index": {}}, f)
+# store cache reset (file mtime badla)
+try:
+    from core import store as _store
+    _store._CACHE = {}
+except Exception:
+    pass
+
+n_sweep = allbagids._sweep(force=True)
+ok("sweep found the missed bag id", n_sweep == 1, "got %s" % n_sweep)
+ok("sweep queued SWEEPBAG001",
+   "SWEEPBAG001" in allbagids.pending_ids(), allbagids.pending_ids())
+ok("sweep did NOT queue already-sent BAG001",
+   "BAG001" not in allbagids.pending_ids(), allbagids.pending_ids())
+
+# sweep dobara chalega to naya kuch nahi milega
+allbagids._auto_pending.clear()
+allbagids._write_lines(allbagids.PENDING_FILE, [])
+n_sweep2 = allbagids._sweep(force=True)
+ok("second sweep finds nothing new (already queued/sent)", n_sweep2 == 0,
+   "got %s" % n_sweep2)
+
+# ── 10. SWEEP: shipment table ke naye rows (rowid watermark) ────────────
+try:
+    sq.upsert_shipments([{"shipment_id": "SWEEPSHIP1", "bag_id": "SWEEPBAG002",
+                           "status": "In_Transit", "row_json": "{}"}])
+except Exception as e:
+    print("  (shipment insert fail: %s)" % e)
+allbagids._auto_pending.clear()
+allbagids._write_lines(allbagids.PENDING_FILE, [])
+n_sweep3 = allbagids._sweep(force=True)
+ok("sweep picked up new shipment's bag id",
+   "SWEEPBAG002" in allbagids.pending_ids(), allbagids.pending_ids())
+
+st2 = allbagids.auto_status()
+ok("auto_status exposes sweep info",
+   "swept_at" in st2 and "swept_total" in st2, st2)
+
 print("=" * 70)
 print("PASS=%d FAIL=%d" % (PASS, FAIL))
 print("=" * 70)

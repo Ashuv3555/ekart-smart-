@@ -41,6 +41,16 @@ AUTO_ON = str(os.environ.get("EKART_ALL_BAG_IDS_AUTO", "1")).lower() \
     not in ("0", "false", "no")
 AUTO_GAP = float(os.environ.get("EKART_ALL_BAG_IDS_GAP", "1.6") or 1.6)
 AUTO_BATCH = int(os.environ.get("EKART_ALL_BAG_IDS_BATCH", "1000") or 1000)
+# ── SWEEP (safety net) ────────────────────────────────────────────────────
+# ⚠️ (08-Dec) user: "koi bhi new bag id agar add hoti hai toh google mai
+#    automatic add ho jaani chaiye". Ingest hooks (merge_bags /
+#    merge_shipments) se aam data push ho jata hai - lekin koi bhi
+#    NAYA path (manual import, restore, future code) ek ID chhud sakta
+#    hai. Is liye ek SWEEP thread hai jo:
+#      * bags.json ke saare bag IDs RAM se compare karta hai
+#      * shipments table ke sirf NAYE rows (rowid watermark) dekhta hai
+#      * jo ID ledger me nahi hai -> note_new() -> sheet me push
+SWEEP_GAP = float(os.environ.get("EKART_ALL_BAG_IDS_SWEEP", "120") or 120)
 
 # ⚠️ RLock (08-Dec): _lock ke andar _row_info() / sent_ids() call hote
 #    hain jo bhi _lock lete hain -> normal Lock = DEADLOCK (app hang).
@@ -59,6 +69,9 @@ _auto_wake = threading.Event()
 _auto_thread = None
 _auto_state = {"last_push": "", "auto_total": 0, "auto_pending": 0,
                "auto_errors": 0, "next_row": 0}
+# sweep state (safety net)
+_sweep_state = {"ship_rowid": 0, "ship_init": False, "at": 0.0, "sig": None,
+                "found": 0, "swept_at": "", "swept_total": 0}
 
 
 def _stamp():
@@ -372,10 +385,105 @@ def _auto_loop():
             _auto_wake.wait(30)
             _auto_wake.clear()
             _auto_tick()
+            # ── SAFETY NET sweep (08-Dec) ─────────────────────────────────
+            # Har path se aayi bag ID push ho - chahe ingest hook se aayi
+            # ho ya kisi aur tareeke se (manual import / restore / future
+            # code path). Ye har SWEEP_GAP second me chalta hai aur
+            # request ko KABHI block nahi karta.
+            try:
+                _sweep()
+            except Exception as e:
+                print("[ALL_BAG_IDS] sweep error: %s: %s"
+                      % (type(e).__name__, str(e)[:120]), flush=True)
         except Exception as e:
             print("[ALL_BAG_IDS] auto loop error: %s: %s"
                   % (type(e).__name__, str(e)[:140]), flush=True)
             time.sleep(5)
+
+
+def _sweep(force=False):
+    """Safety net - koi bhi naya bag ID sheet me push ho jaaye.
+
+    Sources:
+      1) bags.json dataset (RAM-cached - koi extra file read nahi)
+      2) shipments table ke sirf NAYE rows (rowid watermark - crores of
+         rows par bhi O(naye rows) hi scan hota hai)
+
+    Jo ID ledger (SENT_FILE) me nahi hai -> note_new() -> background
+    push thread use sheet me bhej degi.
+    """
+    if not AUTO_ON:
+        return 0
+    now = time.time()
+    if not force and (now - _sweep_state.get("at", 0)) < SWEEP_GAP:
+        return 0
+    ids = set()
+    # 1) bags.json dataset (RAM me hai - mtime change pe hi dobara padha
+    #    jata hai)
+    try:
+        bags, _ = store.bag_dataset()
+        for b in (bags or []):
+            bid = str(b.get("bag_tracking_id") or "").strip().upper()
+            if bid:
+                ids.add(bid)
+    except Exception:
+        pass
+    # 2) shipments table - sirf naye rows (rowid watermark)
+    try:
+        conn = sq.connect(sq.DB_FILE)
+        last = int(_sweep_state.get("ship_rowid") or 0)
+        if not _sweep_state.get("ship_init"):
+            # pehli baar: full scan nahi (crores rows par mehna) -
+            # baseline = current max rowid (ingest hooks already cover
+            # purane rows). ⚠️ flag alag rakha hai - watermark 0 hone par
+            # dobara baseline na ho (warna naye rows kabhi na dikhenge).
+            r = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM shipments"
+                             ).fetchone()
+            last = int(r[0] or 0)
+            _sweep_state["ship_rowid"] = last
+            _sweep_state["ship_init"] = True
+        else:
+            rows = conn.execute(
+                "SELECT rowid, bag_id FROM shipments WHERE rowid > ?",
+                (last,)).fetchall()
+            mx = last
+            for rr in rows:
+                try:
+                    mx = max(mx, int(rr[0] or 0))
+                except Exception:
+                    pass
+                bid = str(rr[1] or "").strip().upper()
+                if bid:
+                    ids.add(bid)
+            _sweep_state["ship_rowid"] = mx
+    except Exception:
+        pass
+    _sweep_state["at"] = now
+    _sweep_state["swept_at"] = _stamp()
+    _sweep_state["swept_total"] = len(ids)
+    if not ids:
+        return 0
+    try:
+        sent = sent_ids()
+    except Exception:
+        sent = set()
+    with _lock:
+        already = set(_auto_pending)
+    fresh = sorted(x for x in ids if x not in sent and x not in already)
+    if not fresh:
+        return 0
+    n = note_new(fresh)
+    _sweep_state["found"] = len(fresh)
+    print("[ALL_BAG_IDS] sweep: %d naya bag ID mila -> queue me (%d total "
+          "IDs dekhe)" % (n, len(ids)), flush=True)
+    try:
+        from core import actlog
+        actlog.note_event("sheet",
+                           "auto-push sweep: %d naya bag ID queue me" % n,
+                           new=n)
+    except Exception:
+        pass
+    return n
 
 
 def start_auto():
@@ -394,6 +502,15 @@ def start_auto():
             with _lock:
                 _auto_pending.update(rest)
             _auto_wake.set()
+    except Exception:
+        pass
+    # ── SAFETY NET: startup pe ek turant sweep (jo bhi bag ID ledger me
+    #    nahi hai - queue me chala jayega). Ye background me hai, request
+    #    block nahi hota.
+    try:
+        t = threading.Thread(target=_sweep, args=(True,), daemon=True,
+                             name="allbagids-sweep")
+        t.start()
     except Exception:
         pass
     return True
@@ -421,6 +538,10 @@ def auto_status():
             d["total"] = d["sent"]
     except Exception:
         pass
+    d["swept_at"] = _sweep_state.get("swept_at") or ""
+    d["swept_total"] = int(_sweep_state.get("swept_total") or 0)
+    d["sweep_found"] = int(_sweep_state.get("found") or 0)
+    d["sweep_gap"] = int(SWEEP_GAP)
     return d
 
 
