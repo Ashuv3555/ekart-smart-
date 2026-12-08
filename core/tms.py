@@ -2445,18 +2445,36 @@ def client_status(timeout=25):
         return {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
 
 
+_HEALTH_CACHE = {"d": None, "at": 0.0}
+_HEALTH_TTL = float(os.environ.get("EKART_RELAY_HEALTH_TTL", "12") or 12)
+_HEALTH_LOCK = threading.RLock()
+
+
 def relay_health(timeout=12):
     """Relay health - SAARI relay URLs ka status (kabhi hang nahi).
 
     Circuit breaker respect hota hai: jo relay abhi mar gaya hai use
     dobara probe nahi karte (warna har page load 5-12s lagta). Uska
     status cache se report hota hai - 120s baad wapas probe hota hai.
+
+    ⚠️ (09-Dec) PERF: do fixes -
+       1) recently MAR GAYE relay ko chhota timeout (2.5 s) - pehle uska
+          full timeout (12 s) har probe me lagta tha -> /api/status 5 s
+          tak atak jata tha (byethost fallback suspended hai).
+       2) poora result 12 s cache hota hai - Relay Health screen kholne
+          par dobara probe nahi hota.
     """
+    now = time.time()
+    with _HEALTH_LOCK:
+        c = _HEALTH_CACHE.get("d")
+        if c is not None and (now - _HEALTH_CACHE.get("at", 0)) < _HEALTH_TTL:
+            return c
     t0 = time.time()
     states = {s["url"]: s for s in relay_client.relay_states()}
     try:
         res = relay_client.post_all({"key": secret(), "action": "client_status"},
-                                     timeout=timeout, retries=2, probe=False)
+                                     timeout=timeout, retries=2, probe=False,
+                                     dead_timeout=2.5)
     except Exception as e:
         return {"ok": False, "error": "%s: %s" % (type(e).__name__, e),
                 "relays": [], "secs": round(time.time() - t0, 1)}
@@ -2482,10 +2500,14 @@ def relay_health(timeout=12):
             "counts": r.get("counts") or [],
         })
     live = [r for r in out if r["ok"]]
-    return {"ok": bool(live), "relays": out,
-            "active": live[0]["url"] if live else "",
-            "dead": relay_client.dead_hosts(),
-            "secs": round(time.time() - t0, 1)}
+    out_d = {"ok": bool(live), "relays": out,
+             "active": live[0]["url"] if live else "",
+             "dead": relay_client.dead_hosts(),
+             "secs": round(time.time() - t0, 1)}
+    with _HEALTH_LOCK:
+        _HEALTH_CACHE["d"] = out_d
+        _HEALTH_CACHE["at"] = time.time()
+    return out_d
 
 
 def vpn_canary(timeout=10):

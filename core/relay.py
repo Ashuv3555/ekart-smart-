@@ -489,7 +489,8 @@ def post_any(payload, timeout=120, retries=3):
     raise RuntimeError("relays failed -> " + " | ".join(errs))
 
 
-def post_all(payload, timeout=60, retries=2, probe=False, post_retries=2):
+def post_all(payload, timeout=60, retries=2, probe=False, post_retries=2,
+             dead_timeout=None):
     """SAARE relay URLs par post karo - list of (url, response|error).
 
     Proxy push/fetch me ye zaroori hai: VPN laptop jis relay se claim karta
@@ -507,13 +508,19 @@ def post_all(payload, timeout=60, retries=2, probe=False, post_retries=2):
 
     `post_retries` -> har relay ke andar kitni baar try (read timeout par
     dubara). Push ke liye 1 rakhte hain - fail hone par jaldi pata chale.
+
+    ⚠️ (09-Dec) `dead_timeout` -> recently MAR GAYE relay ke liye chhota
+       timeout (health screen fast). Pehle dead fallback relay (byethost
+       suspended) ka full timeout har health probe me lagta tha ->
+       /api/status 5 s tak atak jata tha.
     """
     tries = max(1, min(int(retries or 1), 3))
     res = []
     for attempt in range(tries):
         urls = RELAY_URLS if probe else _alive_urls()
         res = _post_parallel(urls, payload, timeout, first_ok=False,
-                             post_retries=post_retries)
+                             post_retries=post_retries,
+                             dead_timeout=dead_timeout)
         if any(isinstance(r, dict) and r.get("ok") for _u, r in res):
             break
         if attempt + 1 < tries:
@@ -623,6 +630,12 @@ def relay_states():
     return out
 
 
+def _is_dead(url):
+    """Ye relay abhi dead maana gaya hai? (circuit breaker window me)"""
+    t = _DEAD.get(_host(url))
+    return bool(t and (time.time() - t) < DEAD_TTL)
+
+
 def _alive_urls(urls=None):
     """Recently mar gaye URLs ko skip karo (circuit breaker)."""
     urls = list(urls if urls is not None else RELAY_URLS)
@@ -641,11 +654,16 @@ def _alive_urls(urls=None):
     return out
 
 
-def _post_parallel(urls, payload, timeout, first_ok=False, post_retries=2):
+def _post_parallel(urls, payload, timeout, first_ok=False, post_retries=2,
+                   dead_timeout=None):
     """Parallel POST - [(url, response | {"_error": ...})].
 
     first_ok=True -> pehla successful answer milte hi return (baaki
     pending futures cancel). first_ok=False -> sabka jawab collect karo.
+
+    ⚠️ (09-Dec) `dead_timeout` -> recently mar gaye relay ke liye chhota
+       timeout (health screen fast). Warna dead fallback relay ka full
+       timeout har probe me lagta tha (/api/status 5 s atak jata tha).
     """
     from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
     res = []
@@ -654,7 +672,10 @@ def _post_parallel(urls, payload, timeout, first_ok=False, post_retries=2):
         return res
     ex = ThreadPoolExecutor(max_workers=min(4, len(urls)))
     try:
-        futs = {ex.submit(post, u, payload, timeout, post_retries): u
+        futs = {ex.submit(post, u, payload,
+                          (dead_timeout if (dead_timeout and _is_dead(u))
+                           else timeout),
+                          post_retries): u
                 for u in urls}
         pending = set(futs)
         while pending:

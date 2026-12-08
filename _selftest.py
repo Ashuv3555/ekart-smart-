@@ -5073,7 +5073,7 @@ try:
         _cnt42c = [None]
 
         def _fake_parallel42c(urls, payload, timeout, first_ok=False,
-                              post_retries=2):
+                              post_retries=2, dead_timeout=None):
             # ⚠️ Background scheduler bhi relay call kar sakta hai - sirf
             #    apne payload wale rounds count karo (flaky test fix).
             if payload == {"key": "k", "action": "ping"}:
