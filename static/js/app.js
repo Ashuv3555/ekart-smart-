@@ -161,6 +161,9 @@ function renderPrefixUI(d) {
     : ((d && d.overview && d.overview.hidden_tracking_ids) ||
        (d && d.hidden_shipments) ||
        ((d && d.overview && d.overview.hidden_shipments) || 0));
+  const hiddenRows = d && d.hidden_item_rows != null
+    ? d.hidden_item_rows
+    : ((d && d.overview && d.overview.hidden_item_rows) || 0);
   S.prefixes = prefs;
   S.pos4 = pos4;
   const inp = $('#prefixInput');
@@ -172,9 +175,12 @@ function renderPrefixUI(d) {
   const hint = $('#prefixHint');
   if (hint) {
     const rules = pos4.length + prefs.length;
+    const extraRows = hiddenRows > hidden
+      ? ` (+${hiddenRows.toLocaleString('en-IN')} item rows)` : '';
     hint.textContent = rules
-      ? (rules + ' rule(s) active · ' + hidden +
-         ' tracking ID(s) hidden')
+      ? (rules + ' rule(s) active · ' +
+         Number(hidden).toLocaleString('en-IN') +
+         ' tracking ID(s) hidden' + extraRows)
       : 'No prefix excluded';
   }
   const act = $('#prefixActive');
@@ -186,7 +192,7 @@ function renderPrefixUI(d) {
     act.innerHTML = chips.length
       ? 'Hidden in every view (shipments, items, item list, bags, leads, ' +
         'hubs, reports and the mobile apps): ' + chips.join('') +
-        ` <b>${hidden}</b> tracking ID(s) hidden.`
+        ` <b>${Number(hidden).toLocaleString('en-IN')}</b> tracking ID(s) hidden.`
       : 'All tracking IDs are visible in every view.';
   }
   const act2 = $('#prefixActive2');

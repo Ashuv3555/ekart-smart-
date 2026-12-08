@@ -1123,7 +1123,13 @@ def overview():
         "bulk_bag_shipments": bs["unique_shipments"],
         "excluded_prefixes": excluded_prefixes(),
         "hidden_shipments": hidden_shipment_count(),
-        "hidden_tracking_ids": hidden_count(),
+        # ⚠️ (09-Dec) "tracking IDs hidden" = SHIPMENT rows (tracking IDs).
+        #    Pehle yahan hidden_count() (shipments + ITEM rows) daala tha
+        #    -> UI "2612 tracking ID(s) hidden" dikha rahi thi jabki sirf
+        #    18 tracking IDs hide hue (2,594 item rows bhi hide hue).
+        #    Ab: hidden_tracking_ids = tracking IDs, hidden_item_rows = items.
+        "hidden_tracking_ids": hidden_shipment_count(),
+        "hidden_item_rows": max(0, hidden_count() - hidden_shipment_count()),
         "status_counts": stc,
     })
 

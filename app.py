@@ -318,6 +318,7 @@ def api_meta():
                     "exclude_rto": store.exclude_rto(),
                     "hidden_shipments": ov.get("hidden_shipments", 0),
                     "hidden_tracking_ids": ov.get("hidden_tracking_ids", 0),
+                    "hidden_item_rows": ov.get("hidden_item_rows", 0),
                     "relay_ok": bool(tms.secret())})
 
 
@@ -327,7 +328,13 @@ def _prefix_state():
     prefs = store.excluded_prefixes()
     pos4 = store.excluded_pos4()
     total = sq.shipment_count()
-    hidden = store.hidden_count()
+    hidden_ship = store.hidden_shipment_count()
+    # ⚠️ (09-Dec) "hidden" = HIDDEN TRACKING IDs (shipment rows).
+    #    Pehle store.hidden_count() (shipments + item rows) tha -> UI
+    #    "2612 tracking ID(s) hidden" dikha rahi thi (asli = 18 tracking
+    #    IDs + 2,594 item rows). Ab item rows alag key me.
+    hidden = hidden_ship
+    hidden_items = max(0, store.hidden_count() - hidden_ship)
     return {"ok": True, "prefixes": prefs,
             # same list, do naam - UI dono keys padhta hai
             "exclude_prefixes": prefs,
@@ -340,8 +347,9 @@ def _prefix_state():
                 "prefixes": list(settings.DEFAULT_EXCLUDE_PREFIXES),
                 "pos4": list(settings.DEFAULT_EXCLUDE_POS4)},
             "hidden": hidden,
-            "hidden_shipments": store.hidden_shipment_count(),
-            "visible": max(0, total - store.hidden_shipment_count()),
+            "hidden_shipments": hidden_ship,
+            "hidden_item_rows": hidden_items,
+            "visible": max(0, total - hidden_ship),
             "total": total}
 
 
