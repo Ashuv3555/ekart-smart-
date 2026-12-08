@@ -15,6 +15,7 @@ import os
 import time
 
 from core import advance, dpareas, ingest, leads, sq, store, tms
+from core import isttime
 
 
 def _norm_mobile(m):
@@ -154,7 +155,10 @@ def target_ids(mobile, scope="assigned", hub="", limit=300,
         from core import advance as _adv8d
         _today_ist = _adv8d._today()
     except Exception:
-        _today_ist = time.strftime("%Y-%m-%d")
+        # ⚠️ (09-Dec) IST - bridge.json ka "date" IST me hota hai,
+        #    fallback bhi IST hona chahiye (UTC hota to purana bridge
+        #    "aaj ka" samajh jata tha).
+        _today_ist = isttime.today()
     for sid in ids:
         if sid in delivered_ids:
             delivered += 1

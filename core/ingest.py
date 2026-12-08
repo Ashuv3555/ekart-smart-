@@ -21,8 +21,10 @@ from collections import Counter
 
 try:
     from core import paths, sq
+    from core import isttime
 except ImportError:                     # direct module import
     from . import paths, sq  # type: ignore
+    from . import isttime  # type: ignore
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -186,7 +188,7 @@ def _recalc_meta(rows, meta):
             pass
     meta = dict(meta or {})
     meta.update({
-        "generated": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "generated": isttime.stamp(),
         "total": len(rows),
         "found": sum(1 for s in rows if s.get("status") != "NOT_FOUND"),
         "missing": sum(1 for s in rows if s.get("status") == "NOT_FOUND"),
@@ -460,7 +462,7 @@ def merge_bags(records, data_dir):
         for r in rows:
             for s in (r.get("shipment_ids") or []):
                 index.setdefault(s, []).append(r.get("bag_tracking_id"))
-        _write_compact(bp, {"generated": time.strftime("%Y-%m-%d %H:%M:%S"),
+        _write_compact(bp, {"generated": isttime.stamp(),
                              "count": len(rows),
                              "unique_shipments": len(index),
                              "bags": _sanitize_public(rows), "index": index})
@@ -497,7 +499,7 @@ def merge_bridge(bridge_map, data_dir):
         _r = dict(_rec or {})
         _r.setdefault("date", _date)
         old[_sid] = _r
-    _write_json(p, {"updated": time.strftime("%Y-%m-%d %H:%M:%S"),
+    _write_json(p, {"updated": isttime.stamp(),
                     "count": len(old), "bridge": old}, indent=1)
     return len(bridge_map)
 

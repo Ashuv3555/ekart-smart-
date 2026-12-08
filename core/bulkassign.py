@@ -13,8 +13,10 @@ milega (calls chal rahi hain to disturb nahi hoti).
 """
 try:
     from core import advance, leads, store
+    from core import isttime
 except ImportError:                     # direct module import
     from . import advance, leads, store  # type: ignore
+    from . import isttime  # type: ignore
 
 
 def _rows_for(ids):
@@ -172,5 +174,5 @@ def assign(ids, dp=None, tc=None, by="admin", keep_tc=True, note=""):
 
 
 def time_stamp():
-    import time
-    return time.strftime("%Y-%m-%d %H:%M:%S")
+    # ⚠️ (09-Dec) IST
+    return isttime.stamp()

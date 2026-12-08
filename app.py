@@ -43,6 +43,7 @@ from core import (advance, adminsec, allbagids, appupdate, auth, backup,
 from core import actlog
 from core import products as products_mod
 from core import itemfilter
+from core import isttime
 
 # Hostinger ke nginx front proxy ka hard timeout 60 second hai (uske
 # baad 504/307 milta hai). Isliye har search ko usse pehle complete karna
@@ -3238,8 +3239,9 @@ def api_hr():
         age_min = None
         if last_seen:
             try:
-                age_min = int((now - time.mktime(
-                    time.strptime(last_seen[:19], "%Y-%m-%d %H:%M:%S"))) / 60)
+                # ⚠️ (09-Dec) IST parse - app user ka "last_seen" ab IST
+                #    me stamp hota hai (pehle UTC tha - age galat aata).
+                age_min = int((now - isttime.parse(last_seen[:19])) / 60)
             except Exception:
                 age_min = None
         calls = 0

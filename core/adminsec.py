@@ -21,8 +21,10 @@ import time
 
 try:
     from core import paths
+    from core import isttime
 except ImportError:                     # direct module import
     from . import paths  # type: ignore
+    from . import isttime  # type: ignore
 
 PRIVATE_DIR = paths.PRIVATE_DIR
 FILE = os.path.join(PRIVATE_DIR, "admin_sec.json")
@@ -93,8 +95,8 @@ def change_password(old_password, new_password):
     d = _read()
     d["pw_hash"] = _hash(new, salt)
     d["salt"] = salt
-    d["password_changed_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-    d["updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    d["password_changed_at"] = isttime.stamp()
+    d["updated"] = isttime.stamp()
     _write(d)
     return {"ok": True, "message": "The admin password was changed"}
 
@@ -108,7 +110,7 @@ def reset_to_new(new_password):
     d = _read()
     d["pw_hash"] = _hash(new, salt)
     d["salt"] = salt
-    d["updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    d["updated"] = isttime.stamp()
     _write(d)
     try:
         from core import auth
@@ -158,7 +160,7 @@ def totp_setup():
     secret = base64.b32encode(secrets.token_bytes(20)).decode("ascii")
     d = _read()
     d["pending_secret"] = secret
-    d["updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    d["updated"] = isttime.stamp()
     _write(d)
     return {"ok": True, "secret": secret,
             "otpauth": "otpauth://totp/Ekart%%20Smart%%20Admin:"
@@ -177,8 +179,8 @@ def totp_enable(code):
     d["totp_secret"] = sec
     d["totp_on"] = True
     d.pop("pending_secret", None)
-    d["totp_enabled_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-    d["updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    d["totp_enabled_at"] = isttime.stamp()
+    d["updated"] = isttime.stamp()
     _write(d)
     return {"ok": True, "message": "Two-factor authentication is on"}
 
@@ -192,7 +194,7 @@ def totp_disable(code):
     d["totp_on"] = False
     d.pop("totp_secret", None)
     d.pop("pending_secret", None)
-    d["updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    d["updated"] = isttime.stamp()
     _write(d)
     return {"ok": True, "message": "Two-factor authentication is off"}
 

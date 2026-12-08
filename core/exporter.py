@@ -13,6 +13,7 @@ import os
 import time
 
 from core import store
+from core import isttime
 
 CSV_COLS = [
     "shipment_id", "status", "status_group", "is_delivered", "tier_type",
@@ -106,7 +107,7 @@ def to_json(rows=None, indent=2, total=None):
     import json
     rows = _rows_or_view(rows)
     bio = io.BytesIO()
-    head = {"generated": time.strftime("%Y-%m-%d %H:%M:%S"),
+    head = {"generated": isttime.stamp(),
             "count": _count_of(rows, total)}
     bio.write(json.dumps(head, ensure_ascii=False).encode("utf-8")[:-1])
     bio.write(b', "shipments": [')

@@ -30,8 +30,10 @@ import time
 
 try:
     from core import leads, paths
+    from core import isttime
 except ImportError:                     # direct module import
     from . import leads, paths          # type: ignore
+    from . import isttime                # type: ignore
 
 PRIVATE_DIR = paths.PRIVATE_DIR
 STATE_FILE = os.path.join(PRIVATE_DIR, "dp_areas.json")
@@ -60,7 +62,8 @@ def _write(path, data):
 
 
 def _stamp():
-    return time.strftime("%Y-%m-%d %H:%M:%S")
+    # ⚠️ (09-Dec) IST
+    return isttime.stamp()
 
 
 def _norm_mobile(m):

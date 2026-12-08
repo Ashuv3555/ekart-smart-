@@ -28,8 +28,10 @@ import time
 
 try:
     from core import paths
+    from core import isttime
 except ImportError:                                     # pragma: no cover
     from . import paths                                # type: ignore
+    from . import isttime  # type: ignore
 
 _lock = threading.Lock()
 
@@ -47,7 +49,7 @@ def set_flag(name, value=True, note="", **extra):
     """Flag set karo (durable). `value=False` -> flag hata do."""
     if not value:
         return clear_flag(name)
-    d = {"name": str(name), "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    d = {"name": str(name), "at": isttime.stamp(),
          "note": str(note or "")[:200]}
     d.update(extra)
     p = flag_path(name)

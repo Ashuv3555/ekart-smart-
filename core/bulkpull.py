@@ -24,8 +24,10 @@ import time
 
 try:
     from core import ingest, jobs, paths, store, tms
+    from core import isttime
 except ImportError:                     # direct module import
     from . import ingest, jobs, paths, store, tms  # type: ignore
+    from . import isttime  # type: ignore
 
 PRIVATE_DIR = paths.PRIVATE_DIR
 STATE_FILE = os.path.join(PRIVATE_DIR, "pull_state.json")
@@ -60,7 +62,7 @@ _cancel = threading.Event()
 
 
 def _stamp():
-    return time.strftime("%Y-%m-%d %H:%M:%S")
+    return isttime.stamp()
 
 
 def _read_state():

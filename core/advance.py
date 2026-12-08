@@ -34,8 +34,10 @@ from datetime import datetime, timedelta, timezone
 
 try:
     from core import dpareas, ingest, jobs, leads, ops, paths, store, tms
+    from core import isttime
 except ImportError:                     # direct module import
     from . import dpareas, ingest, jobs, leads, ops, paths, store, tms  # type: ignore
+    from . import isttime  # type: ignore
 
 PRIVATE_DIR = paths.PRIVATE_DIR
 ADVANCE_DIR = os.path.join(PRIVATE_DIR, "advance")
@@ -92,7 +94,8 @@ def _write(path, data, compact=False):
 
 
 def _stamp():
-    return time.strftime("%Y-%m-%d %H:%M:%S")
+    # ⚠️ (09-Dec) IST - assignment "at" values ke saath match hoti hain.
+    return isttime.stamp()
 
 
 def _norm_mobile(m):

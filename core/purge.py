@@ -27,8 +27,10 @@ import time
 
 try:
     from core import ingest, leads, ops, paths, sq, store
+    from core import isttime
 except ImportError:                     # direct module import
     from . import ingest, leads, ops, paths, sq, store  # type: ignore
+    from . import isttime  # type: ignore
 
 PRIVATE_DIR = paths.PRIVATE_DIR
 DATA_DIR = paths.DATA_DIR
@@ -40,7 +42,7 @@ MIN_PREFIX = 2
 
 # ── helpers ──────────────────────────────────────────────────────────────
 def _stamp():
-    return time.strftime("%Y-%m-%d %H:%M:%S")
+    return isttime.stamp()
 
 
 def _read(path, default):

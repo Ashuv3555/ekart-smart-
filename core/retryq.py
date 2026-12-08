@@ -11,11 +11,14 @@ import json
 import os
 import threading
 import time
+import uuid
 
 try:
     from core import paths
+    from core import isttime
 except ImportError:                     # direct module import
     from . import paths  # type: ignore
+    from . import isttime  # type: ignore
 
 PRIVATE_DIR = paths.PRIVATE_DIR
 FILE = os.path.join(PRIVATE_DIR, "retry_queue.json")
@@ -28,7 +31,8 @@ _stop = threading.Event()
 
 
 def _stamp():
-    return time.strftime("%Y-%m-%d %H:%M:%S")
+    # ⚠️ (09-Dec) IST
+    return isttime.stamp()
 
 
 def _read():
@@ -61,7 +65,11 @@ def _items():
 def enqueue(kind, payload=None, note=""):
     """Queue me daalo. kind = 'contact' | 'bag' | 'custom'."""
     item = {
-        "id": "rq%d%03d" % (int(time.time()), len(_items()) % 1000),
+        # ⚠️ (09-Dec) ID collision fix: pehle id = "rq{epoch}{len%1000}"
+        # tha - ek hi second me do enqueue par SAME id ban jata tha ->
+        # pump() ka `by_id` dict us item ko hata deta tha (retry kabhi
+        # nahi hota tha). Ab uuid (collision-proof).
+        "id": "rq" + uuid.uuid4().hex[:14],
         "kind": str(kind or "custom"),
         "payload": payload if payload is not None else {},
         "note": str(note or "")[:200],
@@ -112,7 +120,8 @@ def clear_done():
 
 
 def _due(items):
-    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    # ⚠️ (09-Dec) IST - "next_at" bhi IST me stamp hota hai.
+    now = isttime.stamp()
     return [i for i in items
             if i.get("state") == "pending"
             and str(i.get("next_at") or "") <= now]
@@ -168,8 +177,7 @@ def pump(max_items=20):
                     rec["state"] = "failed"
                 else:
                     wait = BACKOFF[min(n - 1, len(BACKOFF) - 1)]
-                    rec["next_at"] = time.strftime(
-                        "%Y-%m-%d %H:%M:%S", time.localtime(time.time() + wait))
+                    rec["next_at"] = isttime.full(time.time() + wait)
                 retry += 1
         d["items"] = all_items
         d["count"] = len(all_items)

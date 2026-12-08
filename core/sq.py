@@ -25,8 +25,10 @@ import time
 
 try:
     from core import paths, rules
+    from core import isttime
 except ImportError:                     # direct module import
     from . import paths, rules  # type: ignore
+    from . import isttime  # type: ignore
 
 DATA_DIR = paths.DATA_DIR
 PRIVATE_DIR = paths.PRIVATE_DIR
@@ -522,7 +524,7 @@ def meta_stats():
         "unique_bags": bags,
         "status_counts": stc,
         "group_counts": grp,
-        "generated": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "generated": isttime.stamp(),
     }
 
 
@@ -1496,5 +1498,5 @@ def db_stats():
         "details": detail_count(),
         "db_mb": round(os.path.getsize(DB_FILE) / 1048576.0, 2)
         if os.path.exists(DB_FILE) else 0,
-        "checked": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "checked": isttime.stamp(),
     }

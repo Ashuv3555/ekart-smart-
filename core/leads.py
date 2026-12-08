@@ -24,8 +24,10 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 try:
     from core import paths
+    from core import isttime
 except ImportError:                     # direct module import
     from . import paths  # type: ignore
+    from . import isttime  # type: ignore
 
 DATA_DIR = paths.DATA_DIR
 PRIVATE_DIR = paths.PRIVATE_DIR
@@ -160,7 +162,7 @@ def team():
 
 def save_team(members):
     with _lock:
-        _write(TEAM_FILE, {"updated": time.strftime("%Y-%m-%d %H:%M:%S"),
+        _write(TEAM_FILE, {"updated": isttime.stamp(),
                            "members": members})
     return team()
 
@@ -370,7 +372,7 @@ def assignments():
 
 def save_assignments(a):
     with _lock:
-        _write(ASSIGN_FILE, {"updated": time.strftime("%Y-%m-%d %H:%M:%S"),
+        _write(ASSIGN_FILE, {"updated": isttime.stamp(),
                              "count": len(a), "assignments": a})
     return a
 
@@ -383,7 +385,7 @@ def assign(ids, dp=None, tc=None, by="admin", note="", source="manual"):
     """
     with _ASSIGN_LOCK:
         a = assignments()
-        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        now = isttime.stamp()
         n = 0
         done_ids = []
         for sid in ids:
@@ -442,7 +444,7 @@ def log_assignment(action, ids, dp=None, tc=None, by="", note="",
     """
     ids = [str(i).strip() for i in (ids or []) if str(i or "").strip()]
     ev = {
-        "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "at": isttime.stamp(),
         "action": action or "assign",
         "by": str(by or ""),
         "source": source or "manual",
@@ -459,7 +461,7 @@ def log_assignment(action, ids, dp=None, tc=None, by="", note="",
         if len(evs) > ASSIGN_LOG_MAX:
             evs = evs[-ASSIGN_LOG_MAX:]
         _write(ASSIGN_LOG_FILE,
-               {"updated": time.strftime("%Y-%m-%d %H:%M:%S"),
+               {"updated": isttime.stamp(),
                 "count": len(evs), "events": evs})
     return ev
 
@@ -487,7 +489,9 @@ def assignment_audit(days=7):
     recent = []
     for e in evs:
         try:
-            ts = time.mktime(time.strptime(e.get("at") or "", "%Y-%m-%d %H:%M:%S"))
+            # ⚠️ (09-Dec) IST parse - assignment log ke "at" ab IST me
+            #    stamp hote hain (pehle UTC the).
+            ts = isttime.parse(e.get("at"))
         except Exception:
             ts = 0
         if ts >= cutoff:
@@ -779,7 +783,7 @@ def _read_dpn_file():
 
 def _write_dpn_file(m):
     try:
-        _write(DPN_CACHE_FILE, {"updated": time.strftime("%Y-%m-%d %H:%M:%S"),
+        _write(DPN_CACHE_FILE, {"updated": isttime.stamp(),
                                 "count": len(m), "map": m}, indent=1)
     except Exception:
         pass
@@ -979,7 +983,7 @@ def auto_assign(shipment_rows, by="admin", use_pincode=True):
     #    kar dete the (lost update).
     with _ASSIGN_LOCK:
         a = assignments()
-        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        now = isttime.stamp()
         done_ids = []
         by_dp = {}
         for s in rows:

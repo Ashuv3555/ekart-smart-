@@ -10,11 +10,14 @@ import json
 import os
 import threading
 import time
+import uuid
 
 try:
     from core import paths
+    from core import isttime
 except ImportError:                     # direct module import
     from . import paths  # type: ignore
+    from . import isttime  # type: ignore
 
 PRIVATE_DIR = paths.PRIVATE_DIR
 FILE = os.path.join(PRIVATE_DIR, "callbacks.json")
@@ -26,7 +29,8 @@ STATUS_DONE = "done"
 
 
 def _stamp():
-    return time.strftime("%Y-%m-%d %H:%M:%S")
+    # ⚠️ (09-Dec) IST - server UTC hai, team IST me kaam karti hai.
+    return isttime.stamp()
 
 
 def _read():
@@ -57,16 +61,16 @@ def _all():
 
 
 def _due_ts(due_at):
-    """due_at string -> epoch seconds (best effort)."""
-    s = str(due_at or "").strip()
-    if not s:
-        return 0
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
-        try:
-            return time.mktime(time.strptime(s, fmt))
-        except Exception:
-            continue
-    return 0
+    """due_at string -> epoch seconds (IST).
+
+    ⚠️ (09-Dec) BUG FIX - admin ka due time 5:30 LATE fire ho raha tha:
+       pehle `time.mktime(time.strptime(...))` use hota tha - wo
+       SERVER-LOCAL (UTC) time maanta hai. Admin IST me likhta hai
+       ("2026-12-09 18:00" = 6 PM IST) par wo UTC samjha jata tha ->
+       callback 11:30 PM IST pe fire hota tha (ya agli subah!).
+       Ab `isttime.parse` IST maanta hai.
+    """
+    return isttime.parse(due_at)
 
 
 def add(tracking_id, due_at="", tc="", note="", by="admin"):
@@ -80,7 +84,12 @@ def add(tracking_id, due_at="", tc="", note="", by="admin"):
     due = str(due_at or "").strip() or _stamp()
     with _lock:
         items = _all()
-        rec = {"id": "cb%d%03d" % (int(time.time()), len(items) % 1000),
+        # ⚠️ (09-Dec) ID collision fix: pehle id = "cb{epoch}{len%1000}"
+        # tha. Ek hi second me do callback add karne par (ya complete/
+        # remove karne par length wapas aa jaane par) SAME id ban jata
+        # tha -> `complete(id)` GALAT callback mark kar deta tha.
+        # Ab uuid (collision-proof) use karo.
+        rec = {"id": "cb" + uuid.uuid4().hex[:14],
                "tracking_id": sid, "due_at": due, "tc": str(tc or "").strip(),
                "note": str(note or "").strip(), "by": by,
                "status": STATUS_OPEN, "created": _stamp(), "done_at": ""}

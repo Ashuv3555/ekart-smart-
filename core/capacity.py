@@ -18,8 +18,10 @@ import time
 
 try:
     from core import paths
+    from core import isttime
 except ImportError:                     # direct module import
     from . import paths  # type: ignore
+    from . import isttime  # type: ignore
 
 PRIVATE_DIR = paths.PRIVATE_DIR
 FILE = os.path.join(PRIVATE_DIR, "dp_capacity.json")
@@ -28,7 +30,8 @@ _lock = threading.Lock()
 
 
 def _stamp():
-    return time.strftime("%Y-%m-%d %H:%M:%S")
+    # ⚠️ (09-Dec) IST - assignment "at" ke saath match hona chahiye.
+    return isttime.stamp()
 
 
 def _read():
@@ -106,7 +109,7 @@ def limit_for(mobile):
 
 def load_today(mobile=None, day=None):
     """Aaj kitne parcel us DP ke paas hain."""
-    day = day or time.strftime("%Y-%m-%d")
+    day = day or isttime.today()
     try:
         from core import leads, ops
         a = leads.assignments()

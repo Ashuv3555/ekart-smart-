@@ -24,8 +24,10 @@ import time
 
 try:
     from core import paths, sq, store
+    from core import isttime
 except ImportError:                     # direct module import
     from . import paths, sq, store  # type: ignore
+    from . import isttime  # type: ignore
 
 TAB = "ALL_BAG_IDS"
 HEADER = "BAG_ID"
@@ -78,7 +80,7 @@ _sweep_state = {"ship_rowid": 0, "ship_init": False, "at": 0.0, "sig": None,
 
 
 def _stamp():
-    return time.strftime("%Y-%m-%d %H:%M:%S")
+    return isttime.stamp()
 
 
 # ── LEDGER (jo IDs sheet me hain) ───────────────────────────────────────

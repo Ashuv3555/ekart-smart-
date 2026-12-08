@@ -26,8 +26,10 @@ import time
 
 try:
     from core import paths
+    from core import isttime
 except ImportError:                     # direct module import
     from . import paths  # type: ignore
+    from . import isttime  # type: ignore
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PRIVATE_DIR = paths.PRIVATE_DIR
@@ -382,7 +384,7 @@ def refresh(timeout=90, rows_hint=1100, merge=True, budget=None):
             prev = _read_cache().get("items") or []
             if prev and (partial or len(items) < len(prev)):
                 merged, _dropped = _merge_items(items, prev)
-        data = {"items": merged, "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
+        data = {"items": merged, "updated": isttime.stamp(),
                 "at": time.time(), "rows": len(rows),
                 "partial": bool(partial)}
         if failed:

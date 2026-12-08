@@ -15,8 +15,10 @@ import time
 
 try:
     from core import paths
+    from core import isttime
 except ImportError:                     # direct module import
     from . import paths  # type: ignore
+    from . import isttime  # type: ignore
 
 PRIVATE_DIR = paths.PRIVATE_DIR
 CRASH_FILE = os.path.join(PRIVATE_DIR, "app_crashes.json")
@@ -51,7 +53,7 @@ def add(payload=None):
     """Ek crash report add karo (last 200 rakho)."""
     p = payload or {}
     item = {
-        "at": p.get("at") or time.strftime("%Y-%m-%d %H:%M:%S"),
+        "at": p.get("at") or isttime.stamp(),
         "app": str(p.get("app") or "unknown")[:30],
         "mobile": str(p.get("mobile") or "")[:20],
         "role": str(p.get("role") or "")[:20],

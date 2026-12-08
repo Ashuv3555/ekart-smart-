@@ -19,8 +19,10 @@ import time
 
 try:
     from core import paths
+    from core import isttime
 except ImportError:                     # direct module import
     from . import paths  # type: ignore
+    from . import isttime  # type: ignore
 
 PRIVATE_DIR = paths.PRIVATE_DIR
 FILE = os.path.join(PRIVATE_DIR, "delivery.json")
@@ -48,7 +50,9 @@ STATUS_FAILED = "failed"
 
 
 def _stamp():
-    return time.strftime("%Y-%m-%d %H:%M:%S")
+    # ⚠️ (09-Dec) IST - delivered_at / failed_at ab IST me stamp hote
+    #    hain (pehle UTC - settlement ka "aaj" galat din pakadta tha).
+    return isttime.stamp()
 
 
 def _read():
@@ -234,7 +238,7 @@ def set_expected_cod(tracking_id, amount):
 
 def settlement(dp=None, day=None):
     """Delivery boy ki COD settlement sheet."""
-    day = day or time.strftime("%Y-%m-%d")
+    day = day or isttime.today()
     rows = []
     tot_cod = 0.0
     tot_exp = 0.0

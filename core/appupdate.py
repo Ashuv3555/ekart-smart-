@@ -27,8 +27,10 @@ import time
 
 try:
     from core import paths
+    from core import isttime
 except ImportError:                     # direct module import
     from . import paths  # type: ignore
+    from . import isttime  # type: ignore
 
 PRIVATE_DIR = paths.PRIVATE_DIR
 UPDATE_DIR = os.path.join(PRIVATE_DIR, "updates")
@@ -55,7 +57,7 @@ _lock = threading.Lock()
 
 
 def _stamp():
-    return time.strftime("%Y-%m-%d %H:%M:%S")
+    return isttime.stamp()
 
 
 def _block_hashes(path, block_size=BLOCK_SIZE):

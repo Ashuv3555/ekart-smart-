@@ -29,8 +29,10 @@ import time
 
 try:
     from core import paths
+    from core import isttime
 except ImportError:                     # direct module import
     from . import paths  # type: ignore
+    from . import isttime  # type: ignore
 
 PRIVATE_DIR = paths.PRIVATE_DIR
 CALLS_FILE = os.path.join(PRIVATE_DIR, "calls.json")
@@ -102,7 +104,10 @@ def _replace(tmp, path, tries=6):
 
 
 def _stamp():
-    return time.strftime("%Y-%m-%d %H:%M:%S")
+    # ⚠️ (09-Dec) IST - server UTC hai, team IST me kaam karti hai.
+    #    Pehle `time.strftime` UTC de raha tha (call log / lead status
+    #    / hub "at" 5:30 peeche dikhta tha).
+    return isttime.stamp()
 
 
 def norm_mobile(m):

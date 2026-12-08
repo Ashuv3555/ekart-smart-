@@ -24,8 +24,10 @@ from flask import jsonify, redirect, request, session, url_for
 
 try:
     from core import paths
+    from core import isttime
 except ImportError:                     # direct module import
     from . import paths  # type: ignore
+    from . import isttime  # type: ignore
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PRIVATE_DIR = paths.PRIVATE_DIR
@@ -74,7 +76,7 @@ def set_credentials(user_id, password):
         with open(ADMIN_FILE, "w", encoding="utf-8") as f:
             json.dump({"id": str(user_id).strip(),
                        "pass": str(password),
-                       "updated": time.strftime("%Y-%m-%d %H:%M:%S")},
+                       "updated": isttime.stamp()},
                       f, ensure_ascii=False, indent=1)
         return True
     except Exception:

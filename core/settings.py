@@ -15,8 +15,10 @@ import time
 
 try:
     from core import paths
+    from core import isttime
 except ImportError:                     # direct module import
     from . import paths  # type: ignore
+    from . import isttime  # type: ignore
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PRIVATE_DIR = paths.PRIVATE_DIR
@@ -90,7 +92,7 @@ def get(key, default=""):
 def set_value(key, value):
     d = _read()
     d[key] = value
-    d["updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    d["updated"] = isttime.stamp()
     return _write(d)
 
 

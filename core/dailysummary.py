@@ -21,8 +21,10 @@ import time
 
 try:
     from core import ops, paths, store
+    from core import isttime
 except ImportError:                     # direct module import
     from . import ops, paths, store  # type: ignore
+    from . import isttime  # type: ignore
 
 PRIVATE_DIR = paths.PRIVATE_DIR
 OUT_DIR = os.path.join(PRIVATE_DIR, "summaries")
@@ -33,11 +35,14 @@ _lock = threading.Lock()
 
 
 def _stamp():
-    return time.strftime("%Y-%m-%d %H:%M:%S")
+    # ⚠️ (09-Dec) IST - daily summary ka "aaj" team ka calendar day.
+    return isttime.stamp()
 
 
 def _today():
-    return time.strftime("%Y-%m-%d")
+    # ⚠️ (09-Dec) IST - server UTC hai. Raat 00:00-05:30 IST me ye
+    #    KAL ka date deta tha -> summary galat din ka banta tha.
+    return isttime.today()
 
 
 def _read(path, default):
@@ -239,8 +244,7 @@ def recent(limit=10):
             continue
         out.append({"day": n.replace(".txt", ""), "file": p,
                     "size": st.st_size,
-                    "at": time.strftime("%Y-%m-%d %H:%M:%S",
-                                        time.localtime(st.st_mtime))})
+                    "at": isttime.full(st.st_mtime)})
     return out
 
 

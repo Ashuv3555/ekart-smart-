@@ -25,8 +25,10 @@ from core import relay as relay_client
 
 try:
     from core import paths
+    from core import isttime
 except ImportError:                     # direct module import
     from . import paths  # type: ignore
+    from . import isttime  # type: ignore
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -594,7 +596,7 @@ def _csrf_file_write(tok, sess):
         d = {"token": tok, "at": time.time(),
              "session_len": len(str(sess or "")),
              "session_sig": _session_sig(sess),
-             "ts": time.strftime("%Y-%m-%d %H:%M:%S")}
+             "ts": isttime.stamp()}
         tmp = p + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(d, f)
@@ -2375,14 +2377,11 @@ def bridge_one(shipment_id, phone="", timeout=180, owner=""):
             out["bridge"] = v
             out["source"] = "shipment/bridge-number"
     out["shipment_id"] = sid
-    out["at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    out["at"] = isttime.stamp()
     # ⚠️ (08-Dec) IST date - bridge DAY-SCOPED hai (raat 12 baje expire).
     #    Bina date ke naye din ka bridge fetch skip ho jata tha.
     try:
-        from datetime import datetime as _dt49, timezone as _tz49, \
-            timedelta as _td49
-        out["date"] = _dt49.now(_tz49(_td49(hours=5, minutes=30))
-                                ).strftime("%Y-%m-%d")
+        out["date"] = isttime.today()
     except Exception:
         out["date"] = time.strftime("%Y-%m-%d")
     return out

@@ -21,8 +21,10 @@ import time
 
 try:
     from core import products
+    from core import isttime
 except ImportError:                                  # direct module import
     from . import products                            # type: ignore
+    from . import isttime                             # type: ignore
 
 POLICY = (os.environ.get("EKART_ASSIGN_STOCK_POLICY", "strict")
           or "strict").strip().lower()
@@ -198,7 +200,7 @@ def unassign_blocked_in(a, blocked, by="admin"):
            for b in (blocked or []) if str(b.get("shipment_id") or "").strip()]
     if not ids or not a:
         return []
-    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    now = isttime.stamp()
     removed = []
     for sid in ids:
         rec = a.get(sid)
@@ -302,7 +304,7 @@ def cleanup(ids=None, by="admin", dry_run=False):
             rec = a.get(sid) or {}
             rec["dp"] = ""
             rec["stock_blocked"] = b.get("_stock_reason") or ""
-            rec["stock_blocked_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            rec["stock_blocked_at"] = isttime.stamp()
             rec["by"] = by
             a[sid] = rec
         leads.save_assignments(a)

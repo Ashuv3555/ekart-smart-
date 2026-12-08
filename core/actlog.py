@@ -17,6 +17,11 @@ import os
 import threading
 import time
 
+try:
+    from core import isttime
+except ImportError:                     # direct module import
+    from . import isttime  # type: ignore
+
 MAX_REQ = 800
 MAX_EVT = 600
 MAX_RELAY = 300
@@ -34,13 +39,14 @@ _inflight_lock = threading.Lock()
 _minutes = collections.deque(maxlen=20)
 
 _start = time.time()
-_boot = time.strftime("%Y-%m-%d %H:%M:%S")
+# ⚠️ (09-Dec) IST - server UTC hai. Logs screen ke times ab IST me.
+_boot = isttime.stamp()
 
 
 # ── helpers ──────────────────────────────────────────────────────────────
 def _hhmmss(ts):
     try:
-        return time.strftime("%H:%M:%S", time.localtime(ts))
+        return isttime.hhmmss(ts)
     except Exception:
         return ""
 
@@ -49,7 +55,7 @@ def _stamp(ts=None):
     ts = time.time() if ts is None else ts
     return {"t": round(ts, 3),
             "time": _hhmmss(ts),
-            "dt": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))}
+            "dt": isttime.full(ts)}
 
 
 def _minute_key(ts):

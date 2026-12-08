@@ -41,8 +41,10 @@ from functools import partial
 
 try:
     from core import ingest, jobs, paths, store, tms
+    from core import isttime
 except ImportError:                     # direct module import
     from . import ingest, jobs, paths, store, tms  # type: ignore
+    from . import isttime  # type: ignore
 
 PRIVATE_DIR = paths.PRIVATE_DIR
 STATE_FILE = os.path.join(PRIVATE_DIR, "bulk_bags_state.json")
@@ -156,7 +158,7 @@ _cancel = threading.Event()
 
 # ── file helpers ─────────────────────────────────────────────────────────
 def _stamp():
-    return time.strftime("%Y-%m-%d %H:%M:%S")
+    return isttime.stamp()
 
 
 def _read(path, default):

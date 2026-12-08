@@ -19,8 +19,10 @@ import time
 
 try:
     from core import paths
+    from core import isttime
 except ImportError:                     # direct module import
     from . import paths  # type: ignore
+    from . import isttime  # type: ignore
 
 PRIVATE_DIR = paths.PRIVATE_DIR
 DATA_DIR = paths.DATA_DIR
@@ -33,7 +35,7 @@ _lock = threading.Lock()
 
 
 def _stamp():
-    return time.strftime("%Y-%m-%d %H:%M:%S")
+    return isttime.stamp()
 
 
 def _read(path, default):
@@ -72,8 +74,7 @@ def list_backups():
             continue
         out.append({"name": n, "file": p,
                     "size_mb": round(st.st_size / 1048576.0, 2),
-                    "at": time.strftime("%Y-%m-%d %H:%M:%S",
-                                        time.localtime(st.st_mtime))})
+                    "at": isttime.full(st.st_mtime)})
     return out
 
 
@@ -193,7 +194,7 @@ def scheduler_thread():
             wait = max(60, (nxt - now).total_seconds())
             time.sleep(wait)
             st = _read(STATE_FILE, {})
-            day = time.strftime("%Y-%m-%d")
+            day = isttime.today()
             if st.get("last_at", "").startswith(day):
                 continue
             backup_now("nightly")

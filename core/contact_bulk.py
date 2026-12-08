@@ -18,8 +18,10 @@ import time
 
 try:
     from core import contact, ingest, jobs, sq, store, tms
+    from core import isttime
 except ImportError:                     # direct module import
     from . import contact, ingest, jobs, sq, store, tms  # type: ignore
+    from . import isttime  # type: ignore
 
 PRIVATE_DIR = os.environ.get("EKART_PRIVATE_DIR") or os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -51,7 +53,7 @@ _cancel = threading.Event()
 
 
 def _stamp():
-    return time.strftime("%Y-%m-%d %H:%M:%S")
+    return isttime.stamp()
 
 
 def _read(path, default):

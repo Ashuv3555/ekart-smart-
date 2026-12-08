@@ -18,8 +18,10 @@ import uuid
 
 try:
     from core import paths
+    from core import isttime
 except ImportError:                     # direct module import
     from . import paths  # type: ignore
+    from . import isttime  # type: ignore
 
 EXPORT_DIR = os.path.join(paths.PRIVATE_DIR, "exports")
 MAX_AGE_H = 6                        # purani files 6 ghante baad delete
@@ -83,8 +85,8 @@ def start(filters=None, filename=None):
     path = os.path.join(EXPORT_DIR, name)
     with _lock:
         _jobs[jid] = {"id": jid, "status": "running", "file": name,
-                      "rows": 0, "error": "", "started": time.strftime(
-                          "%Y-%m-%d %H:%M:%S"), "finished": ""}
+                      "rows": 0, "error": "", "started": isttime.stamp(),
+                      "finished": ""}
     th = threading.Thread(target=_run, args=(jid, path, filters or {}),
                           daemon=True)
     th.start()
@@ -103,8 +105,8 @@ def _run(job_id, path, filters):
             f.write(data)
         os.replace(tmp, path)
         with _lock:
-            _jobs[job_id].update({"status": "done", "finished": time.strftime(
-                "%Y-%m-%d %H:%M:%S"), "size": len(data)})
+            _jobs[job_id].update({"status": "done", "finished": isttime.stamp(),
+                                  "size": len(data)})
         _clean_old()
     except Exception as e:                       # noqa: BLE001
         try:
@@ -115,7 +117,7 @@ def _run(job_id, path, filters):
         with _lock:
             _jobs[job_id].update({"status": "error",
                                   "error": "%s: %s" % (type(e).__name__, e),
-                                  "finished": time.strftime("%Y-%m-%d %H:%M:%S")})
+                                  "finished": isttime.stamp()})
 
 
 def file_path(name):
