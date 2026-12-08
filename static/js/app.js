@@ -7963,6 +7963,89 @@ async function stockGateCleanup() {
     const r = await leadAction('/api/team/sheet', {}, 'Team imported');
     if (r) loadLeads();
   };
+  // ── Team: cached sheet snapshot import (09-Dec) ────────────────────────
+  // Google sheet READ down ho tab bhi team members add karne ka rasta.
+  const teamCacheRows = [];
+  async function loadTeamCache() {
+    const card = $('#teamCacheCard');
+    if (!card) return;
+    card.classList.remove('hidden');
+    const tb = $('#teamCacheTbl tbody');
+    tb.innerHTML = '<tr><td colspan="4" class="dim pad">Loading…</td></tr>';
+    const r = await api('/api/team/sheet-cache').catch(() => null);
+    if (!r || !r.rows || !r.rows.length) {
+      tb.innerHTML = '<tr><td colspan="4" class="dim pad">' +
+        'No cached sheet snapshot on the server</td></tr>';
+      $('#teamCacheMsg').className = 'msg bad show';
+      $('#teamCacheMsg').textContent = (r && r.error) ||
+        'No cached sheet snapshot found';
+      return;
+    }
+    teamCacheRows.length = 0;
+    teamCacheRows.push(...r.rows);
+    $('#teamCacheInfo').textContent =
+      `${r.rows.length} people in the cached snapshot` +
+      (r.updated ? ` (saved ${r.updated})` : '') +
+      ' — tick the ones you want and import';
+    renderTeamCache();
+  }
+  function renderTeamCache() {
+    const tb = $('#teamCacheTbl tbody');
+    if (!tb) return;
+    const q = ($('#teamCacheSearch')?.value || '').trim().toLowerCase();
+    const rows = teamCacheRows.filter(r => !q ||
+      (r.name + ' ' + r.mobile).toLowerCase().includes(q));
+    if (!rows.length) {
+      tb.innerHTML = '<tr><td colspan="4" class="dim pad">No match</td></tr>';
+      return;
+    }
+    tb.innerHTML = rows.map(r => `
+      <tr>
+        <td><input type="checkbox" class="tcc" data-mob="${esc(r.mobile)}"
+             ${r.active ? '' : 'disabled'}></td>
+        <td>${esc(r.name)}</td>
+        <td>${esc(r.mobile)}</td>
+        <td>${r.active ? '<span class="chip ok">active</span>'
+             : '<span class="chip gray">inactive</span>'}</td>
+      </tr>`).join('');
+  }
+  const tcb1 = $('#teamCacheImportBtn');
+  if (tcb1) tcb1.onclick = loadTeamCache;
+  const tcb2 = $('#teamCacheImportBtn2');
+  if (tcb2) tcb2.onclick = async () => {
+    const mobs = [...document.querySelectorAll('.tcc:checked')]
+      .map(x => x.dataset.mob);
+    const msg = $('#teamCacheMsg');
+    if (!mobs.length) {
+      msg.className = 'msg warn show';
+      msg.textContent = 'Tick at least one person first';
+      return;
+    }
+    msg.className = 'msg';
+    const r = await api('/api/team/import-cache', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mobiles: mobs, role: $('#teamCacheRole').value })
+    }).catch(e => ({ ok: false, error: e.message }));
+    if (!r.ok) {
+      msg.className = 'msg bad show';
+      msg.textContent = r.error || 'Import failed';
+      return;
+    }
+    msg.className = 'msg ok show';
+    msg.textContent = `${r.added} added, ${r.updated} updated — team has ` +
+      `${r.total} members now`;
+    loadLeads();
+    loadTeamCache();
+  };
+  const tcs = $('#teamCacheSelectAll');
+  if (tcs) tcs.onclick = () => {
+    document.querySelectorAll('.tcc:not([disabled])').forEach(x => {
+      x.checked = !x.checked;
+    });
+  };
+  const tcsrch = $('#teamCacheSearch');
+  if (tcsrch) tcsrch.oninput = renderTeamCache;
+
   $('#tmSave').onclick = async () => {
     const msg = $('#teamMsg');
     if (teamMode === 'add') {

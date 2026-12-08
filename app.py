@@ -2426,6 +2426,33 @@ def api_team_sheet():
         return jsonify({"ok": False, "error": str(e)}), 502
 
 
+# ── TEAM: cached sheet snapshot (09-Dec) ─────────────────────────────────
+# Google values-READ down hai - live sheet se team import nahi ho raha.
+# Server par LOCAL snapshot (private/label_sheet_cache.json - "login" tab)
+# se team dikhaya jata hai (sirf mobile + name + active - password nahi).
+@app.route("/api/team/sheet-cache", methods=["GET"])
+def api_team_sheet_cache():
+    try:
+        return jsonify(leads.sheet_team_cache())
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+
+@app.route("/api/team/import-cache", methods=["POST"])
+def api_team_import_cache():
+    """Cached sheet snapshot se team members import karo (admin-chosen).
+
+    Body: {"mobiles": ["<10-digit mobile>", ...], "role": "dp"}
+    """
+    p = request.get_json(silent=True) or {}
+    try:
+        r = leads.import_team_from_cache(p.get("mobiles") or [],
+                                         p.get("role") or "dp")
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
 # ── TEAM: add with app login · active / inactive · delete ───────────────
 @app.route("/api/team/connect", methods=["POST"])
 def api_team_connect():

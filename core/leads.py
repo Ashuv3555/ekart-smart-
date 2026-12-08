@@ -585,6 +585,102 @@ def import_team_from_sheet():
             "dp": len(dps), "tc": len(tcs)}
 
 
+# ── TEAM from CACHED sheet snapshot (09-Dec) ───────────────────────────────
+# ⚠️ Google ka values-READ API (08-Dec se) down/flaky hai - to live sheet
+#    se team import nahi ho pa raha. Is liye server par LOCAL snapshot
+#    (private/label_sheet_cache.json - "login" tab) se team dikhaya jata
+#    hai aur admin CHOOSE karke import kar sakta hai.
+#
+# 🔒 SECURITY: snapshot me password column bhi hota hai - yahan sirf
+#    mobile + name + active return hota hai (password KABHI nahi).
+CACHE_TEAM_FILE = os.path.join(PRIVATE_DIR, "label_sheet_cache.json")
+
+
+def sheet_team_cache():
+    """Cached sheet snapshot se team list (mobile + name + active).
+
+    Returns {"ok", "updated", "rows":[{mobile,name,active}], "source"}.
+    """
+    d = {}
+    try:
+        with open(CACHE_TEAM_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+    except Exception:
+        d = {}
+    rows = (d.get("login") or []) if isinstance(d, dict) else []
+    out = []
+    seen = set()
+    skipped = 0
+    for r in rows:
+        if not r:
+            continue
+        # A = UserId (mobile), B = Password (IGNORE), C = Name, D = Active
+        # ⚠️ STRICT: sirf 10-digit mobile (ya 91 + 10 digit) valid hai -
+        #    header row ("UserId") aur koi non-numeric text SKIP hota hai
+        #    (offline test ne ye bug pakda tha).
+        _raw = re.sub(r"\D", "", str(r[0] if len(r) > 0 else ""))
+        if len(_raw) == 12 and _raw.startswith("91"):
+            _raw = _raw[2:]
+        if len(_raw) != 10:
+            skipped += 1
+            continue
+        mob = _raw
+        if mob in seen:
+            continue
+        seen.add(mob)
+        name = (str(r[2]).strip() if len(r) > 2 else "") or mob
+        active = (str(r[3]).strip().lower() if len(r) > 3 else "yes") == "yes"
+        out.append({"mobile": mob, "name": name, "active": active})
+    return {"ok": bool(out), "updated": (d.get("updated") or "") if
+            isinstance(d, dict) else "", "rows": out, "skipped": skipped,
+            "source": "cached sheet snapshot (live read down)"}
+
+
+def import_team_from_cache(mobiles=None, role="dp"):
+    """Cached sheet snapshot se team members import karo (admin-chosen).
+
+    `mobiles` - list of mobiles to import (None/[] = sab active).
+    `role`   - "dp" | "tc" | "both" (cached snapshot me role column nahi
+               hota - is liye admin choose karta hai).
+    """
+    role = (role or "dp").lower()
+    if role not in ("dp", "tc", "both"):
+        role = "dp"
+    snap = sheet_team_cache()
+    rows = snap.get("rows") or []
+    if not rows:
+        return {"ok": False, "error": "No cached sheet snapshot found",
+                "count": 0}
+    want = set(_norm_mobile(m) for m in (mobiles or []) if _norm_mobile(m))
+    mem = team()
+    idx = {m["mobile"]: m for m in mem}
+    added = 0
+    updated = 0
+    for r in rows:
+        if want and r["mobile"] not in want:
+            continue
+        if not r.get("active", True):
+            continue
+        if r["mobile"] in idx:
+            # role overwrite NAHI karta (admin ne pehle set kiya hua role
+            # rakhta hai) - sirf naam refresh hota hai
+            if not idx[r["mobile"]].get("name"):
+                idx[r["mobile"]]["name"] = r["name"]
+                updated += 1
+            continue
+        rec = {"mobile": r["mobile"], "name": r["name"], "role": role,
+               "active": True}
+        mem.append(rec)
+        idx[r["mobile"]] = rec
+        added += 1
+    save_team(mem)
+    return {"ok": True, "added": added, "updated": updated,
+            "total": len(mem), "role": role, "available": len(rows),
+            "cached_at": snap.get("updated") or "",
+            "source": snap.get("source") or ""}
+
+
+
 # ── DELIVERY PARTNER NAMES (Delivery_partners sheet tab) ────────────────────
 # Sheet ka "Delivery_partners" tab har delivery boy ka phone + naam deta
 # hai. Ye tab kabhi kabhi 503 / hang deta hai - is liye:

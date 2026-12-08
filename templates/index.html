@@ -1017,12 +1017,43 @@
             <input id="rtDpPins" class="sel" style="flex:1;min-width:170px"
                    placeholder="Route pincodes (delivery boy only)">
             <button class="btn primary" id="rtDpAddBtn">Add member + app login</button>
+            <button class="btn ghost" id="teamCacheImportBtn"
+                    title="Google Sheet read down ho tab bhi team members
+                    add karo (cached sheet snapshot se)">Add from sheet cache</button>
           </div>
           <div class="msg" id="rtMemberMsg"></div>
           <p class="hint" style="margin:8px 0 0">
             If you leave the password empty the person is added to the team
             only — you can create his app login later from card 3.
           </p>
+        </div>
+
+        <!-- 1b · import from cached sheet snapshot -->
+        <div class="card hidden" style="padding:14px 16px;margin-bottom:14px"
+             id="teamCacheCard">
+          <div class="card-head"><h2>1b · Add from cached sheet snapshot</h2>
+            <span class="hint" id="teamCacheInfo">Sheet read down hai —
+              server par saved snapshot se chuna hai</span></div>
+          <div class="dpa-add" style="margin-bottom:8px">
+            <input id="teamCacheSearch" class="sel" style="max-width:220px"
+                   placeholder="Search name or mobile…">
+            <select id="teamCacheRole" class="sel" style="max-width:220px">
+              <option value="dp">Role: Delivery boy</option>
+              <option value="tc">Role: Telecaller</option>
+              <option value="both">Role: Both</option>
+            </select>
+            <button class="btn" id="teamCacheSelectAll">Select all</button>
+            <button class="btn primary" id="teamCacheImportBtn2">
+              Import selected</button>
+          </div>
+          <div class="tbl-wrap" style="max-height:320px;overflow:auto">
+            <table class="tbl" id="teamCacheTbl">
+              <thead><tr><th style="width:34px"></th><th>Name</th>
+                <th>Mobile</th><th>Status</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+          <div class="msg" id="teamCacheMsg"></div>
         </div>
 
         <!-- 2 · team member list -->
