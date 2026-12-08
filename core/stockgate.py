@@ -231,16 +231,21 @@ def unassign_blocked(blocked, by="admin"):
         from core import leads
     except ImportError:
         from . import leads                             # type: ignore
-    try:
-        a = leads.assignments()
-    except Exception:
-        return {"removed": 0, "ids": []}
-    removed = unassign_blocked_in(a, blocked, by=by)
-    if removed:
+    # ⚠️ (09-Dec) poora read-modify-write SHARED assignment lock ke
+    #    andar - warna manual assign beech me aaya to unassign ka
+    #    change overwrite ho jata tha (lost update).
+    with leads.assignment_lock():
         try:
-            leads.save_assignments(a)
+            a = leads.assignments()
         except Exception:
             return {"removed": 0, "ids": []}
+        removed = unassign_blocked_in(a, blocked, by=by)
+        if removed:
+            try:
+                leads.save_assignments(a)
+            except Exception:
+                return {"removed": 0, "ids": []}
+    if removed:
         try:
             leads.log_assignment("stock_unassign", removed, dp="", tc="",
                                  by=by,
@@ -263,41 +268,44 @@ def cleanup(ids=None, by="admin", dry_run=False):
         from core import leads
     except ImportError:
         from . import leads                             # type: ignore
-    a = leads.assignments()
-    dp_ids = [sid for sid, rec in a.items() if (rec or {}).get("dp")]
-    if ids:
-        want = set(str(i).strip() for i in ids)
-        dp_ids = [s for s in dp_ids if s in want]
-    if not dp_ids:
-        return {"checked": 0, "removed": 0, "blocked": 0,
-                "by_reason": {}, "sample": []}
-    items, idx = _items()
-    if not items:
-        return {"checked": 0, "removed": 0, "blocked": 0,
-                "by_reason": {}, "sample": [],
-                "error": "product list khaali hai - cleanup skip"}
-    imap = items_for_ids(dp_ids)
-    blocked = []
-    for sid in dp_ids:
-        c = check_item(imap.get(sid) or "", items=items, idx=idx)
-        if not c["ok"]:
-            blocked.append({"shipment_id": sid, "item": imap.get(sid) or "",
-                            "_stock_reason": c["reason"],
-                            "_stock_label": c["label"]})
-    by_reason = summarize(blocked)
-    if dry_run or not blocked:
-        return {"checked": len(dp_ids), "removed": 0,
-                "blocked": len(blocked), "by_reason": by_reason,
-                "sample": blocked[:20]}
-    for b in blocked:
-        sid = b["shipment_id"]
-        rec = a.get(sid) or {}
-        rec["dp"] = ""
-        rec["stock_blocked"] = b.get("_stock_reason") or ""
-        rec["stock_blocked_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-        rec["by"] = by
-        a[sid] = rec
-    leads.save_assignments(a)
+    # ⚠️ (09-Dec) shared assignment lock - poora read-modify-write
+    #    atomic (manual assign + auto assign + cleanup ek saath na chale).
+    with leads.assignment_lock():
+        a = leads.assignments()
+        dp_ids = [sid for sid, rec in a.items() if (rec or {}).get("dp")]
+        if ids:
+            want = set(str(i).strip() for i in ids)
+            dp_ids = [s for s in dp_ids if s in want]
+        if not dp_ids:
+            return {"checked": 0, "removed": 0, "blocked": 0,
+                    "by_reason": {}, "sample": []}
+        items, idx = _items()
+        if not items:
+            return {"checked": 0, "removed": 0, "blocked": 0,
+                    "by_reason": {}, "sample": [],
+                    "error": "product list khaali hai - cleanup skip"}
+        imap = items_for_ids(dp_ids)
+        blocked = []
+        for sid in dp_ids:
+            c = check_item(imap.get(sid) or "", items=items, idx=idx)
+            if not c["ok"]:
+                blocked.append({"shipment_id": sid, "item": imap.get(sid) or "",
+                                "_stock_reason": c["reason"],
+                                "_stock_label": c["label"]})
+        by_reason = summarize(blocked)
+        if dry_run or not blocked:
+            return {"checked": len(dp_ids), "removed": 0,
+                    "blocked": len(blocked), "by_reason": by_reason,
+                    "sample": blocked[:20]}
+        for b in blocked:
+            sid = b["shipment_id"]
+            rec = a.get(sid) or {}
+            rec["dp"] = ""
+            rec["stock_blocked"] = b.get("_stock_reason") or ""
+            rec["stock_blocked_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            rec["by"] = by
+            a[sid] = rec
+        leads.save_assignments(a)
     try:
         leads.log_assignment("stock_unassign",
                              [b["shipment_id"] for b in blocked], dp="",

@@ -879,88 +879,89 @@ def assign_rows(rows, by="advance", tc=None, dp_by_pincode=True,
         _k = _b.get("_stock_reason") or "blocked"
         blocked_by_reason[_k] = blocked_by_reason.get(_k, 0) + 1
 
-    a = leads.assignments()
-    now = _stamp()
-    dp_i = 0
-    tc_i = 0
-    n = 0
-    hits = 0
-    miss = 0
-    fixed_dp = 0
-    tc_split = {}
-    dp_split = {}
-    # telecaller load (kitni calls already hain) - equal sharing ke liye
-    load = {}
-    for _rec in a.values():
-        _t = _rec.get("tc") or ""
-        if _t:
-            load[_t] = load.get(_t, 0) + 1
-    dp_changed = 0
-    tc_order = {m: i for i, m in enumerate(tcs)}
-    for row in rows:
-        sid = str(row.get("shipment_id") or "").strip()
-        if not sid:
-            continue
-        pin = str(row.get("pincode") or "").strip()
-        dp = str(row.get("dp") or "").strip()
-        if dp:
-            # server ne khud DP chuna hai (hub-wise / pincode-wise) - use it
-            fixed_dp += 1
-        else:
-            if dp_by_pincode and pin and pin in pin_map:
-                dp = pin_map[pin]
-                hits += 1
-            if not dp and dps:
-                dp = dps[dp_i % len(dps)]
-                dp_i += 1
-                miss += 1
-        rec = a.get(sid) or {}
-        t = tc
-        if not t and tcs:
-            if keep_tc and rec.get("tc") in tcs:
-                # purana telecaller chal raha hai - use mat badlo
-                t = rec.get("tc")
+    with leads.assignment_lock():
+        a = leads.assignments()
+        now = _stamp()
+        dp_i = 0
+        tc_i = 0
+        n = 0
+        hits = 0
+        miss = 0
+        fixed_dp = 0
+        tc_split = {}
+        dp_split = {}
+        # telecaller load (kitni calls already hain) - equal sharing ke liye
+        load = {}
+        for _rec in a.values():
+            _t = _rec.get("tc") or ""
+            if _t:
+                load[_t] = load.get(_t, 0) + 1
+        dp_changed = 0
+        tc_order = {m: i for i, m in enumerate(tcs)}
+        for row in rows:
+            sid = str(row.get("shipment_id") or "").strip()
+            if not sid:
+                continue
+            pin = str(row.get("pincode") or "").strip()
+            dp = str(row.get("dp") or "").strip()
+            if dp:
+                # server ne khud DP chuna hai (hub-wise / pincode-wise) - use it
+                fixed_dp += 1
             else:
-                # calls EQUALLY distribute (sabse kam load wala)
-                t = min(tcs, key=lambda x: (load.get(x, 0), tc_order[x]))
-                load[t] = load.get(t, 0) + 1
-        if dp:
-            if rec.get("dp") and rec.get("dp") != dp:
-                dp_changed += 1
-            rec["dp"] = dp
-            dp_split[dp] = dp_split.get(dp, 0) + 1
-        if t:
-            rec["tc"] = t
-            tc_split[t] = tc_split.get(t, 0) + 1
-        rec["at"] = now
-        rec["by"] = by
-        if pin:
-            rec["pincode"] = pin
-        a[sid] = rec
-        n += 1
-    # ── STOCK GATE: blocked order ka PURANA delivery boy hatao ───────────
-    # User rule (06-Dec): out-of-stock order par delivery boy nahi rehna
-    # chahiye - jo pehle se laga hai use bhi hata dete hain. Telecaller
-    # (calls) assignment chalti rehti hai.
-    stock_unassigned = 0
-    for _b in stock_blocked:
-        _sid = str(_b.get("shipment_id") or "").strip()
-        if not _sid:
-            continue
-        _rec = a.get(_sid) or {}
-        if _rec.get("dp"):
-            _rec["dp"] = ""
-            stock_unassigned += 1
-        # telecaller assign (calls flow nahi tootni chahiye)
-        if not _rec.get("tc") and tcs:
-            _t = min(tcs, key=lambda x: (load.get(x, 0), tc_order[x]))
-            load[_t] = load.get(_t, 0) + 1
-            _rec["tc"] = _t
-            tc_split[_t] = tc_split.get(_t, 0) + 1
-        _rec["stock_blocked"] = _b.get("_stock_reason") or "blocked"
-        _rec["stock_blocked_at"] = now
-        a[_sid] = _rec
-    leads.save_assignments(a)          # ek hi write
+                if dp_by_pincode and pin and pin in pin_map:
+                    dp = pin_map[pin]
+                    hits += 1
+                if not dp and dps:
+                    dp = dps[dp_i % len(dps)]
+                    dp_i += 1
+                    miss += 1
+            rec = a.get(sid) or {}
+            t = tc
+            if not t and tcs:
+                if keep_tc and rec.get("tc") in tcs:
+                    # purana telecaller chal raha hai - use mat badlo
+                    t = rec.get("tc")
+                else:
+                    # calls EQUALLY distribute (sabse kam load wala)
+                    t = min(tcs, key=lambda x: (load.get(x, 0), tc_order[x]))
+                    load[t] = load.get(t, 0) + 1
+            if dp:
+                if rec.get("dp") and rec.get("dp") != dp:
+                    dp_changed += 1
+                rec["dp"] = dp
+                dp_split[dp] = dp_split.get(dp, 0) + 1
+            if t:
+                rec["tc"] = t
+                tc_split[t] = tc_split.get(t, 0) + 1
+            rec["at"] = now
+            rec["by"] = by
+            if pin:
+                rec["pincode"] = pin
+            a[sid] = rec
+            n += 1
+        # ── STOCK GATE: blocked order ka PURANA delivery boy hatao ───────────
+        # User rule (06-Dec): out-of-stock order par delivery boy nahi rehna
+        # chahiye - jo pehle se laga hai use bhi hata dete hain. Telecaller
+        # (calls) assignment chalti rehti hai.
+        stock_unassigned = 0
+        for _b in stock_blocked:
+            _sid = str(_b.get("shipment_id") or "").strip()
+            if not _sid:
+                continue
+            _rec = a.get(_sid) or {}
+            if _rec.get("dp"):
+                _rec["dp"] = ""
+                stock_unassigned += 1
+            # telecaller assign (calls flow nahi tootni chahiye)
+            if not _rec.get("tc") and tcs:
+                _t = min(tcs, key=lambda x: (load.get(x, 0), tc_order[x]))
+                load[_t] = load.get(_t, 0) + 1
+                _rec["tc"] = _t
+                tc_split[_t] = tc_split.get(_t, 0) + 1
+            _rec["stock_blocked"] = _b.get("_stock_reason") or "blocked"
+            _rec["stock_blocked_at"] = now
+            a[_sid] = _rec
+        leads.save_assignments(a)          # ek hi write
     # ── DP CAPACITY LIMIT ────────────────────────────────────────────────
     # Jis DP par aaj ki limit cross ho gayi, uska parcel agle DP ko shift
     # ho jaata hai (route order me).

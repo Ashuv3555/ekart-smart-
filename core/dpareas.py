@@ -275,20 +275,22 @@ def remove_dp(mobile, reassign_to=None):
         target = _norm_mobile(reassign_to) if reassign_to else ""
         if target not in others:
             target = others[0] if others else ""
-        a = leads.assignments()
-        moved = 0
-        for rec in a.values():
-            if rec.get("dp") != mob:
-                continue
-            if target:
-                rec["dp"] = target
-            else:
-                rec.pop("dp", None)
-            rec["at"] = _stamp()
-            rec["by"] = "routes"
-            moved += 1
-        if moved:
-            leads.save_assignments(a)
+        # ⚠️ (09-Dec) shared assignment lock (lost-update fix)
+        with leads.assignment_lock():
+            a = leads.assignments()
+            moved = 0
+            for rec in a.values():
+                if rec.get("dp") != mob:
+                    continue
+                if target:
+                    rec["dp"] = target
+                else:
+                    rec.pop("dp", None)
+                rec["at"] = _stamp()
+                rec["by"] = "routes"
+                moved += 1
+            if moved:
+                leads.save_assignments(a)
     return {"ok": True, "deleted": mob, "reassigned": moved,
             "new_dp": target}
 

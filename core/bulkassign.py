@@ -118,23 +118,25 @@ def assign(ids, dp=None, tc=None, by="admin", keep_tc=True, note=""):
 
     if dp or tc:
         # manual assignment - ek hi write
-        a = leads.assignments()
-        now = time_stamp()
-        done = []
-        for r in rows:
-            sid = r["shipment_id"]
-            rec = a.get(sid) or {}
-            if dp:
-                rec["dp"] = dp
-            if tc:
-                rec["tc"] = tc
-            rec["at"] = now
-            rec["by"] = by
-            if note:
-                rec["note"] = note
-            a[sid] = rec
-            done.append(sid)
-        leads.save_assignments(a)
+        # ⚠️ (09-Dec) shared assignment lock (lost-update fix)
+        with leads.assignment_lock():
+            a = leads.assignments()
+            now = time_stamp()
+            done = []
+            for r in rows:
+                sid = r["shipment_id"]
+                rec = a.get(sid) or {}
+                if dp:
+                    rec["dp"] = dp
+                if tc:
+                    rec["tc"] = tc
+                rec["at"] = now
+                rec["by"] = by
+                if note:
+                    rec["note"] = note
+                a[sid] = rec
+                done.append(sid)
+            leads.save_assignments(a)
         try:
             leads.log_assignment("assign", done, dp=dp, tc=tc, by=by,
                                  note=note, source="manual")

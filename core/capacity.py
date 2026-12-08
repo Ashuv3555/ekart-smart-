@@ -160,32 +160,35 @@ def enforce(rows, by="capacity"):
     load = load_today()
     moved = 0
     details = {}
-    a = leads.assignments()
-    for r in rows:
-        dp = str(r.get("dp") or "").strip()
-        if not dp:
-            continue
-        lim = limit_for(dp)
-        if lim <= 0:
-            continue
-        if load.get(dp, 0) < lim:
-            continue
-        nd = _next_dp(dp, order, load)
-        if not nd or nd == dp:
-            continue
-        r["dp"] = nd
-        load[nd] = load.get(nd, 0) + 1
-        sid = r.get("shipment_id")
-        if sid:
-            rec = a.get(sid) or {}
-            rec["dp"] = nd
-            rec["at"] = _stamp()
-            rec["by"] = by
-            a[sid] = rec
-        moved += 1
-        details[dp] = details.get(dp, 0) + 1
-    if moved:
-        leads.save_assignments(a)
+    # ⚠️ (09-Dec) shared assignment lock (lost-update fix) - poora
+    #    read-modify-write ek transaction jaisa.
+    with leads.assignment_lock():
+        a = leads.assignments()
+        for r in rows:
+            dp = str(r.get("dp") or "").strip()
+            if not dp:
+                continue
+            lim = limit_for(dp)
+            if lim <= 0:
+                continue
+            if load.get(dp, 0) < lim:
+                continue
+            nd = _next_dp(dp, order, load)
+            if not nd or nd == dp:
+                continue
+            r["dp"] = nd
+            load[nd] = load.get(nd, 0) + 1
+            sid = r.get("shipment_id")
+            if sid:
+                rec = a.get(sid) or {}
+                rec["dp"] = nd
+                rec["at"] = _stamp()
+                rec["by"] = by
+                a[sid] = rec
+            moved += 1
+            details[dp] = details.get(dp, 0) + 1
+        if moved:
+            leads.save_assignments(a)
     return {"moved": moved, "from": details, "load": load}
 
 

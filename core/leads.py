@@ -38,6 +38,20 @@ ASSIGN_LOG_MAX = 2000            # file bounded (last 2000 events)
 DEFAULT_SHEET_ID = "1lBo4JQRdefOSTroyWVCg_TijT4J-Hk5tBKkRhx8N3eg"
 
 _lock = threading.Lock()
+# ⚠️ (09-Dec) ASSIGNMENT LOCK - read-modify-write ko ATOMIC banata hai.
+#    assignments.json me likhne wale har jagah (assign / unassign /
+#    auto_assign / stockgate / pincodes / bulkassign / dpareas / capacity /
+#    advance) pehle pattern ye tha:
+#        a = assignments()      # read (lock nahi)
+#        a[sid] = ...           # mutate
+#        save_assignments(a)    # write (lock hai)
+#    Do writers beech me aaye to ek ka change OVERWRITE ho jata tha
+#    (lost update) - jaise admin manual assign kare aur usi waqt
+#    auto-assign chal raha ho -> ek ki assignment gayab.
+#    Ab sab inhe `assignment_lock()` ke andar karte hain.
+#    RLock isliye - same thread nested call kar sakta hai (assign ->
+#    auto_assign -> leads.assign).
+_ASSIGN_LOCK = threading.RLock()
 _sheet_cache = {"sh": None, "at": 0}
 _pin_cache = {"map": None, "at": 0, "loading": False}
 # ⚠️ (09-Dec) SHEET-DOWN CIRCUIT BREAKER
@@ -269,14 +283,15 @@ def remove_member(mobile, remove_app=True, unassign=True):
     out = {"ok": True, "mobile": mob, "removed": True,
            "unassigned": 0, "app_account": False, "reassigned": 0}
     if unassign:
-        a = assignments()
-        gone = [sid for sid, rec in a.items()
-                if rec.get("dp") == mob or rec.get("tc") == mob]
-        if gone:
-            for sid in gone:
-                a.pop(sid, None)
-            save_assignments(a)
-            out["unassigned"] = len(gone)
+        with _ASSIGN_LOCK:
+            a = assignments()
+            gone = [sid for sid, rec in a.items()
+                    if rec.get("dp") == mob or rec.get("tc") == mob]
+            if gone:
+                for sid in gone:
+                    a.pop(sid, None)
+                save_assignments(a)
+                out["unassigned"] = len(gone)
     if remove_app:
         try:
             from core import ops
@@ -333,6 +348,20 @@ def add_member_with_account(name, mobile, password="", role="dp", active=True,
 
 
 # ── ASSIGNMENTS ─────────────────────────────────────────────────────────
+def assignment_lock():
+    """Assignments read-modify-write ka SHARED lock (context manager).
+
+    ⚠️ (09-Dec) lost-update race fix - assignments.json me read aur write
+       ke beech do writers aaye to ek ka change overwrite ho jata tha.
+       Har writer ko apna read+mutate+write is lock ke andar karna hoga:
+           with leads.assignment_lock():
+               a = leads.assignments()
+               a[sid] = {...}
+               leads.save_assignments(a)
+    """
+    return _ASSIGN_LOCK
+
+
 def assignments():
     d = _read(ASSIGN_FILE, {})
     a = d.get("assignments") or {}
@@ -352,27 +381,28 @@ def assign(ids, dp=None, tc=None, by="admin", note="", source="manual"):
     `source`: "manual" (admin UI) ya "auto" (pincode-wise auto assign).
     Dono ka record AUDIT log me jata hai - verification ke liye.
     """
-    a = assignments()
-    now = time.strftime("%Y-%m-%d %H:%M:%S")
-    n = 0
-    done_ids = []
-    for sid in ids:
-        sid = str(sid or "").strip()
-        if not sid:
-            continue
-        rec = a.get(sid) or {"dp": "", "tc": ""}
-        if dp is not None:
-            rec["dp"] = _norm_mobile(dp)
-        if tc is not None:
-            rec["tc"] = _norm_mobile(tc)
-        rec["at"] = now
-        rec["by"] = by
-        if note:
-            rec["note"] = note
-        a[sid] = rec
-        done_ids.append(sid)
-        n += 1
-    save_assignments(a)
+    with _ASSIGN_LOCK:
+        a = assignments()
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        n = 0
+        done_ids = []
+        for sid in ids:
+            sid = str(sid or "").strip()
+            if not sid:
+                continue
+            rec = a.get(sid) or {"dp": "", "tc": ""}
+            if dp is not None:
+                rec["dp"] = _norm_mobile(dp)
+            if tc is not None:
+                rec["tc"] = _norm_mobile(tc)
+            rec["at"] = now
+            rec["by"] = by
+            if note:
+                rec["note"] = note
+            a[sid] = rec
+            done_ids.append(sid)
+            n += 1
+        save_assignments(a)
     try:
         log_assignment("assign", done_ids, dp=dp, tc=tc, by=by, note=note,
                        source=source)
@@ -383,16 +413,17 @@ def assign(ids, dp=None, tc=None, by="admin", note="", source="manual"):
 
 def unassign(ids, by="admin", note="", source="manual"):
     """Assignment hatao (audit log ke saath)."""
-    a = assignments()
-    n = 0
-    gone = []
-    for sid in ids:
-        sid = str(sid or "").strip()
-        if sid in a:
-            del a[sid]
-            gone.append(sid)
-            n += 1
-    save_assignments(a)
+    with _ASSIGN_LOCK:
+        a = assignments()
+        n = 0
+        gone = []
+        for sid in ids:
+            sid = str(sid or "").strip()
+            if sid in a:
+                del a[sid]
+                gone.append(sid)
+                n += 1
+        save_assignments(a)
     try:
         log_assignment("unassign", gone, by=by, note=note, source=source)
     except Exception:
@@ -943,49 +974,53 @@ def auto_assign(shipment_rows, by="admin", use_pincode=True):
         blocked_by[_k] = blocked_by.get(_k, 0) + 1
     # ⚠️ EK hi file write (pehle har shipment par assign() -> 1,400+
     #    file writes = web request timeout). Audit bhi ek hi event me.
-    a = assignments()
-    now = time.strftime("%Y-%m-%d %H:%M:%S")
-    done_ids = []
-    by_dp = {}
-    for s in rows:
-        sid = s.get("shipment_id")
-        if not sid:
-            continue
-        pin = str(s.get("delivery_pincode") or "").strip()
-        dp = ""
-        if pin and pin in pinmap:
-            dp = pinmap[pin]["mobile"]
-        if not dp:
-            dp = dps[dp_i % len(dps)]["mobile"]
-            dp_i += 1
-        tc = ""
-        if tcs:
-            tc = tcs[tc_i % len(tcs)]["mobile"]
-            tc_i += 1
-        rec = a.get(sid) or {"dp": "", "tc": ""}
-        rec["dp"] = _norm_mobile(dp)
-        if tc:
-            rec["tc"] = _norm_mobile(tc)
-        rec["at"] = now
-        rec["by"] = by
-        a[sid] = rec
-        done_ids.append(sid)
-        by_dp.setdefault(rec["dp"], []).append(sid)
-        n += 1
-    # ⚠️ Out-of-stock order ka PURANA delivery boy hatao (user rule:
-    #    "purane bhi hata do"). Telecaller chalti rehti hai.
-    # ⚠️ SAME dict me - alag se save karne se 2 file writes + lost
-    #    update hota tha (beech me koi aur assignment overwrite).
-    _removed = []
-    if blocked:
-        try:
-            from core import stockgate
-            _removed = (stockgate.unassign_blocked_in(a, blocked, by=by)
-                        or [])
-        except Exception:
-            _removed = []
-    if done_ids or _removed:
-        save_assignments(a)
+    # ⚠️ (09-Dec) poora read-modify-write `_ASSIGN_LOCK` ke andar -
+    #    warna manual assign + auto-assign ek doosre ka change wipe
+    #    kar dete the (lost update).
+    with _ASSIGN_LOCK:
+        a = assignments()
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        done_ids = []
+        by_dp = {}
+        for s in rows:
+            sid = s.get("shipment_id")
+            if not sid:
+                continue
+            pin = str(s.get("delivery_pincode") or "").strip()
+            dp = ""
+            if pin and pin in pinmap:
+                dp = pinmap[pin]["mobile"]
+            if not dp:
+                dp = dps[dp_i % len(dps)]["mobile"]
+                dp_i += 1
+            tc = ""
+            if tcs:
+                tc = tcs[tc_i % len(tcs)]["mobile"]
+                tc_i += 1
+            rec = a.get(sid) or {"dp": "", "tc": ""}
+            rec["dp"] = _norm_mobile(dp)
+            if tc:
+                rec["tc"] = _norm_mobile(tc)
+            rec["at"] = now
+            rec["by"] = by
+            a[sid] = rec
+            done_ids.append(sid)
+            by_dp.setdefault(rec["dp"], []).append(sid)
+            n += 1
+        # ⚠️ Out-of-stock order ka PURANA delivery boy hatao (user rule:
+        #    "purane bhi hata do"). Telecaller chalti rehti hai.
+        # ⚠️ SAME dict me - alag se save karne se 2 file writes + lost
+        #    update hota tha (beech me koi aur assignment overwrite).
+        _removed = []
+        if blocked:
+            try:
+                from core import stockgate
+                _removed = (stockgate.unassign_blocked_in(a, blocked, by=by)
+                            or [])
+            except Exception:
+                _removed = []
+        if done_ids or _removed:
+            save_assignments(a)
     # audit: har delivery boy ke liye ek event (kitne IDs us par)
     try:
         for _dp, _ids in by_dp.items():

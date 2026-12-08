@@ -147,33 +147,36 @@ def apply_to_assignments(by="admin", only_missing=False):
     store.load()
     by_id = store.load().get("by_id") or {}
     m = _pins()
-    a = leads.assignments()
-    now = _stamp()
-    n = 0
-    dp_n = 0
-    tc_n = 0
-    for sid, s in by_id.items():
-        pin = str(s.get("delivery_pincode") or "").strip()
-        rec = m.get(pin)
-        if not rec:
-            continue
-        cur = a.get(sid) or {}
-        if only_missing and cur.get("dp") and cur.get("tc"):
-            continue
-        changed = False
-        if rec.get("dp") and cur.get("dp") != rec["dp"]:
-            cur["dp"] = rec["dp"]
-            dp_n += 1
-            changed = True
-        if rec.get("tc") and cur.get("tc") != rec["tc"]:
-            cur["tc"] = rec["tc"]
-            tc_n += 1
-            changed = True
-        if changed:
-            cur["at"] = now
-            cur["by"] = by
-            a[sid] = cur
-            n += 1
-    leads.save_assignments(a)
+    # ⚠️ (09-Dec) shared assignment lock - poora read-modify-write
+    #    atomic (manual assign beech me aaya to change overwrite hota).
+    with leads.assignment_lock():
+        a = leads.assignments()
+        now = _stamp()
+        n = 0
+        dp_n = 0
+        tc_n = 0
+        for sid, s in by_id.items():
+            pin = str(s.get("delivery_pincode") or "").strip()
+            rec = m.get(pin)
+            if not rec:
+                continue
+            cur = a.get(sid) or {}
+            if only_missing and cur.get("dp") and cur.get("tc"):
+                continue
+            changed = False
+            if rec.get("dp") and cur.get("dp") != rec["dp"]:
+                cur["dp"] = rec["dp"]
+                dp_n += 1
+                changed = True
+            if rec.get("tc") and cur.get("tc") != rec["tc"]:
+                cur["tc"] = rec["tc"]
+                tc_n += 1
+                changed = True
+            if changed:
+                cur["at"] = now
+                cur["by"] = by
+                a[sid] = cur
+                n += 1
+        leads.save_assignments(a)
     return {"ok": True, "shipments": n, "dp_changed": dp_n,
             "tc_changed": tc_n, "pincodes": len(m)}
