@@ -466,6 +466,13 @@ def _start(bag_ids=None, with_shipments=True, with_detail=False,
                 "message": "The list is queued and starts automatically after "
                            "the current search finishes."}
     _cancel.clear()
+    # ⚠️ (08-Dec) NAYA run = admin ka explicit intent -> purana durable
+    #    "stopped" flag hata do (nahi to daily auto-run block hota rahega).
+    try:
+        from core import flags
+        flags.clear_flag(FLAG)
+    except Exception:
+        pass
     if not continue_results:
         # ⚠️ nayi list = purani list ka data pehle ARCHIVE karo (wipe nahi).
         #    (Order zaroori hai - nayi ID list likhne se PEHLE archive karo,
@@ -1364,6 +1371,17 @@ def daily_tick(now=None, force=False):
     ds = _read_json(DAILY_STATE, {})
     if not force and daily_paused():
         return {"ok": True, "skipped": True, "reason": "daily auto-run is paused"}
+    # ⚠️ (08-Dec) admin ne "Stop queue" dabaya hai to daily auto-run bhi
+    #    NAHI chala - jab tak admin khud Resume na kare (durable flag).
+    #    force=True (admin ka "Run now" button) flag ko override karta hai.
+    if not force:
+        try:
+            from core import flags
+            if flags.is_set(FLAG):
+                return {"ok": True, "skipped": True,
+                        "reason": "the bulk-bags queue is stopped by the admin"}
+        except Exception:
+            pass
     if not force and ds.get("last_day") == day:
         return {"ok": True, "skipped": True, "reason": "already ran today"}
     if not force and DAILY_HOUR and lt.tm_hour < DAILY_HOUR:

@@ -1653,6 +1653,36 @@ def api_queue_flags():
                     "set": sorted([k for k, v in fl.items() if v])})
 
 
+@app.route("/api/queue-flags/clear", methods=["POST"])
+def api_queue_flags_clear():
+    """Ek durable admin-stop flag HATA do (queue start kiye BINA).
+
+    ⚠️ (08-Dec) `queues.resume()` engine ka RESUME call karta hai - jo
+       turant job start kar deta hai. Kabhi kabhi sirf flag hatana hota
+       hai (jaise daily auto-run ko unlock karna, VPN band ho).
+       Isliye ye alag endpoint hai: flag delete, job start NAHI.
+    """
+    err = _admin_only()
+    if err:
+        return err
+    p = request.get_json(silent=True) or {}
+    name = str(p.get("name") or p.get("kind") or p.get("flag") or "").strip()
+    if not name:
+        return jsonify({"ok": False, "error": "Which flag?"}), 400
+    allowed = {"bulk-bags.stopped", "bulk-import.stopped", "bulk-pull.stopped",
+               "contact-bulk.stopped", "bag-follow.stopped"}
+    if name not in allowed:
+        return jsonify({"ok": False, "error": "Unknown flag: %s" % name}), 400
+    try:
+        from core import flags as flags_mod
+        flags_mod.clear_flag(name)
+    except Exception as e:
+        return jsonify({"ok": False,
+                        "error": "%s: %s" % (type(e).__name__, e)}), 500
+    return jsonify({"ok": True, "cleared": name,
+                    "flags": flags_mod.list_flags()})
+
+
 # ── SHEET PAIRS (Google Sheet ke liye bag + tracking IDs) ───────────────
 @app.route("/api/sheet-pairs")
 def api_sheet_pairs():
@@ -5252,6 +5282,16 @@ def _job_watchdog():
                 err = str(st.get("error") or "")
                 if "cancelled by admin" in err or "stopped by the admin" in err:
                     continue
+                # ⚠️ (08-Dec) DURABLE flag check - state JSON ka error text
+                #    stale ho sakta hai (ya restart ke baad wipe). Admin ne
+                #    "Stop" dabaya hai to watchdog RESUME NAHI karega jab tak
+                #    admin khud flag clear na kare.
+                try:
+                    from core import flags as flags_mod
+                    if flags_mod.is_set(getattr(mod, "FLAG", "")):
+                        continue
+                except Exception:
+                    pass
                 try:
                     mod.resume()
                     print("[WATCHDOG] resumed the %s job" % kind, flush=True)
