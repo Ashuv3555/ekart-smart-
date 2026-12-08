@@ -9,6 +9,7 @@ Sheet tab: "Snapshot" (har run me poora overwrite hota hai).
 (`private/credentials.json` ya `EKART_SHEET_CREDENTIALS`). Key na ho to
 module chup-chaap skip kar deta hai - app kabhi crash nahi hoga.
 """
+import json
 import os
 import threading
 import time

@@ -128,6 +128,20 @@ ok("BAG001 not rewritten", len(FAKE.ws.updates) == 1,
 # ── 4. restart-safe: pending file reload ────────────────────────────────
 allbagids._auto_pending.clear()
 allbagids._auto_wake.set()
+# ⚠️ start_auto() background auto-loop thread start karta hai - wo test
+#    ke beech me `_auto_tick()` chala kar sheet writes / ledger badal
+#    deta tha (flaky). Offline test me usko "alive but idle" rakhte hain
+#    (auto_status().running == True chahiye, par koi push na ho).
+import time as _time  # noqa: E402
+
+
+def _idle_loop():
+    while True:
+        _time.sleep(3600)
+
+
+_loop_backup = allbagids._auto_loop
+allbagids._auto_loop = _idle_loop
 ok("start_auto restores pending", allbagids.start_auto() is True)
 ok("pending restored in RAM", "BAG999" in allbagids._auto_pending
    or allbagids.pending_ids() == [], allbagids.pending_ids())
@@ -199,6 +213,21 @@ ok("nothing written at A2", (2, 1) not in FAKE.cells,
 # Sweep usse dhoondh kar queue me daalni chahiye.
 from core import sq  # noqa: E402
 
+# ⚠️ start_auto() ne ek BACKGROUND sweep thread start kiya tha - wo
+#    beech me chal kar sweep baseline shift kar deta tha (flaky test).
+#    Ab us thread ko join karke baseline DETERMINISTIC bana dete hain.
+_st = getattr(allbagids, "_sweep_thread", None)
+if _st is not None and _st.is_alive():
+    _st.join(timeout=15)
+# ⚠️ auto-loop thread bhi har 30 s me `_sweep()` (non-forced) chalata hai -
+#    usse band karo (SWEEP_GAP huge) taaki test deterministic rahe.
+#    Test ke apne `_sweep(force=True)` calls phir bhi chalte hain.
+allbagids.SWEEP_GAP = 10 ** 9
+_c = sq.connect(sq.DB_FILE)
+_mx = _c.execute("SELECT COALESCE(MAX(rowid),0) FROM shipments").fetchone()[0]
+allbagids._sweep_state["ship_init"] = True
+allbagids._sweep_state["ship_rowid"] = int(_mx or 0)
+
 allbagids._auto_pending.clear()
 allbagids._write_lines(allbagids.PENDING_FILE, [])
 allbagids._sent_invalidate()
@@ -227,12 +256,21 @@ ok("sweep queued SWEEPBAG001",
 ok("sweep did NOT queue already-sent BAG001",
    "BAG001" not in allbagids.pending_ids(), allbagids.pending_ids())
 
-# sweep dobara chalega to naya kuch nahi milega
+# sweep dobara chalega - ID abhi bhi QUEUE me hai -> naya nahi milna
+# chahiye (already-queued dedupe)
+n_sweep2 = allbagids._sweep(force=True)
+ok("second sweep finds nothing new (already queued)", n_sweep2 == 0,
+   "got %s" % n_sweep2)
+
+# ab queue clear karke ID ko "sent" maan lete hain -> fir bhi 0
 allbagids._auto_pending.clear()
 allbagids._write_lines(allbagids.PENDING_FILE, [])
-n_sweep2 = allbagids._sweep(force=True)
-ok("second sweep finds nothing new (already queued/sent)", n_sweep2 == 0,
-   "got %s" % n_sweep2)
+allbagids._write_lines(allbagids.SENT_FILE,
+                       sorted(set(allbagids.sent_ids()) | {"SWEEPBAG001"}))
+allbagids._sent_invalidate()
+n_sweep2b = allbagids._sweep(force=True)
+ok("sweep after the ID was pushed finds nothing new", n_sweep2b == 0,
+   "got %s" % n_sweep2b)
 
 # ── 10. SWEEP: shipment table ke naye rows (rowid watermark) ────────────
 try:

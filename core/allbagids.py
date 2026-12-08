@@ -67,6 +67,9 @@ _auto_pending = set()
 _auto_sent = set()
 _auto_wake = threading.Event()
 _auto_thread = None
+# startup sweep ka thread reference (test me join karne ke liye - taaki
+# offline test deterministic rahe aur background sweep beech me na aaye)
+_sweep_thread = None
 _auto_state = {"last_push": "", "auto_total": 0, "auto_pending": 0,
                "auto_errors": 0, "next_row": 0}
 # sweep state (safety net)
@@ -279,6 +282,13 @@ def _auto_append(ids):
     ⚠️ Sheets READ (values.get) down hai - is liye hum khud "next free
        row" track karte hain (ROW_FILE). Manual push ke baad next_row
        reset hota hai.
+
+    ⚠️ (09-Dec) BUG FIX - RACE: pehle `start` row lock ke BAHAR calculate
+       hota tha. Agar usi waqt manual push chalu ho jata (jo sheet ko
+       A1 se rewrite karta hai), to auto-push GALAT row par likh deta -
+       sheet me rows ka gap banta ya purane IDs overwrite ho jate the.
+       Ab: row calculate + write + pointer update - TEENO ek hi
+       `_sheet_lock` ke andar.
     """
     from core import leads
     sh = leads._sheet(timeout=120)
@@ -286,41 +296,42 @@ def _auto_append(ids):
     ids = list(ids or [])
     if not ids:
         return 0
-    info = _seed_row_info()
-    start = int(info.get("next_row") or 0)
-    if start < 2:
-        # ledger nahi hai - pehle se likhe hue rows ka andaza lagao
-        sent = sent_ids()
-        start = max(2, len(sent) + 2)
     rows = [[i] for i in ids]
-    need = start + len(rows) - 1
-    # ⚠️ Header (row 1) - sirf tab likho jab pehle se nahi hai
-    #    (manual push header likh chuka hota hai; auto-push append karta hai)
-    if start <= 2 and not int(info.get("header") or 0):
-        try:
-            _retry(lambda: ws.update("A1", [[HEADER]],
-                                     value_input_option="RAW"),
-                   label="header")
-            info["header"] = 1
-        except Exception:
-            pass
-    try:
-        cur = int(getattr(ws, "row_count", 0) or 0)
-    except Exception:
-        cur = 0
-    if cur and cur < need:
-        try:
-            _retry(lambda: ws.resize(need + 500), label="resize(%d)" % (need + 500),
-                   tries=2, wait=3.0)
-        except Exception:
-            pass
     with _sheet_lock:
+        info = _seed_row_info()
+        start = int(info.get("next_row") or 0)
+        if start < 2:
+            # ledger nahi hai - pehle se likhe hue rows ka andaza lagao
+            sent = sent_ids()
+            start = max(2, len(sent) + 2)
+        need = start + len(rows) - 1
+        # ⚠️ Header (row 1) - sirf tab likho jab pehle se nahi hai
+        #    (manual push header likh chuka hota hai; auto-push append karta hai)
+        if start <= 2 and not int(info.get("header") or 0):
+            try:
+                _retry(lambda: ws.update("A1", [[HEADER]],
+                                         value_input_option="RAW"),
+                       label="header")
+                info["header"] = 1
+            except Exception:
+                pass
+        try:
+            cur = int(getattr(ws, "row_count", 0) or 0)
+        except Exception:
+            cur = 0
+        if cur and cur < need:
+            try:
+                _retry(lambda: ws.resize(need + 500),
+                       label="resize(%d)" % (need + 500),
+                       tries=2, wait=3.0)
+            except Exception:
+                pass
         _retry(lambda: ws.update("A%d" % start, rows,
                                  value_input_option="RAW"),
                label="append @ A%d" % start)
-    _save_row_info(next_row=need + 1,
-                   max_row=max(int(info.get("max_row") or 0), need),
-                   header=int(info.get("header") or 0))
+        _save_row_info(next_row=need + 1,
+                       max_row=max(int(info.get("max_row") or 0), need),
+                       header=int(info.get("header") or 0))
     return len(ids)
 
 
@@ -348,7 +359,15 @@ def _auto_tick():
             part = new[i:i + AUTO_BATCH]
             _auto_append(part)
             written += len(part)
-            _append_lines(SENT_FILE, part)
+            # ⚠️ (09-Dec) ledger append fail ho gaya to IDs dobara push
+            #    ho jayenge (sheet me duplicate rows). Isliye fail par
+            #    poora ledger atomically rewrite karta hai.
+            if not _append_lines(SENT_FILE, part):
+                try:
+                    allsent = set(sent_ids()) | set(part)
+                    _write_lines(SENT_FILE, sorted(allsent))
+                except Exception:
+                    pass
             _sent_invalidate()
             with _lock:
                 _auto_pending.difference_update(part)
@@ -357,7 +376,8 @@ def _auto_tick():
                 _auto_state["next_row"] = int(
                     (_row_info() or {}).get("next_row") or 0)
             # pending file se bheje hue hatao
-            rest = [x for x in pending_ids() if x not in set(part)]
+            pset = set(part)
+            rest = [x for x in pending_ids() if x not in pset]
             _write_lines(PENDING_FILE, rest)
             if i + AUTO_BATCH < len(new) and gap > 0:
                 time.sleep(gap)
@@ -488,7 +508,7 @@ def _sweep(force=False):
 
 def start_auto():
     """Auto-push thread start karo (app startup me)."""
-    global _auto_thread
+    global _auto_thread, _sweep_thread
     with _lock:
         if _auto_thread and _auto_thread.is_alive():
             return False
@@ -511,6 +531,7 @@ def start_auto():
         t = threading.Thread(target=_sweep, args=(True,), daemon=True,
                              name="allbagids-sweep")
         t.start()
+        _sweep_thread = t
     except Exception:
         pass
     return True

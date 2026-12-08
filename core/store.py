@@ -87,7 +87,9 @@ _VIS_LOCK = threading.RLock()
 _VIS_MIN_GAP = 15.0        # do rebuild ke beech kam se kam gap (seconds)
 # side-table format version - isme change = signature badlegi = rebuild.
 # (08-Dec) v2: hid_ship / hid_item / hidstat_* tables add hui.
-_VIS_FORMAT = "v2"
+# (09-Dec) v3: status rule ab DERIVED + RAW dono check karta hai
+#              (rebuild path aur ingest path ab EXACTLY same).
+_VIS_FORMAT = "v3"
 _VIS_STATE = {"shipments": {"at": 0.0, "sig": ""},
               "items": {"at": 0.0, "sig": ""}}
 _VIS_BG = {"running": False, "at": 0.0, "table": "", "error": ""}
