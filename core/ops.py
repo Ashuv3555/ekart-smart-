@@ -356,7 +356,7 @@ def signup(name, mobile, password, role="tc"):
         return {"ok": False, "error": "Enter a valid 10-digit mobile number"}
     if len(str(password or "")) < 4:
         return {"ok": False, "error": "Password must be at least 4 characters"}
-    r = (role or "tc").strip().lower()
+    r = str(role or "tc").strip().lower()
     if r not in ROLES:
         r = "tc"
     with _lock:
@@ -403,7 +403,7 @@ def create_app_user(name, mobile, password, role="tc"):
         return {"ok": False, "error": "Enter a valid 10-digit mobile number"}
     if len(str(password or "")) < 4:
         return {"ok": False, "error": "Password must be at least 4 characters"}
-    r = (role or "tc").strip().lower()
+    r = str(role or "tc").strip().lower()
     if r not in ROLES:
         r = "tc"
     with _lock:

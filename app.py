@@ -3685,6 +3685,74 @@ def _app_guard():
     return u, None
 
 
+def _txt(v):
+    """JSON value -> safe string (dict/list/int kabhi crash nahi kare)."""
+    if v is None or isinstance(v, bool):
+        return ""
+    if isinstance(v, str):
+        return v.strip()
+    if isinstance(v, (int, float)):
+        return str(v).strip()
+    return ""
+
+
+def _app_can_act(user, sid):
+    """Is user ko ye tracking ID handle karne ka haq hai?
+
+    ⚠️ (09-Dec) SECURITY FIX - pehle koi check nahi tha:
+       `/api/app/submit` aur `/api/app/status` koi bhi tracking ID le
+       kar status de sakta tha (delivered/cancelled) + call log likh
+       sakta tha. Aur `/api/app/signup` PUBLIC hai (koi bhi mobile se
+       account bana sakta hai) -> koi bhi random ID "delivered" kar
+       sakta tha -> COD settlement / delivery report / auto-assign
+       sab corrupt.
+
+       Ab rule EXACTLY wahi hai jo app UI dikhata hai:
+         * telecaller -> sirf wo leads jo uspe ASSIGNED hain
+         * delivery boy -> assigned parcels + apne hub ke parcels
+                          + apne pincode ke parcels
+         * both       -> dono
+
+    Returns (allowed: bool, reason: str).
+    """
+    mob = str((user or {}).get("mobile") or "").strip()
+    role = (user or {}).get("role") or "tc"
+    sid = str(sid or "").strip()
+    if not mob or not sid:
+        return False, "tracking id is required"
+    try:
+        a = leads.assignments()
+    except Exception:
+        a = {}
+    rec = a.get(sid) or {}
+    if role in ("tc", "both") and str(rec.get("tc") or "") == mob:
+        return True, ""
+    if role in ("dp", "both"):
+        if str(rec.get("dp") or "") == mob:
+            return True, ""
+        try:
+            hm = ops.hubs_map()
+        except Exception:
+            hm = {}
+        try:
+            sh = store.get(sid) or {}
+        except Exception:
+            sh = {}
+        hub = str(sh.get("delivery_hub") or "")
+        pin = str(sh.get("delivery_pincode") or "").strip()
+        for h, hrec in (hm or {}).items():
+            if str((hrec or {}).get("dp") or "") == mob and hub and hub == h:
+                return True, ""
+        try:
+            pm = dpareas.pincode_map() or {}
+        except Exception:
+            pm = {}
+        if pin and str(pm.get(pin) or "") == mob:
+            return True, ""
+    return False, ("this tracking ID is not assigned to you - you can only "
+                   "update your own leads / parcels")
+
+
 @app.route("/api/app/signup", methods=["POST"])
 def api_app_signup():
     """Telecaller / delivery boy signup (web app aur mobile apps dono).
@@ -3695,9 +3763,9 @@ def api_app_signup():
       turant leads assign ho sakte hain.
     """
     p = request.get_json(silent=True) or {}
-    mobile = (p.get("mobile") or "").strip()
-    name = (p.get("name") or "").strip()
-    role = (p.get("role") or "tc").strip().lower()
+    mobile = str(p.get("mobile") or "").strip()
+    name = str(p.get("name") or "").strip()
+    role = str(p.get("role") or "tc").strip().lower()
     team_role = ""
     team_name = ""
     try:
@@ -3710,6 +3778,13 @@ def api_app_signup():
         pass
     if team_role in ("dp", "tc", "both"):
         role = team_role
+    elif role != "tc":
+        # ⚠️ (09-Dec) SECURITY: team list me mobile nahi hai to role
+        #    khud "dp"/"both" chunne se naya account delivery-boy data
+        #    (hub parcels, bridge number) dekh sakta tha. Naye member ko
+        #    hamesha "tc" role do - admin role badal sakta hai
+        #    (POST /api/app/users -> create_app_user).
+        role = "tc"
     if not name and team_name:
         name = team_name
     r = ops.signup(name, mobile, p.get("password") or "", role)
@@ -4174,10 +4249,14 @@ def api_app_submit():
     if err:
         return err
     p = request.get_json(silent=True) or {}
-    sid = (p.get("tracking_id") or p.get("shipment_id") or "").strip()
+    sid = _txt(p.get("tracking_id") or p.get("shipment_id"))
     if not sid:
         return jsonify({"ok": False, "error": "tracking_id is required"}), 400
-    outcome = (p.get("outcome") or "").strip().lower()
+    # ⚠️ (09-Dec) SECURITY: sirf apne lead/parcel ka status update karo.
+    allowed, why = _app_can_act(u, sid)
+    if not allowed:
+        return jsonify({"ok": False, "error": why}), 403
+    outcome = _txt(p.get("outcome")).lower()
     if outcome and outcome not in ops.OUTCOMES:
         outcome = ""
     if not outcome:
@@ -4188,13 +4267,13 @@ def api_app_submit():
               "cancelled": ops.STATUS_CANCELLED,
               "rto": ops.STATUS_RTO}.get(outcome, ops.STATUS_CALLED)
     ops.log_call(sid, by=u.get("mobile"), name=u.get("name") or "",
-                 feedback=p.get("feedback") or "",
-                 customer_mobile=p.get("customer_mobile") or "",
-                 landmark=p.get("landmark") or "",
-                 alt_address=p.get("alt_address") or "",
+                 feedback=_txt(p.get("feedback")),
+                 customer_mobile=_txt(p.get("customer_mobile")),
+                 landmark=_txt(p.get("landmark")),
+                 alt_address=_txt(p.get("alt_address")),
                  outcome=outcome)
     ops.set_status(sid, status, outcome=outcome, by=u.get("mobile"),
-                   name=u.get("name") or "", note=p.get("note") or "")
+                   name=u.get("name") or "", note=_txt(p.get("note")))
     ops.touch(u.get("mobile"), state="working", current_lead=sid)
 
     # delivered hua to pincode-wise DP assignment + bridge numbers
@@ -4226,18 +4305,22 @@ def api_app_status():
     if err:
         return err
     p = request.get_json(silent=True) or {}
-    sid = (p.get("tracking_id") or p.get("shipment_id") or "").strip()
+    sid = _txt(p.get("tracking_id") or p.get("shipment_id"))
     if not sid:
         return jsonify({"ok": False, "error": "tracking_id is required"}), 400
-    st = (p.get("status") or ops.STATUS_DELIVERED).strip().lower()
+    # ⚠️ (09-Dec) SECURITY: sirf apne lead/parcel ka status update karo.
+    allowed, why = _app_can_act(u, sid)
+    if not allowed:
+        return jsonify({"ok": False, "error": why}), 403
+    st = _txt(p.get("status") or ops.STATUS_DELIVERED).lower()
     if st not in ALL_STATUS_ALLOWED:
         st = ops.STATUS_DELIVERED
-    ops.set_status(sid, st, outcome=p.get("outcome") or st,
+    ops.set_status(sid, st, outcome=_txt(p.get("outcome")) or st,
                    by=u.get("mobile"), name=u.get("name") or "",
-                   note=p.get("note") or "")
+                   note=_txt(p.get("note")))
     if p.get("feedback"):
         ops.log_call(sid, by=u.get("mobile"), name=u.get("name") or "",
-                     feedback=p.get("feedback"), outcome=st)
+                     feedback=_txt(p.get("feedback")), outcome=st)
     ops.touch(u.get("mobile"), state="working", current_lead=sid)
     # delivered hua to pincode-wise DP assignment + bridge numbers
     hook = advance.on_status_changed([sid], st, by=u.get("mobile") or "dp")
