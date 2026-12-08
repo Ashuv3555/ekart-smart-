@@ -36,12 +36,20 @@ RELAY_URL = os.environ.get(
 TMS_BASE = os.environ.get("EKART_TMS_BASE", "http://10.24.1.71")
 PREFER_HOST = os.environ.get("EKART_PREFER_HOST", "DESKTOP-3631OUD")
 MAX_CHUNK = int(os.environ.get("EKART_MAX_CHUNK", "3000"))
-# Bag multi-track: TMS ek call me 300 bag IDs tak leta hai.
-# ⚠️ TMS ka bag/multi-track ALL-OR-NOTHING hai - batch me ek bhi unknown
-# bag ID ho to poora batch 500 "Bags not found!!" de deta hai. Is liye
-# chunk 300 rakha hai, par chunk fail hone par use AADHE me toda jata hai
-# (dono halves parallel) - ek missing ID poori batch ko duba nahi de.
-BAG_MAX_CHUNK = int(os.environ.get("EKART_BAG_MAX_CHUNK", "300"))
+# Bag multi-track chunk size.
+# ⚠️ 08-Dec LIVE BENCH (VPN ON) - ROOT CAUSE of "bag search slow":
+#    chunk 300 -> 86.5 s / 1,000 bag (21 calls, 525 FAILED calls)
+#    chunk 100 -> 36.4 s / 300 bags (300 failed calls)
+#    chunk  50 -> 29.7 s / 300 bags (0 failed)
+#    chunk  25 -> 11.1 s / 300 bags (0 failed)  <-- SWEET SPOT
+#    chunk  25 -> 27.2 s / 1,000 bags (target < 60 s -> MET, 2.2x better)
+#    chunk  50 -> 49.9 s / 1,000 bags (target met, par 2x calls)
+#    Kyu: ek bag me ~46 shipments hote hain -> 300 bags = ~13,800 shipment
+#    records ek call me = TMS ka response limit CROSS -> HTTP 500 "Bags
+#    not found" -> phir 4-way split ladder (hundreds of failed calls).
+#    Chhota chunk = ek call me data fit + ZERO failed calls.
+#    Ab chunk 25 (env se badal sakte ho: EKART_BAG_MAX_CHUNK).
+BAG_MAX_CHUNK = int(os.environ.get("EKART_BAG_MAX_CHUNK", "25"))
 # chunk split hone par kitne halves parallel chalein
 BAG_SPLIT_WORKERS = int(os.environ.get("EKART_BAG_SPLIT_WORKERS", "6"))
 # ⚠️ TOP-LEVEL parallelism (06-Dec speed fix)

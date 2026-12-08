@@ -5770,6 +5770,34 @@ async function abiPoll() {
   }, 3000);
 }
 
+/* ══ ALL_BAG_IDS AUTO-PUSH status (har nayi bag ID -> Google Sheet) ══════ */
+let ABI_AUTO_TIMER = null;
+
+async function loadAbiAuto() {
+  const hint = $('#allBagIdsAutoHint');
+  if (!hint) return;
+  try {
+    const r = await api('/api/bags/all-bag-ids/auto');
+    const a = (r && r.auto) || {};
+    if (!a.enabled) {
+      hint.textContent = 'Auto-push OFF';
+      return;
+    }
+    const parts = [];
+    if (a.pending) parts.push(a.pending + ' pending');
+    if (a.total) parts.push(a.total + ' auto-pushed');
+    if (a.last_push) parts.push('last ' + a.last_push);
+    if (!a.available) parts.push('(sheet credentials missing)');
+    hint.textContent = 'Auto-push: ' + (parts.join(' • ') || 'ON');
+  } catch (e) { /* ignore */ }
+}
+
+function abiAutoPoll() {
+  if (ABI_AUTO_TIMER) { clearInterval(ABI_AUTO_TIMER); ABI_AUTO_TIMER = null; }
+  ABI_AUTO_TIMER = setInterval(loadAbiAuto, 10000);
+  loadAbiAuto();
+}
+
 /* ══ BAG FOLLOW-UP (bag ke shipments -> All Shipments) ═════════════════ */
 let BF_TIMER = null;
 
@@ -6852,7 +6880,7 @@ function showView(v) {
     b.dataset.view === v));
   $('#sidebar').classList.remove('open');
   document.body.classList.remove('nav-open');
-  if (v === 'bags') loadBags();
+  if (v === 'bags') { loadBags(); abiAutoPoll(); }
   if (v === 'items') loadItems();
   if (v === 'itemlist') { ilRestoreState(); loadItemList(); }
   if (v === 'bulk') loadBulkSection();

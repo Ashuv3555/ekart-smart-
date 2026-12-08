@@ -308,6 +308,21 @@ def merge_shipments(records, data_dir):
     except Exception:
         pass
 
+    # ── AUTO-PUSH: shipment se aayi nayi bag IDs sheet me ───────────────
+    # Shipment records me bhi bag_id hota hai - ek naya bag ID yahan se
+    # bhi aata hai (sirf bags.json se nahi).
+    try:
+        _bids = set()
+        for _r in (new_rows or []):
+            _b = str(_r.get("bag_id") or "").strip().upper()
+            if _b:
+                _bids.add(_b)
+        if _bids:
+            from core import allbagids
+            allbagids.note_new(sorted(_bids))
+    except Exception:
+        pass
+
     # meta (counts SQLite se)
     meta = sq.meta_stats()
     meta.setdefault("source", "TMS multi-track (bulk search) via VPN relay tunnel")
@@ -418,6 +433,7 @@ def merge_bags(records, data_dir):
         idx = {r.get("bag_tracking_id"): i for i, r in enumerate(rows)}
         added = 0
         updated = 0
+        new_ids = []
         for bid in sorted(records):
             b = records[bid]
             sids = b.get("shipment_ids") or []
@@ -439,6 +455,7 @@ def merge_bags(records, data_dir):
                 idx[bid] = len(rows)
                 rows.append(row)
                 added += 1
+                new_ids.append(bid)
         index = {}
         for r in rows:
             for s in (r.get("shipment_ids") or []):
@@ -447,6 +464,16 @@ def merge_bags(records, data_dir):
                              "count": len(rows),
                              "unique_shipments": len(index),
                              "bags": _sanitize_public(rows), "index": index})
+    # ── AUTO-PUSH: nayi bag IDs Google Sheet (ALL_BAG_IDS) me bhejo ─────
+    # ⚠️ (08-Dec) user: "jab bhi new ID aayegi bag ID vo Google Sheet me
+    #    bhejna hai". Ye NON-BLOCKING hai - background thread push karti
+    #    hai (ingest fast rahega).
+    if new_ids:
+        try:
+            from core import allbagids
+            allbagids.note_new(new_ids)
+        except Exception:
+            pass
     return {"bags": len(rows), "new": added, "updated": updated,
             "shipments": len(index)}
 

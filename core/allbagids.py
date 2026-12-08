@@ -31,16 +31,393 @@ TAB = "ALL_BAG_IDS"
 HEADER = "BAG_ID"
 PRIVATE_DIR = paths.PRIVATE_DIR
 STATUS_FILE = os.path.join(PRIVATE_DIR, "all_bag_ids_push.json")
+# ── AUTO-PUSH ledger (08-Dec) ────────────────────────────────────────────
+# Sheet READ abhi down hai (values.get ReadTimeout) - is liye hum khud
+# track karte hain: (a) kaunse IDs bhej chuke hain, (b) next free row.
+SENT_FILE = os.path.join(PRIVATE_DIR, "all_bag_ids_sent.txt")
+ROW_FILE = os.path.join(PRIVATE_DIR, "all_bag_ids_row.json")
+PENDING_FILE = os.path.join(PRIVATE_DIR, "all_bag_ids_pending.txt")
+AUTO_ON = str(os.environ.get("EKART_ALL_BAG_IDS_AUTO", "1")).lower() \
+    not in ("0", "false", "no")
+AUTO_GAP = float(os.environ.get("EKART_ALL_BAG_IDS_GAP", "1.6") or 1.6)
+AUTO_BATCH = int(os.environ.get("EKART_ALL_BAG_IDS_BATCH", "1000") or 1000)
 
-_lock = threading.Lock()
+# ⚠️ RLock (08-Dec): _lock ke andar _row_info() / sent_ids() call hote
+#    hain jo bhi _lock lete hain -> normal Lock = DEADLOCK (app hang).
+_lock = threading.RLock()
+# ⚠️ Sheet write lock - manual push aur auto-push ek saath na chale
+#    (warna rows mix ho jaati hain).
+_sheet_lock = threading.RLock()
 _job = {"state": "idle", "started": "", "finished": "", "ids": 0,
         "written": 0, "error": "", "running": False, "at": "",
         "last_range": ""}
 _LAST = {"range": ""}
+# auto-push ke liye
+_auto_pending = set()
+_auto_sent = set()
+_auto_wake = threading.Event()
+_auto_thread = None
+_auto_state = {"last_push": "", "auto_total": 0, "auto_pending": 0,
+               "auto_errors": 0, "next_row": 0}
 
 
 def _stamp():
     return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+# ── LEDGER (jo IDs sheet me hain) ───────────────────────────────────────
+def _read_lines(path):
+    out = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            for x in f:
+                b = x.strip().upper()
+                if b:
+                    out.append(b)
+    except Exception:
+        pass
+    return out
+
+
+def _write_lines(path, items):
+    try:
+        os.makedirs(PRIVATE_DIR, exist_ok=True)
+        tmp = path + ".%d.tmp" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write("\n".join(items))
+            if items:
+                f.write("\n")
+        os.replace(tmp, path)
+        return True
+    except Exception:
+        return False
+
+
+def _append_lines(path, items):
+    """File me end me add karo (atomic-ish)."""
+    try:
+        os.makedirs(PRIVATE_DIR, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("\n".join(items))
+            f.write("\n")
+        return True
+    except Exception:
+        return False
+
+
+_row_cache = {"d": None, "at": 0.0}
+
+
+def _row_info():
+    now = time.time()
+    with _lock:
+        c = _row_cache.get("d")
+        if c is not None and (now - _row_cache.get("at", 0)) < 5:
+            return dict(c)
+    try:
+        with open(ROW_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        d = d if isinstance(d, dict) else {}
+    except Exception:
+        d = {}
+    with _lock:
+        _row_cache["d"] = d
+        _row_cache["at"] = now
+    return dict(d)
+
+
+def _save_row_info(next_row=None, max_row=None, header=None):
+    d = _row_info()
+    if next_row is not None:
+        d["next_row"] = int(next_row)
+    if max_row is not None:
+        d["max_row"] = int(max_row)
+    if header is not None:
+        d["header"] = int(header)
+    d["updated"] = _stamp()
+    with _lock:
+        _row_cache["d"] = d
+        _row_cache["at"] = time.time()
+    try:
+        os.makedirs(PRIVATE_DIR, exist_ok=True)
+        tmp = ROW_FILE + ".%d.tmp" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, ROW_FILE)
+        return True
+    except Exception:
+        return False
+
+
+_sent_cache = {"set": None, "at": 0.0}
+
+
+def sent_ids(max_age=30.0):
+    """Jo bag IDs already sheet me push ho chuke hain.
+
+    ⚠️ Cached (30 s) - file 65k+ lines ka hai aur har ingest call me
+       padhna slow hota hai.
+    """
+    now = time.time()
+    with _lock:
+        c = _sent_cache.get("set")
+        if c is not None and (now - _sent_cache.get("at", 0)) < max_age:
+            return c
+    s = set(_read_lines(SENT_FILE))
+    with _lock:
+        _sent_cache["set"] = s
+        _sent_cache["at"] = now
+    return s
+
+
+def _sent_invalidate():
+    with _lock:
+        _sent_cache["set"] = None
+        _sent_cache["at"] = 0.0
+
+
+def pending_ids():
+    """Ye IDs sheet me bhejne bache hain (restart-safe)."""
+    return _read_lines(PENDING_FILE)
+
+
+def note_new(bag_ids):
+    """Nayi bag IDs note karo - background thread sheet me bhejegi.
+
+    ⚠️ Ye koi blocking call NAHI hai (ingest fast rahega). IDs ek file
+       me pending ke roop me save hote hain - app restart ho jaye tab
+       bhi pending queue survive karti hai.
+    """
+    ids = []
+    for b in (bag_ids or []):
+        x = str(b or "").strip().upper()
+        if x:
+            ids.append(x)
+    if not ids:
+        return 0
+    # jo pehle bhej chuke hain ya queue me hain - dobara mat bhejo
+    try:
+        sent = sent_ids()
+    except Exception:
+        sent = set()
+    with _lock:
+        already = set(_auto_pending)
+    fresh = sorted({x for x in ids if x not in sent and x not in already})
+    if not fresh:
+        return 0
+    with _lock:
+        _auto_pending.update(fresh)
+    _append_lines(PENDING_FILE, fresh)
+    _sent_invalidate()
+    try:
+        from core import actlog
+        actlog.note_event("sheet",
+                           "auto-push queue: %d new bag ID(s)" % len(fresh),
+                           new=len(fresh))
+    except Exception:
+        pass
+    _auto_wake.set()
+    return len(fresh)
+
+
+def _seed_row_info():
+    """next_row ko SEED karo (agar pata nahi hai).
+
+    ⚠️ (08-Dec) BUG FIX: pehle auto-push ne row A2 se likh diya tha -
+       manual push ke 65,319 IDs ko overwrite kar diya! Ab:
+       * manual push status file me "written" rows likha hota hai
+         (written = header + IDs) -> next_row = written + 1
+       * agar status file nahi hai, to sent ledger se estimate karo
+         (next_row = len(sent) + 2)
+    """
+    info = _row_info()
+    start = int(info.get("next_row") or 0)
+    if start >= 2:
+        return info
+    st = _read_status()
+    written = int(st.get("written") or 0)
+    if written >= 1:
+        info["next_row"] = written + 1
+        info["max_row"] = max(int(info.get("max_row") or 0), written)
+        info["header"] = 1
+        _save_row_info(next_row=info["next_row"], max_row=info["max_row"],
+                       header=1)
+        print("[ALL_BAG_IDS] next_row seeded from push status: %d"
+              % info["next_row"], flush=True)
+        return info
+    try:
+        sent = sent_ids()
+    except Exception:
+        sent = set()
+    if sent:
+        info["next_row"] = len(sent) + 2
+        info["max_row"] = len(sent) + 1
+        info["header"] = 1
+        _save_row_info(next_row=info["next_row"], max_row=info["max_row"],
+                       header=1)
+        print("[ALL_BAG_IDS] next_row seeded from ledger: %d"
+              % info["next_row"], flush=True)
+    return info
+
+
+def _auto_append(ids):
+    """IDs ko sheet tab ke END me append karo (A{next_row}).
+
+    ⚠️ Sheets READ (values.get) down hai - is liye hum khud "next free
+       row" track karte hain (ROW_FILE). Manual push ke baad next_row
+       reset hota hai.
+    """
+    from core import leads
+    sh = leads._sheet(timeout=120)
+    ws = _retry(lambda: sh.worksheet(TAB), label="worksheet(%s)" % TAB)
+    ids = list(ids or [])
+    if not ids:
+        return 0
+    info = _seed_row_info()
+    start = int(info.get("next_row") or 0)
+    if start < 2:
+        # ledger nahi hai - pehle se likhe hue rows ka andaza lagao
+        sent = sent_ids()
+        start = max(2, len(sent) + 2)
+    rows = [[i] for i in ids]
+    need = start + len(rows) - 1
+    # ⚠️ Header (row 1) - sirf tab likho jab pehle se nahi hai
+    #    (manual push header likh chuka hota hai; auto-push append karta hai)
+    if start <= 2 and not int(info.get("header") or 0):
+        try:
+            _retry(lambda: ws.update("A1", [[HEADER]],
+                                     value_input_option="RAW"),
+                   label="header")
+            info["header"] = 1
+        except Exception:
+            pass
+    try:
+        cur = int(getattr(ws, "row_count", 0) or 0)
+    except Exception:
+        cur = 0
+    if cur and cur < need:
+        try:
+            _retry(lambda: ws.resize(need + 500), label="resize(%d)" % (need + 500),
+                   tries=2, wait=3.0)
+        except Exception:
+            pass
+    with _sheet_lock:
+        _retry(lambda: ws.update("A%d" % start, rows,
+                                 value_input_option="RAW"),
+               label="append @ A%d" % start)
+    _save_row_info(next_row=need + 1,
+                   max_row=max(int(info.get("max_row") or 0), need),
+                   header=int(info.get("header") or 0))
+    return len(ids)
+
+
+def _auto_tick():
+    """Pending IDs ko sheet me bhejo (background)."""
+    if not AUTO_ON:
+        return
+    if not available():
+        return
+    with _lock:
+        pend = sorted(_auto_pending)
+    if not pend:
+        return
+    sent = sent_ids()
+    new = [b for b in pend if b not in sent]
+    if not new:
+        with _lock:
+            _auto_pending.difference_update(pend)
+        _write_lines(PENDING_FILE, [])
+        return
+    gap = float(os.environ.get("EKART_SHEET_WRITE_GAP", "1.6") or 1.6)
+    written = 0
+    try:
+        for i in range(0, len(new), AUTO_BATCH):
+            part = new[i:i + AUTO_BATCH]
+            _auto_append(part)
+            written += len(part)
+            _append_lines(SENT_FILE, part)
+            _sent_invalidate()
+            with _lock:
+                _auto_pending.difference_update(part)
+                _auto_state["auto_total"] += len(part)
+                _auto_state["last_push"] = _stamp()
+                _auto_state["next_row"] = int(
+                    (_row_info() or {}).get("next_row") or 0)
+            # pending file se bheje hue hatao
+            rest = [x for x in pending_ids() if x not in set(part)]
+            _write_lines(PENDING_FILE, rest)
+            if i + AUTO_BATCH < len(new) and gap > 0:
+                time.sleep(gap)
+        with _lock:
+            _auto_pending.difference_update(new)
+            _auto_state["auto_pending"] = len(_auto_pending)
+        try:
+            from core import actlog
+            actlog.note_event("sheet",
+                               "auto-push: %d bag ID(s) sheet me likhe" % written,
+                               new=written)
+        except Exception:
+            pass
+    except Exception as e:
+        with _lock:
+            _auto_state["auto_errors"] += 1
+        print("[ALL_BAG_IDS] auto-push fail: %s: %s"
+              % (type(e).__name__, str(e)[:160]), flush=True)
+
+
+def _auto_loop():
+    """Background thread - pending IDs push karta rehta hai."""
+    while True:
+        try:
+            _auto_wake.wait(30)
+            _auto_wake.clear()
+            _auto_tick()
+        except Exception as e:
+            print("[ALL_BAG_IDS] auto loop error: %s: %s"
+                  % (type(e).__name__, str(e)[:140]), flush=True)
+            time.sleep(5)
+
+
+def start_auto():
+    """Auto-push thread start karo (app startup me)."""
+    global _auto_thread
+    with _lock:
+        if _auto_thread and _auto_thread.is_alive():
+            return False
+        _auto_thread = threading.Thread(target=_auto_loop, daemon=True,
+                                        name="allbagids-auto")
+        _auto_thread.start()
+    # pending file se queue restore karo
+    try:
+        rest = pending_ids()
+        if rest:
+            with _lock:
+                _auto_pending.update(rest)
+            _auto_wake.set()
+    except Exception:
+        pass
+    return True
+
+
+def auto_status():
+    """Auto-push ka status (UI + logs me dikhta hai)."""
+    with _lock:
+        d = {
+            "enabled": bool(AUTO_ON),
+            "available": available(),
+            "pending": len(_auto_pending),
+            "total": _auto_state.get("auto_total", 0),
+            "errors": _auto_state.get("auto_errors", 0),
+            "last_push": _auto_state.get("last_push", ""),
+            "next_row": _auto_state.get("next_row", 0),
+            "running": bool(_auto_thread and _auto_thread.is_alive()),
+        }
+    try:
+        d["sent"] = len(sent_ids())
+        d["next_row"] = int((_row_info() or {}).get("next_row") or 0)
+    except Exception:
+        pass
+    return d
 
 
 def _read_status():
@@ -198,7 +575,13 @@ def _push(ids, progress=None):
         pass
     # 3) agar pichle push me ZYADA rows the to unhe khali kar do
     #    (purana data na chhoda jaye)
+    # ⚠️ max_row bhi dekhna hai - auto-push ne upar ke rows ke BAAD
+    #    extra rows likhi hain (unhe bhi saaf karna hai).
     prev = int(_read_status().get("written") or 0)
+    try:
+        prev = max(prev, int((_row_info() or {}).get("max_row") or 0))
+    except Exception:
+        pass
     if prev > need:
         extra = prev - need
         blanks = [[""]] * extra
@@ -225,7 +608,21 @@ def _run(ids):
         except Exception:
             pass
     try:
-        written = _push(ids, progress=_prog)
+        with _sheet_lock:
+            written = _push(ids, progress=_prog)
+        # Manual push ke baad ledger reset: saare IDs sheet me hain aur
+        # next free row = header (row 1) + N IDs + 1.
+        try:
+            _write_lines(SENT_FILE, sorted(set(ids)))
+            _sent_invalidate()
+            _save_row_info(next_row=len(ids) + 2, max_row=len(ids) + 1,
+                           header=1)
+            with _lock:
+                _auto_pending.difference_update(set(ids))
+            rest = [x for x in pending_ids() if x not in set(ids)]
+            _write_lines(PENDING_FILE, rest)
+        except Exception:
+            pass
         with _lock:
             _job.update({"state": "done", "finished": _stamp(),
                          "ids": len(ids), "written": written, "error": ""})

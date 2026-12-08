@@ -97,20 +97,31 @@ PREV_META = os.path.join(PREV_DIR, "last_meta.json")
 # poori history (har list alag file me) - timestamps ke saath
 HISTORY_INDEX = os.path.join(PREV_DIR, "index.json")
 
-# 1 TMS call me max 300 bag IDs
+# 1 TMS call me max kitne bag IDs
 BAG_CHUNK = int(os.environ.get("EKART_BAGB_CHUNK", "300"))
-# ⚠️ TMS bade batch me PARTIAL data deta hai (200 par kam bags) - jinke
-#    liye data nahi aaya unhe chhote chunk me DOBARA check karte hain.
-#    Ye ladder hai: 300 -> 75 -> 15 -> 1 (sab confirm ho tab "not found").
+# ⚠️ TMS bade batch me data hi nahi deta (HTTP 500 "Bags not found") -
+#    ek bag me ~46 shipments hote hain, to 300 bags = ~13,800 shipment
+#    records ek call me = response limit CROSS.
+# ⚠️ 08-Dec LIVE BENCH (VPN ON) - ROOT CAUSE of "bag search slow":
+#    chunk 300 -> 86.5 s / 300 bags, 21 calls, **525 FAILED calls**
+#    chunk 100 -> 36.4 s / 300 bags, 300 failed calls
+#    chunk  50 -> 29.7 s / 300 bags, 0 failed
+#    chunk  25 -> 11.1 s / 300 bags, 0 failed   <-- SWEET SPOT
+#    1,000 bags: chunk 25 -> 27.2 s (target < 60 s MET)
+# Is liye ladder 25 se shuru hoti hai (seedha split nahi, 1 round trip).
 BAG_SIZES = tuple(int(x) for x in os.environ.get(
-    "EKART_BAGB_SIZES", "300,75,15,1").split(",") if str(x).strip())
+    "EKART_BAGB_SIZES", "25,15,1").split(",") if str(x).strip())
 SHIP_SIZES = tuple(int(x) for x in os.environ.get(
     "EKART_BAGB_SHIP_SIZES", "1000,250,60,1").split(",") if str(x).strip())
 # queue se kitne chunks ek saath chalein
 # ⚠️ 06-Dec speed fix: 6 -> 24. Worker ke paas 24 proxy threads hain -
 #    6 chunks par hum worker ka sirf 25% use kar rahe the (6 concurrent
 #    TMS calls). 24 par worker saturated hota hai.
-QUEUE_PARALLEL = int(os.environ.get("EKART_BAGB_PARALLEL", "24"))
+# ⚠️ 08-Dec: ab har queue item (300 IDs) andar se 12 chunks x 25 me
+#    jaata hai (1 wave). 24 items parallel = 288 concurrent TMS calls ->
+#    MAX_INFLIGHT (100) se oopar -> timeouts + retries. Is liye 6 items
+#    (6 x 12 = 72 calls, budget ke andar).
+QUEUE_PARALLEL = int(os.environ.get("EKART_BAGB_PARALLEL", "6"))
 # ek chunk kitni baar retry ho sakta hai
 MAX_TRIES = int(os.environ.get("EKART_BAGB_MAX_TRIES", "3"))
 # har kitne chunk ke baad bags.json me merge karo (poora file dobara

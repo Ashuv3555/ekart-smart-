@@ -1298,13 +1298,34 @@ def api_bags_all_bag_ids():
     """
     if request.method == "GET":
         return jsonify({"ok": True, "status": allbagids.status(),
-                        "available": allbagids.available()})
+                        "available": allbagids.available(),
+                        "auto": allbagids.auto_status()})
     try:
         r = allbagids.push(background=True)
     except Exception as e:
         return jsonify({"ok": False,
                         "error": "%s: %s" % (type(e).__name__, e)}), 500
     return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+@app.route("/api/bags/all-bag-ids/auto", methods=["GET", "POST"])
+def api_bags_all_bag_ids_auto():
+    """AUTO-PUSH status - nayi bag IDs khud Google Sheet me jaati hain.
+
+    GET  -> auto-push ka status (pending / sent / last push / next row)
+    POST {"flush": 1} -> pending queue abhi push karo (manual trigger)
+    """
+    if request.method == "GET":
+        return jsonify({"ok": True, "auto": allbagids.auto_status()})
+    p = request.get_json(silent=True) or {}
+    if p.get("flush"):
+        try:
+            allbagids._auto_wake.set()
+            allbagids._auto_tick()
+        except Exception as e:
+            return jsonify({"ok": False,
+                            "error": "%s: %s" % (type(e).__name__, e)}), 500
+    return jsonify({"ok": True, "auto": allbagids.auto_status()})
 
 
 @app.route("/api/bags/<bid>")
@@ -5627,6 +5648,14 @@ def _start_schedulers():
         print("[SCHED] BRIDGE-PURGE scheduler started (00:00 IST)", flush=True)
     except Exception as e:
         print("[SCHED] BRIDGE-PURGE scheduler failed: %s" % e, flush=True)
+    # ⚠️ AUTO-PUSH: har nayi bag ID turant Google Sheet (ALL_BAG_IDS) me.
+    #    (08-Dec) user request: "jab bhi new ID aayegi bag ID vo Google
+    #    Sheet me bhejna hai". Ye background thread hai - app slow nahi hota.
+    try:
+        if allbagids.start_auto():
+            print("[SCHED] ALL_BAG_IDS auto-push started", flush=True)
+    except Exception as e:
+        print("[SCHED] ALL_BAG_IDS auto-push failed: %s" % e, flush=True)
 
 
 _start_schedulers()
