@@ -95,6 +95,9 @@
       <button class="nav-item" data-view="health">
         <span class="nav-ico">◉</span> Relay Health
       </button>
+      <button class="nav-item" data-view="logs">
+        <span class="nav-ico">≡</span> Logs & Server Monitor
+      </button>
       <button class="nav-item" data-view="admin">
         <span class="nav-ico">⚙</span> Admin & Tools
       </button>
@@ -1502,6 +1505,70 @@
           <p>Live status of the relay tunnel and the VPN laptop worker</p>
         </div>
         <div class="card" id="healthBox"><div class="pad">Loading…</div></div>
+      </section>
+
+      <!-- ─── LOGS / SERVER MONITOR ─── -->
+      <section class="view hidden" id="view-logs">
+        <div class="page-head">
+          <h1>Logs & Server Monitor</h1>
+          <p>Live dikhta hai: server kitna busy hai, kaun kaam chal raha hai,
+             data aa raha hai, aur kaunsi relay request kab gayi</p>
+        </div>
+
+        <div class="kpi-row" id="logKpis"></div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Server load</h2>
+            <div>
+              <label class="hint" style="margin-right:10px;cursor:pointer">
+                <input type="checkbox" id="logAuto" checked> Auto refresh (3s)
+              </label>
+              <button class="btn ghost sm" id="logRefresh">Refresh</button>
+              <button class="btn ghost sm" id="logClear">Clear</button>
+            </div>
+          </div>
+          <div class="pad" id="logLoad"></div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head"><h2>Abhi kya chal raha hai</h2>
+              <span class="hint" id="logRunningHint"></span></div>
+            <div class="pad" id="logRunning"></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>Data & relay status</h2></div>
+            <div class="pad" id="logData"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><h2>Relay traffic — kaunsi request kab gayi</h2>
+            <span class="hint">host · action · time · result</span></div>
+          <div class="table-wrap"><table class="tbl" id="logRelayTbl">
+            <thead><tr><th>Time</th><th>Relay host</th><th>Action</th>
+              <th class="num">Time (ms)</th><th>Result</th></tr></thead>
+            <tbody></tbody></table></div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head"><h2>Web requests</h2>
+              <span class="hint">last 80</span></div>
+            <div class="table-wrap"><table class="tbl" id="logReqTbl">
+              <thead><tr><th>Time</th><th>Method</th><th>Path</th>
+                <th class="num">Status</th><th class="num">ms</th></tr></thead>
+              <tbody></tbody></table></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>Events — data / jobs / errors</h2>
+              <span class="hint">last 80</span></div>
+            <div class="table-wrap"><table class="tbl" id="logEvtTbl">
+              <thead><tr><th>Time</th><th>Kind</th><th>Message</th></tr></thead>
+              <tbody></tbody></table></div>
+          </div>
+        </div>
       </section>
 
       <!-- ─── EXCLUSIONS (own menu - pre-filled, add/remove) ─── -->

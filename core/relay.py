@@ -355,6 +355,38 @@ def _post_once(url, payload, timeout, cookie=""):
 
 
 def post(url, payload, timeout=120, retries=3):
+    """POST JSON -> dict (activity log ke saath).
+
+    Har relay call ka (host, action, time, ok/error) `core/actlog` me
+    jaata hai - "Logs" screen par live dikhta hai.
+    """
+    t0 = time.time()
+    action = ""
+    try:
+        p = payload or {}
+        action = str(p.get("action") or p.get("op") or p.get("cmd") or "")[:40]
+    except Exception:
+        pass
+    try:
+        r = _post_inner(url, payload, timeout, retries)
+    except Exception as e:
+        try:
+            from core import actlog
+            actlog.note_relay(_host(url), action, (time.time() - t0) * 1000,
+                              False, str(e)[:180])
+        except Exception:
+            pass
+        raise
+    try:
+        from core import actlog
+        actlog.note_relay(_host(url), action, (time.time() - t0) * 1000,
+                          True, "")
+    except Exception:
+        pass
+    return r
+
+
+def _post_inner(url, payload, timeout=120, retries=3):
     """POST JSON -> dict. Challenge solve + retry + fallback URLs."""
     import urllib.parse
     last_err = ""

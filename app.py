@@ -40,6 +40,7 @@ from core import (advance, adminsec, allbagids, appupdate, auth, backup,
                    ingest, jobs, leads, ops, pincodes, purge,
                    queues, relay, retryq, settings, sheets_mirror, sq, store,
                    tms)
+from core import actlog
 from core import products as products_mod
 from core import itemfilter
 
@@ -79,6 +80,57 @@ def _no_cache_static(resp):
     if (request.path or "").startswith("/static/"):
         resp.headers["Cache-Control"] = "no-cache, must-revalidate"
         resp.headers["Pragma"] = "no-cache"
+    return resp
+
+
+# ── ACTIVITY LOG (Logs menu - live server monitor) ───────────────────────
+# Har web request chhota sa record (method, path, status, time).
+# Static assets skip hote hain (noise nahi chahiye).
+_REQ_START = {}
+
+
+@app.before_request
+def _log_req_start():
+    p = request.path or "/"
+    if p.startswith("/static/") or p == "/favicon.ico":
+        return None
+    # ⚠️ khud ka log polling skip ( warna table me sirf apne poll dikhenge)
+    if p.startswith("/api/logs"):
+        return None
+    try:
+        g_user = ""
+        try:
+            if auth.is_admin():
+                g_user = str(session.get("admin_id") or "") or ""
+        except Exception:
+            g_user = ""
+        tok = actlog.req_start(p, request.method or "GET", g_user)
+        _REQ_START[threading.get_ident()] = (tok, time.time())
+    except Exception:
+        pass
+    return None
+
+
+@app.after_request
+def _log_req_end(resp):
+    try:
+        rec = _REQ_START.pop(threading.get_ident(), None)
+        if rec:
+            tok, t0 = rec
+            p = request.path or "/"
+            if not (p.startswith("/static/") or p == "/favicon.ico"):
+                try:
+                    actlog.note_req(request.method or "GET", p,
+                                    resp.status_code,
+                                    (time.time() - t0) * 1000.0,
+                                    user=(session.get("admin_id")
+                                          if session else "") or "",
+                                    ip=(request.remote_addr or ""))
+                    actlog.req_end(tok)
+                except Exception:
+                    pass
+    except Exception:
+        pass
     return resp
 
 
@@ -1668,6 +1720,85 @@ def api_job(job_id):
 @app.route("/api/jobs")
 def api_jobs_list():
     return jsonify({"jobs": jobs.list_jobs()})
+
+
+# ── LOGS / LIVE SERVER MONITOR (menu me "Logs" view) ─────────────────────
+@app.route("/api/logs")
+def api_logs():
+    """Live server monitor - kya chal raha hai, data aa raha hai, relay traffic.
+
+    ⚡ sab kuch RAM ka bounded buffer se (DB scan NAHI) - isliye ye
+    crores of rows par bhi 100 ms se kam me jawab deta hai.
+    """
+    lim = int(request.args.get("limit") or 80)
+    lim = max(10, min(lim, 300))
+    st = actlog.server_status()
+    # running jobs (memory)
+    try:
+        jl = jobs.list_jobs()
+    except Exception:
+        jl = []
+    running = [j for j in jl if j.get("state") == "running"][:8]
+    # queue states (private JSON files - chhote hain)
+    try:
+        qs = queues.list_queues()
+    except Exception:
+        qs = []
+    qsum = []
+    for q in qs:
+        if not isinstance(q, dict):
+            continue
+        qsum.append({"kind": q.get("kind") or q.get("name"),
+                     "label": q.get("label") or q.get("kind") or "",
+                     "status": q.get("status"), "phase": q.get("phase"),
+                     "running": bool(q.get("running")),
+                     "active": bool(q.get("active")),
+                     "done": q.get("done"), "total": q.get("total"),
+                     "started": q.get("started"), "updated": q.get("updated"),
+                     "error": (q.get("error") or "")[:120]})
+    # data snapshot (cached meta - heavy count nahi)
+    data = {}
+    try:
+        m = store.meta() or {}
+        data = {"total": m.get("total"), "found": m.get("found"),
+                "unique_bags": m.get("unique_bags"),
+                "generated": m.get("generated")}
+    except Exception:
+        pass
+    try:
+        data["data_version"] = sq.data_version()
+    except Exception:
+        pass
+    try:
+        from core import paths
+        dbp = os.path.join(paths.DATA_DIR, "ekart.db")
+        data["db_bytes"] = os.path.getsize(dbp) if os.path.exists(dbp) else 0
+    except Exception:
+        pass
+    relay_states = []
+    try:
+        relay_states = relay.relay_states()
+    except Exception:
+        pass
+    return jsonify({
+        "ok": True,
+        "server": st,
+        "jobs": running,
+        "job_count": len(jl),
+        "queues": qsum,
+        "data": data,
+        "relays": relay_states,
+        "requests": actlog.requests_log(lim),
+        "events": actlog.events_log(lim),
+        "relay_calls": actlog.relay_log(lim),
+    })
+
+
+@app.route("/api/logs/clear", methods=["POST"])
+def api_logs_clear():
+    """Log buffer khaali karo (sirf memory - koi data delete nahi)."""
+    actlog.clear()
+    return jsonify({"ok": True})
 
 
 # ── QUEUE MANAGER (menu me "Queues" view) ───────────────────────────────

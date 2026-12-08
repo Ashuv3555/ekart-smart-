@@ -63,14 +63,29 @@ def start(fn, kind="job", meta=None):
                 rec["result"] = out
                 rec["state"] = "done"
                 rec["finished"] = time.time()
+            _note("job", "job %s DONE (%s)" % (kind, job_id),
+                  kind_=kind, job=job_id,
+                  elapsed=round(time.time() - rec.get("started", time.time()), 1))
         except Exception as e:
             with _lock:
                 rec["state"] = "error"
                 rec["error"] = "%s: %s" % (type(e).__name__, e)
                 rec["finished"] = time.time()
+            _note("error", "job %s FAILED (%s)" % (kind, e),
+                  kind_=kind, job=job_id)
 
     threading.Thread(target=runner, daemon=True).start()
+    _note("job", "job %s started" % kind, kind_=kind, job=job_id)
     return job_id
+
+
+def _note(kind, msg, **fields):
+    """Activity log (core/actlog) - fail hone se job nahi rukna chahiye."""
+    try:
+        from core import actlog
+        actlog.note_event(kind, msg, **fields)
+    except Exception:
+        pass
 
 
 def get(job_id):

@@ -294,6 +294,19 @@ def merge_shipments(records, data_dir):
 
     res = sq.upsert_shipments(new_rows)
     sq.upsert_items(new_items)
+    try:
+        from core import actlog
+        actlog.note_event(
+            "data",
+            "ingest: %d shipment row(s) (%d new), %d item row(s), "
+            "%d PII" % (int(res.get("total") or 0),
+                        int(res.get("new") or 0),
+                        len(new_items or []), len(records or {})),
+            new=int(res.get("new") or 0),
+            updated=int(res.get("updated") or 0),
+            items=len(new_items or []))
+    except Exception:
+        pass
 
     # meta (counts SQLite se)
     meta = sq.meta_stats()

@@ -2621,6 +2621,250 @@ async function loadHealth() {
   }
 }
 
+/* ── LOGS / SERVER MONITOR ─────────────────────────────────────────────── */
+let LOG_TIMER = null;
+
+function _logBytes(n) {
+  n = Number(n || 0);
+  if (!n) return '0 B';
+  const u = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return (i ? n.toFixed(1) : Math.round(n)) + ' ' + u[i];
+}
+
+function _logDur(s) {
+  s = Math.max(0, Math.round(Number(s || 0)));
+  if (s < 60) return s + 's';
+  const m = Math.floor(s / 60), h = Math.floor(m / 60);
+  if (h) return h + 'h ' + (m % 60) + 'm';
+  return m + 'm ' + (s % 60) + 's';
+}
+
+function _logBar(pct, cls) {
+  pct = Math.max(0, Math.min(100, Math.round(pct || 0)));
+  return '<div style="height:6px;background:var(--line);border-radius:4px;' +
+    'overflow:hidden;margin-top:5px"><div style="height:100%;width:' + pct +
+    '%;background:var(--' + (cls || 'acc') + ')"></div></div>';
+}
+
+async function loadLogs() {
+  const kpis = $('#logKpis');
+  if (kpis && !kpis.innerHTML.trim()) {
+    kpis.innerHTML = '<div class="kpi"><div class="kpi-label">Loading…' +
+      '</div><div class="kpi-val">—</div></div>';
+  }
+  let d;
+  try {
+    d = await api('/api/logs?limit=80');
+  } catch (e) {
+    if (kpis) kpis.innerHTML = '<div class="kpi bad"><div class="kpi-label">' +
+      'Logs</div><div class="kpi-val" style="font-size:15px">' +
+      esc((e && e.message) || 'fail') + '</div></div>';
+    return;
+  }
+  if (!d || !d.ok) return;
+  const s = d.server || {};
+  const perMin = s.per_min || [];
+  const lastMin = perMin.length ? perMin[perMin.length - 1] : null;
+  const reqNow = lastMin ? lastMin.n : 0;
+  const busyCls = s.busy === 'busy' ? 'bad' : (s.busy === 'warm' ? 'warn' : 'ok');
+  const memPct = s.mem_pct || 0;
+  const memCls = memPct > 90 ? 'bad' : (memPct > 75 ? 'warn' : 'ok');
+  const loadCls = (s.load_pct || 0) > 80 ? 'bad' :
+    ((s.load_pct || 0) > 40 ? 'warn' : 'ok');
+
+  if (kpis) {
+    kpis.innerHTML = [
+      ['Server', (s.busy || 'idle').toUpperCase(),
+        'load ' + (s.load1 || 0) + ' · ' + (s.cpus || 1) + ' core',
+        busyCls],
+      ['Memory used', (memPct || 0) + '%',
+        _logBytes(s.mem_avail) + ' free of ' + _logBytes(s.mem_total),
+        memCls],
+      ['Requests / min', String(reqNow),
+        (s.inflight || 0) + ' running now · ' +
+        (s.req_total || 0) + ' in last ' + (perMin.length || 0) + ' min',
+        'info'],
+      ['App uptime', _logDur(s.uptime),
+        'pid ' + (s.pid || '-') + ' · ' + (s.threads || 0) + ' threads',
+        'purple'],
+      ['Database', _logBytes((d.data || {}).db_bytes),
+        ((d.data || {}).total || 0).toLocaleString('en-IN') + ' shipments · v' +
+        ((d.data || {}).data_version || 0),
+        'ok'],
+      ['Errors (last ' + (perMin.length || 0) + ' min)',
+        String(s.err_total || 0), 'HTTP 5xx count', (s.err_total > 0) ? 'bad' : 'ok'],
+    ].map(x => '<div class="kpi ' + x[3] + '"><div class="kpi-label">' +
+      esc(x[0]) + '</div><div class="kpi-val">' + esc(x[1]) +
+      '</div><div class="kpi-sub">' + esc(x[2]) + '</div></div>').join('');
+  }
+
+  // ── load card ──
+  const loadBox = $('#logLoad');
+  if (loadBox) {
+    let h = '<div style="display:grid;gap:12px;grid-template-columns:' +
+      'repeat(auto-fit,minmax(190px,1fr))">';
+    h += '<div><div class="hint">CPU load (1 / 5 / 15 min)</div>' +
+      '<div class="kpi-val" style="font-size:19px">' +
+      (s.load1 || 0) + ' <span class="dim" style="font-size:13px">/ ' +
+      (s.load5 || 0) + ' / ' + (s.load15 || 0) + '</span></div>' +
+      _logBar(s.load_pct || 0, loadCls === 'ok' ? 'ok' : loadCls) + '</div>';
+    h += '<div><div class="hint">Memory</div><div class="kpi-val" ' +
+      'style="font-size:19px">' + (memPct || 0) + '%</div>' +
+      _logBar(memPct, memCls === 'ok' ? 'ok' : memCls) + '</div>';
+    h += '<div><div class="hint">Disk</div><div class="kpi-val" ' +
+      'style="font-size:19px">' + (s.disk_pct || 0) + '%</div>' +
+      _logBar(s.disk_pct || 0, (s.disk_pct > 90) ? 'bad' : 'info') + '</div>';
+    h += '<div><div class="hint">Process RAM</div><div class="kpi-val" ' +
+      'style="font-size:19px">' + _logBytes(s.rss) + '</div></div>';
+    h += '</div>';
+    // requests per minute sparkline
+    if (perMin.length) {
+      const maxN = Math.max(1, ...perMin.map(m => m.n || 0));
+      h += '<div class="hint" style="margin:14px 0 6px">Requests per minute ' +
+        '(last ' + perMin.length + ' min)</div><div style="display:flex;' +
+        'align-items:flex-end;gap:3px;height:54px">';
+      perMin.forEach(m => {
+        const hpx = Math.max(3, Math.round(48 * (m.n || 0) / maxN));
+        h += '<div title="' + esc(m.minute) + ': ' + (m.n || 0) +
+          ' request(s), avg ' + (m.avg_ms || 0) + 'ms" style="flex:1;' +
+          'background:var(--' + ((m.err ? 'bad' : 'info')) + ');height:' +
+          hpx + 'px;border-radius:3px 3px 0 0"></div>';
+      });
+      h += '</div><div class="hint" style="margin-top:4px">' +
+        esc(perMin[0].minute) + ' → ' + esc(perMin[perMin.length - 1].minute) +
+        '</div>';
+    }
+    loadBox.innerHTML = h;
+  }
+
+  // ── what is running now ──
+  const runBox = $('#logRunning');
+  const runHint = $('#logRunningHint');
+  if (runBox) {
+    let h = '';
+    const jobs = d.jobs || [];
+    const inflight = s.inflight_list || [];
+    if (runHint) runHint.textContent = jobs.length + ' job(s) · ' +
+      inflight.length + ' request(s) in flight';
+    if (jobs.length) {
+      h += '<div class="hint" style="margin-bottom:6px">Background jobs</div>';
+      jobs.forEach(j => {
+        h += '<div class="h-row"><div><div class="h-name">' +
+          esc(j.kind || 'job') + '</div><div class="h-sub">' +
+          esc(j.message || '') + (j.total ? ' · ' + (j.done || 0) + '/' +
+            j.total : '') + '</div></div><div style="text-align:right">' +
+          '<span class="chip warn">running</span><div class="h-sub">' +
+          _logDur((Date.now() / 1000) - (j.started || 0)) + '</div></div></div>';
+      });
+    } else {
+      h += '<div class="hint" style="margin-bottom:6px">Background jobs: ' +
+        'koi nahi chal raha</div>';
+    }
+    if (inflight.length) {
+      h += '<div class="hint" style="margin:10px 0 6px">Web requests in flight' +
+        '</div>';
+      inflight.forEach(r => {
+        h += '<div class="h-row"><div><div class="h-name mono">' +
+          esc(r.path || '') + '</div></div><div style="text-align:right">' +
+          '<span class="chip info">' + esc(r.method || '') + '</span>' +
+          '<div class="h-sub">' + (r.for || 0) + 's</div></div></div>';
+      });
+    }
+    const qs = d.queues || [];
+    if (qs.length) {
+      h += '<div class="hint" style="margin:10px 0 6px">Queues</div>';
+      qs.forEach(q => {
+        const on = !!q.running;
+        const stt = q.status || 'idle';
+        const ph = (q.phase && q.phase !== stt) ? ' · ' + esc(q.phase) : '';
+        h += '<div class="h-row"><div><div class="h-name">' +
+          esc(q.label || q.kind || '') + '</div><div class="h-sub">' +
+          esc(stt) + ph +
+          (q.total ? ' · ' + (q.done || 0) + '/' + q.total : '') +
+          (q.error ? ' · ' + esc(q.error) : '') + '</div></div>' +
+          '<div style="text-align:right"><span class="chip ' +
+          (on ? 'warn' : (stt === 'done' ? 'ok' : '')) + '">' +
+          (on ? 'running' : stt) +
+          '</span></div></div>';
+      });
+    }
+    if (!h) h = '<div class="hint">Abhi koi job ya request chal nahi raha ' +
+      '- server idle hai.</div>';
+    runBox.innerHTML = h;
+  }
+
+  // ── data + relay status ──
+  const dataBox = $('#logData');
+  if (dataBox) {
+    const dt = d.data || {};
+    let h = '<div class="h-row"><div><div class="h-name">Data</div>' +
+      '<div class="h-sub">' + (dt.total || 0).toLocaleString('en-IN') +
+      ' shipments · ' + (dt.unique_bags || 0).toLocaleString('en-IN') +
+      ' bags · version ' + (dt.data_version || 0) + '</div></div>' +
+      '<div style="text-align:right"><span class="chip">' +
+      esc(dt.generated || '-') + '</span></div></div>';
+    (d.relays || []).forEach(rel => {
+      h += '<div class="h-row"><div><div class="h-name">' +
+        esc(rel.host || '') + '</div><div class="h-sub">' + esc(rel.role || '') +
+        (rel.dead ? ' · dead ' + (rel.dead_for || 0) + 's' : '') + '</div></div>' +
+        '<div style="text-align:right"><span class="chip ' +
+        (rel.dead ? 'bad' : 'ok') + '">' + (rel.dead ? 'dead' : 'alive') +
+        '</span></div></div>';
+    });
+    const evs = d.events || [];
+    const lastData = evs.filter(e => e.kind === 'data')[0];
+    if (lastData) {
+      h += '<div class="h-row"><div><div class="h-name">Last data arrival</div>' +
+        '<div class="h-sub">' + esc(lastData.msg) + '</div></div>' +
+        '<div style="text-align:right"><span class="chip info">' +
+        esc(lastData.time || '') + '</span></div></div>';
+    }
+    dataBox.innerHTML = h;
+  }
+
+  // ── relay traffic table ──
+  const rt = $('#logRelayTbl');
+  if (rt) {
+    const rows = (d.relay_calls || []).map(c => '<tr><td>' +
+      esc(c.time || '') + '</td><td class="mono">' + esc(c.host || '') +
+      '</td><td>' + esc(c.action || '-') + '</td><td class="num">' +
+      (c.ms || 0) + '</td><td class="' + (c.ok ? '' : 'dim') + '">' +
+      (c.ok ? 'ok' : esc(c.err || 'fail')) + '</td></tr>').join('');
+    rt.querySelector('tbody').innerHTML = rows ||
+      '<tr><td colspan="5" class="dim">Abhi koi relay call nahi hui</td></tr>';
+  }
+
+  // ── web requests table ──
+  const qt = $('#logReqTbl');
+  if (qt) {
+    const rows = (d.requests || []).map(r => '<tr><td>' + esc(r.time || '') +
+      '</td><td>' + esc(r.method || '') + '</td><td class="mono">' +
+      esc(r.path || '') + '</td><td class="num">' + (r.status || '') +
+      '</td><td class="num">' + (r.ms || 0) + '</td></tr>').join('');
+    qt.querySelector('tbody').innerHTML = rows ||
+      '<tr><td colspan="5" class="dim">Abhi koi request nahi</td></tr>';
+  }
+
+  // ── events table ──
+  const et = $('#logEvtTbl');
+  if (et) {
+    const rows = (d.events || []).map(e => '<tr><td>' + esc(e.time || '') +
+      '</td><td>' + esc(e.kind || '') + '</td><td>' + esc(e.msg || '') +
+      '</td></tr>').join('');
+    et.querySelector('tbody').innerHTML = rows ||
+      '<tr><td colspan="3" class="dim">Abhi koi event nahi</td></tr>';
+  }
+}
+
+function logAutoToggle(on) {
+  if (LOG_TIMER) { clearInterval(LOG_TIMER); LOG_TIMER = null; }
+  if (on) LOG_TIMER = setInterval(() => {
+    if (S.view === 'logs') loadLogs();
+  }, 3000);
+}
+
 /* ── AUTOMATIC ADVANCE FILTER ── */
 let ADV_RUN = '';
 let ADV_JOB = '';
@@ -6620,6 +6864,8 @@ function showView(v) {
   if (v === 'reports') loadReports(REP_TAB);
   if (v === 'hr') { loadHR(); loadAppAccess(); }
   if (v === 'health') loadHealth();
+  if (v === 'logs') { loadLogs(); logAutoToggle(($('#logAuto') || {}).checked); }
+  else logAutoToggle(false);
   if (v === 'queues') loadQueues();
   if (v === 'exclusions') loadExclusions();
   qPolling(v === 'queues');
@@ -6646,6 +6892,22 @@ function init() {
   $('#refreshBtn').onclick = () => showView('search');
   // ── QUEUE MANAGER buttons ─────────────────────────────────────────
   $('#qRefresh').onclick = () => loadQueues();
+  // ── LOGS / SERVER MONITOR buttons ─────────────────────────────────
+  const logRefresh = $('#logRefresh');
+  if (logRefresh) logRefresh.onclick = () => loadLogs();
+  const logClear = $('#logClear');
+  if (logClear) logClear.onclick = async () => {
+    try {
+      await api('/api/logs/clear', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: '{}'});
+      await loadLogs();
+      toast('Logs cleared', 'ok');
+    } catch (e) { toast('Clear failed - ' + e.message, 'bad'); }
+  };
+  const logAuto = $('#logAuto');
+  if (logAuto) logAuto.onchange = () => logAutoToggle(logAuto.checked);
   $('#qStopAll').onclick = async () => {
     const b = $('#qStopAll');
     if (!confirm('Stop all running queues?\n\n' +
