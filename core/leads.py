@@ -39,7 +39,43 @@ DEFAULT_SHEET_ID = "1lBo4JQRdefOSTroyWVCg_TijT4J-Hk5tBKkRhx8N3eg"
 
 _lock = threading.Lock()
 _sheet_cache = {"sh": None, "at": 0}
-_pin_cache = {"map": None, "at": 0}
+_pin_cache = {"map": None, "at": 0, "loading": False}
+# ⚠️ (09-Dec) SHEET-DOWN CIRCUIT BREAKER
+#    Google ka values-READ API (08-Dec se) poori tarah down hai - har
+#    sheet read 30 s ka ReadTimeout lekar fail hota hai. Bina breaker
+#    ke har web request 30 s hang karti thi.
+#    Ab: ek read fail -> 5 min ke liye sheet "down" maana jata hai ->
+#    turant fail-fast (0 s). Isi wajah se /api/advance* aur
+#    /api/bulk-assign/preview 31 s lete the.
+_sheet_state = {"down_until": 0.0, "last_err": "", "failures": 0}
+SHEET_DOWN_SEC = int(os.environ.get("EKART_SHEET_DOWN_SEC", "300") or 300)
+
+
+def sheet_down():
+    """True jab sheet ka data-plane down lag raha hai (fast-fail ke liye)."""
+    return time.time() < float(_sheet_state.get("down_until") or 0)
+
+
+def sheet_down_info():
+    return {"down": sheet_down(),
+            "until": round(float(_sheet_state.get("down_until") or 0), 0),
+            "last_err": _sheet_state.get("last_err") or "",
+            "failures": int(_sheet_state.get("failures") or 0)}
+
+
+def _note_sheet_ok():
+    with _lock:
+        _sheet_state["down_until"] = 0.0
+        _sheet_state["last_err"] = ""
+        _sheet_state["failures"] = 0
+
+
+def _note_sheet_fail(msg):
+    with _lock:
+        _sheet_state["failures"] = int(_sheet_state.get("failures") or 0) + 1
+        _sheet_state["last_err"] = str(msg)[:160]
+        _sheet_state["down_until"] = time.time() + SHEET_DOWN_SEC
+
 # DP name map (Delivery_partners sheet tab) - background refresh + cache
 _dpn_cache = {"map": None, "at": 0, "busy": False}
 DPN_CACHE_FILE = os.path.join(PRIVATE_DIR, "dp_names.json")
@@ -519,9 +555,11 @@ def _sheet(timeout=None):
     gc = gspread.authorize(creds)
     # ⚠️ Sheet API kabhi kabhi 503 / hang karta hai - request timeout
     #    lagao warna thread hang ho jaati hai (worker pool khaali nahi hota).
+    # ⚠️ (09-Dec) explicit timeout ko EXACT use karo (max nahi) - chhote
+    #    timeouts (12-15 s) se background read jaldi fail karta hai.
     _tmo = int(os.environ.get("EKART_SHEET_TIMEOUT", "30"))
     if timeout:
-        _tmo = max(_tmo, int(timeout))
+        _tmo = max(3, int(timeout))
     try:
         gc.set_timeout(_tmo)              # gspread >= 6
     except Exception:
@@ -541,10 +579,21 @@ def _sheet(timeout=None):
 
 
 def sheet_team():
-    """Login tab se team read (dp + tc)."""
-    sh = _sheet()
-    ws = sh.worksheet("Login")
-    rows = ws.get_all_values()
+    """Login tab se team read (dp + tc).
+
+    ⚠️ (09-Dec) Sheet down ho to TURANT fail (30 s wait nahi) - cached
+       snapshot ke liye /api/team/sheet-cache use karo.
+    """
+    if sheet_down():
+        return [], []
+    try:
+        sh = _sheet(timeout=12)
+        ws = sh.worksheet("Login")
+        rows = ws.get_all_values()
+        _note_sheet_ok()
+    except Exception as e:
+        _note_sheet_fail("%s: %s" % (type(e).__name__, e))
+        return [], []
     dps, tcs = [], []
     for r in rows[1:]:
         if not r or not r[0].strip():
@@ -570,6 +619,11 @@ def sheet_team():
 def import_team_from_sheet():
     dps, tcs = sheet_team()
     mem = team()
+    if not dps and not tcs and sheet_down():
+        return {"ok": False, "added": 0, "total": len(mem),
+                "dp": 0, "tc": 0, "sheet_down": True,
+                "error": "Google Sheet read is down right now - use "
+                         "'Add from sheet cache' instead (same page)"}
     idx = {m["mobile"]: m for m in mem}
     added = 0
     for m in dps + tcs:
@@ -786,14 +840,14 @@ def dp_names():
     return out
 
 
-def pincode_map():
-    """hubs tab: pincode -> {user, mobile} (auto-assign ke liye)."""
-    now = time.time()
-    if _pin_cache["map"] and now - _pin_cache["at"] < 600:
-        return _pin_cache["map"]
+def _read_pincode_map(timeout=12):
+    """hubs tab se pincode -> {user, mobile} (NETWORK read).
+
+    ⚠️ Exception par {} return karta hai (sheet down hone par).
+    """
     out = {}
     try:
-        sh = _sheet()
+        sh = _sheet(timeout=timeout)
         ws = sh.worksheet("hubs")
         for r in ws.get_all_values()[1:]:
             if not r or len(r) < 4:
@@ -802,11 +856,62 @@ def pincode_map():
             mob = _norm_mobile(r[3])
             if pin and mob and mob.isdigit() and len(mob) == 10:
                 out[pin] = {"user": r[2].strip(), "mobile": mob}
-    except Exception:
+        _note_sheet_ok()
+    except Exception as e:
+        _note_sheet_fail("%s: %s" % (type(e).__name__, e))
         out = {}
-    _pin_cache["map"] = out
-    _pin_cache["at"] = now
     return out
+
+
+def _pincode_map_bg():
+    """Background refresh (web request KABHI block nahi hota)."""
+    with _lock:
+        if _pin_cache.get("loading"):
+            return
+        _pin_cache["loading"] = True
+
+    def _run():
+        try:
+            m = _read_pincode_map(timeout=12)
+            with _lock:
+                _pin_cache["map"] = m
+                _pin_cache["at"] = time.time()
+        finally:
+            with _lock:
+                _pin_cache["loading"] = False
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def pincode_map(max_wait=0):
+    """pincode -> {user, mobile} - CACHED + NON-BLOCKING.
+
+    ⚠️ (09-Dec) PURANA BUG: sheet read fail hone par map = {} tha
+       (falsy) -> `if _pin_cache["map"] and ...` FALSE hota tha ->
+       cache BYPASS -> har request 30 s ka sheet timeout pay karti thi
+       (/api/advance* = 31 s, /api/bulk-assign/preview = 30.5 s).
+       Ab: cache VALID hai chahe map KHAALI ho (negative caching) -
+       refresh BACKGROUND me hota hai (request 0 s).
+
+    `max_wait` > 0 -> caller ko fresh map chahiye (tab tak wait, bounded).
+    """
+    now = time.time()
+    with _lock:
+        fresh = (now - float(_pin_cache.get("at") or 0)) < 600
+        cur = _pin_cache.get("map")
+    if cur is None:
+        cur = {}
+    if fresh:
+        return cur
+    if max_wait:
+        m = _read_pincode_map(timeout=max(3, int(max_wait)))
+        with _lock:
+            _pin_cache["map"] = m
+            _pin_cache["at"] = time.time()
+        return m
+    # stale -> background refresh, abhi last known map return karo
+    _pincode_map_bg()
+    return cur
 
 
 def auto_assign(shipment_rows, by="admin", use_pincode=True):
@@ -821,7 +926,7 @@ def auto_assign(shipment_rows, by="admin", use_pincode=True):
     if not dps:
         return {"ok": False, "error": "the team list is empty - import the team first "
                                       "(from the sheet or manually)"}
-    pinmap = pincode_map() if use_pincode else {}
+    pinmap = pincode_map(max_wait=12) if use_pincode else {}
     dp_i = 0
     tc_i = 0
     n = 0

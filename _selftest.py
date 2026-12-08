@@ -1098,7 +1098,7 @@ try:
              "active": True},
             {"mobile": "3333333333", "name": "TC One", "role": "tc",
              "active": True}]
-        _adv_leads.pincode_map = lambda: {
+        _adv_leads.pincode_map = lambda *a, **k: {
             "722150": {"user": "DP One", "mobile": "1111111111"}}
         _adv_leads.team_stats = lambda: {
             "dps": [{"mobile": "1111111111"}, {"mobile": "2222222222"}],
@@ -1292,7 +1292,7 @@ try:
                  "active": True},
                 {"mobile": "3333333333", "name": "TC One", "role": "tc",
                  "active": True}]
-            _adv_leads.pincode_map = lambda: {
+            _adv_leads.pincode_map = lambda *a, **k: {
                 "722150": {"user": "DP One", "mobile": "1111111111"}}
             _adv_leads.team_stats = lambda: {
                 "dps": [{"mobile": "1111111111"}],
@@ -1459,7 +1459,7 @@ try:
     try:
         _ops.current_user = lambda: {"mobile": "1111111111", "name": "DP One",
                                      "role": "dp", "active": True}
-        _dpa2.pincode_map = lambda: {"110001": "1111111111"}
+        _dpa2.pincode_map = lambda *a, **k: {"110001": "1111111111"}
         _dpa2.dp_order = lambda: ["1111111111", "2222222222"]
         store.all_shipments = lambda: [
             {"shipment_id": "AA0000000001", "delivery_pincode": "110001",
@@ -5384,7 +5384,7 @@ try:
                                                    _la8e.update(a))
             _leads8e.team_stats = lambda: {
                 "dps": [{"mobile": "1111111111"}], "tcs": []}
-            _leads8e.pincode_map = lambda: {}
+            _leads8e.pincode_map = lambda *a, **k: {}
             _out8f = _leads8e.auto_assign(
                 [{"shipment_id": "S1", "delivery_pincode": "722150",
                   "item_names": "Polo TShirt"},
