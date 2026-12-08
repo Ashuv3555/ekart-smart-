@@ -517,39 +517,62 @@ def visible_overlap(ids):
     """Ye IDs me se kitne abhi VISIBLE hain? (delete se PEHLE ka safety
     check - 08-Dec ka bada bug isse rokega).
 
-    Returns (count, sample).
+    Returns (count, sample, error).
+
+    ⚠️ (09-Dec) BUG FIX - FAIL-OPEN se FAIL-CLOSED:
+       Pehle ye `vis_ship` SIDE TABLE par depend karta tha. Agar wo table
+       missing thi / query fail ho rahi thi, to `except: continue` se
+       count = 0 return ho jata tha -> safety guard KHUL gaya ->
+       VISIBLE data delete ho sakta tha. Ye EXACTLY 08-Dec ke bade
+       data-loss ka scenario hai (guard ke "check karne" ka kaam hi
+       nahi kar paane ki wajah se delete chalu ho gaya).
+
+       Ab har ID ka visibility ROW-LEVEL se pakda jata hai
+       (`rules.shipment_visible`) - ye:
+         * side table par depend NAHI karta (stale table se safe)
+         * ground truth hai (SQL `legacy_where` se EXACT match - test:
+           tools/_test_rules_sql_consistency.py)
+         * error aaye to FAIL-CLOSED (visible maana jata hai)
+       Query fail ya DB na mile to `error` return hota hai - caller
+       DELETE ABORT kar deta hai.
     """
     ids = [str(i or "").strip() for i in (ids or []) if str(i or "").strip()]
     if not ids:
-        return 0, []
-    n = 0
-    sample = []
+        return 0, [], ""
+    try:
+        from core import rules as rules_mod
+    except Exception:
+        rules_mod = None
     try:
         conn = sq.connect(sq.DB_FILE)
-        for i in range(0, len(ids), 400):
-            part = ids[i:i + 400]
-            qs = ",".join("?" for _ in part)
-            try:
-                c = conn.execute(
-                    "SELECT COUNT(*) FROM shipments WHERE shipment_id IN (%s) "
-                    "AND shipment_id IN (SELECT shipment_id FROM vis_ship)"
-                    % qs, part).fetchone()[0]
-                n += int(c or 0)
-            except Exception:
-                continue
-            if len(sample) < 8:
+    except Exception as e:
+        return 0, [], "database not reachable: %s" % e
+    n = 0
+    sample = []
+    for i in range(0, len(ids), 400):
+        part = ids[i:i + 400]
+        qs = ",".join("?" for _ in part)
+        try:
+            rows = conn.execute(
+                "SELECT shipment_id, status, delivery_hub, current_hub "
+                "FROM shipments WHERE shipment_id IN (%s)" % qs, part).fetchall()
+        except Exception as e:
+            return 0, [], "visible check failed: %s: %s" % (
+                type(e).__name__, e)
+        for r in rows:
+            row = {"shipment_id": r[0], "status": r[1],
+                   "delivery_hub": r[2], "current_hub": r[3]}
+            vis = True                      # fail-closed default
+            if rules_mod is not None:
                 try:
-                    for r in conn.execute(
-                            "SELECT shipment_id FROM shipments "
-                            "WHERE shipment_id IN (%s) AND shipment_id IN "
-                            "(SELECT shipment_id FROM vis_ship) LIMIT 8" % qs,
-                            part):
-                        sample.append(r[0])
+                    vis = bool(rules_mod.shipment_visible(row))
                 except Exception:
-                    pass
-    except Exception:
-        return 0, []
-    return n, sample
+                    vis = True
+            if vis:
+                n += 1
+                if len(sample) < 8:
+                    sample.append(r[0])
+    return n, sample, ""
 
 
 def preview_hidden():
@@ -612,7 +635,12 @@ def purge_hidden(confirm=False, backup=True, background=None):
     # ⚠️ SAFETY (08-Dec): ye set RULES se aaya hai - agar galti se koi
     # VISIBLE ID isme aa gaya to delete mat karo. Isi check ne aaj ka
     # bada data-loss rok diya hai.
-    vis_n, vis_sample = visible_overlap(ids)
+    vis_n, vis_sample, vis_err = visible_overlap(ids)
+    if vis_err:
+        return {"ok": False,
+                "error": "Safety stop: could not verify that the excluded "
+                         "tracking IDs are really hidden (%s). Nothing was "
+                         "deleted - retry in a moment." % vis_err}
     if vis_n:
         return {"ok": False,
                 "error": "Safety stop: %d of the %d excluded tracking IDs are "
@@ -778,7 +806,12 @@ def purge_ids(ids, confirm=False, backup=True, guard_visible=False,
     if str(confirm).strip().upper() != "DELETE":
         return {"ok": False, "error": "Type DELETE exactly to confirm"}
     if guard_visible:
-        vis_n, vis_sample = visible_overlap(ids)
+        vis_n, vis_sample, vis_err = visible_overlap(ids)
+        if vis_err:
+            return {"ok": False,
+                    "error": "Safety stop: could not verify that the "
+                             "selected tracking IDs are really hidden "
+                             "(%s). Nothing was deleted." % vis_err}
         if vis_n:
             return {"ok": False,
                     "error": "Safety stop: %d of the selected tracking IDs "
