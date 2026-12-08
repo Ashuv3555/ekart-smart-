@@ -5786,8 +5786,10 @@ async function loadAbiAuto() {
     const parts = [];
     if (a.pending) parts.push(a.pending + ' pending');
     if (a.total) parts.push(a.total + ' auto-pushed');
+    else if (a.sent) parts.push((a.sent || 0).toLocaleString('en-IN') + ' in sheet');
     if (a.last_push) parts.push('last ' + a.last_push);
     if (!a.available) parts.push('(sheet credentials missing)');
+    if (a.errors) parts.push(a.errors + ' errors');
     hint.textContent = 'Auto-push: ' + (parts.join(' • ') || 'ON');
   } catch (e) { /* ignore */ }
 }

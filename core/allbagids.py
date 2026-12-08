@@ -415,6 +415,10 @@ def auto_status():
     try:
         d["sent"] = len(sent_ids())
         d["next_row"] = int((_row_info() or {}).get("next_row") or 0)
+        # ⚠️ App restart ke baad RAM counter reset ho jata hai - ledger se
+        #    "total" bhi bhar dete hain taaki UI me 0 na dikhe.
+        if not d.get("total"):
+            d["total"] = d["sent"]
     except Exception:
         pass
     return d
