@@ -34,7 +34,9 @@ STATUS_FILE = os.path.join(PRIVATE_DIR, "all_bag_ids_push.json")
 
 _lock = threading.Lock()
 _job = {"state": "idle", "started": "", "finished": "", "ids": 0,
-        "written": 0, "error": "", "running": False, "at": ""}
+        "written": 0, "error": "", "running": False, "at": "",
+        "last_range": ""}
+_LAST = {"range": ""}
 
 
 def _stamp():
@@ -109,17 +111,27 @@ def status():
 
 
 def _retry(fn, tries=3, wait=4.0, label=""):
-    """Sheets API flaky hai - retry ke saath call karo."""
+    """Sheets API flaky hai - retry ke saath call karo.
+
+    ⚠️ (08-Dec) Google ka "Write requests per minute per user" limit
+    (60/min) hit hone par 429 aata hai - tab 65 s wait karna padta hai
+    (quota minute me reset hoti hai).
+    """
     last = None
     for i in range(max(1, tries)):
         try:
             return fn()
         except Exception as e:
             last = e
+            msg = str(e)
+            quota = ("429" in msg or "Quota exceeded" in msg
+                     or "Rate Limit" in msg or "rateLimitExceeded" in msg)
             print("[ALL_BAG_IDS] %s failed (%s) - retry %d/%d"
-                  % (label, e, i + 1, tries), flush=True)
+                  % (label, str(e)[:160], i + 1, tries), flush=True)
             if i + 1 < tries:
-                time.sleep(wait * (i + 1))
+                time.sleep(65.0 if quota else wait * (i + 1))
+                if quota:
+                    tries = max(tries, 4)
     raise last
 
 
@@ -150,19 +162,40 @@ def _push(ids, progress=None):
         _retry(lambda: ws.resize(need), label="resize(%d)" % need,
                tries=2, wait=3.0)
     # 2) likho (1000 rows per call) - yehi ek reliable Sheets call hai
+    #    ⚠️ Google 60 write-requests/minute allow karta hai - is liye
+    #    chunks ke beech thoda gap (default 1.6 s -> ~37 writes/min).
     step = 1000
+    gap = float(os.environ.get("EKART_SHEET_WRITE_GAP", "1.6") or 1.6)
     written = 0
+    last_resp = {}
     for i in range(0, len(rows), step):
         part = rows[i:i + step]
-        _retry(lambda part=part: ws.update(
-            "A%d" % (i + 1), part, value_input_option="RAW"),
-            label="update rows %d" % (i + 1))
+        if i and gap > 0:
+            time.sleep(gap)
+
+        def _up(part=part, i=i):
+            return ws.update("A%d" % (i + 1), part, value_input_option="RAW")
+
+        _retry(_up, label="update rows %d" % (i + 1))
         written += len(part)
         if progress:
             try:
                 progress(written, need)
             except Exception:
                 pass
+    # Sheets API se aaya hua response (updatedRange / updatedRows) -
+    # proof ke liye status me save karte hain.
+    try:
+        r = ws.update("A1", [[HEADER]], value_input_option="RAW")
+        if isinstance(r, dict):
+            last_resp = {"updatedRange": r.get("updatedRange"),
+                         "updatedRows": r.get("updatedRows"),
+                         "updatedCells": r.get("updatedCells")}
+            _LAST["range"] = "%s (%s rows, %s cells)" % (
+                r.get("updatedRange"), r.get("updatedRows"),
+                r.get("updatedCells"))
+    except Exception:
+        pass
     # 3) agar pichle push me ZYADA rows the to unhe khali kar do
     #    (purana data na chhoda jaye)
     prev = int(_read_status().get("written") or 0)
@@ -196,6 +229,7 @@ def _run(ids):
         with _lock:
             _job.update({"state": "done", "finished": _stamp(),
                          "ids": len(ids), "written": written, "error": ""})
+            _job["last_range"] = _LAST.get("range", "")
     except Exception as e:
         with _lock:
             _job.update({"state": "failed", "finished": _stamp(),
