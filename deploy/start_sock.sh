@@ -151,6 +151,26 @@ export PYTHONUNBUFFERED=1
 # MALLOC_ARENA_MAX=2 se arenas sirf 2 rehti hain -> VmSize ~200 MB.
 export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
 
+# ── waitress threads (08-Dec) ───────────────────────────────────────────────
+# Server par 64 cores hain lekin app sirf 8 threads pe chalti thi. Jab
+# ek request slow query (9s) pe atak jaati thi to queue bhar jaati thi
+# (depth 27-31) aur naye requests nginx ke 60s hard timeout se pehle
+# 504 (HTML error page) de dete the -> browser me "Unexpected token '<'".
+# 24 threads se queue depth kam rehta hai. Memory per thread chhoti hai
+# (MALLOC_ARENA_MAX=2 rakha hai).
+export EKART_THREADS="${EKART_THREADS:-24}"
+
+# ── app.log trim (08-Dec) ───────────────────────────────────────────────────
+# app.log 1.87 GB ho gaya tha (har 5 min me full state dumps) - I/O bhi
+# slow karta tha. Ab 200 MB se bada ho to last 20 MB rakho.
+if [ -f "$LOG" ]; then
+  _lsz=$(wc -c < "$LOG" 2>/dev/null || echo 0)
+  if [ "$_lsz" -gt 200000000 ]; then
+    tail -c 20000000 "$LOG" > "$LOG.trim" 2>/dev/null && mv "$LOG.trim" "$LOG"
+    echo "$(date -u '+%Y-%m-%d %H:%M:%S') app.log trimmed (was $_lsz bytes)" >> "$LOG"
+  fi
+fi
+
 setsid "$PY" "$APP/serve.py" >> "$LOG" 2>&1 < /dev/null &
 echo $! > "$PIDF"
 date +%s > "$STARTED"

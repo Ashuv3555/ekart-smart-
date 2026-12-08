@@ -37,13 +37,33 @@ DEFAULT_EXCLUDE_POS4 = ["P", "R"]
 DEFAULT_EXCLUDE_STATUSES = ["Delivered", "Delivery_Update"]
 
 
+# ── READ CACHE (mtime based) ──────────────────────────────────────────────
+# ⚠️ (08-Dec) settings.json ko har call par parse karna bahut mehnga tha
+# (/api/bags me 12,766 bags x 4 rules = 51,000 file reads!). Ab file ka
+# mtime+size dekh kar cache hit milta hai (os.stat ~ file read se 50x
+# sasta). File change hoti hai -> cache apne aap invalidate.
+_cache = {"key": None, "data": {}}
+
+
 def _read():
+    """settings.json padho (mtime cache ke saath - bahut fast)."""
+    try:
+        st = os.stat(SETTINGS_FILE)
+        key = (st.st_mtime_ns, st.st_size)
+    except Exception:
+        return {}
+    if _cache["key"] == key:
+        return _cache["data"]
     try:
         with open(SETTINGS_FILE, encoding="utf-8") as f:
             d = json.load(f)
-        return d if isinstance(d, dict) else {}
+        if not isinstance(d, dict):
+            d = {}
     except Exception:
-        return {}
+        d = {}
+    _cache["key"] = key
+    _cache["data"] = d
+    return d
 
 
 def _write(d):
@@ -53,6 +73,7 @@ def _write(d):
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(d, f, ensure_ascii=False, indent=1)
         os.replace(tmp, SETTINGS_FILE)
+        _cache["key"] = None          # cache invalidate (naya mtime aayega)
         return True
     except Exception:
         return False

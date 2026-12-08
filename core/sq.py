@@ -90,6 +90,17 @@ CREATE INDEX IF NOT EXISTS ix_items_ship ON items(shipment_id);
 CREATE INDEX IF NOT EXISTS ix_items_type ON items(item_type);
 CREATE INDEX IF NOT EXISTS ix_items_order ON items(order_id);
 
+-- ⚡ VISIBLE-ID side tables (08-Dec web-speed fix).
+-- Exclusion rules (prefix / 4th-char / status / RTO) pehle SQL me
+-- `UPPER(shipment_id) NOT LIKE ?` jaise NON-INDEXED expressions use
+-- karte the -> har count/group-by me 327,780 row ka FULL SCAN
+-- (COUNT 0.80s, GROUP BY 1.22s, poora page 9s).
+-- Ab chhota "visible IDs" side table banta hai aur query
+-- `key IN (SELECT key FROM vis_*)` hoti hai -> INDEX backed
+-- (COUNT 0.001s, GROUP BY 0.010s -> 100-800x faster).
+CREATE TABLE IF NOT EXISTS vis_ship (shipment_id TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS vis_item (item_key TEXT PRIMARY KEY);
+
 CREATE TABLE IF NOT EXISTS meta (
   k TEXT PRIMARY KEY,
   v TEXT
@@ -349,6 +360,7 @@ def upsert_shipments(rows):
             "bag_shipments_in_batch=excluded.bag_shipments_in_batch, "
             "q=excluded.q, row_json=excluded.row_json"
             % (SHIP_COLS, ",".join("?" for _ in range(21))), payload)
+        bump_data_version(conn)
         conn.commit()
     new = len([i for i in ids if i not in existing])
     return {"new": new, "updated": len(ids) - new, "total": len(ids)}
@@ -372,6 +384,7 @@ def upsert_items(items):
             "item_price=excluded.item_price, total_price=excluded.total_price, "
             "q=excluded.q, row_json=excluded.row_json"
             % (ITEM_COLS, ",".join("?" for _ in range(13))), payload)
+        bump_data_version(conn)
         conn.commit()
     return {"total": len(items)}
 
@@ -521,6 +534,98 @@ def get_meta(key, default=None):
         return default
 
 
+# ── VISIBLE-ID side tables (08-Dec web-speed fix) ────────────────────────
+# Exclusion rules (prefix / 4th-char / status / RTO) ka SQL me
+# `UPPER(shipment_id) NOT LIKE ?` jaise non-indexed expressions aate
+# the -> 327,780 row ka FULL SCAN har query me (0.8-1.2s per count).
+# Fix: chhota "visible IDs" side table bana kar query ko
+# `key IN (SELECT key FROM vis_*)` pe shift karna -> index backed.
+#
+# kind      side table   key column
+# shipments vis_ship     shipment_id
+# items     vis_item     item_key      (per-ITEM status rule ke liye)
+VIS_TABLES = {"shipments": ("vis_ship", "shipment_id"),
+              "items": ("vis_item", "item_key")}
+_VIS_SIG_KEY = {"shipments": "vis_ship_sig", "items": "vis_item_sig"}
+
+
+def data_version():
+    """Data-change counter (meta table - instant read, no scan)."""
+    conn = connect(DB_FILE)
+    try:
+        r = conn.execute("SELECT v FROM meta WHERE k='data_ver'").fetchone()
+        return int(r[0]) if r and r[0] else 0
+    except Exception:
+        return 0
+
+
+def bump_data_version(conn=None):
+    """Data badla -> version badhao (visible side table stale ho jayegi)."""
+    c = conn or connect(DB_FILE)
+    try:
+        c.execute("INSERT INTO meta (k, v) VALUES ('data_ver', '1') "
+                  "ON CONFLICT(k) DO UPDATE SET v = CAST(CAST(v AS INTEGER) "
+                  "+ 1 AS TEXT)")
+        return True
+    except Exception:
+        return False
+
+
+def vis_sig_get(kind):
+    """Side table ka last-built signature (rules + data version)."""
+    conn = connect(DB_FILE)
+    try:
+        r = conn.execute("SELECT v FROM meta WHERE k=?",
+                         (_VIS_SIG_KEY[kind],)).fetchone()
+        return r[0] if r and r[0] else ""
+    except Exception:
+        return ""
+
+
+def vis_sig_set(kind, sig):
+    conn = connect(DB_FILE)
+    try:
+        conn.execute("INSERT INTO meta (k, v) VALUES (?, ?) "
+                     "ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                     (_VIS_SIG_KEY[kind], str(sig)))
+        conn.commit()
+        return True
+    except Exception:
+        return False
+
+
+def vis_rebuild(kind, where="", params=()):
+    """Visible-ID side table rebuild (rule / data change par).
+
+    Ye ek hi transaction me DELETE + INSERT karta hai - readers ko
+    purana (ya naya) consistent snapshot dikhta hai (WAL mode).
+    """
+    tbl, key = VIS_TABLES[kind]
+    conn = connect(DB_FILE)
+    with _write_lock:
+        conn.execute("CREATE TABLE IF NOT EXISTS %s (%s TEXT PRIMARY KEY)"
+                     % (tbl, key))
+        conn.execute("DELETE FROM %s" % tbl)
+        if where:
+            conn.execute("INSERT INTO %s (%s) SELECT %s FROM %s WHERE %s"
+                         % (tbl, key, key, kind, where), list(params))
+        else:
+            conn.execute("INSERT INTO %s (%s) SELECT %s FROM %s"
+                         % (tbl, key, key, kind))
+        conn.commit()
+    return vis_count(kind)
+
+
+def vis_count(kind):
+    """Side table me kitne visible IDs hain."""
+    conn = connect(DB_FILE)
+    try:
+        return int(conn.execute("SELECT COUNT(*) FROM %s"
+                                % VIS_TABLES[kind][0]).fetchone()[0])
+    except Exception:
+        return 0
+
+
 # ── deletes ──────────────────────────────────────────────────────────────
 def delete_shipment_ids(ids):
     """Ye tracking IDs hata do (shipments + items)."""
@@ -540,6 +645,7 @@ def delete_shipment_ids(ids):
             cur = conn.execute("DELETE FROM items WHERE shipment_id IN (%s)"
                                % qs, part)
             gone_i += cur.rowcount or 0
+        bump_data_version(conn)
         conn.commit()
     return {"shipments": gone_s, "items": gone_i}
 

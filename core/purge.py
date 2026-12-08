@@ -445,6 +445,123 @@ def purge_bags(ids, confirm=False, backup=True):
         return out
 
 
+# ── HIDDEN (EXCLUDED) DATA DELETE (08-Dec) ───────────────────────────────
+# Exclusions menu me jo data HIDDEN hai (prefix / 4th-char / status / RTO
+# rule se) usko ab DELETE bhi kar sakte ho - permanently.
+#
+#   preview_hidden()   -> kitna data delete hoga (counts)
+#   purge_hidden(...)  -> actual delete (confirm = "DELETE")
+#
+# Bade delete background thread me chalti hai (2-3 lakh rows hote hain
+# to request timeout ho jata hai) - status `job_status()` se dekho.
+_JOB = {"state": "idle", "started": "", "finished": "", "deleted": {},
+        "error": "", "ids": 0, "running": False}
+
+
+def hidden_ids():
+    """Current exclusion rules se HIDDEN tracking IDs.
+
+    Shipments table + items table dono se (orphan items bhi cover hote
+    hain - jinke shipment row nahi hai).
+    """
+    from core import store as _store
+    ids = set()
+    w, p = _store._legacy_exclusion_sql("shipments")
+    if w:
+        try:
+            for sid in sq.shipment_ids(w, p):
+                if sid:
+                    ids.add(sid)
+        except Exception:
+            pass
+    iw, ip = _store._legacy_exclusion_sql("items")
+    if iw:
+        try:
+            conn = sq.connect(sq.DB_FILE)
+            for r in conn.execute("SELECT DISTINCT shipment_id FROM items "
+                                  "WHERE " + iw, list(ip)):
+                if r[0]:
+                    ids.add(r[0])
+        except Exception:
+            pass
+    return sorted(ids)
+
+
+def preview_hidden():
+    """Exclusion rules se hidden data ka preview (kuch delete nahi hota)."""
+    ids = hidden_ids()
+    if not ids:
+        return {"ok": False,
+                "error": "Nothing is excluded right now (no hidden data)"}
+    r = preview_ids(ids)
+    if r.get("ok"):
+        r["mode"] = "hidden"
+        r["rules"] = {
+            "prefixes": store.excluded_prefixes(),
+            "pos4": store.excluded_pos4(),
+            "statuses": store.excluded_statuses(),
+            "exclude_rto": store.exclude_rto()}
+    return r
+
+
+def job_status():
+    """Last hidden-delete job ka status."""
+    return dict(_JOB)
+
+
+def _run_hidden_job(ids):
+    try:
+        r = purge_ids(ids, confirm="DELETE", backup=True)
+        _JOB.update({"state": "done" if r.get("ok") else "failed",
+                     "finished": _stamp(), "deleted": r.get("deleted") or {},
+                     "error": r.get("error") or "", "ids": len(ids)})
+    except Exception as e:
+        _JOB.update({"state": "failed", "finished": _stamp(),
+                     "error": "%s: %s" % (type(e).__name__, e)})
+    finally:
+        _JOB["running"] = False
+
+
+def purge_hidden(confirm=False, backup=True, background=None):
+    """Hidden (excluded) data sab DELETE karo - confirm='DELETE'.
+
+    Chhota delete (5,000 se kam IDs) turant ho jata hai; bada delete
+    background thread me chalta hai (status: job_status()).
+    """
+    ids = hidden_ids()
+    if not ids:
+        return {"ok": False,
+                "error": "Nothing is excluded right now (no hidden data)"}
+    if str(confirm or "").strip().upper() != "DELETE":
+        return {"ok": False,
+                "error": "Type DELETE to confirm the delete of %d hidden "
+                         "tracking ID(s)" % len(ids)}
+    if _JOB.get("running"):
+        return {"ok": False, "error": "A delete job is already running",
+                "job": job_status()}
+    if background is None:
+        background = len(ids) > 5000
+    if not background:
+        _JOB.update({"state": "running", "started": _stamp(), "finished": "",
+                     "deleted": {}, "error": "", "ids": len(ids),
+                     "running": True})
+        try:
+            r = purge_ids(ids, confirm="DELETE", backup=backup)
+        finally:
+            _JOB["running"] = False
+        _JOB.update({"state": "done" if r.get("ok") else "failed",
+                     "finished": _stamp(), "deleted": r.get("deleted") or {},
+                     "error": r.get("error") or ""})
+        return r
+    _JOB.update({"state": "running", "started": _stamp(), "finished": "",
+                 "deleted": {}, "error": "", "ids": len(ids), "running": True})
+    t = threading.Thread(target=_run_hidden_job, args=(ids,), daemon=True)
+    t.start()
+    return {"ok": True, "started": True, "ids": len(ids),
+            "hint": "Delete chal raha hai - status /api/exclusions/purge/status",
+            "job": job_status()}
+
+
 # ── EXACT ID DELETE (list se selected tracking IDs) ─────────────────────
 def preview_ids(ids):
     """Ye kya kya delete hoga - counts (kuch delete nahi hota)."""

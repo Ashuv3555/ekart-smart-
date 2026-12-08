@@ -497,9 +497,16 @@ def sheet_available():
     return _creds_path() is not None
 
 
-def _sheet():
+def _sheet(timeout=None):
+    """Sheet handle (cached 5 min).
+
+    timeout=None -> cached client (normal reads).
+    timeout=N    -> N seconds timeout wala FRESH client (slow / bade
+                   writes ke liye - jaise ALL_BAG_IDS push).
+    """
     now = time.time()
-    if _sheet_cache["sh"] and now - _sheet_cache["at"] < 300:
+    if timeout is None and _sheet_cache["sh"] \
+            and now - _sheet_cache["at"] < 300:
         return _sheet_cache["sh"]
     p = _creds_path()
     if not p:
@@ -513,6 +520,8 @@ def _sheet():
     # ⚠️ Sheet API kabhi kabhi 503 / hang karta hai - request timeout
     #    lagao warna thread hang ho jaati hai (worker pool khaali nahi hota).
     _tmo = int(os.environ.get("EKART_SHEET_TIMEOUT", "30"))
+    if timeout:
+        _tmo = max(_tmo, int(timeout))
     try:
         gc.set_timeout(_tmo)              # gspread >= 6
     except Exception:
@@ -525,8 +534,9 @@ def _sheet():
                 pass
     sid = os.environ.get("EKART_SHEET_ID", DEFAULT_SHEET_ID)
     sh = gc.open_by_key(sid)
-    _sheet_cache["sh"] = sh
-    _sheet_cache["at"] = now
+    if timeout is None:
+        _sheet_cache["sh"] = sh
+        _sheet_cache["at"] = now
     return sh
 
 

@@ -52,13 +52,13 @@ def _read(name, default=None):
 
 
 # ── lazy views (RAM me poori list nahi) ──────────────────────────────────
-def _exclusion_sql(table="shipments"):
-    """Active exclusion rules -> (SQL, params).
+def _legacy_exclusion_sql(table="shipments"):
+    """LEGACY exclusion rules -> (SQL, params).
 
-    Ye har list view (shipments, items, leads, reports, app API) me lagti
-    hai - sirf ek jagah nahi.
-
-    table = "shipments" | "items"
+    ⚠️ Ye query NON-INDEXED expressions use karti hai
+       (`UPPER(shipment_id) NOT LIKE ?`, `SUBSTR(...)`) -> 3 lakh+ row ka
+       FULL SCAN. Sirf side-table BANANE ke liye use hoti hai - normal
+       queries `_exclusion_sql()` (fast path) use karti hain.
     """
     parts = []
     params = []
@@ -82,6 +82,98 @@ def _exclusion_sql(table="shipments"):
     if not parts:
         return "", []
     return " AND ".join(parts), params
+
+
+# ⚡ (08-Dec) WEB-SPEED FIX - index-backed exclusion filtering.
+# Problem : `_legacy_exclusion_sql` ka `UPPER(shipment_id) NOT LIKE ?`
+#           index use nahi kar sakta -> har COUNT / GROUP BY / page query
+#           me 327,780 row ka full scan (COUNT 0.80s, GROUP BY 1.22s,
+#           poora shipments page ~9s, app CPU 88%, waitress queue 27+).
+# Fix     : chhota "visible IDs" side table (vis_ship / vis_item) banao
+#           aur query ko `key IN (SELECT key FROM vis_*)` pe shift karo
+#           -> INDEX backed (COUNT 0.001s, GROUP BY 0.010s).
+# Safety  : side table na ban paye to legacy SQL pe automatic fallback
+#           (results same rehte hain - sirf speed slow).
+_VIS_LOCK = threading.RLock()
+_VIS_MIN_GAP = 15.0        # do rebuild ke beech kam se kam gap (seconds)
+_VIS_STATE = {"shipments": {"at": 0.0, "sig": ""},
+              "items": {"at": 0.0, "sig": ""}}
+
+
+def _vis_rules_sig():
+    """Exclusion rules ka signature (data version se alag).
+
+    ⚠️ DB path bhi shaamil hai - test / multi-DB scenarios me same rules
+       par do alag DB ho sakte hain (side table per-DB hoti hai).
+    """
+    prefixes, pos4 = exclusion_rules()
+    sts = settings_mod.exclude_statuses()
+    rto = settings_mod.exclude_rto()
+    return "|".join([str(sq.DB_FILE), ",".join(prefixes), ",".join(pos4),
+                     ",".join(sts), "1" if rto else "0"])
+
+
+def _vis_rebuild(table, rules, dver):
+    """Visible side table rebuild (thread-safe - ek thread kare)."""
+    with _VIS_LOCK:
+        full = "%s#%s" % (rules, dver)
+        st = _VIS_STATE[table]
+        if st["sig"] == full:
+            return True                   # already fresh (in-process)
+        where, params = _legacy_exclusion_sql(table)
+        t0 = time.time()
+        try:
+            n = sq.vis_rebuild(table, where, params)
+            sq.vis_sig_set(table, full)
+            st["sig"] = full
+            st["at"] = time.time()
+            print("[VIS] %s visible IDs rebuilt: %d (%.2fs)"
+                  % (table, n, time.time() - t0), flush=True)
+            return True
+        except Exception as e:
+            print("[VIS] %s rebuild failed (%s) - legacy SQL pe fallback"
+                  % (table, e), flush=True)
+            st["sig"] = ""
+            return False
+
+
+def _fast_exclusion_sql(table):
+    """Index-backed exclusion SQL (side table) - ya None (fallback)."""
+    if table not in ("shipments", "items"):
+        return None
+    if not has_exclusion():
+        return None                       # koi rule nahi -> koi filter nahi
+    rules = _vis_rules_sig()
+    dver = str(sq.data_version())
+    stored = sq.vis_sig_get(table) or ""
+    s_rules, _, s_ver = stored.partition("#")
+    if s_rules != rules:
+        # RULE badla -> turant rebuild (sahi data dikhna zaroori hai)
+        if not _vis_rebuild(table, rules, dver):
+            return None
+    elif s_ver != dver:
+        # DATA badla (bulk ingest) -> thoda debounce, warna har query
+        # me 2s ka rebuild ho jayega (rebuild storm nahi chahiye)
+        st = _VIS_STATE[table]
+        if (time.time() - st["at"]) >= _VIS_MIN_GAP:
+            if not _vis_rebuild(table, rules, dver):
+                return None
+    tbl, key = sq.VIS_TABLES[table]
+    return "%s IN (SELECT %s FROM %s)" % (key, key, tbl), []
+
+
+def _exclusion_sql(table="shipments"):
+    """Active exclusion rules -> (SQL, params).
+
+    Ye har list view (shipments, items, leads, reports, app API) me lagti
+    hai - sirf ek jagah nahi.
+
+    table = "shipments" | "items"
+    """
+    fast = _fast_exclusion_sql(table)
+    if fast is not None:
+        return fast
+    return _legacy_exclusion_sql(table)
 
 
 class _View:
@@ -643,7 +735,9 @@ _cache = {"sig": None, "entries": {}}
 
 
 def _rules_sig():
-    return (tuple(excluded_prefixes()), tuple(excluded_pos4()),
+    # ⚠️ DB path bhi shaamil hai - cache ek DB ka hai, doosre DB ka nahi
+    return (str(sq.DB_FILE), tuple(excluded_prefixes()),
+            tuple(excluded_pos4()),
             tuple(excluded_statuses()), bool(exclude_rto()))
 
 
@@ -673,6 +767,64 @@ def clear_cache():
     """Data change ke baad cache khaali karo."""
     _cache["sig"] = None
     _cache["entries"] = {}
+
+
+def exclusion_breakdown():
+    """Kaunsa rule kitne shipments hide kar raha hai (EK scan me).
+
+    ⚡ (08-Dec) pehle 9 alag-alag queries chalti thi (har ek full table
+    scan) -> ~7s sirf breakdown me. Ab ek hi conditional-aggregate query
+    + 120s cache -> ~0.7s (aur cache hit me 0s).
+    """
+    prefixes, pos4 = exclusion_rules()
+    sts = settings_mod.exclude_statuses()
+    rto = settings_mod.exclude_rto()
+    hit = _cache_get("exclusion_breakdown")
+    if hit is not None:
+        return hit
+    sel = ["COUNT(*) AS total"]
+    params = []
+    for i, p in enumerate(prefixes or []):
+        sel.append("SUM(CASE WHEN UPPER(shipment_id) LIKE ? THEN 1 ELSE 0 END)"
+                   " AS p%d" % i)
+        params.append(p + "%")
+    for i, ch in enumerate(pos4 or []):
+        sel.append("SUM(CASE WHEN SUBSTR(UPPER(shipment_id),4,1) = ? "
+                   "THEN 1 ELSE 0 END) AS c%d" % i)
+        params.append(ch)
+    for i, stt in enumerate(sts or []):
+        sel.append("SUM(CASE WHEN %s = ? THEN 1 ELSE 0 END) AS s%d"
+                   % (sq.STATUS_EXPR, i))
+        params.append(stt)
+    row = {}
+    try:
+        conn = sq.connect(sq.DB_FILE)
+        r = conn.execute("SELECT %s FROM shipments" % ", ".join(sel),
+                         params).fetchone()
+        row = {k: r[k] for k in r.keys()} if r is not None else {}
+    except Exception:
+        row = {}
+    total = int(row.get("total") or 0)
+    by_prefix = {}
+    for i, p in enumerate(prefixes or []):
+        by_prefix[p] = int(row.get("p%d" % i) or 0)
+    by_pos4 = {}
+    for i, ch in enumerate(pos4 or []):
+        by_pos4[ch] = int(row.get("c%d" % i) or 0)
+    by_status = {}
+    for i, stt in enumerate(sts or []):
+        by_status[stt] = int(row.get("s%d" % i) or 0)
+    w, p = _exclusion_sql("shipments")
+    vis = sq.shipment_count(w, p) if w else total
+    hidden = max(0, total - vis)
+    out = {"total": total, "hidden": hidden,
+           "visible": max(0, total - hidden),
+           "prefixes": prefixes or [], "pos4": pos4 or [],
+           "statuses": sts or [], "exclude_rto": bool(rto),
+           "by_prefix": by_prefix, "by_pos4": by_pos4,
+           "by_status": by_status,
+           "rules": bool(prefixes or pos4 or sts or rto)}
+    return _cache_set("exclusion_breakdown", out)
 
 
 def facets():
@@ -1000,30 +1152,137 @@ def bag_dataset():
     return st["bags"], st["bag_index"]
 
 
-def bag_visible_ids(bag):
-    """Bag ke sirf visible (non-excluded) shipment IDs."""
-    ids = bag.get("shipment_ids") or []
-    out = filter_ids(ids)
-    # status rules bhi apply
+def hidden_status_ids():
+    """Shipment IDs jo STATUS / RTO rule se hidden hain (cached set).
+
+    ⚡ (08-Dec) pehle `bag_visible_ids()` har shipment ID ke liye alag
+    SQL query maarata tha (12,766 bags / 508k links -> 2.8s per pass!).
+    Ab ek query + 120s cache.
+
+    Raw status AUR derived status (MPHub -> 'Marked RTO') dono check hote
+    hain - taaki purane behaviour ke saath match kare.
+    """
+    hit = _cache_get("hidden_status_ids")
+    if hit is not None:
+        return hit
+    expr = sq.STATUS_EXPR
+    parts = []
+    params = []
+    sts = excluded_statuses()
+    if sts:
+        marks = ",".join("?" for _ in sts)
+        parts.append("(%s IN (%s) OR status IN (%s))"
+                     % (expr, marks, marks))
+        params.extend(sts)
+        params.extend(sts)
+    if exclude_rto():
+        parts.append("(UPPER(%s) LIKE '%%RTO%%' OR UPPER(status) LIKE '%%RTO%%')"
+                     % expr)
+    if not parts:
+        return _cache_set("hidden_status_ids", set())
+    sql = "SELECT shipment_id FROM shipments WHERE " + " OR ".join(parts)
+    out = set()
+    try:
+        conn = sq.connect(sq.DB_FILE)
+        for r in conn.execute(sql, params):
+            if r[0]:
+                out.add(r[0])
+    except Exception:
+        pass
+    return _cache_set("hidden_status_ids", out)
+
+
+# ── PER-BAG VISIBLE IDS (one pass + cache) ───────────────────────────────
+# ⚠️ (08-Dec) /api/bags me visible IDs 2 baar calculate hote the (rows
+# loop + bag_summary) - 12,766 bags / 508,656 links par ~3s. Ab EK pass
+# hota hai aur result cache me rehta hai (rules / data_version / bags-list
+# badalne par invalidate).
+_VIS_MAP = {"sig": None, "map": {}, "bags": None, "checked": 0.0}
+_VIS_CHECK_GAP = 2.0
+
+
+def visible_map():
+    """id(bag_dict) -> visible shipment IDs list (cached, one pass).
+
+    ⚡ (08-Dec) /api/bags me 12,766 bags the - agar har bag ke liye
+    signature dobara check hota to 12,766 DB queries + 51,000 file reads
+    ho jaate. Isliye caller EK BAAR `visible_map()` le kar use kare.
+    """
+    bags, _index = bag_dataset()
+    now = time.time()
+    if (_VIS_MAP["sig"] is not None and _VIS_MAP["bags"] is bags
+            and (now - _VIS_MAP["checked"]) < _VIS_CHECK_GAP):
+        return _VIS_MAP["map"]
+    sig = (_rules_sig(), sq.data_version(), id(bags))
+    _VIS_MAP["checked"] = now
+    prefixes, pos4 = exclusion_rules()
     sts = excluded_statuses()
     rto = exclude_rto()
-    if not sts and not rto:
-        return out
-    keep = []
-    for sid in out:
-        row = sq.get_shipment(sid) or {}
-        stt = row.get("status") or ""
-        if sts and stt in sts:
+    pfx = tuple(p for p in (prefixes or []) if p)
+    p4 = set(ch for ch in (pos4 or []) if ch)
+    hidden = hidden_status_ids() if (sts or rto) else None
+    m = {}
+    for b in bags:
+        ids = b.get("shipment_ids") or []
+        if not pfx and not p4 and hidden is None:
+            m[id(b)] = list(ids)
             continue
-        if rto and "RTO" in stt.upper():
-            continue
-        keep.append(sid)
-    return keep
+        out = []
+        for sid in ids:
+            s = str(sid or "").strip().upper()
+            if pfx and s.startswith(pfx):
+                continue
+            if p4 and len(s) >= 4 and s[3] in p4:
+                continue
+            if hidden is not None and s in hidden:
+                continue
+            out.append(sid)
+        m[id(b)] = out
+    _VIS_MAP["sig"] = sig
+    _VIS_MAP["map"] = m
+    _VIS_MAP["bags"] = bags          # ref hold -> id() reuse nahi hoga
+    return m
 
 
-def bag_summary():
+def bag_visible_ids(bag, vmap=None):
+    """Bag ke sirf visible (non-excluded) shipment IDs.
+
+    ⚡ (08-Dec) fast path: `str.startswith(tuple)` + set lookups, aur poora
+    dataset ek pass me compute + cache hota hai (508,656 links par 2.8s
+    per pass -> ~0.9s ek pass, phir 0s).
+    """
+    m = vmap if vmap is not None else visible_map()
+    hit = m.get(id(bag))
+    if hit is not None:
+        return hit
+    # dataset me nahi hai (synthetic bag) - direct compute
+    ids = bag.get("shipment_ids") or []
+    prefixes, pos4 = exclusion_rules()
+    sts = excluded_statuses()
+    rto = exclude_rto()
+    pfx = tuple(p for p in (prefixes or []) if p)
+    p4 = set(ch for ch in (pos4 or []) if ch)
+    hidden = hidden_status_ids() if (sts or rto) else None
+    if not pfx and not p4 and hidden is None:
+        return list(ids)
+    out = []
+    for sid in ids:
+        s = str(sid or "").strip().upper()
+        if pfx and s.startswith(pfx):
+            continue
+        if p4 and len(s) >= 4 and s[3] in p4:
+            continue
+        if hidden is not None and s in hidden:
+            continue
+        out.append(sid)
+    return out
+
+
+def bag_summary(vmap=None):
     """Aggregates for the bulk bag dataset (excluded IDs ke bina)."""
     bags, index = bag_dataset()
+    if vmap is None:
+        vmap = visible_map()
     st = {}
     src = {}
     dst = {}
@@ -1031,7 +1290,7 @@ def bag_summary():
     links = 0
     visible = set()
     for b in bags:
-        ids = bag_visible_ids(b)
+        ids = bag_visible_ids(b, vmap)
         links += len(ids)
         visible.update(ids)
         st[b.get("bag_status") or "UNKNOWN"] = \

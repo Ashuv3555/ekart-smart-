@@ -32,7 +32,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from flask import (Flask, Response, jsonify, redirect, render_template, request,
                    send_file, session, url_for)
 
-from core import (advance, adminsec, appupdate, auth, backup, bagfollow,
+from core import (advance, adminsec, allbagids, appupdate, auth, backup,
+                   bagfollow,
                    bulkassign, bulkbags, bulkdraft, bulkimport, bulkpull,
                    callbacks, capacity, contact, contact_bulk, crashes,
                    dailysummary, delivery, dpareas, exporter, export_job,
@@ -112,6 +113,31 @@ def _guard():
 def _guard_end(exc=None):
     """Web request khatam - background threads ke liye lane wait normal."""
     tms.set_web_request(False)
+
+
+@app.errorhandler(Exception)
+def _api_error(e):
+    """API par error -> JSON (HTML page nahi!).
+
+    ⚠️ (08-Dec) Flask ka default 500 page HTML hota hai -> browser JS
+    `r.json()` par "Unexpected token '<', "<html>..." is not valid JSON"
+    de deta tha. Ab har /api/ error JSON me aata hai.
+    """
+    from werkzeug.exceptions import HTTPException
+    is_api = (request.path or "").startswith("/api/")
+    if isinstance(e, HTTPException):
+        if is_api:
+            return jsonify({"ok": False,
+                            "error": e.description or e.name}), e.code
+        return e
+    try:
+        app.logger.exception("unhandled error on %s" % request.path)
+    except Exception:
+        pass
+    if is_api:
+        return jsonify({"ok": False,
+                        "error": "%s: %s" % (type(e).__name__, e)}), 500
+    raise e
 
 
 @app.route("/login", methods=["GET", "POST"])
@@ -302,6 +328,51 @@ def api_prefix_filter():
     return jsonify(_prefix_state())
 
 
+# ── EXCLUSIONS : HIDDEN DATA DELETE (08-Dec) ─────────────────────────────
+@app.route("/api/exclusions/purge-preview", methods=["GET", "POST"])
+def api_exclusions_purge_preview():
+    """Exclusion rules se HIDDEN data ka preview (kuch delete nahi hota).
+
+    Counts: shipments / items / PII / assignments / statuses / calls /
+    bridge numbers - sab kuch jo delete hoga.
+    """
+    try:
+        r = purge.preview_hidden()
+    except Exception as e:
+        return jsonify({"ok": False,
+                        "error": "%s: %s" % (type(e).__name__, e)}), 500
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+@app.route("/api/exclusions/purge", methods=["POST"])
+def api_exclusions_purge():
+    """Exclusion rules se HIDDEN data PERMANENTLY delete karo.
+
+    Body: {"confirm": "DELETE"}
+    Bade delete background thread me chalti hai - status dekho:
+      GET /api/exclusions/purge/status
+    """
+    p = request.get_json(silent=True) or {}
+    try:
+        r = purge.purge_hidden(confirm=p.get("confirm") or "")
+    except Exception as e:
+        return jsonify({"ok": False,
+                        "error": "%s: %s" % (type(e).__name__, e)}), 500
+    if not r.get("ok"):
+        return jsonify(r), 400
+    return jsonify(r)
+
+
+@app.route("/api/exclusions/purge/status", methods=["GET"])
+def api_exclusions_purge_status():
+    """Hidden-data delete job ka status."""
+    try:
+        return jsonify({"ok": True, "job": purge.job_status()})
+    except Exception as e:
+        return jsonify({"ok": False,
+                        "error": "%s: %s" % (type(e).__name__, e)}), 500
+
+
 # ── STATUS-WISE EXCLUSION (admin only) ────────────────────────────────────
 def _status_state():
     """Status exclusion ka current state + available statuses + counts."""
@@ -378,39 +449,12 @@ def api_shipments():
 
 
 def _exclusion_breakdown():
-    """Kaunsa rule kitne shipments hide kar raha hai (live counts)."""
+    """Kaunsa rule kitne shipments hide kar raha hai (live counts).
+
+    ⚡ (08-Dec) single-scan + cache (pehle 9 full scans ~7s).
+    """
     try:
-        prefixes, pos4 = store.exclusion_rules()
-        sts = settings.exclude_statuses()
-        rto = settings.exclude_rto()
-        total = sq.shipment_count()
-        w, p = store._exclusion_sql("shipments")
-        hidden = sq.shipment_count(w, p) if w else 0
-        # ek-ek rule ka alag count
-        def _cnt(sql, params):
-            try:
-                return sq.shipment_count(sql, params)
-            except Exception:
-                return None
-        by_prefix = {}
-        for pre in prefixes or []:
-            n = _cnt("UPPER(shipment_id) LIKE ?", [pre + "%"])
-            by_prefix[pre] = n
-        by_pos4 = {}
-        for ch in pos4 or []:
-            n = _cnt("SUBSTR(UPPER(shipment_id),4,1) = ?", [ch])
-            by_pos4[ch] = n
-        by_status = {}
-        for st in sts or []:
-            n = _cnt("%s = ?" % sq.STATUS_EXPR, [st])
-            by_status[st] = n
-        return {"total": total, "hidden": hidden,
-                "visible": max(0, total - hidden),
-                "prefixes": prefixes or [], "pos4": pos4 or [],
-                "statuses": sts or [], "exclude_rto": bool(rto),
-                "by_prefix": by_prefix, "by_pos4": by_pos4,
-                "by_status": by_status,
-                "rules": bool(prefixes or pos4 or sts or rto)}
+        return store.exclusion_breakdown()
     except Exception as e:
         return {"error": "%s: %s" % (type(e).__name__, str(e)[:80])}
 
@@ -1161,6 +1205,9 @@ def api_bags():
     rows, index = store.bag_dataset()
     q = (request.args.get("q") or "").strip().lower()
     active = store.has_exclusion()
+    # ⚡ (08-Dec) visible-ID map EK BAAR banao (12,766 bags ke liye
+    # dobara signature check karne se ~1.5s lag rahe the)
+    vmap = store.visible_map() if active else None
     out = []
     for b in rows:
         if q and q not in (str(b.get("bag_tracking_id")) + " "
@@ -1170,7 +1217,7 @@ def api_bags():
             continue
         bb = dict(b)
         if active:
-            ids = store.bag_visible_ids(b)
+            ids = store.bag_visible_ids(b, vmap)
             bb["hidden_count"] = len(b.get("shipment_ids") or []) - len(ids)
             bb["shipment_ids"] = ids
             bb["shipment_count"] = len(ids)
@@ -1180,8 +1227,28 @@ def api_bags():
                              "bag_status"))
     pg = _paginate(out)
     pg["bags"] = pg["rows"]
-    pg["summary"] = store.bag_summary()
+    pg["summary"] = store.bag_summary(vmap)
     return jsonify(pg)
+
+
+@app.route("/api/bags/all-bag-ids", methods=["GET", "POST"])
+def api_bags_all_bag_ids():
+    """ALL_BAG_IDS - web ke saare bag IDs sheet tab me push karo.
+
+    GET  -> last push ka status
+    POST -> push shuru karo (MANUAL - user button dabaye tabhi)
+
+    Sheet : "Master Data - 3rd Party" -> tab ALL_BAG_IDS (column A)
+    """
+    if request.method == "GET":
+        return jsonify({"ok": True, "status": allbagids.status(),
+                        "available": allbagids.available()})
+    try:
+        r = allbagids.push(background=True)
+    except Exception as e:
+        return jsonify({"ok": False,
+                        "error": "%s: %s" % (type(e).__name__, e)}), 500
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
 
 
 @app.route("/api/bags/<bid>")
@@ -1651,6 +1718,34 @@ def api_queue_flags():
                         "error": "%s: %s" % (type(e).__name__, e)}), 500
     return jsonify({"ok": True, "flags": fl,
                     "set": sorted([k for k, v in fl.items() if v])})
+
+
+@app.route("/api/queue-flags/set", methods=["POST"])
+def api_queue_flags_set():
+    """Ek durable admin-stop flag SET karo (queue start kiye BINA).
+
+    ⚠️ (08-Dec) `queues.stop()` engine ka cancel() call karta hai - jo
+       turant running job rok deta hai. Kabhi kabhi sirf flag set karna
+       hota hai (bench ke dauran contact-bulk ko MANUAL-ONLY rakhna).
+    """
+    err = _admin_only()
+    if err:
+        return err
+    p = request.get_json(silent=True) or {}
+    name = str(p.get("name") or p.get("kind") or p.get("flag") or "").strip()
+    allowed = {"bulk-bags.stopped", "bulk-import.stopped", "bulk-pull.stopped",
+               "contact-bulk.stopped", "bag-follow.stopped"}
+    if name not in allowed:
+        return jsonify({"ok": False, "error": "Unknown flag: %s" % name}), 400
+    try:
+        from core import flags as flags_mod
+        flags_mod.set_flag(name, True,
+                           note=str(p.get("note") or "stopped by the admin"))
+    except Exception as e:
+        return jsonify({"ok": False,
+                        "error": "%s: %s" % (type(e).__name__, e)}), 500
+    return jsonify({"ok": True, "set": name,
+                    "flags": flags_mod.list_flags()})
 
 
 @app.route("/api/queue-flags/clear", methods=["POST"])
@@ -5200,6 +5295,27 @@ def _auto_resume_pull():
                   flush=True)
     except Exception:
         pass
+    # queue auto-resume loop (state dumps CHHOTE print hote hain)
+    _resume_scheduler()
+
+
+def _brief(obj, n=260):
+    """Log me state ka CHHOTA summary.
+
+    ⚠️ (08-Dec) poora state dict print karne se app.log 1.87 GB ho gaya
+    tha (har 5 min me 6 modules ka full state - 33k ID lists ke saath).
+    Ab sirf pehla kuch characters log hote hain.
+    """
+    try:
+        s = str(obj)
+    except Exception:
+        return "(unprintable)"
+    if len(s) <= n:
+        return s
+    return s[:n] + " ...[%d chars cut]" % (len(s) - n)
+
+
+def _resume_scheduler():
     while True:
         try:
             # Relay queue se purane zombie rows hatao (VPN laptop band
@@ -5214,37 +5330,37 @@ def _auto_resume_pull():
                   flush=True)
         try:
             r = bulkpull.resume_if_needed()
-            print("[PULL] auto-resume -> %s" % r, flush=True)
+            print("[PULL] auto-resume -> %s" % _brief(r), flush=True)
         except Exception as e:
             print("[PULL] auto-resume failed: %s: %s" % (type(e).__name__, e),
                   flush=True)
         try:
             ri = bulkimport.resume_if_needed()
-            print("[IMPORT] auto-resume -> %s" % ri, flush=True)
+            print("[IMPORT] auto-resume -> %s" % _brief(ri), flush=True)
         except Exception as e:
             print("[IMPORT] auto-resume failed: %s: %s"
                   % (type(e).__name__, e), flush=True)
         try:
             rf = bagfollow.resume_if_needed()
-            print("[BAGFOLLOW] auto-resume -> %s" % rf, flush=True)
+            print("[BAGFOLLOW] auto-resume -> %s" % _brief(rf), flush=True)
         except Exception as e:
             print("[BAGFOLLOW] auto-resume failed: %s: %s"
                   % (type(e).__name__, e), flush=True)
         try:
             rc = contact_bulk.resume_if_needed()
-            print("[CONTACT] auto-resume -> %s" % rc, flush=True)
+            print("[CONTACT] auto-resume -> %s" % _brief(rc), flush=True)
         except Exception as e:
             print("[CONTACT] auto-resume failed: %s: %s"
                   % (type(e).__name__, e), flush=True)
         try:
             rb = bulkbags.resume_if_needed()
-            print("[BULKBAGS] auto-resume -> %s" % rb, flush=True)
+            print("[BULKBAGS] auto-resume -> %s" % _brief(rb), flush=True)
         except Exception as e:
             print("[BULKBAGS] auto-resume failed: %s: %s"
                   % (type(e).__name__, e), flush=True)
         try:
             ra = advance.resume_if_needed()
-            print("[ADVANCE] auto-resume -> %s" % ra, flush=True)
+            print("[ADVANCE] auto-resume -> %s" % _brief(ra), flush=True)
         except Exception as e:
             print("[ADVANCE] auto-resume failed: %s: %s"
                   % (type(e).__name__, e), flush=True)

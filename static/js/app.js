@@ -48,12 +48,45 @@ function toast(msg, kind) {
 
 async function api(path, opts) {
   const r = await fetch(path, opts);
-  if (!r.ok && r.status !== 404) {
-    let m = r.statusText;
-    try { m = (await r.json()).error || m; } catch (e) {}
-    throw new Error(m);
+  // ⚠️ (08-Dec) server HTML error page (nginx 504/502/503) bhi bhej sakta
+  // hai (request 60s se zyada chala, ya app ka 45-min refresh chal raha).
+  // Pehle `r.json()` seedha call karne se "Unexpected token '<'" ka
+  // cryptic error aata tha - ab clear message + ek automatic retry.
+  let data = null;
+  let raw = '';
+  try { raw = await r.text(); } catch (e) { raw = ''; }
+  try {
+    data = raw ? JSON.parse(raw) : null;
+  } catch (e) {
+    if (r.status === 404 && !raw) return null;
+    throw new Error(
+      r.status === 504 || r.status === 502 || r.status === 503
+        ? 'Server busy (' + r.status + ') - request time out ho gaya. ' +
+          'Thodi der baad dobara try karein.'
+        : 'Server ne JSON ke bajaye error page bheja (HTTP ' + r.status +
+          ') - page refresh karke dobara try karein.');
   }
-  return r.json();
+  if (!r.ok && r.status !== 404) {
+    throw new Error((data && data.error) || r.statusText || ('HTTP ' + r.status));
+  }
+  return data;
+}
+
+/* Retry wrapper - 502/503/504 par ek baar dobara (app restart window). */
+async function apiRetry(path, opts, tries) {
+  const n = tries === undefined ? 2 : tries;
+  let last = null;
+  for (let i = 0; i < n; i++) {
+    try {
+      return await api(path, opts);
+    } catch (e) {
+      last = e;
+      const msg = String(e && e.message || '');
+      if (!/Server busy|error page/.test(msg)) throw e;
+      if (i + 1 < n) await new Promise(r2 => setTimeout(r2, 1500));
+    }
+  }
+  throw last;
 }
 
 /* ── STATUS VISUAL HELPERS ── */
@@ -4765,7 +4798,7 @@ async function bbStart() {
   msg.textContent = 'Sending the bag list (' + ids.length.toLocaleString('en-IN') +
     ' bag IDs)…';
   try {
-    const r = await api('/api/bulk-bags', {
+    const r = await apiRetry('/api/bulk-bags', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         bag_ids: ids,
@@ -5275,6 +5308,219 @@ async function pgDoDelete() {
   } catch (e) {
     msg.className = 'msg bad show'; msg.textContent = e.message;
   }
+}
+
+/* ══ DELETE EXCLUDED DATA (Exclusions menu - 08-Dec) ═══════════════════ */
+let PE_TIMER = null;
+
+function openPurgeExcl() {
+  const m = $('#purgeExclModal');
+  if (!m) return;
+  const box = $('#pePreviewBox');
+  if (box) { box.classList.add('hidden'); box.innerHTML = ''; }
+  const msg = $('#peMsg');
+  if (msg) { msg.className = 'msg'; msg.textContent = ''; }
+  const cf = $('#peConfirm');
+  if (cf) cf.value = '';
+  m.classList.remove('hidden');
+}
+
+async function pePreview() {
+  const msg = $('#peMsg');
+  const hint = $('#exclDelHint');
+  if (hint) hint.textContent = 'Counting…';
+  if (msg) { msg.className = 'msg show'; msg.textContent = 'Counting…'; }
+  try {
+    const r = await api('/api/exclusions/purge-preview', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    if (!r.ok) {
+      if (msg) { msg.className = 'msg bad show'; msg.textContent = r.error || 'fail'; }
+      if (hint) hint.textContent = 'Nothing to delete';
+      return;
+    }
+    const box = $('#pePreviewBox');
+    const rules = r.rules || {};
+    const ruleTxt = [
+      (rules.prefixes || []).length ? 'prefix: ' + (rules.prefixes || []).join(', ') : '',
+      (rules.pos4 || []).length ? '4th char: ' + (rules.pos4 || []).join(', ') : '',
+      (rules.statuses || []).length ? 'status: ' + (rules.statuses || []).join(', ') : '',
+      rules.exclude_rto ? 'RTO: yes' : '',
+    ].filter(Boolean).join('  ·  ');
+    const rows = [
+      ['Shipments', r.shipments, 'of ' + r.shipments_total + ' — ' +
+        r.shipments_remaining + ' will stay'],
+      ['Items', r.items, 'item rows'],
+      ['Bag links', r.bag_links, r.bags + ' bag(s) affected'],
+      ['Customer details (PII)', r.detail_pii, 'names / addresses'],
+      ['Assignments', r.assignments, 'delivery boy / telecaller'],
+      ['Lead status', r.lead_status, 'status entries'],
+      ['Call log', r.calls, 'call rows'],
+      ['Bridge numbers', r.bridge, 'entries'],
+    ];
+    if (box) {
+      box.classList.remove('hidden');
+      box.innerHTML = `
+        <div class="msg warn show">Ye delete PERMANENT hai. ${esc(
+          (r.total_records || 0).toLocaleString('en-IN'))} record(s) delete honge.</div>
+        ${ruleTxt ? `<div class="hint" style="margin-top:8px">Rules: <span class="mono">${esc(ruleTxt)}</span></div>` : ''}
+        <div class="table-wrap" style="margin-top:10px"><table class="tbl">
+          <thead><tr><th>Data</th><th class="num">Records</th><th>Note</th></tr></thead>
+          <tbody>${rows.map(x => `<tr><td>${esc(x[0])}</td>
+            <td class="num">${esc((x[1] || 0).toLocaleString('en-IN'))}</td>
+            <td class="dim">${esc(x[2] || '')}</td></tr>`).join('')}</tbody>
+        </table></div>
+        ${(r.sample || []).length ? `<div class="hint" style="margin-top:9px">
+          Example IDs: <span class="mono">${esc((r.sample || []).join(', '))}</span>
+          </div>` : ''}`;
+    }
+    if (msg) {
+      msg.className = 'msg ok show';
+      msg.textContent = (r.total_records || 0).toLocaleString('en-IN') +
+        ' record(s) delete honge — neeche DELETE type karke confirm karo.';
+    }
+    if (hint) hint.textContent = (r.shipments || 0).toLocaleString('en-IN') +
+      ' shipment(s) hidden';
+  } catch (e) {
+    if (msg) { msg.className = 'msg bad show'; msg.textContent = e.message; }
+    if (hint) hint.textContent = 'Fail';
+  }
+}
+
+async function peRun() {
+  const msg = $('#peMsg');
+  const hint = $('#exclDelHint');
+  const confirmVal = (($('#peConfirm') || {}).value || '').trim().toUpperCase();
+  if (confirmVal !== 'DELETE') {
+    if (msg) { msg.className = 'msg bad show'; msg.textContent = 'Type DELETE to confirm.'; }
+    return;
+  }
+  if (!confirm('Excluded data PERMANENTLY delete karein? Ye wapas nahi aayega.')) return;
+  if (msg) { msg.className = 'msg show'; msg.textContent = 'Deleting…'; }
+  if (hint) hint.textContent = 'Deleting…';
+  try {
+    const r = await api('/api/exclusions/purge', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ confirm: 'DELETE' }),
+    });
+    if (!r.ok) {
+      if (msg) { msg.className = 'msg bad show'; msg.textContent = r.error || 'fail'; }
+      if (hint) hint.textContent = 'Fail';
+      return;
+    }
+    if (r.started) {
+      if (msg) { msg.className = 'msg show'; msg.textContent = 'Delete chal raha hai (' + (r.ids || 0) + ' IDs)…'; }
+      if (hint) hint.textContent = 'Deleting…';
+      pePoll();
+      return;
+    }
+    const d = r.deleted || {};
+    const box = $('#pePreviewBox');
+    if (box) { box.classList.add('hidden'); box.innerHTML = ''; }
+    if (msg) {
+      msg.className = 'msg ok show';
+      msg.textContent = 'Delete complete — ' +
+        (d.shipments || 0).toLocaleString('en-IN') + ' shipment(s), ' +
+        (d.items || 0).toLocaleString('en-IN') + ' item(s) delete ho gaye.';
+    }
+    if (hint) hint.textContent = 'Deleted';
+    boot();
+    showView(S.view);
+  } catch (e) {
+    if (msg) { msg.className = 'msg bad show'; msg.textContent = e.message; }
+    if (hint) hint.textContent = 'Fail';
+  }
+}
+
+async function pePoll() {
+  if (PE_TIMER) { clearInterval(PE_TIMER); PE_TIMER = null; }
+  const msg = $('#peMsg');
+  const hint = $('#exclDelHint');
+  PE_TIMER = setInterval(async () => {
+    try {
+      const r = await api('/api/exclusions/purge/status');
+      const j = (r && r.job) || {};
+      if (j.state === 'running') {
+        if (msg) { msg.className = 'msg show'; msg.textContent = 'Deleting… (' + (j.ids || 0) + ' IDs)'; }
+        return;
+      }
+      if (PE_TIMER) { clearInterval(PE_TIMER); PE_TIMER = null; }
+      if (j.state === 'done') {
+        const d = j.deleted || {};
+        if (msg) {
+          msg.className = 'msg ok show';
+          msg.textContent = 'Delete complete — ' +
+            (d.shipments || 0).toLocaleString('en-IN') + ' shipment(s), ' +
+            (d.items || 0).toLocaleString('en-IN') + ' item(s) delete ho gaye.';
+        }
+        if (hint) hint.textContent = 'Deleted';
+        boot();
+        showView(S.view);
+      } else {
+        if (msg) { msg.className = 'msg bad show'; msg.textContent = j.error || 'Delete fail'; }
+        if (hint) hint.textContent = 'Fail';
+      }
+    } catch (e) { /* ignore */ }
+  }, 3000);
+}
+
+/* ══ ALL_BAG_IDS -> GOOGLE SHEET (manual push - 08-Dec) ═════════════════ */
+let ABI_TIMER = null;
+
+async function pushAllBagIds() {
+  const btn = $('#pushAllBagIds');
+  const hint = $('#pushAllBagIdsHint');
+  if (btn) btn.disabled = true;
+  if (hint) hint.textContent = 'Pushing…';
+  try {
+    const r = await api('/api/bags/all-bag-ids', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    if (!r.ok) {
+      if (hint) hint.textContent = r.error || 'fail';
+      toast(r.error || 'Push fail', 'bad');
+      if (btn) btn.disabled = false;
+      return;
+    }
+    if (hint) hint.textContent = 'Pushing ' + (r.ids || 0) + ' bag ID(s)…';
+    abiPoll();
+  } catch (e) {
+    if (hint) hint.textContent = e.message;
+    toast('Push fail: ' + e.message, 'bad');
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function abiPoll() {
+  if (ABI_TIMER) { clearInterval(ABI_TIMER); ABI_TIMER = null; }
+  const btn = $('#pushAllBagIds');
+  const hint = $('#pushAllBagIdsHint');
+  ABI_TIMER = setInterval(async () => {
+    try {
+      const r = await api('/api/bags/all-bag-ids');
+      const st = (r && r.status) || {};
+      if (st.state === 'running' || st.running) {
+        if (hint) hint.textContent = 'Pushing…';
+        return;
+      }
+      if (ABI_TIMER) { clearInterval(ABI_TIMER); ABI_TIMER = null; }
+      if (st.state === 'done') {
+        if (hint) hint.textContent = 'Pushed ' + (st.written || st.ids || 0) +
+          ' row(s) at ' + (st.finished || '');
+        toast('Bag IDs sheet me push ho gaye (' + (st.ids || 0) + ')', 'ok');
+      } else {
+        if (hint) hint.textContent = st.error || 'Fail';
+        toast('Push fail: ' + (st.error || 'unknown'), 'bad');
+      }
+      if (btn) btn.disabled = false;
+    } catch (e) {
+      if (ABI_TIMER) { clearInterval(ABI_TIMER); ABI_TIMER = null; }
+      if (hint) hint.textContent = e.message;
+      if (btn) btn.disabled = false;
+    }
+  }, 3000);
 }
 
 /* ══ BAG FOLLOW-UP (bag ke shipments -> All Shipments) ═════════════════ */
@@ -6502,6 +6748,23 @@ function init() {
   if (pgPrev) pgPrev.onclick = pgPreview;
   const pgOpen = $('#pgOpenBtn');
   if (pgOpen) pgOpen.onclick = openPurge;
+
+  /* ── DELETE EXCLUDED DATA (Exclusions menu - 08-Dec) ── */
+  const pePrev = $('#pePreview');
+  if (pePrev) pePrev.onclick = pePreview;
+  const peRunBtn = $('#peRun');
+  if (peRunBtn) peRunBtn.onclick = peRun;
+  const exclDelOpen = $('#exclDelBtn');
+  if (exclDelOpen) exclDelOpen.onclick = openPurgeExcl;
+  const exclDelPrev = $('#exclDelPreview');
+  if (exclDelPrev) exclDelPrev.onclick = async () => {
+    openPurgeExcl();
+    await pePreview();
+  };
+
+  /* ── ALL_BAG_IDS -> SHEET (manual push - 08-Dec) ── */
+  const abiBtn = $('#pushAllBagIds');
+  if (abiBtn) abiBtn.onclick = pushAllBagIds;
 
   /* ── BAG FOLLOW-UP (bag ke shipments -> All Shipments) ── */
   const bfStartBtn = $('#bfStart');

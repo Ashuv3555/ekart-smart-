@@ -576,6 +576,10 @@
             <span class="hint ls-count"></span>
             <button class="btn sm ghost ls-prefix">Delete by prefix</button>
             <button class="btn sm ls-del" data-kind="bags">Delete selected bags</button>
+            <button class="btn sm ghost" id="pushAllBagIds"
+                    title="Push every bag ID of the web into Google Sheet tab ALL_BAG_IDS">
+              Push all bag IDs to sheet</button>
+            <span class="hint" id="pushAllBagIdsHint"></span>
           </div>
           <div class="table-wrap tall"><table class="tbl hover" id="bagTbl">
             <thead><tr><th class="sel"><input type="checkbox" class="ls-all" data-lskey="bags"></th>
@@ -1583,6 +1587,26 @@
           <div class="dim prefix-note" id="statusActive"></div>
           <div class="status-list" id="statusList"></div>
         </div>
+
+        <!-- 4 · DELETE excluded data (08-Dec) -->
+        <div class="card" style="padding:14px 16px;margin-bottom:14px">
+          <div class="card-head"><h2>4 · Delete excluded data</h2>
+            <span class="hint" id="exclDelHint">Permanent delete</span></div>
+          <p class="hint" style="margin:0 0 11px">
+            Jo data abhi exclusion rules (prefix / 4th-character / status /
+            RTO) se <b>hidden</b> hai use yahan se <b>permanently DELETE</b>
+            kar sakte ho &mdash; shipments, items, bag links, customer
+            details, assignments, lead status, call log aur bridge numbers.
+            Pehle <b>Preview</b> dekho, phir confirm karo. Ye permanent hai.
+          </p>
+          <div class="row-end" style="justify-content:flex-start;gap:10px;
+               flex-wrap:wrap;align-items:center">
+            <button class="btn ghost" id="exclDelPreview">Preview what will be deleted</button>
+            <button class="btn danger" id="exclDelBtn">Delete excluded data</button>
+            <span class="hint" id="exclDelStatus">Idle</span>
+          </div>
+          <div id="exclDelBox" class="msg" style="display:none;margin-top:11px"></div>
+        </div>
       </section>
 
       <!-- ─── ADMIN & TOOLS (TOP 15) ─── -->
@@ -2065,6 +2089,38 @@
       <button class="btn ghost" id="pgPreview">Preview</button>
       <div id="pgPreviewBox" class="hidden" style="margin-top:12px"></div>
       <div id="pgMsg" class="msg"></div>
+    </div>
+  </div>
+</div>
+
+<!-- ══ DELETE EXCLUDED DATA MODAL (08-Dec) ══ -->
+<div class="modal hidden" id="purgeExclModal">
+  <div class="modal-bg" data-close></div>
+  <div class="modal-box narrow">
+    <div class="modal-head">
+      <div><h2>Delete excluded data</h2>
+        <div class="sub">Permanent delete — hide nahi</div></div>
+      <button class="icon-btn" data-close>✕</button>
+    </div>
+    <div class="modal-body">
+      <p class="hint" style="margin:0 0 11px">
+        Abhi jo data exclusion rules se <b>hidden</b> hai (prefix /
+        4th-character / status / RTO) uska poora data permanently delete
+        hoga — shipments, items, bag links, customer details, assignments,
+        lead status, call log aur bridge numbers. Ye <b>permanent</b> hai;
+        delete hue tracking IDs private backup file me save ho jaate hain.
+      </p>
+      <button class="btn ghost" id="pePreview">Preview what will be deleted</button>
+      <div id="pePreviewBox" class="hidden" style="margin-top:12px"></div>
+      <div class="field" style="margin-top:12px">
+        <label for="peConfirm">Type <b>DELETE</b> to confirm</label>
+        <input id="peConfirm" class="sel" autocomplete="off" placeholder="DELETE">
+      </div>
+      <div id="peMsg" class="msg"></div>
+      <div class="row-end">
+        <button class="btn ghost" data-close>Cancel</button>
+        <button class="btn danger" id="peRun">Delete permanently</button>
+      </div>
     </div>
   </div>
 </div>
