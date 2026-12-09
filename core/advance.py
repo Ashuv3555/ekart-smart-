@@ -873,9 +873,21 @@ def assign_rows(rows, by="advance", tc=None, dp_by_pincode=True,
                         if _v:
                             _r["item"] = _v
             _ok_rows, stock_blocked = stockgate.gate_rows(rows, item_key="item")
-        except Exception:
+        except Exception as e:
+            # ⚠️ (09-Dec) BUG FIX - FAIL OPEN! Pehle exception aane par
+            #    `stock_blocked = []` + `_ok_rows = list(rows)` ho jata
+            #    tha -> gate bilkul chal hi nahi pata tha -> OUT-OF-STOCK
+            #    orders bhi delivery boy ko assign ho jate the. Ab
+            #    FAIL CLOSED: sab rows block, reason me error.
+            _err = "%s: %s" % (type(e).__name__, str(e)[:120])
             stock_blocked = []
-            _ok_rows = list(rows or [])
+            for _r in (rows or []):
+                _rr = dict(_r)
+                _rr["_stock_reason"] = "stock gate error"
+                _rr["_stock_label"] = _err
+                _rr["_stock_available"] = None
+                stock_blocked.append(_rr)
+            _ok_rows = []
     rows = _ok_rows
     blocked_by_reason = {}
     for _b in stock_blocked:
@@ -1083,6 +1095,20 @@ def latest_asset_run():
     return best
 
 
+def _asset_pins(asset):
+    """Asset se shipment_id -> pincode map (chunked run ke liye).
+
+    ⚠️ (09-Dec) chunked run ka manifest me "records" hamesha {} hota
+       hai (data part files me hota hai). Pincode ke liye manifest me
+       "all_pins" hota hai - purane runs (map na ho) ke liye fallback
+       store lookup hai.
+    """
+    rp = (asset or {}).get("all_pins") or {}
+    if isinstance(rp, dict):
+        return rp
+    return {}
+
+
 def run_rows(run_id=None):
     """Current working rows (shipment_id + pincode) for a run.
 
@@ -1097,9 +1123,10 @@ def run_rows(run_id=None):
     cfg = config()
     pins = working_pincodes(cfg)
     recs = asset.get("records") or {}
+    pinmap = _asset_pins(asset)
     rows = []
     for sid in ids:
-        pin = _pin_for(sid, recs.get(sid) or {})
+        pin = pinmap.get(sid) or _pin_for(sid, recs.get(sid) or {})
         if cfg.get("use_pincode_filter") and pins and pin not in pins:
             continue
         rows.append({"shipment_id": sid, "pincode": pin})
@@ -1204,6 +1231,7 @@ def working_rows(run_id, pincode=None, q=None, limit=500, offset=0):
 
     rows = []
     recs = asset.get("records") or {}
+    pinmap = _asset_pins(asset)
     for sid in ids:
         if store.is_excluded(sid):
             continue
@@ -1213,7 +1241,7 @@ def working_rows(run_id, pincode=None, q=None, limit=500, offset=0):
             det = store.detail(sid) or {}
         except Exception:
             det = {}
-        pin = _pin_for(sid, recs.get(sid) or {})
+        pin = pinmap.get(sid) or _pin_for(sid, recs.get(sid) or {})
         if cfg.get("use_pincode_filter") and pins and pin not in pins:
             continue
         if pincode and pin != str(pincode):
@@ -1274,10 +1302,11 @@ def pincode_summary(run_id):
     dp_of_pin = {}
     pm = pincode_dp_map()
     recs = asset.get("records") or {}
+    pinmap = _asset_pins(asset)
     for sid in ids:
         if store.is_excluded(sid):
             continue
-        pin = _pin_for(sid, recs.get(sid) or {})
+        pin = pinmap.get(sid) or _pin_for(sid, recs.get(sid) or {})
         if cfg.get("use_pincode_filter") and pins and pin not in pins:
             continue
         counts[pin] = counts.get(pin, 0) + 1
@@ -1408,45 +1437,104 @@ def _pipeline(run_id, bags, cfg, progress):
             # ── 3. bulk search -> permanent asset ───────────────────
             if not kept:
                 raise RuntimeError("every tracking ID was filtered out")
-            chunk = int(cfg.get("chunk") or 1000)
+            # ⚠️ (09-Dec) BUG FIX: chunk size config se aata tha. Resume
+            #    par admin ne chunk size badal diya (Hostinger har ~45
+            #    min app restart karta hai - yahi resume path chalta
+            #    hai) to `search_done` INDEX ab alag ID boundary par
+            #    point karta -> poora block of tracking IDs SKIP ho
+            #    jata (search bhi nahi, assign bhi nahi). Ab chunk size
+            #    checkpoint me save hota hai - resume par wahi use hota.
+            chunk = int(work.get("chunk") or cfg.get("chunk") or 1000)
+            work["chunk"] = chunk
             chunks = [kept[i:i + chunk] for i in range(0, len(kept), chunk)]
             search_done = int(work.get("search_done") or 0)
             found = int(work.get("found") or 0)
             pins = working_pincodes(cfg)
             rows = list(work.get("rows") or [])
             row_pins = dict(work.get("row_pins") or {})
+            # ⚠️ (09-Dec) all_pins - har tracking ID ka pincode (filter
+            #    se pehle wala bhi). Manifest me "records" hamesha {}
+            #    hota hai (chunked run me data part files me hota hai)
+            #    -> run_rows/working_rows/pincode_summary ko pincode
+            #    milta hi nahi tha -> filter galat chalta tha. Ye map
+            #    exact pincode deta hai (bina RAM me 1 lakh record load
+            #    kiye).
+            all_pins = dict(work.get("all_pins") or {})
             for i in range(search_done, len(chunks)):
                 ch = chunks[i]
-                try:
-                    got = tms.multi_track(ch, chunk=chunk, timeout=280,
-                                          owner="advance-multi")
-                except Exception as e:
-                    got = {}
-                    _log(run_id, "bulk search chunk %d failed: %s"
-                         % (i + 1, e))
-                if got:
+                # ⚠️ (09-Dec) BUG FIX: pehle chunk fail hone par bhi
+                #    `work["search_done"] = i + 1` likha jata tha -> wo
+                #    chunk KABHI retry nahi hota (resume bhi uske aage
+                #    se shuru hota tha) aur un 1000 IDs ka pincode ""
+                #    reh jata tha -> pincode filter unhe CHUNK kar deta
+                #    tha -> wo parcels PERMANENTLY gayab (assign bhi
+                #    nahi hue, search bhi nahi hue).
+                #    Ab: chunk fail -> chhote chunk me retry (3 baar),
+                #    phir bhi fail -> search_done AAGE nahi badhata +
+                #    run ruk jaata hai (resume se retry hoga).
+                got = {}
+                attempt = 0
+                sub_chunk = chunk
+                while not got and attempt < 3:
+                    attempt += 1
                     try:
-                        ingest.merge_shipments(got, store.DATA_DIR)
+                        got = tms.multi_track(ch, chunk=sub_chunk, timeout=280,
+                                              owner="advance-multi")
                     except Exception as e:
-                        _log(run_id, "store merge skipped: %s" % e)
-                    # records part file me (RAM me 1 lakh record nahi aate)
-                    save_asset_part(run_id, i, got)
-                    found += len(got)
-                    try:
-                        store.clear_cache()
-                    except Exception:
-                        pass
+                        got = {}
+                        _log(run_id, "bulk search chunk %d failed (try %d): %s"
+                             % (i + 1, attempt, e))
+                    if not got and sub_chunk > 50:
+                        sub_chunk = max(50, sub_chunk // 2)
+                        _log(run_id, "bulk search chunk %d retry with smaller "
+                                     "chunk %d" % (i + 1, sub_chunk))
+                if not got:
+                    _fc = sorted(set((work.get("failed_chunks") or []) + [i]))
+                    work["failed_chunks"] = _fc
+                    work["updated"] = _stamp()
+                    save_work(run_id, work)
+                    update_run(run_id, step="Bulk search chunk %d/%d FAILED "
+                                             "(resume se retry)" % (i + 1,
+                                                                   len(chunks)))
+                    _log(run_id, "bulk search chunk %d/%d FAILED - run ruk "
+                                 "gaya (IDs permanently skip nahi honge)"
+                         % (i + 1, len(chunks)))
+                    break
+                try:
+                    ingest.merge_shipments(got, store.DATA_DIR)
+                except Exception as e:
+                    _log(run_id, "store merge skipped: %s" % e)
+                # records part file me (RAM me 1 lakh record nahi aate)
+                save_asset_part(run_id, i, got)
+                found += len(got)
+                try:
+                    store.clear_cache()
+                except Exception:
+                    pass
                 # ── 4. pincode-wise filter (chunk by chunk) ──────────
                 # Records ek chunk me hi RAM me rehte hain - 1 lakh
                 # shipment ka pura data kabhi memory me nahi aata.
+                missing_here = []
                 for sid in ch:
                     pin = _pin_for(sid, (got or {}).get(sid) or {})
+                    if not pin:
+                        missing_here.append(sid)
+                    all_pins[sid] = pin
                     if cfg.get("use_pincode_filter") and pins and pin not in pins:
                         continue
                     rows.append({"shipment_id": sid, "pincode": pin})
                     row_pins[sid] = pin
+                if missing_here:
+                    # TMS se data na aane wale IDs - report me dikhao
+                    # (silently drop nahi karenge)
+                    _mi = (work.get("missing_ids") or [])
+                    _mi = (_mi + missing_here)[:5000]
+                    work["missing_ids"] = _mi
+                    _log(run_id, "chunk %d: %d ID ka data TMS se nahi aaya"
+                         % (i + 1, len(missing_here)))
                 work["rows"] = rows
                 work["row_pins"] = row_pins
+                work["all_pins"] = all_pins
                 work["search_done"] = i + 1
                 work["found"] = found
                 work["updated"] = _stamp()
@@ -1466,6 +1554,10 @@ def _pipeline(run_id, bags, cfg, progress):
                 "bags": (bags if len(bags) <= 5000 else []),
                 "bags_total": len(bags),
                 "tracking_ids": kept,
+                # ⚠️ (09-Dec) exact pincode map - chunked run me "records"
+                #    hamesha {} hota hai, isliye run_rows/working_rows/
+                #    pincode_summary ko pincode milta hi nahi tha.
+                "all_pins": all_pins,
                 "records": {}, "count": found,
                 "excluded": hidden,
             })

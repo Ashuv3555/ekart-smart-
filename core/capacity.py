@@ -84,7 +84,14 @@ def set_limit(mobile, n, default=None):
             except Exception:
                 pass
         d["updated"] = _stamp()
-        _write(d)
+        # ⚠️ (09-Dec) BUG FIX: pehle `_write` ka result ignore hota tha
+        #    -> DP ka capacity limit save nahi hua par admin ko "saved"
+        #    dikha. Limit ke bina DP par limit se zyada parcel chala
+        #    jata hai (yahi capacity limit rokne ke liye hai).
+        if not _write(d):
+            return {"ok": False,
+                    "error": "Could not save the capacity limit "
+                             "(storage error)."}
     return {"ok": True, "limits": limits()}
 
 
@@ -93,7 +100,12 @@ def set_default(n):
         d = _read()
         d["default"] = int(n)
         d["updated"] = _stamp()
-        _write(d)
+        # ⚠️ (09-Dec) same fix - default limit save nahi hua to
+        #    har DP par limit lagana hi nahi hoga.
+        if not _write(d):
+            return {"ok": False,
+                    "error": "Could not save the default limit "
+                             "(storage error)."}
     except Exception:
         pass
     return {"ok": True, "limits": limits()}

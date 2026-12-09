@@ -200,7 +200,7 @@ def _api_error(e):
 @app.route("/login", methods=["GET", "POST"])
 def login_page():
     error = ""
-    nxt = request.args.get("next") or request.form.get("next") or "/"
+    nxt = _safe_next(request.args.get("next") or request.form.get("next") or "/")
     setup_mode = not auth.configured()
     if request.method == "POST":
         uid = (request.form.get("uid") or "").strip()
@@ -208,14 +208,24 @@ def login_page():
         if setup_mode:
             if auth.setup(uid, pwd):
                 auth.login(uid, remember=bool(request.form.get("remember")))
-                return redirect(nxt if nxt.startswith("/") else "/")
+                return redirect(nxt)
             error = "Enter an ID and a password (minimum 4 characters)"
             setup_mode = True
-        elif auth.authenticate(uid, pwd):
-            auth.login(uid, remember=bool(request.form.get("remember")))
-            return redirect(nxt if nxt.startswith("/") else "/")
         else:
-            error = "Invalid ID or password"
+            # ⚠️ (09-Dec) brute-force protection - pehle unlimited
+            #    attempts the. Ab 8 fail -> 15 min block.
+            tkey = "admin:" + auth.client_ip()
+            blocked, left = auth.throttle_check(tkey)
+            if blocked:
+                error = ("Too many failed login attempts. Try again in "
+                         "%d minute(s)." % max(1, left // 60))
+            elif auth.authenticate(uid, pwd):
+                auth.throttle_reset(tkey)
+                auth.login(uid, remember=bool(request.form.get("remember")))
+                return redirect(nxt)
+            else:
+                auth.throttle_fail(tkey)
+                error = "Invalid ID or password"
     if auth.is_admin():
         return redirect("/")
     return render_template("login.html", error=error, next=nxt,
@@ -243,18 +253,30 @@ def api_setup():
 @app.route("/api/login", methods=["POST"])
 def api_login():
     p = request.get_json(silent=True) or {}
-    uid = (p.get("uid") or p.get("id") or "").strip()
-    pwd = p.get("pwd") or p.get("password") or ""
-    code = (p.get("totp") or p.get("code") or "").strip()
+    # ⚠️ (09-Dec) input hardening - JSON me int/dict aaye to `.strip()`
+    #    crash (500) hota tha.
+    uid = _txt(p.get("uid") or p.get("id"))
+    pwd = _txt(p.get("pwd") or p.get("password"))
+    code = _txt(p.get("totp") or p.get("code"))
+    # ⚠️ (09-Dec) brute-force protection (8 fail / 15 min -> 15 min block)
+    tkey = "admin:" + auth.client_ip()
+    blocked, left = auth.throttle_check(tkey)
+    if blocked:
+        return jsonify({"ok": False,
+                        "error": "Too many failed login attempts. Try again "
+                                 "in %d minute(s)." % max(1, left // 60),
+                        "retry_after": left}), 429
     if auth.totp_required() and not code:
         return jsonify({"ok": False, "need_totp": True,
                         "error": "Enter the 6-digit code from your "
                                  "authenticator app"}), 401
     if not auth.authenticate(uid, pwd, totp=code):
+        auth.throttle_fail(tkey)
         if auth.totp_required() and code:
             return jsonify({"ok": False, "need_totp": True,
                             "error": "The code is not correct"}), 401
         return jsonify({"ok": False, "error": "Invalid ID or password"}), 401
+    auth.throttle_reset(tkey)
     auth.login(uid, remember=bool(p.get("remember")))
     return jsonify({"ok": True, "admin_id": uid})
 
@@ -2861,9 +2883,11 @@ def api_labels_zip():
         return jsonify({"ok": False, "error": "No labels found - assigned "
                       "orders ka shipment data abhi store me nahi hai (ya sab "
                       "delivered / excluded hain)."}), 404
-    groups = {}
-    for name, mob, rs in labels_mod.group_by_dp(rows):
-        groups[name] = rs
+    # ⚠️ (09-Dec) groups ko NAME se mat banao - do delivery boys ke
+    #    same naam hone par ek ki labels overwrite ho jati thi (ZIP me
+    #    us DP ki labels gayab!). Ab (name, mobile, rows) tuples jate
+    #    hain -> labels.py collision handle karta hai.
+    groups = labels_mod.group_by_dp(rows)
     data = labels_mod.build_zip(groups, combined=True)
     zname = "eKart_labels_by_delivery_boy.zip"
     if len(dps) == 1:
@@ -3700,6 +3724,28 @@ def _txt(v):
     return ""
 
 
+def _safe_next(nxt):
+    """Login ke baad redirect target - sirf apne hi origin ka path.
+
+    ⚠️ (09-Dec) SECURITY FIX - open redirect:
+       pehle sirf `nxt.startswith("/")` check tha. Par "//evil.com" aur
+       "/\\evil.com" bhi "/" se start hote hain - browser unhe
+       PROTOCOL-RELATIVE URL samajhta hai -> admin login ke baad
+       ATTACKER ke site par redirect ho jata tha (phishing / token
+       chori). Ab backslash + control-char + "//" sab block hai.
+    """
+    n = str(nxt or "").strip()
+    if not n or not n.startswith("/"):
+        return "/"
+    if n.startswith("//") or n.startswith("/\\"):
+        return "/"
+    if "\\" in n:
+        return "/"
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in n):
+        return "/"
+    return n
+
+
 def _app_can_act(user, sid):
     """Is user ko ye tracking ID handle karne ka haq hai?
 
@@ -3808,7 +3854,29 @@ def api_app_signup():
 @app.route("/api/app/login", methods=["POST"])
 def api_app_login():
     p = request.get_json(silent=True) or {}
-    r = ops.app_login(p.get("mobile") or "", p.get("password") or "")
+    mob = _txt(p.get("mobile"))
+    pwd = _txt(p.get("password"))
+    # ⚠️ (09-Dec) brute-force protection - app login bhi public hai.
+    #    Do counters: per-ACCOUNT (8 fail) + per-IP (30 fail).
+    #    Per-IP threshold zyada hai kyunki mobile carrier NAT me
+    #    kai telecaller ek hi IP share karte hain.
+    k_acc = "app:" + mob
+    k_ip = "appip:" + auth.client_ip()
+    blocked, left = auth.throttle_check(k_acc)
+    if not blocked:
+        blocked, left = auth.throttle_check(k_ip, max_fails=30)
+    if blocked:
+        return jsonify({"ok": False,
+                        "error": "Too many failed login attempts. Try again "
+                                 "in %d minute(s)." % max(1, left // 60),
+                        "retry_after": left}), 429
+    r = ops.app_login(mob, pwd)
+    if r.get("ok"):
+        auth.throttle_reset(k_acc)
+        auth.throttle_reset(k_ip)
+    else:
+        auth.throttle_fail(k_acc)
+        auth.throttle_fail(k_ip, max_fails=30)
     return jsonify(r) if r.get("ok") else (jsonify(r), 401)
 
 

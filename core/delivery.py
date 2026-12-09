@@ -171,7 +171,15 @@ def record_delivery(tracking_id, by="", cod_amount=None, photos_list=None,
         d["deliveries"] = rec
         d["count"] = len(rec)
         d["updated"] = _stamp()
-        _write(d)
+        # ⚠️ (09-Dec) BUG FIX: `_write` ka result ignore hota tha ->
+        #    disk full / folder unwritable par bhi API "ok" bolta tha
+        #    par POD + COD record gayab ho jata tha (COD settlement
+        #    galat, audit trail khaali). Ab fail loudly.
+        if not _write(d):
+            return {"ok": False,
+                    "error": "Could not save the delivery record "
+                             "(storage error). Please try again.",
+                    "delivery": entry, "photos_saved": len(saved)}
     return {"ok": True, "delivery": entry, "photos_saved": len(saved)}
 
 
@@ -210,7 +218,13 @@ def record_failure(tracking_id, by="", reason="", reattempt_at="", note="",
         d["deliveries"] = rec
         d["count"] = len(rec)
         d["updated"] = _stamp()
-        _write(d)
+        # ⚠️ (09-Dec) same fix - failed delivery ka record save hona
+        #    zaroori hai (re-attempt tracking).
+        if not _write(d):
+            return {"ok": False,
+                    "error": "Could not save the failed-delivery record "
+                             "(storage error). Please try again.",
+                    "delivery": entry}
     return {"ok": True, "delivery": entry}
 
 
@@ -232,7 +246,12 @@ def set_expected_cod(tracking_id, amount):
         rec[sid] = old
         d["deliveries"] = rec
         d["count"] = len(rec)
-        _write(d)
+        # ⚠️ (09-Dec) same fix - expected COD save nahi hua to
+        #    settlement galat hoga.
+        if not _write(d):
+            return {"ok": False,
+                    "error": "Could not save the expected COD "
+                             "(storage error)."}
     return {"ok": True, "tracking_id": sid, "cod_expected": amt}
 
 

@@ -92,18 +92,38 @@ def assign(ids, dp=None, tc=None, by="admin", keep_tc=True, note=""):
     rows = _rows_for(ids)
     if not rows:
         return {"ok": False, "error": "No matching shipments"}
-    dp = str(dp or "").strip()
-    tc = str(tc or "").strip()
+    # ⚠️ (09-Dec) BUG FIX: DP/TC mobile NORMALIZE nahi hota tha -
+    #    "+91 98765 43210" ya "919876543210" jaisa likha gaya to
+    #    assignments.json me wahi raw value chala jata tha. Usi DP ko
+    #    labels/capacity/pincode-map sab NORMALIZED form me dhoondhte
+    #    hain -> labels "No labels found", capacity limit apply nahi,
+    #    auto-assign galat DP ko. `leads.assign` pehle se normalize
+    #    karta hai - ab yahi.
+    dp = leads._norm_mobile(dp)
+    tc = leads._norm_mobile(tc)
 
     # ── STOCK GATE ────────────────────────────────────────────────────────
     blocked = []
+    gate_error = ""
     if dp:
         try:
             from core import stockgate
             ok_rows, blocked = stockgate.gate_rows(rows, item_key="item")
             rows = ok_rows
-        except Exception:
+        except Exception as e:
+            # ⚠️ (09-Dec) BUG FIX - FAIL OPEN! Pehle exception par
+            #    `blocked = []` ho jata tha (rows filter bhi nahi hote
+            #    the) -> out-of-stock order bhi delivery boy ko assign
+            #    ho jata tha. Ab FAIL CLOSED.
+            gate_error = "%s: %s" % (type(e).__name__, str(e)[:120])
             blocked = []
+            for _r in (rows or []):
+                _rr = dict(_r)
+                _rr["_stock_reason"] = "stock gate error"
+                _rr["_stock_label"] = gate_error
+                _rr["_stock_available"] = None
+                blocked.append(_rr)
+            rows = []
     blocked_by = {}
     for _b in blocked:
         _k = _b.get("_stock_reason") or "blocked"

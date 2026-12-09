@@ -54,11 +54,20 @@ def _read(path=None, default=None):
 
 
 def _write(path, data):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".%d.%d.tmp" % (os.getpid(), threading.get_ident())
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=1)
-    os.replace(tmp, path)
+    """State file likho. True = saved, False = storage error.
+
+    ⚠️ (09-Dec) pehle success par `None` return karta tha (silent) -
+       ab har caller `if not _write(...)` se pakad sakta hai.
+    """
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".%d.%d.tmp" % (os.getpid(), threading.get_ident())
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+        return True
+    except Exception:
+        return False
 
 
 def _stamp():
@@ -101,10 +110,16 @@ def load():
 
 
 def save(d):
+    """State save karo. False = save NAHI hua (storage error)."""
     with _lock:
         d = d or {}
         d["updated"] = _stamp()
-        _write(STATE_FILE, d)
+        # ⚠️ (09-Dec) BUG FIX: pehle `_write` ka result ignore hota tha
+        #    -> DP ka area/pincode edit save nahi hua par admin ko "saved"
+        #    dikha. Uske baad auto-assign OLD pincode map use karta ->
+        #    parcel GALAT DP ko chala jata hai. Ab fail loudly.
+        if not _write(STATE_FILE, d):
+            return None
     return d
 
 
@@ -197,7 +212,9 @@ def save_area(mobile, name=None, pincodes=None, active=None):
         if mob not in order:
             order.append(mob)
         d["order"] = order
-        save(d)
+        if save(d) is None:
+            return {"ok": False,
+                    "error": "Could not save the DP area (storage error)."}
     return {"ok": True, "area": area_map().get(mob)}
 
 
@@ -210,7 +227,9 @@ def delete_area(mobile):
         raw.pop(mob, None)
         d["areas"] = raw
         d["order"] = [x for x in (d.get("order") or []) if str(x) != mob]
-        save(d)
+        if save(d) is None:
+            return {"ok": False,
+                    "error": "Could not delete the DP area (storage error)."}
     return {"ok": True, "deleted": mob}
 
 
@@ -232,7 +251,9 @@ def set_order(mobiles):
                 seen.add(m)
                 order.append(m)
         d["order"] = order
-        save(d)
+        if save(d) is None:
+            return {"ok": False,
+                    "error": "Could not save the route order (storage error)."}
     return {"ok": True, "order": order}
 
 
@@ -263,21 +284,35 @@ def remove_dp(mobile, reassign_to=None):
     mob = _norm_mobile(mobile)
     if not mob:
         return {"ok": False, "error": "a mobile number is required"}
+    # ⚠️ (09-Dec) reassign target PEHLE check karo (kuch bhi mutate
+    #    karne se pehle) - admin ne jo DP maanga hai wo agar list me
+    #    nahi hai to uske parcels SILENTLY kisi AUR DP (others[0]) ko
+    #    chala jate the. Ab error - kuch bhi badla nahi jata.
+    asked = _norm_mobile(reassign_to) if reassign_to else ""
+    if asked and asked not in [m for m in dp_order()]:
+        return {"ok": False,
+                "error": "Unknown delivery boy: %s (parcel reassign nahi "
+                         "kiya)" % asked}
     with _lock:
         d = load()
         raw = d.get("areas") or {}
         raw.pop(mob, None)
         d["areas"] = raw
         d["order"] = [x for x in (d.get("order") or []) if str(x) != mob]
-        save(d)
+        # ⚠️ (09-Dec) save ka result check karo - pehle ignore hota tha
+        #    (storage error par admin ko "removed" dikhta tha par area
+        #    wahi rehta -> DP ko parcels milte rahi).
+        if save(d) is None:
+            return {"ok": False,
+                    "error": "Could not remove the DP area (storage error)."}
         # team se hatao
         mem = [m for m in leads.team() if m.get("mobile") != mob]
         leads.save_team(mem)
-        # uske leads kisi aur DP ko do
+        # ⚠️ list ABHI banao (team se hatne ke BAAD) - warna target me
+        #    wahi DP aa jata jo humne hata diya hai aur uske parcels
+        #    usi (deleted) DP ko reassign ho jate.
         others = [m for m in dp_order()]
-        target = _norm_mobile(reassign_to) if reassign_to else ""
-        if target not in others:
-            target = others[0] if others else ""
+        target = asked if asked in others else (others[0] if others else "")
         # ⚠️ (09-Dec) shared assignment lock (lost-update fix)
         with leads.assignment_lock():
             a = leads.assignments()

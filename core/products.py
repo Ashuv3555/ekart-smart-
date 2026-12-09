@@ -249,6 +249,18 @@ def _read_tab(ws, rows_hint=1100, chunk=25, timeout=30, attempts=3,
     Returns (rows, warn, partial, failed_ranges).
     """
     last_err = ""
+    # sheet ki asli row-count (agar pata ho) - usse aage padhne ka matlab
+    # nahi, warna beech me khaali chunk milne par data chhoot jaata hai.
+    try:
+        sheet_rows = int(getattr(ws, "row_count", 0) or 0)
+    except Exception:
+        sheet_rows = 0
+    # ⚠️ (09-Dec) TRUNCATION detect: sheet me rows_hint se zyada rows
+    #    hain to hamari read TRUNCATED hai (purani list ka merge zaroori
+    #    hai warna products gayab ho jayenge). Bina is check ke ek
+    #    complete-but-chhoti read par "len(items) < len(prev)" wala
+    #    merge DELETE ko bhi resurrect kar deta tha.
+    truncated = bool(sheet_rows and sheet_rows > rows_hint)
     # 1) ek hi bada range - LONG timeout (poora data ek call me)
     btmo = int(big_timeout or max(timeout * 4, 120))
     if gc is not None:
@@ -260,7 +272,7 @@ def _read_tab(ws, rows_hint=1100, chunk=25, timeout=30, attempts=3,
         try:
             v = ws.get_values(rng)
             if v:
-                return v, "", False, []
+                return v, "", truncated, []
         except Exception as e:
             last_err = "%s: %s" % (type(e).__name__, str(e)[:80])
             if deadline and time.time() > deadline:
@@ -274,12 +286,6 @@ def _read_tab(ws, rows_hint=1100, chunk=25, timeout=30, attempts=3,
             gc.set_timeout(int(timeout))
         except Exception:
             pass
-    # sheet ki asli row-count (agar pata ho) - usse aage padhne ka matlab
-    # nahi, warna beech me khaali chunk milne par data chhoot jaata hai.
-    try:
-        sheet_rows = int(getattr(ws, "row_count", 0) or 0)
-    except Exception:
-        sheet_rows = 0
     last_row = min(rows_hint, sheet_rows) if sheet_rows else rows_hint
     # har chunk call ka timeout - chhota rakho taaki budget me zyada
     # chunks try ho sakein (ek hung call poora budget khaali kar deti hai)
@@ -308,7 +314,7 @@ def _read_tab(ws, rows_hint=1100, chunk=25, timeout=30, attempts=3,
         if b >= last_row:
             break                           # sheet khatam
     if got_any:
-        return rows, last_err, bool(failed), failed
+        return rows, last_err, bool(failed) or truncated, failed
     return [], last_err, True, failed
 
 
@@ -378,11 +384,19 @@ def refresh(timeout=90, rows_hint=1100, merge=True, budget=None):
                              "(%s)" % (warn or "no rows")}
         merged = items
         if merge:
-            # Adhoora ya chhota read se purane products GHAB nahi hone
+            # Adhoora (partial) read se purane products GHAB nahi hone
             # chahiye - nayi list ko purani ke saath merge karte hain.
             # (naya data primary - purana sirf bache hue products deta hai)
+            #
+            # ⚠️ (09-Dec) BUG FIX: pehle `partial or len(items) < len(prev)`
+            # tha. Complete read me bhi chhoti list par merge ho jata tha
+            # -> admin ne jo product DELETE kiya tha wo CACHE se wapas
+            # aa jata tha (purane available=True ke saath) -> out-of-stock
+            # product phir se delivery boy ko assign ho jata tha!
+            # Ab merge SIRF partial (adhoori) read par hota hai -
+            # complete read me deletion ko ch hone dena hai.
             prev = _read_cache().get("items") or []
-            if prev and (partial or len(items) < len(prev)):
+            if prev and partial:
                 merged, _dropped = _merge_items(items, prev)
         data = {"items": merged, "updated": isttime.stamp(),
                 "at": time.time(), "rows": len(rows),
@@ -472,13 +486,35 @@ def status():
 
 
 def _index(items):
+    """Match index - lambe keyword pehle.
+
+    ⚠️ (09-Dec) BUG FIX: pehle `len(k) >= 3` filter tha - 1-2 char
+       keyword (jaise "TV", "AC", "3M") INDEX me hi nahi jata tha ->
+       `match()` use hi nahi kar pata tha -> `availability()` = None ->
+       order PERMANENTLY block (not_in_list) - chahe us product ka
+       C column "Yes" ho! Ab short keywords bhi index me hain, par
+       `match()` me WORD-BOUNDARY se match hote hain (substring se
+       "ac" -> "black" me bhi match ho jata - galat!).
+    """
     idx = []
     for p in items:
         k = p.get("key") or ""
-        if len(k) >= 3:                 # 1-2 char match bahut noisy hai
+        if k:                      # chhote keyword bhi include (see match)
             idx.append(p)
     idx.sort(key=lambda p: -len(p.get("key") or ""))
     return idx
+
+
+def _word_match(k, t):
+    """Short keyword ko word-boundary se match karo.
+
+    "ac" -> "black" me match NAHI hona chahiye (sirf "ac stand" me).
+    """
+    try:
+        pat = r"(?<![a-z0-9])%s(?![a-z0-9])" % re.escape(k)
+        return re.search(pat, t) is not None
+    except Exception:
+        return False
 
 
 def match(item_text, items=None, idx=None):
@@ -498,9 +534,17 @@ def match(item_text, items=None, idx=None):
         items if items is not None else products())
     for p in its:
         k = p.get("key") or ""
-        if k and k in t and k not in seen:
-            seen.add(k)
-            out.append(p)
+        if not k or k in seen:
+            continue
+        if len(k) < 3:
+            # short keyword - substring match bahut noisy hai
+            # ("ac" -> "black" me bhi match). Word-boundary use karo.
+            if not _word_match(k, t):
+                continue
+        elif k not in t:
+            continue
+        seen.add(k)
+        out.append(p)
     return out
 
 

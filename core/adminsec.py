@@ -97,7 +97,13 @@ def change_password(old_password, new_password):
     d["salt"] = salt
     d["password_changed_at"] = isttime.stamp()
     d["updated"] = isttime.stamp()
-    _write(d)
+    # ⚠️ (09-Dec) BUG FIX: `_write` ka result ignore hota tha -> disk
+    #    full / folder unwritable hone par bhi "password changed" bol
+    #    deta tha par PURANA password hi chalta raha. Ab fail loudly.
+    if not _write(d):
+        return {"ok": False,
+                "error": "Could not save the new password (storage error). "
+                         "The old password is still active."}
     return {"ok": True, "message": "The admin password was changed"}
 
 
@@ -111,7 +117,9 @@ def reset_to_new(new_password):
     d["pw_hash"] = _hash(new, salt)
     d["salt"] = salt
     d["updated"] = isttime.stamp()
-    _write(d)
+    # ⚠️ (09-Dec) same fix - storage error par success mat batao.
+    if not _write(d):
+        return {"ok": False, "error": "could not save the new password"}
     try:
         from core import auth
         cid, _ = auth.credentials()
@@ -161,7 +169,13 @@ def totp_setup():
     d = _read()
     d["pending_secret"] = secret
     d["updated"] = isttime.stamp()
-    _write(d)
+    # ⚠️ (09-Dec) agar save nahi hua to secret dikhane ka koi fayda
+    #    nahi - user set up phir se karega. Pehle "ok" bol deta tha
+    #    par secret store hi nahi hota tha (2FA setup hi fail ho jata).
+    if not _write(d):
+        return {"ok": False,
+                "error": "Could not start the 2FA setup (storage error). "
+                         "Please try again."}
     return {"ok": True, "secret": secret,
             "otpauth": "otpauth://totp/Ekart%%20Smart%%20Admin:"
                        "ekart-smart?secret=%s&issuer=Ekart%%20Smart" % secret,
@@ -181,7 +195,14 @@ def totp_enable(code):
     d.pop("pending_secret", None)
     d["totp_enabled_at"] = isttime.stamp()
     d["updated"] = isttime.stamp()
-    _write(d)
+    # ⚠️ (09-Dec) SECURITY: pehle `_write` fail hone par bhi "2FA on"
+    #    bol diya jata tha -> admin ko lagta tha 2FA lag gaya hai, par
+    #    login me TOTP maanga hi nahi jata tha (silent no-security).
+    if not _write(d):
+        d["totp_on"] = False
+        return {"ok": False,
+                "error": "Could not enable two-factor authentication "
+                         "(storage error). It is still OFF."}
     return {"ok": True, "message": "Two-factor authentication is on"}
 
 
@@ -195,7 +216,11 @@ def totp_disable(code):
     d.pop("totp_secret", None)
     d.pop("pending_secret", None)
     d["updated"] = isttime.stamp()
-    _write(d)
+    # ⚠️ (09-Dec) same fix - disable fail hua to 2FA ON hi hai.
+    if not _write(d):
+        return {"ok": False,
+                "error": "Could not disable two-factor authentication "
+                         "(storage error). It is still ON."}
     return {"ok": True, "message": "Two-factor authentication is off"}
 
 

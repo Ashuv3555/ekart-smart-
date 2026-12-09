@@ -550,49 +550,125 @@ def build_pdf(rows, title="eKart Labels", date_str=None):
     return buf.getvalue()
 
 
+def _pdf_escape(s):
+    """PDF string literal ke liye escape (latin-1 safe)."""
+    s = str(s or "")
+    s = s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    return "".join(ch if 32 <= ord(ch) < 127 else "?" for ch in s)
+
+
 def _fallback_pdf(rows):
-    """reportlab ke bina bhi ek valid PDF (plain text list)."""
-    lines = ["eKart Labels", ""]
-    for r in rows or []:
-        lines.append("%s | %s | %s | Rs %s" % (
-            r.get("shipment_id"), r.get("name") or "-",
-            r.get("pin") or "-", r.get("cod") or 0))
-    txt = "\\n".join(lines).replace("\\", "\\\\").replace("(", "\\(").replace(
-        ")", "\\)")
-    objs = [
-        "1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj",
-        "2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj",
-        "3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]"
-        "/Resources<</Font<</F1 4 0 R>>>>/Contents 5 0 R>>endobj",
-        "4 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj",
-        "5 0 obj<</Length %d>>stream\nBT /F1 9 Tf 40 750 Td (%s) Tj ET\n"
-        "endstream endobj" % (len(txt) + 40, txt),
-    ]
+    """reportlab ke bina bhi ek VALID PDF (4x4 inch, ek label per page).
+
+    ⚠️ (09-Dec) pehle ye PDF bilkul broken tha:
+       * `txt = "\\n".join(lines)` -> literal backslash-n (saare labels
+         EK line pe print hote the, "\\n" text dikhta)
+       * MediaBox 612x792 (US Letter) -> 4x4 inch thermal label nahi
+       * /Length galat (len+40 vs asli len+32) -> readers stream ko
+         corrupt maankar endstream/endobj ko data samajhte the
+       * saare rows EK hi page pe (koi label nahi, ek list)
+    Ab: 288x288 pt (= 4x4 inch), har label ka apna page, exact /Length.
+    """
+    rows = rows or []
+    if not rows:
+        rows = [{"shipment_id": "-"}]
+    objs = {}
+    page_nums = []
+    obj_num = 4
+    for _r in rows:
+        page_nums.append((obj_num, obj_num + 1))
+        obj_num += 2
+    kids = " ".join("%d 0 R" % p[0] for p in page_nums)
+    objs[1] = "<< /Type /Catalog /Pages 2 0 R >>"
+    objs[2] = "<< /Type /Pages /Kids [%s] /Count %d >>" % (kids, len(rows))
+    objs[3] = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+    for i, r in enumerate(rows):
+        pn, cn = page_nums[i]
+        lines = [
+            "eKart Labels",
+            "%s | %s | %s | Rs %s" % (r.get("shipment_id") or "-",
+                                      r.get("name") or "-",
+                                      r.get("pin") or "-",
+                                      r.get("cod") or 0),
+        ]
+        ops = ["BT", "/F1 9 Tf"]
+        y = 250.0
+        for ln in lines:
+            # har line alag Tm (text matrix) pe - newline escape nahi
+            ops.append("1 0 0 1 12 %.1f Tm (%s) Tj" % (y, _pdf_escape(ln)))
+            y -= 14.0
+        ops.append("ET")
+        stream = "\n".join(ops)
+        objs[pn] = ("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 288 288] "
+                    "/Resources << /Font << /F1 3 0 R >> >> "
+                    "/Contents %d 0 R >>" % cn)
+        objs[cn] = ("<< /Length %d >>\nstream\n%s\nendstream"
+                    % (len(stream), stream))
     out = "%PDF-1.4\n"
-    offsets = []
-    for o in objs:
-        offsets.append(len(out))
-        out += o + "\n"
+    offsets = {}
+    for num in sorted(objs):
+        offsets[num] = len(out)
+        out += "%d 0 obj\n%s\nendobj\n" % (num, objs[num])
     xref = len(out)
-    out += "xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1)
-    for off in offsets:
-        out += "%010d 00000 n \n" % off
-    out += ("trailer<</Size %d/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF"
-            % (len(objs) + 1, xref))
+    total = max(objs) + 1
+    out += "xref\n0 %d\n" % total
+    out += "0000000000 65535 f \n"
+    for num in range(1, total):
+        out += "%010d 00000 n \n" % offsets.get(num, 0)
+    out += ("trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n"
+            % (total, xref))
     return out.encode("latin-1", "replace")
 
 
 def build_zip(groups, combined=True, date_str=None):
-    """{dp_name: rows} -> ZIP bytes (1 PDF per DP + optional combined)."""
+    """groups -> ZIP bytes (1 PDF per DP + optional combined).
+
+    `groups` - dict {dp_name: rows} YA list of (name, mobile, rows).
+
+    ⚠️ (09-Dec) pehle ZIP entry sirf NAME se banti thi. Do delivery
+       boys ke same naam hone par (jaise "Ravi") doosri DP ki labels
+       OVERWRITE ho jati thi -> us DP ki labels ZIP me gayab! Ab
+       collision par mobile add hota hai (aur phir bhi collision ho
+       to number).
+    """
     date_str = date_str or datetime.now().strftime("%d-%m-%Y")
+    items = []
+    if isinstance(groups, dict):
+        for name, rows in groups.items():
+            items.append((name, "", rows))
+    else:
+        for g in groups or []:
+            if isinstance(g, (list, tuple)):
+                if len(g) >= 3:
+                    items.append((g[0], g[1], g[2]))
+                elif len(g) == 2:
+                    items.append((g[0], "", g[1]))
+            else:
+                items.append((str(g), "", []))
+    # naam ki duplicate count (collision detect)
+    counts = {}
+    for name, _mob, _rows in items:
+        b = _safe_name(name or "UNASSIGNED").lower()
+        counts[b] = counts.get(b, 0) + 1
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         all_rows = []
-        for name, rows in groups.items():
-            all_rows.extend(rows or [])
-            data = build_pdf(rows or [], title="eKart Labels - %s" % name,
+        used = set()
+        for name, mob, rows in items:
+            rows = rows or []
+            all_rows.extend(rows)
+            base = _safe_name(name or "UNASSIGNED")
+            if counts.get(base.lower(), 0) > 1 and mob:
+                base = "%s_%s" % (base, _safe_name(mob))
+            fn = "%s.pdf" % base
+            n = 1
+            while fn.lower() in used:
+                n += 1
+                fn = "%s_%d.pdf" % (base, n)
+            used.add(fn.lower())
+            data = build_pdf(rows, title="eKart Labels - %s" % name,
                              date_str=date_str)
-            z.writestr("%s.pdf" % _safe_name(name), data)
+            z.writestr(fn, data)
         if combined and all_rows:
             data = build_pdf(all_rows, title="eKart Labels - ALL",
                              date_str=date_str)

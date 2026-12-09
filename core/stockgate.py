@@ -37,11 +37,18 @@ REASON = {
     "unknown_stock": "stock status unknown (products sheet me blank)",
     "not_in_list": "product Master Data list me nahi hai",
     "no_item": "order me item name nahi hai",
+    # ⚠️ (09-Dec) naya - product list hi available nahi hai.
+    "no_data": "product list unavailable (Master Data padhi nahi ja saki)",
 }
 
 
 def policy():
     return POLICY
+
+
+def _unknown_allowed():
+    """Relaxed policy me unknown (blank item / list unavailable) allowed hai."""
+    return POLICY == "block_not_available"
 
 
 def _items():
@@ -62,6 +69,14 @@ def check_item(item_text, items=None, idx=None):
     """Item name -> {ok, reason, label, available, products}
 
     `ok=True` matlab is order ko delivery boy assign ho sakta hai.
+
+    ⚠️ (09-Dec) STRICT RULE fix - user ka rule: "sirf C='Yes' wale
+       assign ho; unknown / blank / not-in-list BLOCKED".
+       Pehle do cases galat the:
+         * item name BLANK tha -> ok=True (assign ho jata tha)
+         * product list KHAALI thi (sheet down) -> ok=True (sab assign)
+       Ab dono BLOCK hote hain (relaxed policy `block_not_available`
+       me allowed rahte hain - wo policy admin ne khud set ki ho).
     """
     if POLICY == "off":
         return {"ok": True, "reason": "", "label": "gate off",
@@ -69,16 +84,23 @@ def check_item(item_text, items=None, idx=None):
     if items is None or idx is None:
         items, idx = _items()
     if not items:
-        # ⚠️ stock data hi nahi hai - block mat karo (safety)
-        return {"ok": True, "reason": "", "label": "stock data unavailable",
+        # ⚠️ stock data hi nahi hai - strict policy me BLOCK (fail closed).
+        if _unknown_allowed():
+            return {"ok": True, "reason": "", "label": "stock data unavailable",
+                    "available": None, "products": []}
+        return {"ok": False, "reason": REASON["no_data"],
+                "label": "stock data unavailable",
                 "available": None, "products": []}
     t = str(item_text or "").strip()
     if not t:
-        # ⚠️ Item name hi nahi hai - judge karne ke liye data nahi hai.
-        #    Block nahi karte (flow na toote). Production me ye sirf 2
-        #    shipments me hota hai.
-        return {"ok": True, "reason": "", "label": "no item name",
-                "available": None, "products": []}
+        # ⚠️ Item name hi nahi hai - matlab product pata hi nahi hai ->
+        #    user ke strict rule ke hisaab se BLOCK (REASON["no_item"]
+        #    pehle define tha par KABHI use nahi hua tha!).
+        if _unknown_allowed():
+            return {"ok": True, "reason": "", "label": "no item name",
+                    "available": None, "products": []}
+        return {"ok": False, "reason": REASON["no_item"],
+                "label": "no item name", "available": None, "products": []}
     av = products.availability(t, items=items, idx=idx)
     a = av.get("available")
     if a is True:
@@ -110,7 +132,18 @@ def gate_rows(rows, item_key="item", items=None, idx=None):
     if items is None or idx is None:
         items, idx = _items()
     if not items:
-        return list(rows or []), []
+        # ⚠️ (09-Dec) product list unavailable -> strict policy me SAB
+        #    block (fail closed). Pehle sab allow ho jate the.
+        if _unknown_allowed():
+            return list(rows or []), []
+        blocked = []
+        for r in rows or []:
+            rr = dict(r)
+            rr["_stock_reason"] = REASON["no_data"]
+            rr["_stock_label"] = "stock data unavailable"
+            rr["_stock_available"] = None
+            blocked.append(rr)
+        return [], blocked
     ok_rows = []
     blocked = []
     for r in rows or []:
@@ -161,7 +194,15 @@ def gate_ids(ids, item_key="item"):
         return ids, []
     items, idx = _items()
     if not items:
-        return ids, []
+        # ⚠️ (09-Dec) product list unavailable -> strict policy me SAB
+        #    block (fail closed). Pehle sab allow ho jate the.
+        if _unknown_allowed():
+            return ids, []
+        blocked = [{"shipment_id": sid, "item": "",
+                    "_stock_reason": REASON["no_data"],
+                    "_stock_label": "stock data unavailable"}
+                   for sid in ids]
+        return [], blocked
     imap = items_for_ids(ids)
     ok = []
     blocked = []

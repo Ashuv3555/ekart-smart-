@@ -17,6 +17,7 @@ import hmac
 import json
 import os
 import secrets
+import threading
 import time
 from functools import wraps
 
@@ -247,6 +248,105 @@ def login(user_id, remember=False):
 
 def logout():
     session.clear()
+
+
+# ── LOGIN THROTTLE (brute-force protection) ─────────────────────────────
+# ⚠️ (09-Dec) BUG: pehle koi rate-limit nahi tha - `/login` aur
+#    `/api/login` par UNLIMITED attempts. Admin panel public internet
+#    par hai (public repo + Hostinger), password 8+ chars hai, TOTP
+#    optional hai -> brute force possible.
+#
+#    Ab: per-key failure counter (IP + account) + global counter.
+#    N fail -> N minute block. Successful login par counter reset.
+_FAIL_LOCK = threading.Lock()
+_FAILS = {}                     # key -> [timestamp, ...]
+_MAX_FAILS = 8                  # per key (default)
+_FAIL_WINDOW = 15 * 60         # 15 min me kitne fail count honge
+_BLOCK_SECS = 15 * 60          # block kitni der
+_GLOBAL_MAX_FAILS = 60          # total admin-key fails (kai IPs se bhi)
+_GLOBAL_BLOCK_SECS = 5 * 60
+
+
+def client_ip():
+    """Best-effort real client IP.
+
+    App nginx ke peeche unix socket par hai -> `remote_addr` har
+    request ke liye 127.0.0.1 hota hai. nginx `X-Forwarded-For` me
+    client IP + apna appended value bhejta hai, isliye LAST element
+    lete hain (spoofed header me client khud ka IP pehle rakhta hai).
+    """
+    try:
+        xff = request.headers.get("X-Forwarded-For") or ""
+        parts = [p.strip() for p in xff.split(",") if p.strip()]
+        if parts:
+            return parts[-1][:64]
+    except Exception:
+        pass
+    try:
+        return str(request.remote_addr or "?")[:64]
+    except Exception:
+        return "?"
+
+
+def _prune(now):
+    dead = []
+    for k, arr in _FAILS.items():
+        a = [t for t in arr if now - t < _FAIL_WINDOW]
+        if a:
+            _FAILS[k] = a
+        else:
+            dead.append(k)
+    for k in dead:
+        _FAILS.pop(k, None)
+
+
+def _global_admin_fails():
+    """Sirf ADMIN keys ka total (app-login fails count nahi hote -
+    warna koi app-login spam karke admin login block kar sakta tha)."""
+    return sum(len(v) for k, v in _FAILS.items() if k.startswith("admin:"))
+
+
+def throttle_check(key, max_fails=None):
+    """(blocked, seconds_left) - key block hai ya nahi."""
+    mf = _MAX_FAILS if max_fails is None else int(max_fails)
+    now = time.time()
+    with _FAIL_LOCK:
+        _prune(now)
+        arr = _FAILS.get(key) or []
+        if len(arr) >= mf:
+            left = int(_BLOCK_SECS - (now - arr[0]))
+            if left > 0:
+                return True, left
+        if key.startswith("admin:") and _global_admin_fails() >= _GLOBAL_MAX_FAILS:
+            return True, _GLOBAL_BLOCK_SECS
+    return False, 0
+
+
+def throttle_fail(key, max_fails=None):
+    """Failure record karo. (blocked, seconds_left) return karta hai."""
+    mf = _MAX_FAILS if max_fails is None else int(max_fails)
+    now = time.time()
+    with _FAIL_LOCK:
+        _prune(now)
+        arr = _FAILS.setdefault(key, [])
+        arr.append(now)
+        if len(arr) >= mf:
+            left = int(_BLOCK_SECS - (now - arr[0]))
+            if left > 0:
+                return True, left
+        if key.startswith("admin:") and _global_admin_fails() >= _GLOBAL_MAX_FAILS:
+            return True, _GLOBAL_BLOCK_SECS
+    return False, 0
+
+
+def throttle_reset(key):
+    with _FAIL_LOCK:
+        _FAILS.pop(key, None)
+
+
+def throttle_forget_all():
+    with _FAIL_LOCK:
+        _FAILS.clear()
 
 
 def wants_json():

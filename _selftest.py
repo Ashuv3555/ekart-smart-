@@ -66,6 +66,51 @@ for f in FILES:
         bad("%s -> %s" % (f, e))
 
 # â”€â”€ 2. DATA â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# -- 1b. FAKE PRODUCT LIST (stock gate ke liye) ------------------------
+# WARNING (09-Dec) stock gate ab STRICT hai - product list khaali ho ya
+# item name blank ho to assignment BLOCK ho jaati hai (user ka rule:
+# "sirf C='Yes' wale assign ho; unknown/blank/not-in-list BLOCKED").
+# Selftest me sheet OFFLINE hai (products.products() = []) -> saare
+# assignment test BLOCK ho jate. Is liye ek FAKE list lagate hain jisme
+# test items "in stock" hain. Strictness khud section 8e me test hoti hai.
+try:
+    from core import products as _prod_fake, stockgate as _sg_fake
+    _FAKE_PRODUCTS = [
+        {"keyword": "polo tshirt", "key": "polo tshirt",
+         "category": "clothes", "available": True, "qty": 5, "note": ""},
+        {"keyword": "water bottle", "key": "water bottle",
+         "category": "kitchen", "available": True, "qty": 5, "note": ""},
+        {"keyword": "test item", "key": "test item", "category": "misc",
+         "available": True, "qty": 5, "note": ""},
+        {"keyword": "normal item", "key": "normal item", "category": "misc",
+         "available": True, "qty": 5, "note": ""},
+        {"keyword": "foot patch", "key": "foot patch", "category": "misc",
+         "available": True, "qty": 5, "note": ""},
+        {"keyword": "silk briefs boxers", "key": "silk briefs boxers",
+         "category": "misc", "available": True, "qty": 5, "note": ""},
+    ]
+    _prod_fake.products = lambda max_age=None: list(_FAKE_PRODUCTS)
+    _sg_fake._IDX_CACHE["at"] = 0.0
+    _sg_fake._IDX_CACHE["items"] = None
+    _sg_fake._IDX_CACHE["idx"] = None
+    # Test fixture shipments (data/shipments.json - gitignored) me
+    # item_names nahi hai. Strict gate unhe BLOCK kar deta hai, jo
+    # ASSIGNMENT ke logic test ko bekaar kar deta hai. Is liye test
+    # harness me sirf BLANK item ko allow karte hain - real gate
+    # (non-blank item) apna kaam karta rehta hai, aur strictness
+    # section 8e me REAL function se test hoti hai.
+    _sg_fake._real_check_item = _sg_fake.check_item
+
+    def _selftest_check_item(item_text, items=None, idx=None):
+        if not str(item_text or "").strip():
+            return {"ok": True, "reason": "", "label": "test fixture",
+                    "available": True, "products": []}
+        return _sg_fake._real_check_item(item_text, items=items, idx=idx)
+
+    _sg_fake.check_item = _selftest_check_item
+except Exception as _e8b:
+    bad("fake product list install -> %s" % _e8b)
+
 section("2. DATA FILES")
 DATA = os.path.join(ROOT, "data")
 ship_p = os.path.join(DATA, "shipments.json")
@@ -1109,9 +1154,12 @@ try:
             _saved_dict.append(dict(a)),
             a)[-1]
         _res = _adv.assign_rows([
-            {"shipment_id": "AA0000000001", "pincode": "722150"},
-            {"shipment_id": "AA0000000002", "pincode": "722151"},
-            {"shipment_id": "AA0000000003", "pincode": "722150"}],
+            {"shipment_id": "AA0000000001", "pincode": "722150",
+             "item": "Polo TShirt"},
+            {"shipment_id": "AA0000000002", "pincode": "722151",
+             "item": "Polo TShirt"},
+            {"shipment_id": "AA0000000003", "pincode": "722150",
+             "item": "Polo TShirt"}],
             by="selftest")
         _a = _saved_dict[-1] if _saved_dict else {}
         if (_res["assigned"] == 3 and _res["pincode_hits"] == 2
@@ -5335,17 +5383,36 @@ try:
         else:
             bad("stock gate rows -> ok=%s blocked=%s"
                 % ([r["shipment_id"] for r in _ok8e], _bl8e))
-        # SAFETY: product list khaali -> kuch block nahi hona chahiye
+        # BLANK item name -> bhi BLOCK (user ka rule: blank BLOCKED)
+        _c8j = _sg8e._real_check_item("")
+        if (not _c8j.get("ok")
+                and "item name" in (_c8j.get("reason") or "").lower()):
+            ok("stock gate STRICT -> item name blank ho to BLOCK")
+        else:
+            bad("stock gate strict blank item -> %s" % _c8j)
+        # STRICT (09-Dec): product list KHAALI ho to sab BLOCK (fail closed)
+        # ⚠️ Pehle yahan "allow" hota tha - sheet down hone par out-of-stock
+        #    orders bhi delivery boy ko assign ho jate the.
         _prod8e.products = lambda max_age=None: []
         _sg8e._IDX_CACHE["at"] = 0.0
         _sg8e._IDX_CACHE["items"] = None
         _sg8e._IDX_CACHE["idx"] = None
-        _c8i = _sg8e.check_item("Water Bottle")
-        if _c8i.get("ok"):
-            ok("stock gate SAFETY -> product list khaali ho to block nahi "
-               "(assignment chalta rahe)")
+        _c8i = _sg8e._real_check_item("Water Bottle")
+        if (not _c8i.get("ok")
+                and "unavailable" in (_c8i.get("reason") or "").lower()):
+            ok("stock gate STRICT -> product list khaali ho to BLOCK "
+               "(fail closed, assignment nahi tootega par out-of-stock "
+               "assign nahi hoga)")
         else:
-            bad("stock gate safety -> %s" % _c8i)
+            bad("stock gate strict empty-list -> %s" % _c8i)
+        _ok8i, _bl8i = _sg8e.gate_rows(
+            [{"shipment_id": "S1", "item": "Polo TShirt"}], item_key="item")
+        if not _ok8i and len(_bl8i) == 1:
+            ok("stock gate STRICT -> product list khaali to gate_rows sab "
+               "block karta hai")
+        else:
+            bad("stock gate strict empty-list rows -> ok=%s blocked=%s"
+                % (_ok8i, _bl8i))
         _prod8e.products = lambda max_age=None: list(_fake_items8e)
         _sg8e._IDX_CACHE["at"] = 0.0
         _sg8e._IDX_CACHE["items"] = None

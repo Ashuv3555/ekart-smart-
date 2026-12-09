@@ -87,7 +87,12 @@ def enqueue(kind, payload=None, note=""):
         d["items"] = items
         d["count"] = len(items)
         d["updated"] = _stamp()
-        _write(d)
+        # ⚠️ (09-Dec) BUG FIX: `_write` fail hone par bhi "ok" bol
+        #    diya jata tha -> queued item turant gayab (retry kabhi
+        #    hota hi nahi).
+        if not _write(d):
+            return {"ok": False,
+                    "error": "Could not save the queue item (storage error)."}
     return {"ok": True, "item": item}
 
 
@@ -115,7 +120,9 @@ def clear_done():
         items = [i for i in (d.get("items") or []) if i.get("state") != "done"]
         d["items"] = items
         d["count"] = len(items)
-        _write(d)
+        if not _write(d):
+            return {"ok": False,
+                    "error": "Could not clear the queue (storage error)."}
     return {"ok": True, "remaining": len(items)}
 
 
@@ -182,7 +189,11 @@ def pump(max_items=20):
         d["items"] = all_items
         d["count"] = len(all_items)
         d["updated"] = _stamp()
-        _write(d)
+        # ⚠️ (09-Dec) same fix - pump ka result save nahi hua to
+        #    item state (done/failed/attempts) turant revert ho jata.
+        if not _write(d):
+            return {"ok": False,
+                    "error": "Could not save the queue (storage error)."}
     return {"ok": True, "processed": len(due), "done": done, "retry": retry}
 
 

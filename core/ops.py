@@ -110,6 +110,22 @@ def _stamp():
     return isttime.stamp()
 
 
+def _s(v):
+    """Koi bhi value -> safe string (dict/list/int par crash nahi).
+
+    ⚠️ (09-Dec) JSON body me int/dict aa sakta hai -> `.strip()`
+    AttributeError -> 500 crash. Ye helper har user-input string
+    field par laga hai.
+    """
+    if v is None or isinstance(v, bool):
+        return ""
+    if isinstance(v, str):
+        return v.strip()
+    if isinstance(v, (int, float)):
+        return str(v).strip()
+    return ""
+
+
 def norm_mobile(m):
     d = re.sub(r"\D", "", str(m or ""))
     if len(d) == 10:
@@ -146,12 +162,12 @@ def log_call(tracking_id, by="", name="", feedback="", customer_mobile="",
     rec = {
         "at": _stamp(),
         "by": norm_mobile(by),
-        "name": (name or "").strip(),
-        "feedback": (feedback or "").strip(),
+        "name": _s(name),
+        "feedback": _s(feedback),
         "customer_mobile": norm_mobile(customer_mobile),
-        "landmark": (landmark or "").strip(),
-        "alt_address": (alt_address or "").strip(),
-        "outcome": (outcome or "").strip(),
+        "landmark": _s(landmark),
+        "alt_address": _s(alt_address),
+        "outcome": _s(outcome),
     }
     if extra:
         rec["extra"] = extra
@@ -223,12 +239,12 @@ def set_status(tracking_id, status=STATUS_CALLED, outcome="", by="",
     sid = str(tracking_id or "").strip()
     if not sid:
         return {"ok": False, "error": "tracking id is required"}
-    st = (status or STATUS_CALLED).strip().lower()
+    st = _s(status).lower() or STATUS_CALLED
     if st not in ALL_STATUSES:
         st = STATUS_CALLED
-    rec = {"status": st, "outcome": (outcome or "").strip(),
-           "by": norm_mobile(by), "name": (name or "").strip(),
-           "note": (note or "").strip(), "at": _stamp()}
+    rec = {"status": st, "outcome": _s(outcome),
+           "by": norm_mobile(by), "name": _s(name),
+           "note": _s(note), "at": _stamp()}
     with _lock:
         data = _read(STATUS_FILE, {})
         m = data.get("status") or {}

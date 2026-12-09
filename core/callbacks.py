@@ -94,7 +94,13 @@ def add(tracking_id, due_at="", tc="", note="", by="admin"):
                "note": str(note or "").strip(), "by": by,
                "status": STATUS_OPEN, "created": _stamp(), "done_at": ""}
         items.append(rec)
-        _write({"updated": _stamp(), "count": len(items), "callbacks": items})
+        # ⚠️ (09-Dec) BUG FIX: `_write` fail hone par bhi "ok" bol
+        #    diya jata tha -> callback turant gayab (admin ko pata hi
+        #    nahi chala ki reminder schedule hua ya nahi).
+        if not _write({"updated": _stamp(), "count": len(items),
+                       "callbacks": items}):
+            return {"ok": False,
+                    "error": "Could not save the callback (storage error)."}
     return {"ok": True, "callback": rec}
 
 
@@ -110,8 +116,11 @@ def complete(cb_id, by=""):
                 hit = r
                 break
         if hit:
-            _write({"updated": _stamp(), "count": len(items),
-                    "callbacks": items})
+            if not _write({"updated": _stamp(), "count": len(items),
+                           "callbacks": items}):
+                return {"ok": False,
+                        "error": "Could not save the callback "
+                                 "(storage error)."}
     if not hit:
         return {"ok": False, "error": "callback not found"}
     return {"ok": True, "callback": hit}
@@ -123,8 +132,11 @@ def remove(cb_id):
         keep = [r for r in items if str(r.get("id")) != str(cb_id)]
         removed = len(items) - len(keep)
         if removed:
-            _write({"updated": _stamp(), "count": len(keep),
-                    "callbacks": keep})
+            if not _write({"updated": _stamp(), "count": len(keep),
+                           "callbacks": keep}):
+                return {"ok": False,
+                        "error": "Could not remove the callback "
+                                 "(storage error)."}
     return {"ok": removed > 0, "removed": removed}
 
 

@@ -4,3 +4,6 @@ gspread>=5.12,<7.0
 # relay challenge ke liye AES (optional - app ka pure-python fallback bhi hai)
 pycryptodome>=3.19,<4.0
 requests>=2.28,<3.0
+# label PDF (4x4 inch thermal label + barcode) - bina iske plain-text
+# fallback chalta hai (labels.py::_fallback_pdf)
+reportlab>=4.0,<5.0
