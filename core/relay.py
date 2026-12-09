@@ -21,6 +21,14 @@ import ssl
 import threading
 import time
 import urllib.error
+
+try:
+    from core import paths
+except Exception:                                   # pragma: no cover
+    try:
+        from . import paths                          # type: ignore
+    except Exception:
+        paths = None                                # type: ignore
 import urllib.parse
 import urllib.request
 
@@ -66,11 +74,81 @@ CONNECT_TIMEOUT = float(os.environ.get("EKART_RELAY_CONNECT_TIMEOUT", "5"))
 
 # Circuit breaker - mar gaya relay 120s ke liye skip (uske baad 1 probe).
 DEAD_TTL = float(os.environ.get("EKART_RELAY_DEAD_TTL", "120"))
+# ⚠️ (09-Dec) CONNECT-failure (blackhole / suspended hosting) wale relay
+#    ke liye TTL LONGA. 120s ka TTL har 2 min me ek 5s ka blackhole probe
+#    karata tha -> /api/status random 5s. Blackholed host 2 min me wapas
+#    nahi aata - 30 min ka skip sahi hai (aur disk par persist bhi).
+DEAD_TTL_LONG = float(os.environ.get("EKART_RELAY_DEAD_TTL_LONG", "1800"))
 
 _TEST_COOKIES = {}
 
 # host -> last failure epoch (circuit breaker)
 _DEAD = {}
+
+# ⚠️ (09-Dec) Circuit breaker ka state RAM me rehne se har app restart
+#    par RESET ho jata tha (Hostinger ~45 min me app restart karta hai).
+#    Uske turant baad /api/status = 5+ s (dead standby ka poora connect
+#    timeout) - user ko "Loading..." dikhta raha.
+#    Ab state DISK par persist hoti hai -> restart ke baad bhi pata hai
+#    kaunsa relay mar chuka hai.
+_DEAD_FILE = None
+try:
+    if paths is not None:
+        _DEAD_FILE = os.path.join(paths.PRIVATE_DIR, "relay_dead.json")
+except Exception:
+    _DEAD_FILE = None
+
+_DEAD_LOCK = threading.RLock()
+
+
+def _load_dead():
+    """Circuit breaker state disk se load (restart-safe)."""
+    if not _DEAD_FILE or not os.path.exists(_DEAD_FILE):
+        return
+    try:
+        with open(_DEAD_FILE, encoding="utf-8") as f:
+            d = json.load(f) or {}
+        now = time.time()
+        with _DEAD_LOCK:
+            for h, e in (d or {}).items():
+                if isinstance(e, (int, float)):
+                    e = {"at": float(e), "ttl": DEAD_TTL}
+                try:
+                    at = float(e.get("at") or 0)
+                    ttl = float(e.get("ttl") or DEAD_TTL)
+                except Exception:
+                    continue
+                # expired entries load nahi karte
+                if now - at < ttl:
+                    _DEAD[h] = {"at": at, "ttl": ttl}
+    except Exception:
+        pass
+
+
+def _save_dead():
+    """Circuit breaker state disk par save (best effort)."""
+    if not _DEAD_FILE:
+        return
+    try:
+        now = time.time()
+        with _DEAD_LOCK:
+            d = {}
+            for h, e in _DEAD.items():
+                if isinstance(e, (int, float)):
+                    e = {"at": float(e), "ttl": DEAD_TTL}
+                if now - float(e.get("at") or 0) < float(e.get("ttl")
+                                                        or DEAD_TTL):
+                    d[h] = {"at": e.get("at"), "ttl": e.get("ttl")}
+        os.makedirs(os.path.dirname(_DEAD_FILE), exist_ok=True)
+        tmp = _DEAD_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f)
+        os.replace(tmp, _DEAD_FILE)
+    except Exception:
+        pass
+
+
+_load_dead()
 
 
 class RelayError(RuntimeError):
@@ -334,7 +412,7 @@ def _host(url):
         return url
 
 
-def _post_once(url, payload, timeout, cookie=""):
+def _post_once(url, payload, timeout, cookie="", connect_timeout=None):
     data = json.dumps(payload).encode()
     headers = {"Content-Type": "application/json", "User-Agent": UA,
                "Accept": "application/json, text/plain, */*"}
@@ -342,19 +420,22 @@ def _post_once(url, payload, timeout, cookie=""):
         headers["Cookie"] = "__test=" + cookie
     host = _host(url)
     sess = _session(host)
+    cto = float(connect_timeout or CONNECT_TIMEOUT)
     if sess is not None:
         # keep-alive: connection reuse -> per-call overhead ~0.15s (pehle ~0.6s)
         # (connect, read) - dead host connect pe hi mar jata hai (8s),
         # read ka pura timeout healthy host ke liye milta hai.
+        # ⚠️ (09-Dec) `connect_timeout` override - mar gaye relay ka
+        #    chhota connect timeout (health probe fast).
         r = sess.post(url, data=data, headers=headers,
-                      timeout=(CONNECT_TIMEOUT, timeout))
+                      timeout=(cto, timeout))
         return r.text
     req = urllib.request.Request(url, data=data, headers=headers)
     with _urlopen(req, timeout) as r:
         return r.read().decode("utf-8", "replace")
 
 
-def post(url, payload, timeout=120, retries=3):
+def post(url, payload, timeout=120, retries=3, connect_timeout=None):
     """POST JSON -> dict (activity log ke saath).
 
     Har relay call ka (host, action, time, ok/error) `core/actlog` me
@@ -368,7 +449,7 @@ def post(url, payload, timeout=120, retries=3):
     except Exception:
         pass
     try:
-        r = _post_inner(url, payload, timeout, retries)
+        r = _post_inner(url, payload, timeout, retries, connect_timeout)
     except Exception as e:
         try:
             from core import actlog
@@ -386,7 +467,7 @@ def post(url, payload, timeout=120, retries=3):
     return r
 
 
-def _post_inner(url, payload, timeout=120, retries=3):
+def _post_inner(url, payload, timeout=120, retries=3, connect_timeout=None):
     """POST JSON -> dict. Challenge solve + retry + fallback URLs."""
     import urllib.parse
     last_err = ""
@@ -394,14 +475,15 @@ def _post_inner(url, payload, timeout=120, retries=3):
         host = _host(url)
         ck = _TEST_COOKIES.get(host)
         try:
-            txt = _post_once(url, payload, timeout, ck or "")
+            txt = _post_once(url, payload, timeout, ck or "",
+                             connect_timeout=connect_timeout)
         except Exception as e:
             last_err = "%s: %s" % (type(e).__name__, e)
             # ⚠️ Connect timeout (dead host / blocked datacenter IP) ka
             # turant retry bekaar hai - wahi host phir se 5s jhelega.
             # Circuit breaker ko chance do: mark karke turant return.
             if _is_connect_error(e):
-                _mark_dead(url)
+                _mark_dead(url, long=True)
                 raise RelayError("relay %s unreachable (%s)"
                                  % (host, last_err), connect=True)
             if attempt < retries - 1:
@@ -425,7 +507,7 @@ def _post_inner(url, payload, timeout=120, retries=3):
         # ⚠️ Hosting ka "domain suspended" page -> relay ka PHP nahi chala.
         #    Turant dead mark karo (har call me 50 KB HTML download na ho).
         if _looks_broken(txt):
-            _mark_dead(url)
+            _mark_dead(url, long=True)
             raise RelayError("relay %s SUSPENDED/broken (%s)"
                              % (host, (txt or "")[:120].replace("\n", " ")),
                              connect=True)
@@ -433,7 +515,7 @@ def _post_inner(url, payload, timeout=120, retries=3):
         time.sleep(2)
     if last_err.startswith("non-json") or last_err == "bad json":
         # non-JSON / broken JSON -> endpoint kharab hai -> dead mark
-        _mark_dead(url)
+        _mark_dead(url, long=True)
         raise RelayError("relay %s broken (%s)" % (_host(url), last_err),
                          connect=True)
     raise RelayError("relay %s failed (%s)" % (_host(url), last_err),
@@ -533,7 +615,9 @@ def post_all(payload, timeout=60, retries=2, probe=False, post_retries=2,
                 hit = r
                 break
         if hit is None:
-            hit = {"_error": "relay skipped (recently unreachable)"}
+            hit = {"_error": "skipped - relay abhi dead hai (circuit "
+                             "breaker), agli probe %s s baad"
+                             % int(DEAD_TTL_LONG)}
         out.append((u, hit))
     return out
 
@@ -598,19 +682,58 @@ def post_any_with_session(payload, timeout=120, retries=2, need=None):
 
 
 # ── circuit breaker ─────────────────────────────────────────────────────
-def _mark_dead(url):
-    _DEAD[_host(url)] = time.time()
+def _mark_dead(url, long=False):
+    """Relay ko dead mark karo (circuit breaker).
+
+    `long=True` -> connect-failure / suspended hosting (host wapas
+    jaldi nahi aayega) -> lamba TTL.
+    """
+    h = _host(url)
+    with _DEAD_LOCK:
+        _DEAD[h] = {"at": time.time(),
+                    "ttl": DEAD_TTL_LONG if long else DEAD_TTL}
+    _save_dead()
 
 
 def _mark_alive(url):
-    _DEAD.pop(_host(url), None)
+    with _DEAD_LOCK:
+        if _DEAD.pop(_host(url), None) is not None:
+            _save_dead()
+
+
+def _dead_entry(host):
+    """host ka dead entry (dict) ya None."""
+    with _DEAD_LOCK:
+        e = _DEAD.get(host)
+    if not e:
+        return None
+    # purana format (float) bhi support - aise hi upgrade ho raha hai
+    if isinstance(e, (int, float)):
+        return {"at": float(e), "ttl": DEAD_TTL}
+    return e
+
+
+def _is_dead_entry(host):
+    e = _dead_entry(host)
+    if not e:
+        return False
+    return (time.time() - float(e.get("at") or 0)) < float(
+        e.get("ttl") or DEAD_TTL)
 
 
 def dead_hosts():
     """Abhi dead (skipped) hosts + kitne second pehle mar gaye."""
     now = time.time()
-    return {h: round(now - t, 1) for h, t in _DEAD.items()
-            if now - t < DEAD_TTL}
+    out = {}
+    with _DEAD_LOCK:
+        items = list(_DEAD.items())
+    for h, e in items:
+        if isinstance(e, (int, float)):
+            e = {"at": float(e), "ttl": DEAD_TTL}
+        age = now - float(e.get("at") or 0)
+        if age < float(e.get("ttl") or DEAD_TTL):
+            out[h] = round(age, 1)
+    return out
 
 
 def relay_states():
@@ -619,10 +742,10 @@ def relay_states():
     out = []
     for i, u in enumerate(RELAY_URLS):
         h = _host(u)
-        t = _DEAD.get(h)
+        e = _dead_entry(h)
         dead_for = 0.0
-        if t and now - t < DEAD_TTL:
-            dead_for = now - t
+        if e and _is_dead_entry(h):
+            dead_for = now - float(e.get("at") or 0)
         out.append({"url": u, "host": h,
                     "role": "primary" if i == 0 else "standby",
                     "dead": bool(dead_for),
@@ -632,8 +755,7 @@ def relay_states():
 
 def _is_dead(url):
     """Ye relay abhi dead maana gaya hai? (circuit breaker window me)"""
-    t = _DEAD.get(_host(url))
-    return bool(t and (time.time() - t) < DEAD_TTL)
+    return _is_dead_entry(_host(url))
 
 
 def _alive_urls(urls=None):
@@ -641,17 +763,47 @@ def _alive_urls(urls=None):
     urls = list(urls if urls is not None else RELAY_URLS)
     if not urls:
         return []
-    now = time.time()
     out = []
     for u in urls:
-        t = _DEAD.get(_host(u))
-        if t and now - t < DEAD_TTL:
+        if _is_dead_entry(_host(u)):
             continue
         out.append(u)
     if not out:
         # sab dead maane gaye - ek ko phir try karo (wapas aa sakta hai)
         return urls[:1]
     return out
+
+
+def _post_accepts_5(fn):
+    """Ye callable 5 positional args (connect_timeout) accept karta hai?
+
+    ⚠️ (09-Dec) `post` ko naya `connect_timeout` param mila. Koi test /
+       plugin jo purana 4-arg signature monkey-patch karta hai wo
+       TypeError dega - is liye signature check karke fallback chalta
+       hai (exception message fragile hota hai).
+    """
+    try:
+        import inspect
+        sig = inspect.signature(fn)
+        params = list(sig.parameters.values())
+        # 5 positional accept karne wale: 4 required + 1 optional
+        pos = [p for p in params
+               if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+        if len(pos) >= 5:
+            return True
+        # *args wala -> accept karega
+        if any(p.kind == p.VAR_POSITIONAL for p in params):
+            return True
+        return False
+    except Exception:
+        return True          # inspect fail -> assume modern signature
+
+
+def _call_post(url, payload, timeout, post_retries, connect_timeout=None):
+    """`post()` call with backward-compatible signature."""
+    if _post_accepts_5(post):
+        return post(url, payload, timeout, post_retries, connect_timeout)
+    return post(url, payload, timeout, post_retries)
 
 
 def _post_parallel(urls, payload, timeout, first_ok=False, post_retries=2,
@@ -672,10 +824,16 @@ def _post_parallel(urls, payload, timeout, first_ok=False, post_retries=2,
         return res
     ex = ThreadPoolExecutor(max_workers=min(4, len(urls)))
     try:
-        futs = {ex.submit(post, u, payload,
+        futs = {ex.submit(_call_post, u, payload,
                           (dead_timeout if (dead_timeout and _is_dead(u))
                            else timeout),
-                          post_retries): u
+                          post_retries,
+                          # ⚠️ (09-Dec) dead relay ka CONNECT timeout bhi
+                          #    chhota - pehle sirf read timeout chhota hota
+                          #    tha, connect poora 5s lagta tha (blackhole
+                          #    host). Ab dead relay par total ~2.5s.
+                          (dead_timeout if (dead_timeout and _is_dead(u))
+                           else None)): u
                 for u in urls}
         pending = set(futs)
         while pending:

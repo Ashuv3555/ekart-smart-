@@ -2445,7 +2445,11 @@ def client_status(timeout=25):
 
 
 _HEALTH_CACHE = {"d": None, "at": 0.0}
-_HEALTH_TTL = float(os.environ.get("EKART_RELAY_HEALTH_TTL", "12") or 12)
+# ⚠️ (09-Dec) TTL 12s -> 30s. Health screen har kholne par ek live
+#    probe chalta tha; VPN laptop band hone par har probe 5s leta tha
+#    (user ko "Loading..." dikhta raha). 30s cache se screen turant
+#    khulta hai, data max 30s purana hota hai (acceptable for health).
+_HEALTH_TTL = float(os.environ.get("EKART_RELAY_HEALTH_TTL", "30") or 30)
 _HEALTH_LOCK = threading.RLock()
 
 
@@ -2456,12 +2460,15 @@ def relay_health(timeout=12):
     dobara probe nahi karte (warna har page load 5-12s lagta). Uska
     status cache se report hota hai - 120s baad wapas probe hota hai.
 
-    ⚠️ (09-Dec) PERF: do fixes -
+    ⚠️ (09-Dec) PERF: teen fixes -
        1) recently MAR GAYE relay ko chhota timeout (2.5 s) - pehle uska
           full timeout (12 s) har probe me lagta tha -> /api/status 5 s
           tak atak jata tha (byethost fallback suspended hai).
-       2) poora result 12 s cache hota hai - Relay Health screen kholne
+       2) poora result 30 s cache hota hai - Relay Health screen kholne
           par dobara probe nahi hota.
+       3) circuit breaker state DISK par persist hoti hai (relay.py)
+          - app restart ke baad bhi pata hai kaunsa relay mar chuka
+          hai, warna har restart ke baad pehla probe 5s leta.
     """
     now = time.time()
     with _HEALTH_LOCK:
