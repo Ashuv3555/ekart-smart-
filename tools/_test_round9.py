@@ -295,6 +295,49 @@ _a2 = leads.assignments()
 ok("stale hub-DP ignore hua (roster wala DP mila)",
    (_a2.get("GUARD_SHIP_1") or {}).get("dp") == DP_MOB, _a2)
 
+print("\n=== 3c) import-sheet: SAARE pincodes save hone chahiye ===")
+# (BUG: pehle har pincode par save_area(pincodes=[pin]) -> sirf LAST
+#  pincode bachta tha)
+from core import dpareas as _dpa  # noqa: E402
+
+_imp_saved = leads.import_pincode_map_from_sheet
+leads.import_pincode_map_from_sheet = lambda timeout=60: {
+    "ok": True, "count": 3,
+    "map": {"110059": {"user": "x", "mobile": DP_MOB},
+            "110078": {"user": "x", "mobile": DP_MOB},
+            "110075": {"user": "x", "mobile": DP_MOB}}}
+try:
+    _r = _c.post("/api/dpareas/import-sheet", json={})
+    _b = _r.get_json() or {}
+    ok("/api/dpareas/import-sheet 200", _r.status_code == 200, _r.status_code)
+    _pm = _dpa.pincode_map()
+    _got = sorted(p for p, m in _pm.items() if m == DP_MOB)
+    ok("teeno pincodes save hue (sirf last nahi)",
+       len(_got) >= 3, _got)
+    ok("imported count = 3", _b.get("imported") == 3, _b)
+finally:
+    leads.import_pincode_map_from_sheet = _imp_saved
+
+print("\n=== 3d) auto_assign - stock gate error par FAIL-CLOSED ===")
+import core.stockgate as _sg  # noqa: E402
+
+_gate_saved = _sg.gate_rows
+_sg.gate_rows = lambda *a, **k: (_ for _ in ()).throw(
+    RuntimeError("simulated gate failure"))
+try:
+    leads.save_assignments({})
+    _res = leads.auto_assign(
+        [{"shipment_id": "GATE_FAIL_1", "delivery_pincode": "110078",
+          "status": "Undelivered", "delivery_hub": "H1",
+          "item_names": "Widget A"}], by="test")
+    _a3 = leads.assignments()
+    ok("gate error par koi assignment nahi hui",
+       not _a3.get("GATE_FAIL_1"), _a3)
+    ok("gate error report hua",
+       (_res.get("stock_blocked") or 0) >= 1, _res)
+finally:
+    _sg.gate_rows = _gate_saved
+
 print("\nROUND 9: PASS=%d FAIL=%d" % (PASS, FAIL))
 shutil.rmtree(TMP, ignore_errors=True)
 sys.exit(1 if FAIL else 0)

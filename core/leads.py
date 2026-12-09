@@ -1017,8 +1017,20 @@ def auto_assign(shipment_rows, by="admin", use_pincode=True):
     try:
         from core import stockgate
         rows, blocked = stockgate.gate_rows(rows, item_key="item_names")
-    except Exception:
+    except Exception as e:
+        # ⚠️ (10-Dec) FAIL-CLOSED (bulkassign / advance ke jaisa).
+        #    Pehle `except: blocked = []` se gate error par sab rows
+        #    ASSIGN ho jaate the (out-of-stock bhi) - user ka strict
+        #    rule: unknown / blank / not-in-list BLOCKED.
+        _gate_err = "%s: %s" % (type(e).__name__, str(e)[:120])
         blocked = []
+        for _r in (rows or []):
+            _rr = dict(_r)
+            _rr["_stock_reason"] = "stock gate error"
+            _rr["_stock_label"] = _gate_err
+            _rr["_stock_available"] = None
+            blocked.append(_rr)
+        rows = []
     blocked_by = {}
     for _b in blocked:
         _k = _b.get("_stock_reason") or "blocked"

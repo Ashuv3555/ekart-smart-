@@ -8242,6 +8242,24 @@ async function stockGateCleanup() {
     const r = await leadAction('/api/team/sheet', {}, 'Team imported');
     if (r) loadLeads();
   };
+  // (10-Dec) DP names - sheet se ONE-TIME import (phir local snapshot)
+  const teamDpNames = $('#teamDpNamesBtn');
+  if (teamDpNames) teamDpNames.onclick = async () => {
+    teamDpNames.disabled = true;
+    try {
+      const r = await api('/api/team/import-dp-names', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: '{}'
+      });
+      if (!r || !r.ok) throw new Error((r && r.error) || 'import fail');
+      toast('DP names imported: ' + (r.count || 0), 'ok');
+      loadLeads();
+    } catch (e) {
+      toast('DP names import fail: ' + e.message, 'bad');
+    } finally {
+      teamDpNames.disabled = false;
+    }
+  };
   // ── Team: cached sheet snapshot import (09-Dec) ────────────────────────
   // Google sheet READ down ho tab bhi team members add karne ka rasta.
   const teamCacheRows = [];

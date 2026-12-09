@@ -1397,6 +1397,12 @@ def api_dpareas_import_sheet():
         skipped = []
         if r.get("ok"):
             roster = set(m["mobile"] for m in leads.team())
+            # ⚠️ (10-Dec) BUG FIX: pehle har pincode par alag
+            #    `save_area(mob, pincodes=[pin])` call hota tha aur
+            #    save_area() poora list REPLACE karta hai -> import ke
+            #    baad har DP ke paas sirf LAST pincode bachta.
+            #    Ab: pehle sab pincodes accumulate, phir EK call.
+            per_dp = {}
             for pin, rec in (r.get("map") or {}).items():
                 mob = re.sub(r"\D", "", str((rec or {}).get("mobile") or ""))
                 if len(mob) == 12 and mob.startswith("91"):
@@ -1406,8 +1412,13 @@ def api_dpareas_import_sheet():
                 if mob not in roster:
                     skipped.append(mob)
                     continue
-                _dp.save_area(mob, pincodes=[pin])
-                n += 1
+                per_dp.setdefault(mob, []).append(str(pin).strip())
+            for mob, pins in per_dp.items():
+                _pins = sorted(set(p for p in pins if p))
+                _old = set((_dp.area_map().get(mob) or {}).get("pincodes") or [])
+                _all = sorted(_old | set(_pins))
+                _dp.save_area(mob, pincodes=_all)
+                n += len(_pins)
         return jsonify({"ok": True, "imported": n, "skipped_not_in_team":
                         len(set(skipped)), "sheet_rows": r.get("count") or 0,
                         "error": r.get("error") or ""})
@@ -2796,6 +2807,21 @@ def api_team_sheet():
 # Google values-READ down hai - live sheet se team import nahi ho raha.
 # Server par LOCAL snapshot (private/label_sheet_cache.json - "login" tab)
 # se team dikhaya jata hai (sirf mobile + name + active - password nahi).
+@app.route("/api/team/import-dp-names", methods=["POST"])
+def api_team_import_dp_names():
+    """Delivery_partners tab se DP names EK BAAR import (admin button).
+
+    ⚠️ (10-Dec) USER RULE: "Google Sheet se sirf ONE-TIME reference".
+       Iske baad sirf local snapshot (private/dp_names.json) use hoga -
+       har request par sheet NAHI padha jayega.
+    """
+    try:
+        return jsonify(leads.import_dp_names_from_sheet())
+    except Exception as e:
+        return jsonify({"ok": False, "error": "%s: %s"
+                        % (type(e).__name__, str(e)[:200])}), 502
+
+
 @app.route("/api/team/sheet-cache", methods=["GET"])
 def api_team_sheet_cache():
     try:
