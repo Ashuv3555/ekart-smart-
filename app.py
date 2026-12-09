@@ -38,7 +38,8 @@ from core import (advance, adminsec, allbagids, appupdate, auth, backup,
                    callbacks, capacity, contact, contact_bulk, crashes,
                    dailysummary, delivery, dpareas, exporter, export_job,
                    ingest, jobs, leads, ops, pincodes, purge,
-                   queues, relay, retryq, settings, sheets_mirror, sq, store,
+                   queues, refreshstatus, relay, retryq, settings,
+                   sheets_mirror, sq, store,
                    tms)
 from core import actlog
 from core import products as products_mod
@@ -48,9 +49,12 @@ from core import isttime
 # Hostinger ke LiteSpeed front proxy ka hard timeout ~60 second hai (uske
 # baad apna HTML 504 page bhejta hai -> browser JSON parse nahi kar pata).
 # Isliye har search ko usse pehle complete karna zaroori hai - jo data time
-# bache me mil gaya wahi return karte hain. Budget 40 s: TMS ke liye 40 s,
-# merge/save + JSON render ke liye bhi ~15 s bacha (60 s cutoff se pehle).
-SEARCH_BUDGET_SEC = int(os.environ.get("EKART_SEARCH_BUDGET_SEC", "40"))
+# bache me mil gaya wahi return karte hain.
+# ⚠️ (09-Dec) Budget 40 s -> 35 s. Reason: VPN check + merge + JSON render
+#    + relay poll ka overshoot mila kar 52 s (front.php cutoff) cross kar
+#    raha tha -> LiteSpeed HTML 503/504 page. 35 s me poora response
+#    ~45 s me aata hai (cutoff se 7+ s pehle).
+SEARCH_BUDGET_SEC = int(os.environ.get("EKART_SEARCH_BUDGET_SEC", "35"))
 
 app = Flask(__name__, template_folder="templates", static_folder="static")
 app.config["JSON_SORT_KEYS"] = False
@@ -763,6 +767,11 @@ def api_smart_search():
         return jsonify({"ok": False,
                         "error": "A telecaller mobile number is required to fetch "
                                  "the bridge number (or save it in Settings)"}), 400
+    # ⚠️ (09-Dec) Deadline PEHLE set karo - VPN check (2-12 s) bhi
+    #    search budget me count hona chahiye. Warna total request
+    #    (vpn check + 40 s search) 52 s cross kar leti thi -> front.php
+    #    ka 52 s cutoff toot'ta tha -> LiteSpeed HTML 503/504 page.
+    deadline = time.time() + SEARCH_BUDGET_SEC
     # VPN laptop check (2-3 sec) - VPN OFF hua to job pending reh jata hai
     vr = tms.vpn_ready()
     if not vr.get("ok"):
@@ -774,12 +783,17 @@ def api_smart_search():
                                     vr.get("reason") or vr.get("vpn") or ""),
                         "reason": "VPN_OFF"}), 503
 
+    # (09-Dec) LANE LEAK FIX - smart-search lane pakadta tha aur
+    # KABHI release nahi karta tha (private/relay_priority.json me
+    # "web-bag-bulk" 20 min tak pada rehta tha) - uske baad ke saare
+    # background jobs LANE_BUSY maarte the. Ab finally me release.
+    lane_owner = ("web-bag-bulk" if mode == "bag_bulk" else
+                  "web-bulk-search" if mode == "shipment_bulk" else "")
     try:
         bag_links = 0
         stats = {}
         note = None
         hidden_ids = 0
-        deadline = time.time() + SEARCH_BUDGET_SEC
         if mode == "bag_single":
             recs = {}
             out_rows = []
@@ -847,13 +861,23 @@ def api_smart_search():
         if mode == "bag_bulk":
             ids = ids[:3000]
             recs = tms.bag_multi_track(ids, deadline=deadline, stats=stats,
-                                       owner="web-bag-bulk")
+                                       owner=lane_owner or "web-bag-bulk")
             if stats.get("deadline_hit"):
                 note = ("Time limit reached - showing results for %d of %d bags. "
                         "Search the remaining bags in a second batch, or use "
                         "the background \"Bulk Bag search\" job (it has no "
                         "time limit and finishes on its own)."
                         % (len(recs), len(ids)))
+            elif stats.get("server_error"):
+                # (09-Dec) TMS server 500 de raha hai - "time out" message
+                # galat tha. Asli cause batao + recovered count dikhao.
+                note = ("The TMS server returned errors (HTTP 500) for some "
+                        "bag IDs. %d bag(s) were recovered with the single-bag "
+                        "lookup, %d are still unconfirmed. Please retry the "
+                        "remaining ones, or use the background \"Bulk Bag "
+                        "search\" job."
+                        % (int(stats.get("recovered") or 0),
+                           int(stats.get("unconfirmed") or 0)))
             elif stats.get("partial"):
                 note = ("%d bag ID(s) did not come back in the TMS response - "
                         "they are not confirmed as missing. Use the Super Bulk "
@@ -894,6 +918,17 @@ def api_smart_search():
             bag_links = links
             if not recs and not links:
                 le = tms.last_error()
+                # ⚠️ (09-Dec) time budget khatam - "time limit" message
+                #    (TIMEOUT relay message se behtar hai).
+                if stats.get("deadline_hit"):
+                    return jsonify({"ok": False, "mode": mode,
+                                    "error": "The search ran out of time "
+                                             "(%.0fs). The TMS is slow right "
+                                             "now - please search fewer IDs "
+                                             "at a time, or use the background "
+                                             "search job for big lists."
+                                             % SEARCH_BUDGET_SEC,
+                                    "reason": "DEADLINE"}), 504
                 if le.get("error") == "VPN_OFF":
                     return jsonify({"ok": False, "mode": mode,
                                     "error": "The VPN laptop cannot reach the TMS "
@@ -952,7 +987,7 @@ def api_smart_search():
         else:   # shipment_bulk
             ids = ids[:3000]
             recs = tms.multi_track(ids, deadline=deadline,
-                                  owner="web-bulk-search")
+                                  owner=lane_owner or "web-bulk-search")
             if stats.get("deadline_hit"):
                 note = ("Time limit reached - showing results for %d of %d "
                         "tracking IDs. Search the remaining IDs in a second "
@@ -1009,6 +1044,26 @@ def api_smart_search():
         # VPN OFF / relay down - user ko turant clear message
         if not recs and not bag_links:
             le = tms.last_error()
+            # ⚠️ (09-Dec) time budget khatam - "time limit" message
+            #    (TIMEOUT relay message se behtar hai).
+            if stats.get("deadline_hit"):
+                # (09-Dec) TMS server 500 ho raha hai to "time out"
+                # message MISLEADING hai - asli cause batao.
+                if stats.get("server_error"):
+                    return jsonify({"ok": False, "mode": mode,
+                                    "error": "The TMS server returned errors "
+                                             "(HTTP 500) for these IDs. "
+                                             "Please try again in a few "
+                                             "minutes, or use the background "
+                                             "search job for big lists.",
+                                    "reason": "TMS_SERVER_ERROR"}), 502
+                return jsonify({"ok": False, "mode": mode,
+                                "error": "The search ran out of time (%.0fs). "
+                                         "The TMS is slow right now - please "
+                                         "search fewer IDs at a time, or use "
+                                         "the background search job for big "
+                                         "lists." % SEARCH_BUDGET_SEC,
+                                "reason": "DEADLINE"}), 504
             if le.get("error") == "VPN_OFF":
                 return jsonify({"ok": False, "mode": mode,
                                 "error": "The VPN laptop cannot reach the TMS "
@@ -1055,7 +1110,58 @@ def api_smart_search():
                             "now. Please try again in a few minutes, or stop "
                             "it from the Queues menu.",
                             "reason": "LANE_BUSY"}), 503
+        # ⚠️ (09-Dec) TMS search error (TIMEOUT / VPN_OFF / relay fail) -
+        #    pehle RAW exception text dikhta tha ("TmsSearchError: 0:
+        #    TIMEOUT") + HTTP 500. Ab user ko SAaf message + sahi status
+        #    code milta hai.
+        err_code = getattr(e, "error", "")
+        if err_code:
+            _msg, _http = _tms_error_message(err_code, e)
+            return jsonify({"ok": False, "mode": mode, "error": _msg,
+                            "reason": err_code}), _http
         return jsonify({"ok": False, "error": "%s: %s" % (type(e).__name__, e)}), 500
+    finally:
+        # (09-Dec) lane release - chahe search success ho ya error.
+        if lane_owner:
+            try:
+                tms.release_priority(lane_owner)
+            except Exception:
+                pass
+
+
+def _tms_error_message(code, exc=None):
+    """TMS search error -> (user message, HTTP status).
+
+    ⚠️ (09-Dec) pehle smart-search raw exception text ("TmsSearchError:
+    0: TIMEOUT") dikhata tha - user ko samajh nahi aata tha. Ab har
+    known error ke liye SAaf message + sahi status code.
+    """
+    c = str(code or "").upper()
+    txt = str(getattr(exc, "text", "") or "")[:300]
+    if c == "VPN_OFF":
+        return ("The VPN laptop cannot reach the TMS (VPN OFF / tunnel "
+                "down). Please wait until the VPN is ON and try the search "
+                "again.", 503)
+    if c == "TIMEOUT":
+        return ("The relay did not respond in time (timeout). The TMS is "
+                "slow or the VPN laptop is busy - please try again in a "
+                "few minutes, or use the background search job for big "
+                "lists.", 504)
+    if c == "DEADLINE":
+        return ("The search ran out of time. Please search fewer IDs at a "
+                "time, or use the background search job.", 504)
+    if c == "INFLIGHT_BUSY":
+        return ("Too many parallel TMS calls are running right now. Please "
+                "try again in a minute.", 503)
+    if c in ("RELAY_FAIL", "PUSH_FAIL"):
+        return ("The relay connection failed (%s). Please try again in a "
+                "few minutes." % (txt or "relay unreachable"), 502)
+    if c == "CSRF_UNAVAILABLE":
+        return ("The TMS session could not be renewed (the VPN laptop is "
+                "offline or the session expired). Please wait until the VPN "
+                "is ON and try again.", 503)
+    return ("TMS search failed (%s%s). Please try again."
+            % (c, (": " + txt) if txt else ""), 502)
 
 
 def _ship_card(sid, r):
@@ -1375,6 +1481,40 @@ def api_bags_all_bag_ids_auto():
             return jsonify({"ok": False,
                             "error": "%s: %s" % (type(e).__name__, e)}), 500
     return jsonify({"ok": True, "auto": allbagids.auto_status()})
+
+
+@app.route("/api/bags/all-bag-ids/reconcile", methods=["POST"])
+def api_bags_all_bag_ids_reconcile():
+    """Ledger ko SHEET ke saath match karo + missing IDs wapas push.
+
+    ⚠️ (09-Dec) Ye self-heal hai - pehle ledger "sent" bolke un bag
+       IDs ko chhod deta tha jo sheet me actually MISSING the (purani
+       rows overwrite ho gayi thi). Isse user ke naye search kiye bags
+       sheet me nahi dikhte the.
+    """
+    try:
+        r = allbagids.reconcile(force=True)
+        return jsonify({"ok": True, "sync": r,
+                        "auto": allbagids.auto_status()})
+    except Exception as e:
+        return jsonify({"ok": False,
+                        "error": "%s: %s" % (type(e).__name__, e)}), 500
+
+
+@app.route("/api/bags/all-bag-ids/rebuild", methods=["POST"])
+def api_bags_all_bag_ids_rebuild():
+    """ALL_BAG_IDS tab ko CLEAN karke dobara banao (sorted + unique).
+
+    ⚠️ (09-Dec) Ye tab me duplicate rows hata deta hai (12,206 duplicates
+       the - purane pointer drift ki wajah se). Koi bag ID DELETE nahi
+       hota - sirf duplicates hatte hain aur missing add hote hain.
+    """
+    try:
+        r = allbagids.rebuild(background=True)
+    except Exception as e:
+        return jsonify({"ok": False,
+                        "error": "%s: %s" % (type(e).__name__, e)}), 500
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
 
 
 @app.route("/api/bags/<bid>")
@@ -2055,6 +2195,37 @@ def api_pull():
         return jsonify({"ok": True, "pull": bulkpull.status()})
     p = request.get_json(silent=True) or {}
     r = bulkpull.start(reset=bool(p.get("reset")))
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+# ── REFRESH ALL STATUSES (dashboard one-click button) ──────────────────
+@app.route("/api/refresh-status", methods=["GET", "POST"])
+def api_refresh_status():
+    """Exclusion ke baad bache saare shipments ka status + CS notes refresh.
+
+    GET  -> current progress
+    POST -> start (background job - web request 60 s par mar jati hai)
+
+    Body: {"non_delivered_only": false, "reset": false}
+    """
+    if request.method == "GET":
+        return jsonify({"ok": True, "refresh": refreshstatus.status()})
+    p = request.get_json(silent=True) or {}
+    r = refreshstatus.start(reset=bool(p.get("reset")),
+                            non_delivered_only=bool(p.get("non_delivered_only")))
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+@app.route("/api/refresh-status/cancel", methods=["POST"])
+def api_refresh_status_cancel():
+    """Refresh job stop karo (data safe, checkpoint bacha rahega)."""
+    return jsonify(refreshstatus.cancel())
+
+
+@app.route("/api/refresh-status/resume", methods=["POST"])
+def api_refresh_status_resume():
+    """Paused refresh wapas chalao."""
+    r = refreshstatus.resume()
     return jsonify(r) if r.get("ok") else (jsonify(r), 400)
 
 
@@ -5818,6 +5989,12 @@ def _resume_scheduler():
             print("[BULKBAGS] auto-resume failed: %s: %s"
                   % (type(e).__name__, e), flush=True)
         try:
+            rr = refreshstatus.resume_if_needed()
+            print("[REFRESH] auto-resume -> %s" % _brief(rr), flush=True)
+        except Exception as e:
+            print("[REFRESH] auto-resume failed: %s: %s"
+                  % (type(e).__name__, e), flush=True)
+        try:
             ra = advance.resume_if_needed()
             print("[ADVANCE] auto-resume -> %s" % _brief(ra), flush=True)
         except Exception as e:
@@ -5851,7 +6028,8 @@ def _job_watchdog():
             if not w.get("ok"):
                 continue
             for mod, kind in ((contact_bulk, "contact"), (bulkimport, "import"),
-                              (bulkpull, "pull"), (bagfollow, "bagfollow")):
+                              (bulkpull, "pull"), (bagfollow, "bagfollow"),
+                              (refreshstatus, "refresh")):
                 try:
                     st = mod.status()
                 except Exception:

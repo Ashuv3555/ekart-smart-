@@ -380,6 +380,15 @@ def _run(progress):
             st["error"] = "%s: %s" % (type(e).__name__, e)
             _write_state(st)
             raise
+        finally:
+            # ⚠️ (09-Dec) Relay lane LEAK: job khatam hone par lane
+            #    release nahi hota tha -> priority file 20 min (TTL) tak
+            #    "bulk-import" ko hold karti rahi. Har web search 8 s extra
+            #    wait karta tha (budget khatam -> TIMEOUT error).
+            try:
+                tms.release_priority(LANE)
+            except Exception:
+                pass
 
 
 def _phase_multi(st, ids, progress):

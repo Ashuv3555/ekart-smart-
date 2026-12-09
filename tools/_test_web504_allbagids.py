@@ -108,7 +108,7 @@ def _restore_tms():
 _stub_tms()
 calls = []
 tms._proxy = (lambda method, url, headers=None, body=None, timeout=None,
-              poll_sleep=None, owner="", stop_check=None:
+              poll_sleep=None, owner="", stop_check=None, deadline=None:
               calls.append(timeout) or {"status_code": 200, "text": "{}"})
 try:
     calls.clear()
@@ -130,7 +130,7 @@ head("2) tms._api_many - wave bhi deadline cap karti hai")
 bcalls = []
 SAVED["pbatch"] = tms._proxy_batch
 tms._proxy_batch = (lambda reqs, timeout=None, poll_sleep=None, owner="",
-                    stop_check=None:
+                    stop_check=None, deadline=None:
                     bcalls.append(timeout) or
                     [{"status_code": 200, "text": "{}"} for _ in reqs])
 try:
@@ -206,8 +206,8 @@ head("4) app.py - smart-search deadline + budget")
 # ═══════════════════════════════════════════════════════════════════
 a = src("app.py")
 ok("SEARCH_BUDGET_SEC <= 45 (60 s web cutoff se pehle)",
-   'EKART_SEARCH_BUDGET_SEC", "40"' in a or 'EKART_SEARCH_BUDGET_SEC", "45"'
-   in a, "budget line nahi mili")
+   any('EKART_SEARCH_BUDGET_SEC", "%s"' % v in a
+       for v in ("40", "45", "35", "38")), "budget line nahi mili")
 ok("shipment_bulk me deadline gaya",
    'tms.multi_track(ids, deadline=deadline' in a, "")
 ok("bag_single me deadline gaya",

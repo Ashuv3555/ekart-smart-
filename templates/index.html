@@ -435,6 +435,36 @@
 
         <div class="kpi-row" id="kpiRow"></div>
 
+        <!-- ─── REFRESH ALL STATUSES (one click) ─── -->
+        <div class="card" style="padding:16px 18px;margin-bottom:14px">
+          <div class="card-head"><h2>Refresh all shipment statuses</h2>
+            <span class="hint" id="rsInfo">Idle</span></div>
+          <p class="hint" style="margin:0 0 11px">
+            Ek click me <b>Exclusion ke baad bache saare shipments</b> dobara
+            TMS se search hote hain — <b>status</b> (In Transit / Delivered /
+            RTO …) turant update ho jaata hai aur saath me <b>CS notes</b> +
+            customer detail aa jaata hai. Ye background me chalta hai (page
+            band karne par bhi chalta rehta hai, app restart par apne aap
+            resume ho jaata hai).
+          </p>
+          <div class="row-end" style="justify-content:flex-start;align-items:center;
+               gap:14px;flex-wrap:wrap">
+            <label style="display:flex;align-items:center;gap:7px;font-size:13px;
+                   color:var(--fg2)">
+              <input type="checkbox" id="rsNonDelivered" style="width:auto">
+              Sirf non-delivered shipments (faster)
+            </label>
+            <button class="btn primary" id="rsStart">🔄 Refresh all statuses</button>
+            <button class="btn ghost" id="rsResume">Resume</button>
+            <button class="btn ghost" id="rsCancel">Stop</button>
+          </div>
+          <div id="rsMsg" class="msg"></div>
+          <div id="rsProgress" class="hidden" style="margin-top:12px">
+            <div class="bi-bar" id="rsBarWrap"><i id="rsBar"></i></div>
+            <div id="rsStats" class="kpi-row" style="margin-top:11px"></div>
+          </div>
+        </div>
+
         <div class="grid-2">
           <div class="card">
             <div class="card-head"><h2>Status Breakdown</h2>

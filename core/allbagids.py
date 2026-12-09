@@ -84,6 +84,30 @@ _sweep_state = {"ship_rowid": 0, "ship_init": False, "at": 0.0, "sig": None,
 #    cost - index/seq scan ~50 ms) - updated rows bhi pakad me aate hain.
 FULL_SCAN_EVERY = int(os.environ.get("EKART_ALL_BAG_IDS_FULLSCAN", "10") or 10)
 
+# ── SHEET GROUND TRUTH (09-Dec) ─────────────────────────────────────────
+# ⚠️ BUG (09-Dec): auto-push apna "next row" pointer LOCAL file
+#    (all_bag_ids_row.json) se chalta tha. Ye pointer sheet ke ASLI
+#    last row se PEHLE reh jata tha (manual push ke baad reset ho
+#    jata tha) -> auto-push PURANE bag IDs ko OVERWRITE kar deta tha.
+#    Natija:
+#      * sheet me 12,206 DUPLICATE rows
+#      * 393 bag IDs ledger me "sent" par sheet me GAYAB (overwritten)
+#      * user ke naye search kiye bags sheet me dikhe hi nahi
+#        (ledger "bhej chuka" bolta tha - par sheet me the hi nahi)
+#    FIX: sheet ka column A hi GROUND TRUTH hai:
+#      * _read_sheet()  -> real IDs + real last row (cached 5 min)
+#      * reconcile()    -> ledger ko sheet se MATCH + sheet se gayab
+#                         app-IDs ko queue me (self-healing)
+#      * rebuild()      -> tab ko CLEAN karta hai (sorted, unique,
+#                         koi duplicate nahi)
+TRUTH_TTL = float(os.environ.get("EKART_ALL_BAG_IDS_TRUTH_TTL", "300") or 300)
+RECONCILE_GAP = float(os.environ.get("EKART_ALL_BAG_IDS_RECONCILE", "900") or 900)
+READ_LIMIT = int(os.environ.get("EKART_ALL_BAG_IDS_READ_LIMIT", "200000")
+                  or 200000)
+_truth = {"ids": None, "last_row": 0, "at": 0.0}
+_sync_state = {"at": 0.0, "runs": 0, "missing": 0, "queued": 0,
+               "last_row": 0, "sheet_ids": 0, "error": "", "rebuilt": ""}
+
 
 def _stamp():
     return isttime.stamp()
@@ -115,6 +139,324 @@ def _write_lines(path, items):
         return True
     except Exception:
         return False
+
+
+# ══════════════════════════════════════════════════════════════════════
+# SHEET GROUND TRUTH (09-Dec)
+# ══════════════════════════════════════════════════════════════════════
+# ⚠️ Ye module ka sabse important hissa hai. Pehle app apna "next row"
+#    pointer LOCAL file se chalata tha - aur wo sheet ke ASLI last row
+#    se peeche reh jata tha. Natija: auto-push purani rows OVERWRITE kar
+#    deta tha (12,206 duplicate rows + 393 bag IDs permanently gayab +
+#    user ke naye search kiye bags sheet me dikhe hi nahi).
+#
+#    Naya rule: SHEET ka column A hi single source of truth hai.
+#    - _read_sheet() -> real IDs + real last row (5 min cache)
+#    - reconcile()   -> ledger ko sheet se MATCH karta hai + sheet se
+#                      gayab app-IDs ko queue me daalta hai (self-heal)
+#    - rebuild()     -> tab ko saaf karta hai (sorted + unique)
+def _read_sheet(force=False, ws=None):
+    """Sheet ke column A ke saare IDs + asli last non-empty row.
+
+    ⚠️ Ye Sheets READ hai (values.get) - kabhi kabhi slow/timeout hota
+       hai. Is liye:
+       * 5 min cache (TRUTH_TTL)
+       * fail hone par LAST KNOWN truth return karta hai (fail-open
+         taaki auto-push ruk na jaaye)
+       * call site par 120 s timeout + retry
+    """
+    now = time.time()
+    with _lock:
+        c = _truth.get("ids")
+        if (not force and c is not None
+                and now - _truth.get("at", 0) < TRUTH_TTL):
+            return set(c), int(_truth.get("last_row") or 0)
+    ids = set()
+    last_row = 0
+    try:
+        own = ws is None
+        if own:
+            from core import leads
+            sh = leads._sheet(timeout=120)
+            ws = _retry(lambda: sh.worksheet(TAB),
+                        label="worksheet(%s)" % TAB)
+        vals = _retry(lambda: ws.get("A1:A%d" % READ_LIMIT),
+                      label="read col A", tries=2, wait=3.0)
+        for i, row in enumerate(vals or [], start=1):
+            v = str((row[0] if row else "") or "").strip().upper()
+            if not v:
+                continue
+            ids.add(v)
+            last_row = i
+    except Exception as e:
+        print("[ALL_BAG_IDS] sheet read failed: %s: %s"
+              % (type(e).__name__, str(e)[:140]), flush=True)
+        with _lock:
+            c = _truth.get("ids")
+            if c is not None:
+                return set(c), int(_truth.get("last_row") or 0)
+        return set(), 0
+    ids.discard(HEADER)
+    with _lock:
+        _truth["ids"] = ids
+        _truth["last_row"] = last_row
+        _truth["at"] = time.time()
+    return ids, last_row
+
+
+def _confirmed():
+    """IDs jo sheet me CONFIRMED hain (ground truth) - None = unknown.
+
+    ⚠️ Ye sheet column A ka cached read hai. None return karta hai
+       matlab "pata nahi" (read fail / abhi tak nahi hua) - us case
+       me caller ko ledger (SENT_FILE) par fallback karna chahiye.
+    """
+    with _lock:
+        c = _truth.get("ids")
+    if c is None:
+        return None
+    return set(c)
+
+
+def _true_last_row(ws, hint=0):
+    """Sheet ka ASLI last non-empty row (fresh probe - stale cache nahi).
+
+    ⚠️ (09-Dec) BUG FIX: auto-push apni position cached "last_row" se
+       leti thi. Agar kisi ne Google Sheet me MANUAL rows add kar diye
+       (ya app crash ke baad pointer drift hua) to cached position
+       GALAT hoti thi → nayi IDs purani rows ko OVERWRITE kar deti
+       thi. Ab har write se pehle sheet ka asli tail PROBE hota hai:
+         * hint se aage ki window padho (cheap)
+         * window ke end me content mila -> poora column padho
+         * hint row khali hai -> sheet shrink hua -> poora column padho
+       Isse position ALWAYS sheet ki asli hai.
+    """
+    probe_rows = int(os.environ.get("EKART_ALL_BAG_IDS_PROBE", "5000") or 5000)
+
+    def _full():
+        ids, last = _read_sheet(force=True, ws=ws)
+        return int(last or 0)
+
+    try:
+        if hint > 0:
+            vals = ws.get("A%d:A%d" % (hint, hint + probe_rows))
+            last = hint - 1
+            hit_end = False
+            for i, row in enumerate(vals or []):
+                v = str((row[0] if row else "") or "").strip()
+                if v:
+                    last = hint + i
+                    if i >= len(vals or []) - 1:
+                        hit_end = True
+            # hint row khali -> sheet shrink ho gayi (ya cache stale)
+            if last < hint:
+                return _full()
+            if hit_end:
+                return _full()
+            return last
+    except Exception as e:
+        print("[ALL_BAG_IDS] tail probe failed: %s: %s"
+              % (type(e).__name__, str(e)[:120]), flush=True)
+    return _full()
+
+
+def _app_bag_ids():
+    """App ke paas jo bag IDs hain (bags.json + shipments table)."""
+    ids = set()
+    try:
+        bags, _ = store.bag_dataset()
+        for b in (bags or []):
+            v = str(b.get("bag_tracking_id") or "").strip().upper()
+            if v:
+                ids.add(v)
+    except Exception:
+        pass
+    try:
+        conn = sq.connect(sq.DB_FILE)
+        for (v,) in conn.execute(
+                "SELECT DISTINCT bag_id FROM shipments "
+                "WHERE bag_id IS NOT NULL AND bag_id != ''"):
+            v = str(v or "").strip().upper()
+            if v:
+                ids.add(v)
+    except Exception:
+        pass
+    return ids
+
+
+def reconcile(force=False):
+    """Ledger ko SHEET ke saath match karo + missing IDs queue karo.
+
+    Ye self-healing hai:
+      * jo ID sheet me hai par ledger me nahi -> ledger me add
+      * jo ID ledger me hai par sheet me NAHI hai -> wapas queue
+        (pehle ye "sent" bolke permanently gayab ho jate the)
+      * pointer (next_row) sheet ke asli last row se set
+    """
+    now = time.time()
+    if (not force and _sync_state.get("at")
+            and now - _sync_state["at"] < RECONCILE_GAP):
+        return dict(_sync_state)
+    sheet_ids, last_row = _read_sheet(force=force)
+    if not sheet_ids and not last_row:
+        with _lock:
+            _sync_state["error"] = "sheet read failed"
+        return dict(_sync_state)
+    # 1) pointer = sheet ka ASLI last row + 1
+    if last_row:
+        with _lock:
+            info = _row_info()
+            cur_next = int(info.get("next_row") or 0)
+            # ⚠️ pointer sheet ke last row se PEHLE hai -> drift hai.
+            #    Sheet ki asli position use karo (purani rows overwrite
+            #    nahi honi chahiye).
+            if cur_next != last_row + 1:
+                print("[ALL_BAG_IDS] pointer drift: local next_row=%s "
+                      "sheet last_row=%s -> sheet position use kar rahe "
+                      "hain" % (cur_next, last_row), flush=True)
+            _save_row_info(next_row=last_row + 1, max_row=last_row,
+                           header=1)
+    # 2) ledger = sheet ke IDs (union - kuch bhi mat kho)
+    try:
+        led = sent_ids()
+        merged = sorted(set(led) | set(sheet_ids))
+        if merged != sorted(led):
+            _write_lines(SENT_FILE, merged)
+            _sent_invalidate()
+    except Exception:
+        pass
+    # 3) app ke bag IDs jo sheet me NAHI hain -> queue (dobara push)
+    # ⚠️ (09-Dec) force=True zaroori hai - ye IDs ledger me "sent" ho
+    #    sakte hain (par sheet me the hi nahi - overwrite ho gaye the).
+    #    Bina force ke note_new unhe SKIP kar deta tha -> missing IDs
+    #    kabhi push hi nahi hote (yahi user ka bug tha).
+    missing = sorted(_app_bag_ids() - sheet_ids)
+    queued = 0
+    if missing:
+        queued = note_new(missing, force=True)
+    with _lock:
+        _sync_state.update({
+            "at": now, "runs": int(_sync_state.get("runs") or 0) + 1,
+            "missing": len(missing), "queued": queued,
+            "last_row": last_row, "sheet_ids": len(sheet_ids),
+            "error": ""})
+    print("[ALL_BAG_IDS] reconcile: sheet=%d rows(last=%d) missing=%d "
+          "requeued=%d" % (len(sheet_ids), last_row, len(missing), queued),
+          flush=True)
+    try:
+        from core import actlog
+        actlog.note_event("sheet",
+                           "reconcile: %d missing bag ID(s) re-queued"
+                           % queued, new=queued)
+    except Exception:
+        pass
+    if queued:
+        _auto_wake.set()
+    return dict(_sync_state)
+
+
+def rebuild(background=True):
+    """ALL_BAG_IDS tab ko CLEAN karke dobara banao (sorted + unique).
+
+    ⚠️ Ye DESTRUCTIVE hai - purana content replace hota hai. Is liye:
+       * pehle sheet ka content + app ke saare IDs mila kar ek
+         UNIQUE sorted list banaya jata hai (kuch bhi delete nahi hota
+         - sirf duplicates hatte hain)
+       * naye content ko pehle A1 se likha jata hai, phir purane
+         extra rows blank kiye jate hain
+    """
+    if not available():
+        return {"ok": False,
+                "error": "Google Sheet credentials not found on the server"}
+    with _lock:
+        if _job.get("running"):
+            return {"ok": False, "error": "A push is already running",
+                    "job": dict(_job)}
+        _job.update({"state": "running", "started": _stamp(), "finished": "",
+                     "ids": 0, "written": 0, "error": "", "running": True,
+                     "at": _stamp()})
+    if not background:
+        _rebuild_run()
+        return {"ok": True, "job": status()}
+    t = threading.Thread(target=_rebuild_run, daemon=True,
+                         name="allbagids-rebuild")
+    t.start()
+    return {"ok": True, "started": True,
+            "hint": "Rebuild chal raha hai - status /api/bags/all-bag-ids",
+            "job": status()}
+
+
+def _rebuild_run():
+    """Rebuild worker - sheet ko sorted+unique list se replace karo."""
+    try:
+        with _sheet_lock:
+            from core import leads
+            sh = leads._sheet(timeout=180)
+            ws = _retry(lambda: sh.worksheet(TAB),
+                        label="worksheet(%s)" % TAB)
+            # 1) purana content + app ke IDs
+            old_ids, old_last = _read_sheet(force=True, ws=ws)
+            all_ids = set(old_ids) | _app_bag_ids()
+            rows_data = sorted(all_ids)
+            need = len(rows_data) + 1        # + header
+            # 2) header + IDs likho (1000 rows per call)
+            _retry(lambda: ws.update("A1", [[HEADER]],
+                                     value_input_option="RAW"),
+                   label="header")
+            step = 1000
+            gap = float(os.environ.get("EKART_SHEET_WRITE_GAP", "1.6") or 1.6)
+            written = 0
+            for i in range(0, len(rows_data), step):
+                part = rows_data[i:i + step]
+                _retry(lambda part=part, i=i: ws.update(
+                    "A%d" % (i + 2), [[x] for x in part],
+                    value_input_option="RAW"),
+                    label="rebuild @ A%d" % (i + 2))
+                written += len(part)
+                with _lock:
+                    _job["written"] = written
+                    _job["ids"] = len(rows_data)
+                if i + step < len(rows_data) and gap > 0:
+                    time.sleep(gap)
+            # 3) purane extra rows blank karo (A{need+1} .. old_last)
+            if old_last > need:
+                blank_from = need + 1
+                off = blank_from
+                while off <= old_last:
+                    n = min(step, old_last - off + 1)
+                    _retry(lambda off=off, n=n: ws.update(
+                        "A%d" % off, [[""]] * n, value_input_option="RAW"),
+                        label="clear @ A%d" % off)
+                    off += n
+            # 4) ledger + pointer reset (sheet ab ground truth hai)
+            _write_lines(SENT_FILE, rows_data)
+            _sent_invalidate()
+            _save_row_info(next_row=need + 1, max_row=need, header=1)
+            with _lock:
+                _truth["ids"] = set(rows_data)
+                _truth["last_row"] = need
+                _truth["at"] = time.time()
+        with _lock:
+            _job.update({"state": "done", "finished": _stamp(),
+                         "ids": len(rows_data), "written": written,
+                         "error": "", "running": False})
+            _sync_state["rebuilt"] = _stamp()
+        try:
+            from core import actlog
+            actlog.note_event("sheet",
+                              "rebuild: %d unique bag ID(s) likhe" % written,
+                              new=written)
+        except Exception:
+            pass
+    except Exception as e:
+        with _lock:
+            _job.update({"state": "failed", "finished": _stamp(),
+                         "error": "%s: %s" % (type(e).__name__, e),
+                         "running": False})
+    finally:
+        with _lock:
+            _job["running"] = False
+        _write_status(status())
 
 
 def _append_lines(path, items):
@@ -205,12 +547,18 @@ def pending_ids():
     return _read_lines(PENDING_FILE)
 
 
-def note_new(bag_ids):
+def note_new(bag_ids, force=False):
     """Nayi bag IDs note karo - background thread sheet me bhejegi.
 
     ⚠️ Ye koi blocking call NAHI hai (ingest fast rahega). IDs ek file
        me pending ke roop me save hote hain - app restart ho jaye tab
        bhi pending queue survive karti hai.
+
+    ⚠️ (09-Dec) BUG FIX - `force=True`: pehle ye function SENT ledger
+       se filter karta tha. Reconcile ke baad bhi missing IDs queue
+       NAHI hote the - kyunki wo ledger me "sent" ho chuke the (par
+       sheet me the hi nahi - overwrite ho gaye the). Is liye ab
+       force mode me ledger filter skip hota hai.
     """
     ids = []
     for b in (bag_ids or []):
@@ -226,7 +574,10 @@ def note_new(bag_ids):
         sent = set()
     with _lock:
         already = set(_auto_pending)
-    fresh = sorted({x for x in ids if x not in sent and x not in already})
+    if force:
+        fresh = sorted({x for x in ids if x not in already})
+    else:
+        fresh = sorted({x for x in ids if x not in sent and x not in already})
     if not fresh:
         return 0
     with _lock:
@@ -297,6 +648,12 @@ def _auto_append(ids):
        sheet me rows ka gap banta ya purane IDs overwrite ho jate the.
        Ab: row calculate + write + pointer update - TEENO ek hi
        `_sheet_lock` ke andar.
+
+    ⚠️ (09-Dec) BUG FIX - POINTER DRIFT: local pointer (ROW_FILE) sheet
+       ke ASLI last row se peeche reh sakta tha (manual push ke baad).
+       Us case me auto-push PURANI bag IDs ko overwrite kar deta tha
+       (sheet me 12,206 duplicate rows + 393 IDs gayab). Ab write ki
+       position sheet ki ASLI position se aati hai (ground truth).
     """
     from core import leads
     sh = leads._sheet(timeout=120)
@@ -306,8 +663,22 @@ def _auto_append(ids):
         return 0
     rows = [[i] for i in ids]
     with _sheet_lock:
+        # ── POSITION: sheet ki ASLI last row (ground truth) ───────────
+        # ⚠️ (09-Dec) local pointer drift ho sakta hai (manual push ke
+        #    baad pointer reset hota tha jabki sheet me 65,320 rows
+        #    the). Local pointer use karne se purani bag IDs overwrite
+        #    ho jati thi. Ab: sheet ki asli position authoritative hai.
+        # ⚠️ (09-Dec) CACHE STALE BUG: cached last_row bhi stale ho
+        #    sakta hai (manual sheet edit / crash). Ab har write se
+        #    pehle FRESH tail probe chalta hai - real last row pata
+        #    chalega, overwrite ka risk ZERO.
+        _sheet_ids, _sheet_last = _read_sheet()
         info = _seed_row_info()
         start = int(info.get("next_row") or 0)
+        _sheet_last = _true_last_row(ws, int(_sheet_last or 0))
+        if _sheet_last:
+            # sheet me already rows hain -> wahin se aage likho
+            start = _sheet_last + 1
         if start < 2:
             # ledger nahi hai - pehle se likhe hue rows ka andaza lagao
             sent = sent_ids()
@@ -340,6 +711,14 @@ def _auto_append(ids):
         _save_row_info(next_row=need + 1,
                        max_row=max(int(info.get("max_row") or 0), need),
                        header=int(info.get("header") or 0))
+        # ── TRUTH update: ab sheet me ye rows hain ────────────────────
+        with _lock:
+            cur_ids = _truth.get("ids")
+            if cur_ids is None:
+                cur_ids = set()
+            _truth["ids"] = set(cur_ids) | set(ids)
+            _truth["last_row"] = need
+            _truth["at"] = time.time()
     return len(ids)
 
 
@@ -353,8 +732,21 @@ def _auto_tick():
         pend = sorted(_auto_pending)
     if not pend:
         return
-    sent = sent_ids()
-    new = [b for b in pend if b not in sent]
+    # ⚠️ (09-Dec) BUG FIX: pehle ye SENT LEDGER se filter karta tha.
+    #    Ledger me "sent" hone ka matlab tha "sheet me hai" - par wo
+    #    galat tha (393 IDs ledger me sent the, sheet me the hi nahi -
+    #    overwrite ho gaye the). Is liye ab GROUND TRUTH (sheet ka
+    #    cached read) se filter karte hain. Ledger sirf tab use hota
+    #    hai jab sheet ka read unknown ho.
+    conf = _confirmed()
+    if conf is None:
+        try:
+            sent = sent_ids()
+        except Exception:
+            sent = set()
+        new = [b for b in pend if b not in sent]
+    else:
+        new = [b for b in pend if b not in conf]
     if not new:
         with _lock:
             _auto_pending.difference_update(pend)
@@ -413,6 +805,15 @@ def _auto_loop():
             _auto_wake.wait(30)
             _auto_wake.clear()
             _auto_tick()
+            # ── SELF-HEAL: ledger ko sheet ke saath match karo ─────────
+            # ⚠️ (09-Dec) Ye zaroori hai - pehle ledger "sent" bolke
+            #    un IDs ko chhod deta tha jo sheet me actually MISSING
+            #    the (overwritten). Reconcile unhe wapas queue karta hai.
+            try:
+                reconcile()
+            except Exception as e:
+                print("[ALL_BAG_IDS] reconcile error: %s: %s"
+                      % (type(e).__name__, str(e)[:120]), flush=True)
             # ── SAFETY NET sweep (08-Dec) ─────────────────────────────────
             # Har path se aayi bag ID push ho - chahe ingest hook se aayi
             # ho ya kisi aur tareeke se (manual import / restore / future
@@ -506,16 +907,25 @@ def _sweep(force=False):
     _sweep_state["full_scan"] = bool(_full)
     if not ids:
         return 0
-    try:
-        sent = sent_ids()
-    except Exception:
-        sent = set()
+    # ⚠️ (09-Dec) BUG FIX: pehle ye SENT LEDGER se filter karta tha.
+    #    Ledger "sent" bolke un IDs ko chhod deta tha jo sheet me
+    #    actually MISSING the. Ab ground truth (sheet) se compare karo
+    #    - jo sheet me nahi hai, wo push hona CHAHIYE.
+    conf = _confirmed()
+    if conf is None:
+        try:
+            sent = sent_ids()
+        except Exception:
+            sent = set()
+        known = sent
+    else:
+        known = conf
     with _lock:
         already = set(_auto_pending)
-    fresh = sorted(x for x in ids if x not in sent and x not in already)
+    fresh = sorted(x for x in ids if x not in known and x not in already)
     if not fresh:
         return 0
-    n = note_new(fresh)
+    n = note_new(fresh, force=True)
     _sweep_state["found"] = len(fresh)
     print("[ALL_BAG_IDS] sweep: %d naya bag ID mila -> queue me (%d total "
           "IDs dekhe)" % (n, len(ids)), flush=True)
@@ -557,6 +967,15 @@ def start_auto():
         _sweep_thread = t
     except Exception:
         pass
+    # ── SELF-HEAL (09-Dec): startup pe RECONCILE - ledger ko sheet ke
+    #    saath match karo + jo bag IDs sheet me missing hain unhe wapas
+    #    queue karo. Ye background me hai (request block nahi hota).
+    try:
+        t2 = threading.Thread(target=reconcile, kwargs={"force": True},
+                              daemon=True, name="allbagids-reconcile")
+        t2.start()
+    except Exception:
+        pass
     return True
 
 
@@ -586,6 +1005,17 @@ def auto_status():
     d["swept_total"] = int(_sweep_state.get("swept_total") or 0)
     d["sweep_found"] = int(_sweep_state.get("found") or 0)
     d["sweep_gap"] = int(SWEEP_GAP)
+    # ── SYNC (ground truth) info ───────────────────────────────────────
+    d["sync"] = {
+        "runs": int(_sync_state.get("runs") or 0),
+        "missing": int(_sync_state.get("missing") or 0),
+        "queued": int(_sync_state.get("queued") or 0),
+        "sheet_rows": int(_sync_state.get("last_row") or 0),
+        "sheet_ids": int(_sync_state.get("sheet_ids") or 0),
+        "rebuilt": _sync_state.get("rebuilt") or "",
+        "error": _sync_state.get("error") or "",
+        "gap": int(RECONCILE_GAP),
+    }
     return d
 
 
@@ -790,6 +1220,12 @@ def _run(ids):
                 _auto_pending.difference_update(set(ids))
             rest = [x for x in pending_ids() if x not in set(ids)]
             _write_lines(PENDING_FILE, rest)
+            # ⚠️ (09-Dec) TRUTH update: manual push ne sheet ko A1 se
+            #    rewrite kiya - cache ab stale hai. Invalidate karo taaki
+            #    agla auto-push correct position se likhe.
+            _truth["ids"] = set(ids)
+            _truth["last_row"] = len(ids) + 1
+            _truth["at"] = time.time()
         except Exception:
             pass
         with _lock:
@@ -805,6 +1241,12 @@ def _run(ids):
         with _lock:
             _job["running"] = False
         _write_status(status())
+        # ⚠️ (09-Dec) manual push ke baad bhi reconcile - taaki ledger
+        #    sheet se exactly match kare (self-heal).
+        try:
+            reconcile(force=True)
+        except Exception:
+            pass
 
 
 def push(background=True):

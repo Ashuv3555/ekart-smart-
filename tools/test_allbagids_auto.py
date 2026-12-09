@@ -48,6 +48,20 @@ class FakeWS:
         self.row_count = row_count
         self.updates = []
 
+    def get(self, rng):
+        """Range read (values.get) - naye ground-truth logic ke liye."""
+        try:
+            a, b = rng.split(":")
+            start = int("".join(ch for ch in a if ch.isdigit()))
+            end = int("".join(ch for ch in b if ch.isdigit()))
+        except Exception:
+            start, end = 1, self.row_count
+        out = []
+        for r in range(start, end + 1):
+            v = self.cells.get((r, 1))
+            out.append([v if v is not None else ""])
+        return out
+
     def update(self, rng, values, value_input_option=None):
         self.updates.append((rng, values))
         try:
@@ -156,8 +170,12 @@ ok("manual push wrote header + 3",
 info2 = allbagids._row_info()
 ok("manual push reset next_row = 5", int(info2.get("next_row") or 0) == 5,
    info2)
-ok("manual push ledger = 3 ids", len(allbagids.sent_ids()) == 3,
-   allbagids.sent_ids())
+# (09-Dec) Naya rule: manual push ledger RESET nahi karta - purane
+# "sent" IDs bhi ledger me rehte hain (reconcile unhe sheet se match
+# karta hai). Sirf ye check karo ki naye 3 IDs ledger me hain.
+_sent_now = set(allbagids.sent_ids())
+ok("manual push ledger me 3 naye ids",
+   set(["M1", "M2", "M3"]).issubset(_sent_now), sorted(_sent_now))
 
 # ── 6. ingest integration (merge_bags -> note_new) ──────────────────────
 from core import ingest  # noqa: E402
@@ -249,11 +267,19 @@ try:
 except Exception:
     pass
 
+# (09-Dec) SHEET = single source of truth. Jo ID sheet me CONFIRMED hai
+# use dobara queue nahi karna. Test ke liye fake sheet me BAG001 daal
+# dete hain (warna sweep use "sheet me missing" maan ke queue kar dega -
+# ye NAYA self-heal behaviour hai, purana test stale ho gaya tha).
+for _r in (1, 2, 3):
+    FAKE.cells[(_r, 1)] = ["BAG001", "BAG002", "BAG003"][_r - 1]
+allbagids._read_sheet(force=True)         # fake sheet se fresh truth padho
+
 n_sweep = allbagids._sweep(force=True)
 ok("sweep found the missed bag id", n_sweep == 1, "got %s" % n_sweep)
 ok("sweep queued SWEEPBAG001",
    "SWEEPBAG001" in allbagids.pending_ids(), allbagids.pending_ids())
-ok("sweep did NOT queue already-sent BAG001",
+ok("sweep did NOT queue sheet-confirmed BAG001",
    "BAG001" not in allbagids.pending_ids(), allbagids.pending_ids())
 
 # sweep dobara chalega - ID abhi bhi QUEUE me hai -> naya nahi milna
@@ -269,7 +295,11 @@ allbagids._write_lines(allbagids.SENT_FILE,
                        sorted(set(allbagids.sent_ids()) | {"SWEEPBAG001"}))
 allbagids._sent_invalidate()
 n_sweep2b = allbagids._sweep(force=True)
-ok("sweep after the ID was pushed finds nothing new", n_sweep2b == 0,
+# (09-Dec) SHEET = truth: ID ledger me "sent" hai par sheet me nahi ->
+# sweep use RE-QUEUE karta hai (self-heal - sheet me nahi to naya maano).
+ok("sweep re-queues ledger-only ID (sheet me nahi hai)",
+   "SWEEPBAG001" in allbagids.pending_ids(), allbagids.pending_ids())
+ok("sweep ledger-only ID ke liye 1 hi naya", n_sweep2b == 1,
    "got %s" % n_sweep2b)
 
 # ── 10. SWEEP: shipment table ke naye rows (rowid watermark) ────────────

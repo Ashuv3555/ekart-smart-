@@ -757,7 +757,7 @@ def _headers(cfg=None, csrf=None, content_type="application/json"):
 
 # ══ RELAY PROXY ═════════════════════════════════════════════════════════
 def _proxy(method, url, headers=None, body=None, timeout=180, poll_sleep=None,
-           owner="", stop_check=None):
+           owner="", stop_check=None, deadline=None):
     """relay proxy_push + proxy_fetch.
 
     Push/Fetch SAARE relay URLs par hota hai (byethost + apna standby relay):
@@ -767,6 +767,10 @@ def _proxy(method, url, headers=None, body=None, timeout=180, poll_sleep=None,
     `stop_check` = callable - True return kare to chal raha relay poll
     ABHI band ho jata hai (admin ne queue stop ki) - request drop karke.
     Isse "Stop" turant kaam karta hai (worker tak wait nahi karta).
+
+    ⚠️ (09-Dec) `deadline` = caller ka HARD time budget. Push phase
+       (timeout=60 x PUSH_ATTEMPTS=3 = 180 s+) bhi isme se bound hai -
+       warna push hi 180 s le rahi thi aur fetch shuru hi nahi hota tha.
     """
     import uuid
 
@@ -799,6 +803,9 @@ def _proxy(method, url, headers=None, body=None, timeout=180, poll_sleep=None,
                     "error": "LANE_BUSY", "lane_owner": who}
     if _stopped():
         return {"status_code": 0, "text": "", "error": "STOPPED"}
+    # ⚠️ (09-Dec) Effective deadline - caller ke budget ko PUSH bhi
+    #    follow karna hai (push + fetch dono).
+    eff_deadline = float(deadline) if deadline else (time.time() + timeout)
     rid = uuid.uuid4().hex
     payload = {
         "key": secret(), "action": "proxy_push", "request_id": rid,
@@ -813,9 +820,16 @@ def _proxy(method, url, headers=None, body=None, timeout=180, poll_sleep=None,
     #    Pehle sirf 1 push thi: ek read-timeout par poora request PUSH_FAIL
     #    ho jata tha (aur relay actually deliver kar chuka hota tha).
     for attempt in range(PUSH_ATTEMPTS):
+        # ⚠️ (09-Dec) Push bhi deadline ke andar - 3 attempts x 60 s
+        #    = 180 s (budget khatam hone ke baad bhi push chalta raha).
+        _pl = eff_deadline - time.time()
+        if _pl <= 2:
+            return {"status_code": 0, "text": "", "error": "DEADLINE",
+                    "detail": "time budget over (push)"}
+        _pto = max(3, min(60, int(_pl)))
         payload["request_id"] = uuid.uuid4().hex
         try:
-            for u, p in relay_client.post_all(payload, timeout=60, retries=1,
+            for u, p in relay_client.post_all(payload, timeout=_pto, retries=1,
                                              post_retries=1):
                 if p.get("ok"):
                     pushed.append(u)
@@ -835,7 +849,7 @@ def _proxy(method, url, headers=None, body=None, timeout=180, poll_sleep=None,
                 "error": "PUSH_FAIL",
                 "detail": ("relay push fail: " + "; ".join(errs))[:300]}
     rid = payload["request_id"]
-    deadline = time.time() + timeout
+    deadline = eff_deadline
     # Poll bahut tez karne se relay (free PHP hosting) saturate ho jata hai
     # - har poll ek extra request hai. Bulk pull me 1.5-2s rakhte hain
     # (worker 2s me claim karta hai).
@@ -850,10 +864,15 @@ def _proxy(method, url, headers=None, body=None, timeout=180, poll_sleep=None,
             except Exception:
                 pass
             return {"status_code": 0, "text": "", "error": "STOPPED"}
+        # ⚠️ (09-Dec) Poll call ko BAAKI time se bound karo (timeout=45
+        #    tha - ek slow poll 40 s ka budget 85 s tak le jata tha ->
+        #    front.php 52 s par cut -> LiteSpeed HTML 503/504 page).
+        _left = deadline - time.time()
+        _fto = max(3, min(45, int(_left)))
         try:
             results = relay_client.post_all(
                 {"key": secret(), "action": "proxy_fetch", "request_id": rid},
-                timeout=45, retries=1)
+                timeout=_fto, retries=1)
         except Exception:
             results = []
         for u, r in results:
@@ -877,7 +896,7 @@ def _proxy(method, url, headers=None, body=None, timeout=180, poll_sleep=None,
 
 
 def _proxy_batch(requests, timeout=180, poll_sleep=None, owner="",
-                 stop_check=None):
+                 stop_check=None, deadline=None):
     """N requests ko 1 PUSH + batched FETCH se execute karo.
 
     ⚠️ 06-Dec SPEED FIX: pehle har request alag push + alag poll hota
@@ -957,13 +976,23 @@ def _proxy_batch(requests, timeout=180, poll_sleep=None, owner="",
     pushed = False
     errs = []
     use_many = True
+    # ⚠️ (09-Dec) Effective deadline - caller ke budget ko PUSH bhi
+    #    follow karna hai (push + fetch dono).
+    eff_deadline = float(deadline) if deadline else (time.time() + timeout)
     for attempt in range(PUSH_ATTEMPTS):
+        # ⚠️ (09-Dec) Push bhi deadline ke andar - 3 attempts x 60 s
+        #    = 180 s (budget khatam hone ke baad bhi push chalta raha).
+        _pl = eff_deadline - time.time()
+        if _pl <= 2:
+            return [{"status_code": 0, "text": "", "error": "DEADLINE",
+                     "detail": "time budget over (push)"} for _ in reqs]
+        _pto = max(3, min(60, int(_pl)))
         try:
             for g in groups:
                 if use_many:
                     for u, p in relay_client.post_all(
                             {"key": secret(), "action": "proxy_push_many",
-                             "requests": g}, timeout=60, retries=1,
+                             "requests": g}, timeout=_pto, retries=1,
                             post_retries=1):
                         if p.get("ok") and (p.get("pushed") or 0) > 0:
                             pushed = True
@@ -988,7 +1017,7 @@ def _proxy_batch(requests, timeout=180, poll_sleep=None, owner="",
                                  "session_key": it["session_key"],
                                  "follow": it["follow"],
                                  "prefer_host": it["prefer_host"]},
-                                timeout=60, retries=1, post_retries=1):
+                                timeout=_pto, retries=1, post_retries=1):
                             if p.get("ok"):
                                 pushed = True
                             else:
@@ -1011,7 +1040,7 @@ def _proxy_batch(requests, timeout=180, poll_sleep=None, owner="",
     out = [{"status_code": 0, "text": "", "error": "TIMEOUT"} for _ in reqs]
     left = set(range(n))
     ridx = {rids[i]: i for i in range(n)}
-    deadline = time.time() + timeout
+    deadline = eff_deadline
     sleep = poll_sleep or POLL_SLEEP
     while left and time.time() < deadline:
         if _stopped():
@@ -1019,6 +1048,12 @@ def _proxy_batch(requests, timeout=180, poll_sleep=None, owner="",
                 out[i] = {"status_code": 0, "text": "", "error": "STOPPED"}
             break
         want = sorted(left)
+        # ⚠️ (09-Dec) Fetch call ko BAAKI time se bound karo. Pehle
+        #    timeout=45 tha - ek slow relay poll 45 s le sakta tha, to
+        #    40 s search budget 64-80 s tak chala jata tha (front.php ka
+        #    52 s cutoff toot'ta tha -> LiteSpeed HTML 503/504 page).
+        _left = deadline - time.time()
+        _fto = max(3, min(45, int(_left)))
         # PHP `proxy_fetch_many` max 200 ids ek call me - chhote groups
         try:
             results = []
@@ -1026,7 +1061,7 @@ def _proxy_batch(requests, timeout=180, poll_sleep=None, owner="",
                 results.extend(relay_client.post_all(
                     {"key": secret(), "action": "proxy_fetch_many",
                      "request_ids": [rids[i] for i in want[gi:gi + 100]]},
-                    timeout=45, retries=1))
+                    timeout=_fto, retries=1))
         except Exception:
             results = []
         many_ok = False
@@ -1147,15 +1182,44 @@ def _api(method, path, body=None, timeout=240, retries=2, allow_refresh=True,
         wait = min(wait, max(3, int(left)))
     last = {"status_code": 0, "text": "", "error": "NO_CALL"}
     is_post = method.upper() == "POST"
+
+    def _refresh():
+        """DEADLINE-aware session refresh (bounded wait).
+
+        ⚠️ (09-Dec) `refresh_session(wait=150)` apna deadline khud banata
+        tha - 50 s budget par bhi 74-93 s tak chal jaata tha. Ab wait
+        bache hue budget se bound hai (refresh + retry fit ho tabhi).
+        """
+        left = _left_sec(deadline)
+        wait = 150
+        if left is not None:
+            if left < 12:
+                return False
+            wait = max(10, min(wait, int(left) - 8))
+        try:
+            refresh_session(wait=wait)
+            return True
+        except Exception:
+            return False
+
     for attempt in range(retries):
+        # ⚠️ (09-Dec) DEADLINE ENFORCEMENT - retry loop apne deadline se
+        #    bahar nahi jaana chahiye. Pehle har 500 par session refresh
+        #    (56 s) + retry hota tha -> 50 s deadline par call 74-93 s
+        #    chala tha aur LiteSpeed HTML 504 page bhej deta tha.
+        _left = _left_sec(deadline)
+        if _left is not None and _left <= 0:
+            return {"status_code": 0, "text": "", "error": "DEADLINE",
+                    "detail": "time budget over"}
         cfg = live_config(force=(attempt > 0))
         # expired session par POST turant 205 deta hai - pehle hi refresh
         if is_post and attempt == 0 and allow_refresh and session_expired(cfg):
-            try:
-                refresh_session()
-                cfg = live_config(force=True)
-            except Exception:
-                pass
+            if _refresh_ok(deadline):
+                try:
+                    _refresh()
+                    cfg = live_config(force=True)
+                except Exception:
+                    pass
         csrf = csrf_token(cfg, owner=owner, for_post=is_post)
         # ⚠️ POST par 24-char csrfSecret KABHI nahi bhejte - usse hamesha
         #    205 EBADCSRFTOKEN aata hai. Valid token nahi mila to request
@@ -1188,11 +1252,12 @@ def _api(method, path, body=None, timeout=240, retries=2, allow_refresh=True,
                     #   mila. Page GET dobara karne se kuch nahi hota -
                     #   NAYA SESSION chahiye (VPN laptop se fresh login).
                     #   Ab: refresh_session() + ek fresh page GET.
-                    try:
-                        refresh_session()
-                        cfg = live_config(force=True)
-                    except Exception:
-                        pass
+                    if _refresh_ok(deadline):
+                        try:
+                            _refresh()
+                            cfg = live_config(force=True)
+                        except Exception:
+                            pass
                     try:
                         csrf = csrf_token(cfg, owner=owner, for_post=is_post,
                                           attempts=2, page_timeout=90)
@@ -1210,7 +1275,7 @@ def _api(method, path, body=None, timeout=240, retries=2, allow_refresh=True,
         payload = json.dumps(body).encode() if body is not None else None
         last = _proxy(method, url, headers=hdrs, body=payload, timeout=wait,
                       poll_sleep=poll_sleep, owner=owner,
-                      stop_check=stop_check)
+                      stop_check=stop_check, deadline=deadline)
         _LAST_ERR.update({"code": last.get("status_code") or 0,
                           "text": (last.get("text") or "")[:300],
                           "error": last.get("error") or "",
@@ -1224,7 +1289,14 @@ def _api(method, path, body=None, timeout=240, retries=2, allow_refresh=True,
             # stale session -> VPN laptop se refresh karwao
             if not allow_refresh:
                 return last
-            refresh_session()
+            # ⚠️ (09-Dec) refresh deadline se bound hota hai - warna
+            #    50 s budget par call 74-93 s chala tha.
+            if not _refresh_ok(deadline):
+                return last
+            try:
+                _refresh()
+            except Exception:
+                pass
             continue
         if code == 205 and "csrf" in (last.get("text") or "").lower():
             # ── stale CSRF token ──────────────────────────────────────
@@ -1239,7 +1311,7 @@ def _api(method, path, body=None, timeout=240, retries=2, allow_refresh=True,
                 hdrs = _headers(cfg, meta)
                 last = _proxy(method, url, headers=hdrs, body=payload,
                               timeout=wait, poll_sleep=poll_sleep, owner=owner,
-                              stop_check=stop_check)
+                              stop_check=stop_check, deadline=deadline)
                 _LAST_ERR.update({"code": last.get("status_code") or 0,
                                   "text": (last.get("text") or "")[:300],
                                   "error": last.get("error") or "",
@@ -1248,22 +1320,35 @@ def _api(method, path, body=None, timeout=240, retries=2, allow_refresh=True,
                     return last
             # 2) token se kaam nahi bana -> naya session (JWT) le lo
             if attempt < retries - 1 and allow_refresh:
-                try:
-                    refresh_session()
-                except Exception:
-                    pass
+                if _refresh_ok(deadline):
+                    try:
+                        _refresh()
+                    except Exception:
+                        pass
                 continue
             return last
         if code == 500 and attempt < retries - 1:
             # TMS expired session pe 500 bhi deta hai - ek baar refresh karo
-            body_txt = (last.get("text") or "").lower()
-            if (allow_refresh
-                    and any(k in body_txt for k in ("session", "csrf", "token",
-                                                    "expired", "unauthor", "null"))):
-                refresh_session()
-                continue
+            # ⚠️ (09-Dec) PEHLE yahan "null" keyword bhi tha - TMS ka
+            #    generic INTERNAL_ERROR message me 'null' word aata hai,
+            #    jisse HAR 500 par 56 s ka session refresh ho raha tha
+            #    (refresh storm + deadline violate + data loss).
+            #    Ab sirf ASLI auth signature pe refresh hota hai.
+            if allow_refresh and _auth_text(last):
+                if _refresh_ok(deadline):
+                    try:
+                        _refresh()
+                    except Exception:
+                        pass
+                    continue
         # 401 ke alawa koi error ho to retry mat karo (time waste)
-        if code in (200, 205, 404) or attempt >= retries - 1:
+        # ⚠️ (09-Dec) 500 par dobara call = 2x time + 2x load. Auth
+        #    signature wala 500 upar already refresh karke `continue`
+        #    kar chuka hai - yahan aane wala 500 POISON hai (ek kharab
+        #    bag ID ne pure batch maar diya) ya plain server error.
+        #    Dono me retry se kuch nahi hota - split/recovery path
+        #    (bag_multi_track) kaam karta hai.
+        if code in (200, 205, 404) or code == 500 or attempt >= retries - 1:
             return last
     return last
 
@@ -1303,15 +1388,35 @@ def _api_many(method, path, bodies, timeout=240, retries=2, allow_refresh=True,
     is_post = method.upper() == "POST"
     last = [{"status_code": 0, "text": "", "error": "NO_CALL"}
             for _ in bodies]
+    def _refresh_many():
+        """DEADLINE-aware session refresh (bounded wait)."""
+        left = _left_sec(deadline)
+        wait = 150
+        if left is not None:
+            if left < 12:
+                return False
+            wait = max(10, min(wait, int(left) - 8))
+        try:
+            refresh_session(wait=wait)
+            return True
+        except Exception:
+            return False
+
     for attempt in range(retries):
+        # ⚠️ (09-Dec) deadline check - retry loop bahar nahi jaana chahiye
+        _left = _left_sec(deadline)
+        if _left is not None and _left <= 0:
+            return [{"status_code": 0, "text": "", "error": "DEADLINE",
+                     "detail": "time budget over"} for _ in bodies]
         cfg = live_config(force=(attempt > 0))
         # expired session par POST turant 205 deta hai - pehle hi refresh
         if is_post and attempt == 0 and allow_refresh and session_expired(cfg):
-            try:
-                refresh_session()
-                cfg = live_config(force=True)
-            except Exception:
-                pass
+            if _refresh_ok(deadline):
+                try:
+                    _refresh_many()
+                    cfg = live_config(force=True)
+                except Exception:
+                    pass
         csrf = csrf_token(cfg, owner=owner, for_post=is_post)
         if is_post and not _csrf_usable(csrf, True):
             _LAST_ERR.update({"code": 0, "text": "",
@@ -1336,11 +1441,13 @@ def _api_many(method, path, bodies, timeout=240, retries=2, allow_refresh=True,
                     # ── COLD START FIX (06-Dec server bench) ──────────
                     #   Pehla POST (app restart ke baad) 353 s tak
                     #   CSRF_UNAVAILABLE deta tha. Naya session chahiye.
-                    try:
-                        refresh_session()
-                        cfg = live_config(force=True)
-                    except Exception:
-                        pass
+                    #   ⚠️ (09-Dec) refresh deadline se bound.
+                    if _refresh_ok(deadline):
+                        try:
+                            _refresh_many()
+                            cfg = live_config(force=True)
+                        except Exception:
+                            pass
                     try:
                         csrf = csrf_token(cfg, owner=owner, for_post=is_post,
                                           attempts=2, page_timeout=90)
@@ -1361,7 +1468,8 @@ def _api_many(method, path, bodies, timeout=240, retries=2, allow_refresh=True,
             reqs.append({"method": method, "url": url, "headers": hdrs,
                          "body": payload})
         last = _proxy_batch(reqs, timeout=wait, poll_sleep=poll_sleep,
-                            owner=owner, stop_check=stop_check)
+                            owner=owner, stop_check=stop_check,
+                            deadline=deadline)
         # ── per-response retry (205 csrf / 401 session / 500 session) ──
         retry_idx = []
         for i, r in enumerate(last):
@@ -1371,8 +1479,10 @@ def _api_many(method, path, bodies, timeout=240, retries=2, allow_refresh=True,
                 retry_idx.append(i)
             elif code == 401:
                 retry_idx.append(i)
-            elif code == 500 and any(k in txt for k in (
-                    "session", "csrf", "token", "expired", "unauthor", "null")):
+            elif code == 500 and _auth_text(r):
+                # ⚠️ (09-Dec) 'null' keyword hata diya - TMS ka generic
+                #   INTERNAL_ERROR message me 'null' word aata hai jisse
+                #   har 500 par extra retry (refresh storm) hota tha.
                 retry_idx.append(i)
         if not retry_idx:
             return last
@@ -1633,6 +1743,18 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
             return []
         if code == 0:
             _bump("failed", len(ch))
+            # ⚠️ (09-Dec) TIMEOUT / DEADLINE + time budget khatam ->
+            #    HARD FAIL nahi. Jo data aa chuka hai use user ko dikhao
+            #    (partial) - pehle poora search 500 error de deta tha
+            #    ("TmsSearchError: 0: TIMEOUT") aur partial data bhi
+            #    gayab ho jata tha.
+            if err in ("TIMEOUT", "DEADLINE") and deadline is not None \
+                    and time.time() >= deadline - 2:
+                part.update(ch)
+                if stats is not None:
+                    stats["deadline_hit"] = True
+                    stats["timeout"] = stats.get("timeout", 0) + len(ch)
+                return []
             raise TmsSearchError(0, err or "RELAY_FAIL",
                                  r.get("detail") or r.get("text") or "")
         # dusra server error - TRANSIENT: "missing" mat bolo, unconfirmed
@@ -1642,6 +1764,14 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
         if not may_split_empty:
             return []
         if not split:
+            return []
+        # ⚠️ (09-Dec) TMS 5xx (server down / overloaded) par SPLIT mat karo.
+        #    Server down me har extra call 10-15 s leti hai - 4-way split
+        #    se search ka 40 s budget khatam ho jata tha aur user ko
+        #    "TmsSearchError: 0: TIMEOUT" milta tha (poora data gayab).
+        if code >= 500:
+            if stats is not None:
+                stats["server_error"] = stats.get("server_error", 0) + len(ch)
             return []
         if counters.get("calls", 0) >= budget or depth >= BAG_MAX_DEPTH:
             return []
@@ -1796,6 +1926,124 @@ def _not_found_text(resp, words=("bags not found",)):
     return False
 
 
+# ── 500 signature helpers (09-Dec live fix) ───────────────────────────────
+# TMS ka bag/multi-track endpoint ALL-OR-NOTHING hai - batch me ek bhi
+# "kharab" bag ID ho to poora batch HTTP 500 de deta hai aur EK call me
+# KUCH nahi milta.
+#
+# ⚠️ LIVE PROOF (09-Dec, VPN ON, TMS reachable):
+#   raw multi-track:
+#     [good]                 -> 200, got 1
+#     [good, good]           -> 200, got 2
+#     [good, good, POISON]   -> 500 "Error while getting tracking details
+#                                of the bags 500 {"message":null,...}"
+#     [POISON]               -> 500 (sirf wahi ID)
+#   GET /load-service/bag/{id} (single endpoint) -> POISON ID ka data
+#   BHI de deta hai!
+#
+# Is liye ye 500 "server down" NAHI hai - ise SPLIT karna padta hai ( warna
+# 25-ID ka chunk 0 result de deta tha), aur split ke bottom par single-bag
+# GET se data RECOVER karna padta hai.
+POISON_WORDS = ("while getting tracking details of the bags",
+                "tracking details of the bags")
+
+
+def _poison_text(resp):
+    """Ye response 'batch poisoning' hai? (ek kharab ID ne poora batch maar
+    diya - split + single GET fallback se recover hota hai)."""
+    txt = (resp.get("text") or "").lower()
+    for w in POISON_WORDS:
+        if w in txt:
+            return True
+    try:
+        d = json.loads(resp.get("text") or "")
+        m = str(d.get("message") or "").lower()
+        for w in POISON_WORDS:
+            if w in m:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _auth_text(resp):
+    """Ye 500/4xx AUTH (session / csrf / token) related hai?
+
+    ⚠️ (09-Dec) pehle 'null' keyword bhi refresh trigger karta tha - TMS ka
+    generic INTERNAL_ERROR message me 'null' word aata hai, jisse har 500
+    par 56 s ka session refresh ho raha tha (deadline violate + data loss).
+    Ab sirf ASLI auth signature pe refresh hota hai.
+    """
+    txt = (resp.get("text") or "").lower()
+    for w in ("session", "csrf", "token", "expired", "unauthor", "login"):
+        if w in txt:
+            return True
+    return False
+
+
+def _left_sec(deadline):
+    """Deadline tak bache hue second (None = koi deadline nahi)."""
+    if not deadline:
+        return None
+    try:
+        return float(deadline) - time.time()
+    except Exception:
+        return None
+
+
+def _refresh_ok(deadline, need=25):
+    """Session refresh karne layak time bacha hai?
+
+    ⚠️ (09-Dec) refresh_session(wait=150) apna deadline khud banata tha -
+    50 s deadline par bhi call 74-93 s chala tha (LiteSpeed 60 s par HTML
+    504 page bhej deta tha). Ab refresh sirf tab, aur sirf bache hue budget
+    me fit hoke.
+    """
+    left = _left_sec(deadline)
+    if left is None:
+        return True
+    return left >= need
+
+
+def _bag_get_one(bag_id, deadline=None, timeout=60, owner=""):
+    """SINGLE bag GET endpoint se data (multi-track ka fallback).
+
+    ⚠️ (09-Dec) kuch bag IDs par `bag/multi-track` 500 deta hai, lekin
+    `GET /load-service/bag/{id}` unka data DE deta hai. Split ladder ke
+    bottom par ye fallback data RECOVER kar leti hai (warna wo bag
+    "not found" dikhta tha jabki wo TMS me exist karta hai).
+
+    Returns: (record_dict, http_code)
+      * (rec, 200)  -> data mila
+      * ({}, 404)   -> bag TMS me hai hi nahi
+      * ({}, 0/502/...) -> infra error (timeout / VPN off / etc)
+    """
+    bid = str(bag_id or "").strip()
+    if not bid or not secret():
+        return {}, 0
+    try:
+        r = _api("GET", "/hub-ops-routes-api/sal-proxy/v1/load-service/bag/%s"
+                 % bid, timeout=timeout, owner=owner, deadline=deadline)
+    except Exception:
+        return {}, 0
+    code = int(r.get("status_code") or 0)
+    if code != 200:
+        return {}, code
+    d = _json(r)
+    res = d.get("results")
+    if isinstance(res, list) and res:
+        res = res[0]
+    if not isinstance(res, dict) or not res:
+        return {}, 404
+    res = dict(res)
+    sids = res.get("shipments") or res.get("shipment_ids") or []
+    res.setdefault("bag_tracking_id", bid)
+    res.setdefault("shipment_ids", sids)
+    res.setdefault("bag_status", res.get("status"))
+    res.setdefault("shipment_count", len(sids))
+    return res, 200
+
+
 def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
                     deadline=None, stats=None, missing=None, partial=None,
                     owner="", stop_check=None):
@@ -1853,11 +2101,19 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
         stats.setdefault("partial", 0)
         stats.setdefault("lane_retry", 0)
         stats.setdefault("lane_busy", 0)
+        stats.setdefault("poison_single", 0)
+        stats.setdefault("recovered", 0)
+        stats.setdefault("unconfirmed", 0)
 
     def _bump(k, n=1):
         counters[k] = counters.get(k, 0) + n
         if stats is not None:
             stats[k] = stats.get(k, 0) + n
+
+    # Single-ID par 500 aaya -> multi-track ne nahi diya. Ye list me
+    # jaate hain aur main loop ke BAAD single-GET se recover hote hain
+    # (parallel). 404 -> sach me missing, error -> unconfirmed (partial).
+    single_500 = []
 
     def call(ch):
         r = _api("POST", "/hub-ops-routes-api/sal-proxy/v1/"
@@ -1916,8 +2172,15 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
             if stats is not None:
                 stats["stopped"] = True
             return []
-        if code == 500 and _not_found_text(r, ("bags not found",)):
-            # batch me koi unknown ID hai - aadhe me todo
+        if code == 500 and (_not_found_text(r, ("bags not found",))
+                            or _poison_text(r)):
+            # ── BATCH POISONING / UNKNOWN ID (09-Dec live proof) ────────
+            #   multi-track ALL-OR-NOTHING hai - ek kharab bag ID pure
+            #   chunk ko 500 maar deta hai ("Error while getting tracking
+            #   details of the bags 500 {...}"). Is liye chunk ko chhote
+            #   parts me todo aur bottom par single-GET se data RECOVER
+            #   karo (warna 24 sahi bags ka data bhi 500 me chala jata).
+            _poison = _poison_text(r)
             if len(ch) > 1 and depth < BAG_MAX_DEPTH:
                 # ⚠️ Binary split ka budget: 500 "not found" me 2N-1 calls
                 #    lag sakte hain (300 ID = ~600 calls = 30 min, bina
@@ -1940,6 +2203,14 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
                 # Bade chunk: 4-way split (depth 8-9 levels -> 4-5 levels)
                 parts = _split_parts(ch, 4)
                 return [(p, depth + 1, True) for p in parts]
+            # single ID par bhi 500 -> agar POISON signature hai to GET
+            # endpoint se data RECOVER karne ki koshish karo (live proof:
+            # multi-track 500 deta hai lekin single GET data deta hai).
+            # Plain "bags not found" = ID sach me nahi hai -> missing.
+            if len(ch) == 1 and _poison:
+                single_500.append(ch[0])
+                _bump("poison_single", 1)
+                return []
             miss.update(ch)
             _bump("missing", len(ch))
             return []
@@ -1969,6 +2240,18 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
             return []
         if code == 0:
             _bump("failed", len(ch))
+            # ⚠️ (09-Dec) TIMEOUT / DEADLINE + time budget khatam ->
+            #    HARD FAIL nahi. Jo data aa chuka hai use user ko dikhao
+            #    (partial) - pehle poora search 500 error de deta tha
+            #    ("TmsSearchError: 0: TIMEOUT") aur partial data bhi
+            #    gayab ho jata tha.
+            if err in ("TIMEOUT", "DEADLINE") and deadline is not None \
+                    and time.time() >= deadline - 2:
+                part.update(ch)
+                if stats is not None:
+                    stats["deadline_hit"] = True
+                    stats["timeout"] = stats.get("timeout", 0) + len(ch)
+                return []
             raise TmsSearchError(0, err or "RELAY_FAIL",
                                  r.get("detail") or r.get("text") or "")
         # dusra server error (TMS 500 / timeout) - ye TRANSIENT hai, ID ko
@@ -1977,6 +2260,14 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
         _bump("failed", len(ch))
         part.update(ch)
         if not may_split_empty:
+            return []
+        # ⚠️ (09-Dec) TMS 5xx (server down / overloaded) par SPLIT mat karo.
+        #    Server down me har extra call 10-15 s leti hai - 4-way split
+        #    se search ka 40 s budget khatam ho jata tha aur user ko
+        #    "TmsSearchError: 0: TIMEOUT" milta tha (poora data gayab).
+        if code >= 500:
+            if stats is not None:
+                stats["server_error"] = stats.get("server_error", 0) + len(ch)
             return []
         if counters.get("calls", 0) >= CALL_BUDGET or depth >= BAG_MAX_DEPTH:
             return []
@@ -2060,6 +2351,39 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
             finally:
                 _INFLIGHT.release(len(wave))
         items = nxt
+    # ── SINGLE-GET RECOVERY (09-Dec) ─────────────────────────────────
+    # multi-track 500 de chuke IDs ka data `GET /load-service/bag/{id}`
+    # se aata hai. Ye parallel me fetch karte hain (6 at a time).
+    if single_500:
+        if deadline and time.time() >= deadline - 2:
+            part.update(single_500)
+            if stats is not None:
+                stats["deadline_hit"] = True
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+
+            def _get_one(bid):
+                try:
+                    rec, code = _bag_get_one(bid, deadline=deadline,
+                                             timeout=45, owner=owner)
+                    return bid, rec, code
+                except Exception:
+                    return bid, {}, 0
+
+            try:
+                with ThreadPoolExecutor(max_workers=min(6, len(single_500))) as ex:
+                    for bid, rec, code in ex.map(_get_one, single_500):
+                        if rec:
+                            out[bid] = rec
+                            _bump("recovered", 1)
+                        elif int(code or 0) == 404:
+                            miss.add(bid)
+                            _bump("missing", 1)
+                        else:
+                            part.add(bid)
+                            _bump("unconfirmed", 1)
+            except Exception:
+                part.update(single_500)
     if miss:
         counters["missing"] = len(miss)
         if stats is not None:
@@ -2350,23 +2674,15 @@ def bag_one(bag_id, timeout=300, deadline=None):
     b = recs.get(bid)
     if b:
         return b
-    r = _api("GET", "/hub-ops-routes-api/sal-proxy/v1/load-service/bag/%s" % bid,
-             timeout=timeout, deadline=deadline)
-    if r.get("status_code") != 200:
-        return {"_error": "HTTP %s %s" % (r.get("status_code"),
-                                          (r.get("text") or "")[:160])}
-    d = _json(r)
-    res = d.get("results")
-    if isinstance(res, list) and res:
-        res = res[0]
-    if isinstance(res, dict) and res:
-        res = dict(res)
-        sids = res.get("shipments") or []
-        res.setdefault("shipment_ids", sids)
-        res.setdefault("bag_status", res.get("status"))
-        res.setdefault("shipment_count", len(sids))
-        return res
-    return {}
+    # ⚠️ (09-Dec) multi-track 500 de chuke bags ka data single GET se
+    #    aata hai - is liye yahan GET fallback ZAROORI hai.
+    rec, code = _bag_get_one(bid, deadline=deadline, timeout=timeout,
+                              owner="bag-one")
+    if rec:
+        return rec
+    return {"_error": "HTTP %s %s" % (code, "bag not found in TMS"
+                                       if int(code or 0) == 404 else
+                                       "TMS error")}
 
 
 def bridge_one(shipment_id, phone="", timeout=180, owner="",

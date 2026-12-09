@@ -277,6 +277,16 @@ def _run(progress):
             st["updated"] = _stamp()
             _write_state(st)
             raise
+        finally:
+            # ⚠️ (09-Dec) Relay lane LEAK: job khatam hone par lane
+            #    release nahi hota tha -> priority file 20 min (TTL) tak
+            #    "bag-follow" ko hold karti rahi. Har web search 8 s
+            #    (LANE_PREEMPT_AFTER) extra wait karta tha aur search
+            #    ka 40 s budget khatam ho jata tha (TIMEOUT error).
+            try:
+                tms.release_priority(LANE)
+            except Exception:
+                pass
 
 
 def _phase_multi(st, progress):

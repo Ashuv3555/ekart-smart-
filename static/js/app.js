@@ -5855,6 +5855,169 @@ function abiAutoPoll() {
   loadAbiAuto();
 }
 
+/* ══ REFRESH ALL STATUSES (dashboard one-click) ═══════════════════════ */
+let RS_TIMER = null;
+
+function rsRender(st) {
+  const wrap = $('#rsProgress');
+  if (!wrap) return;
+  const total = st.total || 0;
+  const multi = st.multi_done || 0;
+  const detail = st.detail_done || 0;
+  const phase = st.phase || 'idle';
+  let pct = 0;
+  if (total) {
+    if (phase === 'detail' || multi >= total) {
+      pct = 50 + (total ? 50 * Math.min(1, detail / total) : 0);
+    } else {
+      pct = 50 * Math.min(1, multi / total);
+    }
+  }
+  if (st.status === 'done') pct = 100;
+  wrap.classList.remove('hidden');
+  const bar = $('#rsBar');
+  if (bar) bar.style.width = pct.toFixed(1) + '%';
+  const bw = $('#rsBarWrap');
+  if (bw) {
+    bw.classList.toggle('done', st.status === 'done');
+    bw.classList.toggle('paused', st.status === 'paused' || st.status === 'error');
+  }
+  const kp = [
+    ['Status', st.status || 'idle', phase === 'multi'
+      ? 'status refresh (bulk search)' : phase === 'detail'
+        ? 'CS notes + customer detail' : '', st.status === 'done' ? 'ok'
+      : st.status === 'running' ? 'info' : st.status === 'paused' ? 'warn' : ''],
+    ['Shipments', total.toLocaleString('en-IN'), 'after exclusions', ''],
+    ['Status done', multi.toLocaleString('en-IN'),
+      pct.toFixed(0) + '% complete', 'info'],
+    ['Status changed', (st.status_changed || 0).toLocaleString('en-IN'),
+      'shipment(s) ka status update hua', 'ok'],
+    ['CS notes', (st.cs_notes || 0).toLocaleString('en-IN'),
+      'note(s) mile', (st.cs_notes || 0) ? 'ok' : ''],
+    ['Errors', (st.errors || 0).toLocaleString('en-IN'),
+      'failed calls', st.errors ? 'warn' : ''],
+  ];
+  const box = $('#rsStats');
+  if (box) {
+    box.innerHTML = kp.map(c => `
+      <div class="kpi ${c[3]}">
+        <div class="kpi-label">${esc(c[0])}</div>
+        <div class="kpi-val">${esc(c[1])}</div>
+        <div class="kpi-sub">${esc(c[2])}</div>
+      </div>`).join('');
+  }
+}
+
+async function rsPoll() {
+  try {
+    const r = await api('/api/refresh-status');
+    const st = r.refresh || {};
+    rsRender(st);
+    const info = $('#rsInfo');
+    if (info) {
+      info.textContent = st.status === 'running'
+        ? `Running · ${st.multi_done || 0}/${st.total || 0} status · ` +
+          `${st.detail_done || 0} CS notes`
+        : st.status === 'done'
+          ? `Done · ${st.status_changed || 0} status changed · ` +
+            `${st.cs_notes || 0} CS notes`
+          : st.status === 'paused'
+            ? `Paused · ${st.pending_multi || 0} status + ` +
+              `${st.pending_detail || 0} CS-note pending`
+            : 'Idle';
+    }
+    const msg = $('#rsMsg');
+    if (msg) {
+      if (st.status === 'running') {
+        msg.className = 'msg show';
+        msg.textContent = 'Refreshing every shipment status from the TMS — ' +
+          'this runs in the background, the page can be closed.';
+      } else if (st.status === 'done') {
+        msg.className = 'msg ok show';
+        msg.textContent = 'Done — ' +
+          (st.status_changed || 0).toLocaleString('en-IN') +
+          ' shipment(s) ka status update hua, ' +
+          (st.cs_notes || 0).toLocaleString('en-IN') + ' CS note(s) mile.';
+        stopRsPoll();
+      } else if (st.status === 'paused') {
+        msg.className = 'msg warn show';
+        msg.textContent = (st.error || 'Paused') +
+          ' — press Resume when the relay / VPN is back.';
+        stopRsPoll();
+      }
+    }
+  } catch (e) { /* poll fail - agli baar try hogi */ }
+}
+
+function startRsPoll() {
+  stopRsPoll();
+  rsPoll();
+  RS_TIMER = setInterval(rsPoll, 5000);
+}
+
+function stopRsPoll() {
+  if (RS_TIMER) { clearInterval(RS_TIMER); RS_TIMER = null; }
+}
+
+async function rsStart() {
+  const msg = $('#rsMsg');
+  const btn = $('#rsStart');
+  try {
+    if (btn) btn.disabled = true;
+    const r = await api('/api/refresh-status', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        non_delivered_only: ($('#rsNonDelivered') || {}).checked || false,
+        reset: true,
+      }),
+    });
+    if (!r.ok) {
+      msg.className = 'msg bad show';
+      msg.textContent = r.error || 'Could not start';
+      return;
+    }
+    msg.className = 'msg show';
+    msg.textContent = 'Refreshing all shipment statuses…';
+    rsRender(r.refresh || {});
+    startRsPoll();
+  } catch (e) {
+    msg.className = 'msg bad show'; msg.textContent = e.message;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function rsResume() {
+  const msg = $('#rsMsg');
+  try {
+    const r = await api('/api/refresh-status/resume', { method: 'POST' });
+    if (!r.ok) {
+      msg.className = 'msg bad show';
+      msg.textContent = r.error || 'Could not resume';
+      return;
+    }
+    msg.className = 'msg show';
+    msg.textContent = 'Resumed…';
+    rsRender(r.refresh || {});
+    startRsPoll();
+  } catch (e) {
+    msg.className = 'msg bad show'; msg.textContent = e.message;
+  }
+}
+
+async function rsCancel() {
+  const msg = $('#rsMsg');
+  try {
+    const r = await api('/api/refresh-status/cancel', { method: 'POST' });
+    rsRender(r.refresh || {});
+    msg.className = 'msg warn show';
+    msg.textContent = 'Stopped. The data that was already saved stays.';
+    stopRsPoll();
+  } catch (e) {
+    msg.className = 'msg bad show'; msg.textContent = e.message;
+  }
+}
+
 /* ══ BAG FOLLOW-UP (bag ke shipments -> All Shipments) ═════════════════ */
 let BF_TIMER = null;
 
@@ -7124,6 +7287,15 @@ function init() {
   const bfCancelBtn = $('#bfCancel');
   if (bfCancelBtn) bfCancelBtn.onclick = bfCancel;
   bfPoll();
+
+  /* ── REFRESH ALL STATUSES (dashboard one-click) ── */
+  const rsStartBtn = $('#rsStart');
+  if (rsStartBtn) rsStartBtn.onclick = rsStart;
+  const rsResumeBtn = $('#rsResume');
+  if (rsResumeBtn) rsResumeBtn.onclick = rsResume;
+  const rsCancelBtn = $('#rsCancel');
+  if (rsCancelBtn) rsCancelBtn.onclick = rsCancel;
+  rsPoll();
 
   /* ── ADMIN & TOOLS (TOP 15) ── */
   const on = (id, fn) => { const el = $('#' + id); if (el) el.onclick = fn; };

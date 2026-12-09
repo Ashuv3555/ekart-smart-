@@ -5014,7 +5014,8 @@ try:
     _proxy_calls42 = []
 
     def _fake_proxy42(method, url, headers=None, body=None, timeout=180,
-                      poll_sleep=None, owner="", stop_check=None):
+                      poll_sleep=None, owner="", stop_check=None,
+                      deadline=None):
         _proxy_calls42.append(len(headers or {}))
         if len(_proxy_calls42) == 1:
             return {"status_code": 205,
@@ -5054,7 +5055,8 @@ try:
     _wo42 = _tms42.worker_online
 
     def _fake_proxy42b(method, url, headers=None, body=None, timeout=180,
-                       poll_sleep=None, owner="", stop_check=None):
+                       poll_sleep=None, owner="", stop_check=None,
+                       deadline=None):
         _proxy_owners42.append(owner)
         if method.upper() == "GET":
             return {"status_code": 200,
@@ -5093,7 +5095,8 @@ try:
         _fake_proxy42b_fail = True
 
         def _proxy_fail42(method, url, headers=None, body=None, timeout=180,
-                          poll_sleep=None, owner="", stop_check=None):
+                          poll_sleep=None, owner="", stop_check=None,
+                          deadline=None):
             _proxy_owners42.append(owner)
             return {"status_code": 0, "text": "", "error": "LANE_BUSY"}
 
