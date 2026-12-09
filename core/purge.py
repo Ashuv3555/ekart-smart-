@@ -495,11 +495,16 @@ def hidden_ids():
     # `shipments` table me nahi hai) -> unka data bhi saaf karna hai
     try:
         conn = sq.connect(sq.DB_FILE)
+        # ⚠️ (09-Dec) BUG FIX: `NOT IN (subquery)` NULL-unsafe hai -
+        #    `shipments` me ek bhi NULL shipment_id ho to poora query
+        #    NULL return karta hai (koi row nahi) -> orphan hidden items
+        #    KABHI clean nahi hote. `NOT EXISTS` NULL-safe hai.
         for r in conn.execute(
                 "SELECT DISTINCT i.shipment_id FROM hid_item h "
                 "JOIN items i ON i.item_key = h.item_key "
-                "WHERE i.shipment_id != '' AND i.shipment_id NOT IN "
-                "(SELECT shipment_id FROM shipments)"):
+                "WHERE i.shipment_id != '' AND NOT EXISTS "
+                "(SELECT 1 FROM shipments s WHERE s.shipment_id = "
+                "i.shipment_id)"):
             if r[0]:
                 ids.add(r[0])
     except Exception:

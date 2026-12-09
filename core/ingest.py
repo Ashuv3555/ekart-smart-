@@ -46,11 +46,21 @@ def _tmp_name(path):
 
 
 class _FileLock:
-    """Cross-process file lock (POSIX) - safe fallback on Windows."""
+    """Cross-process file lock - POSIX (fcntl) ya Windows (msvcrt).
+
+    ⚠️ (09-Dec) BUG FIX: pehle sirf `fcntl` try hota tha aur import
+       fail hone par chup-chaap `pass` ho jata tha - matlab WINDOWS par
+       ye class bilkul NO-OP thi (koi lock nahi!). Docstring me "safe
+       fallback on Windows" likha tha par fallback me koi exclusion
+       hi nahi thi. Ab Windows par `msvcrt.locking` use hota hai.
+       (Production server Linux hai - wahan fcntl chalta hai - par
+       local dev me race real tha.)
+    """
 
     def __init__(self, path):
         self.path = path + ".lock"
         self.fh = None
+        self._win = False
 
     def __enter__(self):
         try:
@@ -59,20 +69,49 @@ class _FileLock:
             pass
         try:
             self.fh = open(self.path, "a+")
-            try:
-                import fcntl
-                fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX)
-            except Exception:
-                pass
         except Exception:
             self.fh = None
+            return self
+        if self.fh is None:
+            return self
+        # POSIX pehle (server Linux)
+        try:
+            import fcntl
+            fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX)
+            return self
+        except ImportError:
+            pass
+        except Exception:
+            pass
+        # Windows fallback - msvcrt byte-range lock
+        try:
+            import msvcrt
+            self.fh.seek(0)
+            self.fh.write("0")
+            self.fh.flush()
+            self.fh.seek(0)
+            msvcrt.locking(self.fh.fileno(), msvcrt.LK_LOCK, 1)
+            self._win = True
+        except Exception:
+            # lock nahi mila - kam se kam WARN (chup-chaap nahi)
+            try:
+                print("[INGEST] WARNING: file lock unavailable for %s "
+                      "(cross-process exclusion nahi hai)"
+                      % self.path, flush=True)
+            except Exception:
+                pass
         return self
 
     def __exit__(self, *a):
         if self.fh:
             try:
-                import fcntl
-                fcntl.flock(self.fh.fileno(), fcntl.LOCK_UN)
+                if self._win:
+                    import msvcrt
+                    self.fh.seek(0)
+                    msvcrt.locking(self.fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(self.fh.fileno(), fcntl.LOCK_UN)
             except Exception:
                 pass
             try:
@@ -206,7 +245,7 @@ def _recalc_meta(rows, meta):
 
 
 def _record_has_data(v):
-    """Raw TMS record me koi MEANINGFUL data hai ya sab null/empty?
+    """Raw TMS record me koi MEANINGFUL SHIPMENT data hai ya sirf PII?
 
     ⚠️ (07-Dec) multi-track kabhi-kabir ek ID ke liye poora null record
        deta hai (`status: null, delivery_hub: null, ...`). Usse merge
@@ -215,14 +254,22 @@ def _record_has_data(v):
 
        ⚠️ BUT customer detail (address) phir bhi save karna hai - is liye
        PII-only records alag se rakhte hain (sirf detail merge hoga).
+
+    ⚠️ (09-Dec) BUG FIX: pehle PII keys (customer_info, receiver_info,
+       seller_info, pickup_info...) bhi "shipment data" count hote the
+       -> record me sirf customer info ho to bhi shipment row ban jata
+       tha (status="", total_price=0) aur wo purane acche row ko
+       overwrite kar deta tha. Ab PII keys alag hain - sirf wahi record
+       PII-only hai.
     """
-    for k in ("status", "shipment_items", "delivery_hub", "bag_id",
-              "customer_info", "receiver_info", "seller_info", "pickup_info",
-              "hub_info", "source_hub_info", "assigned_hub_info", "events",
-              "attributes", "eta_info", "number_of_attempts",
+    # SHIPMENT data keys
+    for k in ("status", "shipment_items", "delivery_hub", "current_hub",
+              "bag_id", "hub_info", "source_hub_info", "assigned_hub_info",
+              "events", "attributes", "eta_info", "number_of_attempts",
               "number_of_cd_attempts", "number_of_ncd_attempts",
               "obd_details", "doorstep_payment_details", "fe_app_notes",
-              "shipment_type", "tier_type"):
+              "shipment_type", "tier_type", "latest_update_time",
+              "first_receive_time", "delivery_pincode"):
         if v.get(k):
             return True
     if v.get("total_price") is not None:
@@ -294,8 +341,12 @@ def merge_shipments(records, data_dir):
     for r in new_rows:
         sq.apply_status_rules(r)
 
-    res = sq.upsert_shipments(new_rows)
-    sq.upsert_items(new_items)
+    # ⚠️ (09-Dec) BUG FIX: pehle do ALAG transactions the
+    #    (`upsert_shipments` commit, phir `upsert_items` commit).
+    #    Beech me crash/kill ho to shipments update ho chuke hote par
+    #    items stale - aur visible/hidden side tables half-updated.
+    #    Ab dono EK HI transaction me (atomic).
+    res = sq.upsert_shipments_and_items(new_rows, new_items)
     try:
         from core import actlog
         actlog.note_event(
@@ -388,9 +439,30 @@ def merge_details(records, data_dir=None, compact=False):
 
     Purana data kabhi overwrite nahi hota: khaali field ka purana value
     (naam / address / pincode) bacha rehta hai.
+
+    ⚠️ (09-Dec) BUG FIX: `records` ab LIST bhi accept karta hai.
+       Pehle sirf DICT {sid: rec} chalta tha. Do callers (bulkimport,
+       bagfollow) LIST bhejte the ({sid: rec} ki list) -> build_detail
+       me `records.items()` AttributeError -> poora customer-detail
+       phase pehli flush pe hi CRASH ho jata tha (customer contact kabhi
+       store hi nahi hota tha).
     """
     from tools.build_data import build_detail
     records = records or {}
+    if isinstance(records, list):
+        # list of {sid: rec} (ya list of rec with shipment_id) -> dict
+        d = {}
+        for item in records:
+            if isinstance(item, dict):
+                if "shipment_id" in item and len(item) == 1:
+                    continue
+                sid = item.get("shipment_id")
+                if sid:
+                    d[str(sid)] = item
+                    continue
+                for k, v in item.items():
+                    d[str(k)] = v
+        records = d
     if not records:
         return {"pii": 0, "total": 0}
     det_new = build_detail({"results": records})
@@ -418,7 +490,13 @@ def merge_details(records, data_dir=None, compact=False):
         paths.trim_memory()
     except Exception:
         pass
-    return {"pii": len(det_new), "total": sq.detail_count() or total}
+    # ⚠️ (09-Dec) BUG FIX: pehle `pii` = INPUT records count (jinme se
+    #    khaali wale bhi count hote the) aur `total` = poore DB ka row
+    #    count (is call me kitne likhe, ye nahi). Ab `pii` = actually
+    #    merged rows, `total` = is call me likhe rows.
+    #    `db_total` alag se (purana global count).
+    return {"pii": len(pairs), "total": total,
+            "db_total": sq.detail_count() or total}
 
 
 def merge_bags(records, data_dir):
@@ -493,14 +571,31 @@ def merge_bridge(bridge_map, data_dir):
     if not bridge_map:
         return 0
     p = os.path.join(paths.PRIVATE_DIR, "bridge.json")
-    old = (_read(p, {}) or {}).get("bridge") or {}
-    _date = _bridge_date_ist()
-    for _sid, _rec in bridge_map.items():
-        _r = dict(_rec or {})
-        _r.setdefault("date", _date)
-        old[_sid] = _r
-    _write_json(p, {"updated": isttime.stamp(),
-                    "count": len(old), "bridge": old}, indent=1)
+    # ⚠️ (09-Dec) BUG FIX: ye read-modify-write pehle UNLOCKED tha.
+    #    Do writer (bridgebulk + advance) parallel chalte hain to dono
+    #    same "old" read karte hain aur last os.replace jeet jata hai -
+    #    pehle writer ke bridge numbers DISK se GAYAB ho jate hain
+    #    (delivery boy ko number nahi milta, dobara fetch hota hai).
+    #    merge_bags jaisa hi pattern (write_lock + FileLock) use karo.
+    with _write_lock, _FileLock(p):
+        # ⚠️ (09-Dec) BUG FIX: pehle `_read(p, {})` use hota tha jo
+        #    CORRUPT/truncated file ko `{}` bana deta tha - phir write
+        #    se SAARE purane bridge numbers DESTROY ho jate the.
+        #    `_read_strict` None return karta hai corrupt file par -
+        #    hum tab overwrite hi nahi karte (merge_bags jaisa).
+        _cur = _read_strict(p)
+        if _cur is None:
+            print("[INGEST] bridge.json corrupt - naye bridge merge nahi "
+                  "kiye (purane data bacha rahega)", flush=True)
+            return 0
+        old = (_cur or {}).get("bridge") or {}
+        _date = _bridge_date_ist()
+        for _sid, _rec in bridge_map.items():
+            _r = dict(_rec or {})
+            _r.setdefault("date", _date)
+            old[_sid] = _r
+        _write_json(p, {"updated": isttime.stamp(),
+                        "count": len(old), "bridge": old}, indent=1)
     return len(bridge_map)
 
 

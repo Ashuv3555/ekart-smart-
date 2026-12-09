@@ -222,21 +222,30 @@ def run_bridge_bulk(mobile, scope="assigned", hub="", limit=300,
     for sid, rec in (res or {}).items():
         if (rec or {}).get("bridge"):
             good[sid] = rec
+    # ⚠️ (09-Dec) BUG FIX: pehle persist failure chup-chaap ignore hota
+    #    tha - admin ko "300 bridge numbers created" dikhta tha par
+    #    private/bridge.json write hi nahi hua tha (disk full / lock).
+    #    Delivery boy ko phir bhi number nahi milta aur poori relay
+    #    bandwidth dubara waste hoti. Ab error loud hota hai.
+    _persist_err = ""
     if good:
         try:
             ingest.merge_bridge(good, store.DATA_DIR)
-        except Exception:
-            pass
+        except Exception as e:
+            _persist_err = "%s: %s" % (type(e).__name__, e)
     # delivery boy / telecaller ka APNA bridge number save karo
     _side = t.get("side") or "dp"
-    if good:
+    if good and not _persist_err:
         try:
             advance.set_bridges(_side, t["mobile"], good)
-        except Exception:
-            pass
+        except Exception as e:
+            _persist_err = "%s: %s" % (type(e).__name__, e)
     brec = advance.bridge_record(_side, t["mobile"])
-    return {"ok": True, "made": len(good), "failed": len(ids) - len(good),
+    return {"ok": not _persist_err, "made": len(good),
+            "failed": len(ids) - len(good),
             "total": len(ids), "side": _side,
+            **({"error": "Could not save the bridge numbers: %s"
+                % _persist_err} if _persist_err else {}),
             "target": {k: v for k, v in t.items()
                        if k != "ids"},
             "bridge": (advance.bridge_for(_side, t["mobile"]) or ""),

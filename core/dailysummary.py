@@ -196,20 +196,33 @@ def webhook_url():
 
 
 def send(day=None, force=False):
-    """Summary banao, file me likho, aur (agar webhook set hai) bhejo."""
+    """Summary banao, file me likho, aur (agar webhook set hai) bhejo.
+
+    ⚠️ (09-Dec) BUG FIX: do problems the -
+       1) file-write ka exception chup-chaap ignore hota tha par return
+          me "ok": True jaata tha -> admin ko "saved" dikhta tha par
+          file likhi hi nahi gayi (aur recent() me list nahi hoti).
+       2) `(force or True)` HAMESHA True tha -> `force` parameter ka
+          koi effect nahi tha (dead parameter). Ab `force=False` par
+          webhook bheja nahi jata.
+    """
     s = build(day)
     txt = as_text(s)
-    os.makedirs(OUT_DIR, exist_ok=True)
-    path = os.path.join(OUT_DIR, "%s.txt" % s["day"])
-    try:
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(txt + "\n")
-    except Exception:
-        pass
-    sent = False
     err = ""
+    try:
+        os.makedirs(OUT_DIR, exist_ok=True)
+    except Exception as e:
+        err = "%s: %s" % (type(e).__name__, e)
+    path = os.path.join(OUT_DIR, "%s.txt" % s["day"])
+    if not err:
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(txt + "\n")
+        except Exception as e:
+            err = "%s: %s" % (type(e).__name__, e)
+    sent = False
     url = webhook_url()
-    if url and (force or True):
+    if url and force and not err:
         try:
             import urllib.request
             data = json.dumps({"text": txt}).encode("utf-8")
@@ -224,8 +237,9 @@ def send(day=None, force=False):
     st["last_at"] = _stamp()
     st["sent"] = sent
     st["file"] = path
-    _write(STATE_FILE, st)
-    return {"ok": True, "summary": s, "file": path, "sent": sent,
+    if not _write(STATE_FILE, st):
+        err = err or "could not save the summary state"
+    return {"ok": not err, "summary": s, "file": path, "sent": sent,
             "webhook": bool(url), "error": err}
 
 
@@ -249,11 +263,17 @@ def recent(limit=10):
 
 
 def scheduler_thread():
-    """Roz raat 8:30 baje summary bhejo (app ke andar - cron nahi chahiye)."""
+    """Roz raat 8:30 IST baje summary bhejo (app ke andar - cron nahi chahiye).
+
+    ⚠️ (09-Dec) BUG FIX: pehle `datetime.datetime.now()` use hota tha.
+       Server ka TZ = UTC hai -> "8:30" UTC hota tha = 14:00 IST
+       (summary 5h30m late!). Ab IST-aware clock use hoti hai, jaisa
+       baaki app me (core/isttime.py).
+    """
     import datetime
     while True:
         try:
-            now = datetime.datetime.now()
+            now = isttime.now()
             nxt = now.replace(hour=8, minute=30, second=0, microsecond=0)
             if nxt <= now:
                 nxt += datetime.timedelta(days=1)
@@ -262,6 +282,7 @@ def scheduler_thread():
             st = _read(STATE_FILE, {})
             day = _today()
             if st.get("last_day") != day:
-                send(day)
+                # ⚠️ scheduler khud bhejta hai -> force=True
+                send(day, force=True)
         except Exception:
             time.sleep(600)

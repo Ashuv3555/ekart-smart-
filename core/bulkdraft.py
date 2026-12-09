@@ -27,6 +27,7 @@ import os
 import re
 import threading
 import time
+import uuid
 
 try:
     from core import paths
@@ -159,14 +160,22 @@ def save_auto(raw, mode=DEFAULT_MODE):
             # khaali list save mat karo - purani draft bach jayegi
             return {"ok": True, "saved": 0, "count": 0, "mode": mode}
         path = auto_file(mode)
-        _write_lines(path, ids)
+        # ⚠️ (09-Dec) BUG FIX: pehle write ka result ignore hota tha -
+        #    disk full / file lock par 50k-100k ID list SAVE hi nahi hoti
+        #    thi par UI "saved N IDs" dikhata tha (silent data loss).
+        if not _write_lines(path, ids):
+            return {"ok": False,
+                    "error": "Could not save the list (storage error)"}
         d = _index()
         autos = d.get("auto")
         if not isinstance(autos, dict):
             autos = {}
         autos[mode] = {"count": len(ids), "mode": mode, "updated": _stamp()}
         d["auto"] = autos
-        _write_index(d)
+        if not _write_index(d):
+            return {"ok": False,
+                    "error": "Could not update the draft index "
+                             "(storage error)"}
     return {"ok": True, "saved": len(ids), "count": len(ids),
             "mode": mode, "updated": _stamp()}
 
@@ -235,7 +244,13 @@ def save_named(name, raw, mode="tracking"):
     with _lock:
         d = _index()
         lists = d.get("lists") or []
-        lid = "%s_%d" % (_slug(name), int(time.time()))
+        # ⚠️ (09-Dec) BUG FIX: `int(time.time())` 1-second resolution
+        #    hai - do list ek hi second me save hue to SAME id banta,
+        #    doosri file pehli ko overwrite kar deti thi (pehli list
+        #    unrecoverable) aur index me do entries same id ke saath.
+        #    Ab unique suffix (uuid) lagta hai.
+        lid = "%s_%d_%s" % (_slug(name), int(time.time()),
+                            uuid.uuid4().hex[:6])
         path = os.path.join(DRAFT_DIR, "%s.txt" % lid)
         if not _write_lines(path, ids):
             return {"ok": False, "error": "Could not save the list"}
@@ -252,7 +267,10 @@ def save_named(name, raw, mode="tracking"):
             except Exception:
                 pass
         d["lists"] = lists
-        _write_index(d)
+        if not _write_index(d):
+            return {"ok": False,
+                    "error": "Could not update the draft index "
+                             "(storage error)"}
     return {"ok": True, "list": item}
 
 

@@ -90,12 +90,21 @@ def _save_state(d):
 # 38,000+ shipments scan karne me kuch second lagte hain - isliye list
 # 60 second ke liye cache rehti hai (har list view me turant dikhe).
 _MISS_TTL = int(os.environ.get("EKART_CONTACT_CACHE", "60"))
-_missing_cache = {"at": 0.0, "rows": [], "rows_hidden": []}
+# ⚠️ (09-Dec) BUG FIX: pehle ek shared "at" timestamp tha - "rows" aur
+#    "rows_hidden" dono variants ke liye. Ek variant recompute karte hi
+#    doosra bhi STALE ho jata tha (ya ulta - purana data fresh samajh
+#    aata). Ab PER-KEY timestamp hai.
+_missing_cache = {"rows": {"at": 0.0, "rows": []},
+                  "rows_hidden": {"at": 0.0, "rows": []}}
 
 
 def _invalidate():
-    _missing_cache["at"] = 0.0
-    _missing_cache["rows"] = []
+    # ⚠️ (09-Dec) pehle sirf "rows" clear hota tha - "rows_hidden"
+    #    wala cache STALE rehta tha (admin exclusion rule change karke
+    #    hidden view dekhta to purana data dikhta).
+    for _k in ("rows", "rows_hidden"):
+        _missing_cache[_k]["at"] = 0.0
+        _missing_cache[_k]["rows"] = []
 
 
 def _cache_details(flat):
@@ -151,29 +160,47 @@ def _missing_rows_all(show_hidden=False):
     """Har VISIBLE shipment ka contact-missing status (cached)."""
     now = time.time()
     key = "rows_hidden" if show_hidden else "rows"
-    if _missing_cache.get(key) and (now - _missing_cache["at"]) < _MISS_TTL:
-        return _missing_cache[key]
+    ent = _missing_cache.setdefault(key, {"at": 0.0, "rows": []})
+    if ent.get("rows") and (now - ent.get("at", 0.0)) < _MISS_TTL:
+        return ent["rows"]
     # jin IDs ka customer contact mil chuka hai - ek set (fast)
     try:
         have = sq.detail_ids_with_contact()
     except Exception:
         have = set()
     rows = []
-    for s in _visible_shipments(show_hidden=show_hidden):
-        sid = s.get("shipment_id")
-        if not sid:
-            continue
-        if sid in have:
-            continue
-        rows.append({"shipment_id": sid,
-                     "item": s.get("item_names") or "",
-                     "hub": s.get("delivery_hub") or "",
-                     "pincode": s.get("delivery_pincode") or "",
-                     "status": s.get("status") or "",
-                     "status_group": s.get("status_group") or "",
-                     "cod": s.get("total_price") or 0})
-    _missing_cache[key] = rows
-    _missing_cache["at"] = now
+    # ⚠️ (09-Dec) PERF: pehle `store.query(per_page=0)` se POORI
+    #    visible table ek list me materialize hoti thi (38k+ rows ->
+    #    RAM spike) aur phir ek nayi list ban jati thi. Ab PAGE me
+    #    page iterate karte hain - ek page ka data hi RAM me rehta hai.
+    _page = 1000
+    _pg = 1
+    while True:
+        try:
+            r = store.query(per_page=_page, page=_pg,
+                            show_hidden=bool(show_hidden))
+        except Exception:
+            break
+        _rs = r.get("rows") or []
+        for s in _rs:
+            sid = s.get("shipment_id")
+            if not sid:
+                continue
+            if sid in have:
+                continue
+            rows.append({"shipment_id": sid,
+                         "item": s.get("item_names") or "",
+                         "hub": s.get("delivery_hub") or "",
+                         "pincode": s.get("delivery_pincode") or "",
+                         "status": s.get("status") or "",
+                         "status_group": s.get("status_group") or "",
+                         "cod": s.get("total_price") or 0})
+        _pages = int(r.get("pages") or 1)
+        if _pg >= _pages or not _rs:
+            break
+        _pg += 1
+    ent["rows"] = rows
+    ent["at"] = now
     return rows
 
 

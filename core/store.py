@@ -124,8 +124,23 @@ def _vis_rebuild(table, rules_sig, dver):
             nv, nh = sq.vis_rebuild_all(table, where, params,
                                         hid_where, hid_params,
                                         stat_where, stat_params)
-            sq.vis_sig_set(table, full)
+            # ⚠️ (09-Dec) BUG FIX: pehle `vis_sig_set` ka result IGNORE
+            #    hota tha aur `st["sig"] = full` HAMESHA set hota tha -
+            #    storage error par process ko "fresh" samajh aata tha jabki
+            #    sig disk par likha hi nahi gaya (har request par stale
+            #    detect -> baar-baar full rebuild).
+            #    Ab: write fail par sig update nahi hota.
+            if not sq.vis_sig_set(table, full):
+                print("[VIS] %s sig save FAILED - next request par dubara "
+                      "rebuild hoga" % table, flush=True)
+                st["sig"] = ""
+                return False
             sq.vis_watermark_set(dver)
+            # rebuild successful -> dirty flag clear
+            try:
+                sq.side_dirty_set(table, False)
+            except Exception:
+                pass
             st["sig"] = full
             st["at"] = time.time()
             print("[VIS] %s rebuilt: visible=%d hidden=%d (%.2fs)"
@@ -182,6 +197,19 @@ def _fast_exclusion_sql(table="shipments"):
     dver = str(sq.data_version())
     stored = sq.vis_sig_get(table) or ""
     s_rules, _, s_ver = stored.partition("#")
+    # ⚠️ (09-Dec) side table DIRTY ho to fast path use NAHI hoga -
+    #    (side sync kabhi fail hua -> table stale hai). Tab tak
+    #    legacy SQL (core/rules.py - single source of truth) use hoga
+    #    + background rebuild.
+    try:
+        if sq.side_dirty(table):
+            if sq.vis_count(table) > 0:
+                _vis_background_rebuild(table, rules_sig, dver)
+            elif not _vis_rebuild(table, rules_sig, dver):
+                pass
+            return None
+    except Exception:
+        pass
     if s_rules != rules_sig:
         # RULE badla -> side table STALE hai.
         # ⚠️ (08-Dec) #4: rebuild O(N) hai -> crores of rows par minute.
@@ -197,7 +225,12 @@ def _fast_exclusion_sql(table="shipments"):
         # dikhega hi nahi)
         if not _vis_rebuild(table, rules_sig, dver):
             return None
-    elif s_ver != dver and sq.vis_watermark_get() != dver:
+    elif s_ver != dver and int(sq.vis_watermark_get() or 0) != int(dver or 0):
+        # ⚠️ (09-Dec) BUG FIX: `vis_watermark_get()` INT return karta hai
+        #    aur `dver` STR hai -> `57 != "57"` HAMESHA True -> har ingest
+        #    par full O(N) background rebuild schedule hota tha (75 s hang
+        #    ki wajah) aur request legacy full-scan SQL par chala jata
+        #    tha. Ab dono int me compare hote hain.
         # ⚡ (08-Dec) DATA badla - par ab side tables INCREMENTALLY
         # maintain hoti hain (sq.vis_sync_*), to har ingest par O(N)
         # rebuild NAHI hota (yehi 75 s hang ki wajah tha).
@@ -263,21 +296,41 @@ class _View:
         if isinstance(i, slice):
             start = i.start or 0
             stop = i.stop if i.stop is not None else None
-            limit = None
-            if stop is not None:
-                limit = max(0, stop - start)
+            # ⚠️ (09-Dec) BUG FIX: pehle `limit=None` jaata tha jab stop
+            #    None tha -> sq.py me "no LIMIT" -> POORI table return
+            #    hoti thi (`shipments[10:]` = 994 rows, chahiye tha 984).
+            #    Aur `shipments[10:10]` -> limit=0 -> bhi poori table.
+            #    Ab:
+            #      stop None -> limit=None (SQLite LIMIT -1 = unlimited
+            #                   + OFFSET apply hota hai)
+            #      stop <= start -> [] (koi row nahi)
+            if stop is None:
+                limit = None
+            else:
+                limit = max(0, int(stop) - int(start))
+                if limit == 0:
+                    return []
             if self.kind == "shipments":
                 rows, _ = sq.query_shipments(w, p, "shipment_id ASC",
                                              limit=limit, offset=start)
                 return rows
-            rows, _ = sq.query_items(w, p, "rowid ASC", limit=limit,
+            rows, _ = sq.query_items(w, p, "item_key ASC", limit=limit,
                                      offset=start)
             return rows
+        # ⚠️ negative index pehle offset=-1 hota tha -> SQLite usko 0
+        #    samajhta tha -> PEHLA row return hota tha (last nahi).
+        try:
+            idx = int(i)
+        except Exception:
+            raise TypeError("index must be an integer or slice")
+        if idx < 0:
+            total = len(self)
+            idx = max(0, total + idx)
         if self.kind == "shipments":
             rows, _ = sq.query_shipments(w, p, "shipment_id ASC", limit=1,
-                                         offset=int(i))
+                                         offset=idx)
             return rows[0] if rows else None
-        rows, _ = sq.query_items(w, p, "rowid ASC", limit=1, offset=int(i))
+        rows, _ = sq.query_items(w, p, "item_key ASC", limit=1, offset=idx)
         return rows[0] if rows else None
 
 
@@ -593,7 +646,13 @@ def hidden_count():
     load()
     hidden_ship = hidden_shipment_count()
     hidden_items = 0
-    w, p = _exclusion_sql("shipments")
+    # ⚠️ (09-Dec) BUG FIX: pehle yahan SHIPMENT rules (current_hub,
+    #    delivery_hub, status...) ITEMS table pe apply hote the ->
+    #    SQL error ("no such column: current_hub") -> item_count 0
+    #    return karta -> hidden_items = total_items (994!) - yeh
+    #    "hidden item rows" number bilkul GALAT tha.
+    #    Ab items ke apne rules use hote hain.
+    w, p = _exclusion_sql("items")
     if w:
         total_items = sq.item_count()
         vis_items = sq.item_count(w, p)
@@ -711,7 +770,15 @@ def _shipment_filter(q=None, status=None, group=None, hub=None, tier=None,
     }
     col = sort_cols.get(str(sort or "shipment_id"), "shipment_id")
     direction = "DESC" if str(order or "asc").lower() == "desc" else "ASC"
-    return wsql, args, "%s %s" % (col, direction)
+    # ⚠️ (09-Dec) BUG FIX: sirf sort column ORDER BY me daalne se
+    #    pagination UNSTABLE thi - sort column non-unique hai (status,
+    #    status_group, delivery_hub...) aur SQLite tie order guarantee
+    #    nahi karta -> same row 2 pages pe aa sakta tha ya kisi page
+    #    se GAYAB ho sakta tha (78k+ rows pe telecaller ko orders
+    #    chhoot jate the). Ab unique tiebreaker (shipment_id) jod diya.
+    if col.strip().lower() == "shipment_id":
+        return wsql, args, "shipment_id %s" % direction
+    return wsql, args, "%s %s, shipment_id ASC" % (col, direction)
 
 
 def query(q=None, status=None, group=None, hub=None, tier=None,
@@ -732,7 +799,9 @@ def query(q=None, status=None, group=None, hub=None, tier=None,
 
     total = sq.shipment_count(wsql, args)
     if int(per_page or 0) == 0:
-        rows, _ = sq.query_shipments(wsql, args, order_sql, limit=0)
+        # ⚠️ (09-Dec) `limit=0` pehle "no LIMIT" tha (poora table RAM
+        #    me) - ab `limit=None` = unlimited (SQLite LIMIT -1).
+        rows, _ = sq.query_shipments(wsql, args, order_sql, limit=None)
         return {"total": total, "page": 1, "per_page": total,
                 "pages": 1, "rows": rows}
     per_page = max(1, min(int(per_page or 50), 500))
@@ -1006,12 +1075,17 @@ def query_items(q=None, status=None, group=None, hub=None, stype=None,
     col = sort_cols.get(str(order or "rowid"), "rowid")
     direction = "DESC" if str(order or "").lower() == "desc" else "ASC"
     if col == "rowid":
-        order_sql = "rowid ASC"
+        order_sql = "item_key ASC"
     else:
-        order_sql = "%s %s" % (col, direction)
+        # ⚠️ (09-Dec) BUG FIX: unique tiebreaker (item_key) joda -
+        #    sort column non-unique hai to pagination UNSTABLE thi
+        #    (rows 2 page pe ya kisi page se missing).
+        order_sql = "%s %s, item_key ASC" % (col, direction)
     total = sq.item_count(wsql, args)
     if int(per_page or 0) == 0:
-        rows, _ = sq.query_items(wsql, args, order_sql, limit=0)
+        # ⚠️ (09-Dec) `limit=0` pehle "no LIMIT" tha (poora table RAM
+        #    me) - ab `limit=None` = unlimited (SQLite LIMIT -1).
+        rows, _ = sq.query_items(wsql, args, order_sql, limit=None)
         return {"total": total, "page": 1, "per_page": total,
                 "pages": 1, "rows": rows}
     per_page = max(1, min(int(per_page or 50), 500))
@@ -1085,6 +1159,11 @@ def overview():
            "IFNULL(days_in_transit,0)<14 THEN 1 ELSE 0 END) AS b4, "
            "SUM(CASE WHEN IFNULL(days_in_transit,0)>=14 THEN 1 ELSE 0 END) "
            "AS b5, COUNT(DISTINCT IFNULL(bag_id,'')) AS bags "
+           "FROM shipments"          # ⚠️ (09-Dec) BUG FIX: "FROM shipments"
+           #    MISSING tha! SQL "no such column: total_price" fail hota
+           #    tha aur `except Exception` sab ZERO kar deta tha ->
+           #    dashboard ka COD total / delivered / ageing / bags sab 0
+           #    dikhta tha (galat, khaufnaak - admin ko lagta sab theek hai)
            % (sq.STATUS_EXPR, sq.STATUS_EXPR))
     if w:
         sql += " WHERE " + w
@@ -1098,7 +1177,14 @@ def overview():
                    "3-7": int(r["b3"] or 0), "7-14": int(r["b4"] or 0),
                    "14+": int(r["b5"] or 0)}
         unique_bags = int(r["bags"] or 0)
-    except Exception:
+    except Exception as e:
+        # ⚠️ (09-Dec) pehle `except: unique_bags = 0` chup-chaap sab zero
+        #    kar deta tha. Ab error log hota hai (zero se behtar).
+        try:
+            print("[STORE] overview aggregate failed: %s: %s"
+                  % (type(e).__name__, e), flush=True)
+        except Exception:
+            pass
         unique_bags = 0
     nd = max(0, total - deliv - miss)
     bs = bag_summary()
@@ -1295,6 +1381,12 @@ def hidden_status_ids():
         out = sq.hidden_status_ids()
     except Exception:
         out = set()
+    # ⚠️ (09-Dec) BUG FIX: `hidstat_ship` me IDs VERBATIM store hoti hain
+    #    par callers UPPER-CASE karke compare karte hain ("ac" vs "AC")
+    #    -> koi bhi mixed-case ID ho to status/RTO exclusion CHHOOT
+    #    jati thi aur hidden shipment VISIBLE dikh jata tha.
+    #    Ab dono taraf normalize.
+    out = set(str(x).strip().upper() for x in (out or set()))
     return _cache_set("hidden_status_ids", out)
 
 

@@ -5689,6 +5689,19 @@ def _warm_exclusion_index():
     Side tables ke baad 'Delete excluded data' bhi sahi kaam karta hai
     (pehle hidden set khali tha).
     """
+    # ⚠️ (09-Dec) One-time numeric migration: purane rows me
+    #    `days_in_transit` / `hours_to_promise` / `hours_since_update`
+    #    TEXT ('') the. `IFNULL(x,0)` TEXT ko nahi badalta -> `'' >= 14`
+    #    SQLite me TRUE hai -> SAARE unknown-age shipments "14+ days"
+    #    bucket me ginte the (430/430!). Ye migration unhe NULL karta
+    #    hai (IFNULL sahi kaam karta hai). `sq.init()` app start par
+    #    call nahi hota - is liye yahan explicitly chalana zaroori hai.
+    try:
+        from core import sq as _sqm
+        _sqm._migrate_numeric_text(_sqm.connect(_sqm.DB_FILE))
+    except Exception as e:
+        print("[SQ] numeric text migration failed: %s: %s"
+              % (type(e).__name__, e), flush=True)
     if os.environ.get("EKART_SCHEDULERS", "1") == "0":
         return                      # selftest - background kaam band
     time.sleep(8)
@@ -5711,6 +5724,26 @@ def _warm_exclusion_index():
         store.warm_bag_summary()
     except Exception as e:
         print("[VIS] warmup bag summary failed: %s: %s"
+              % (type(e).__name__, e), flush=True)
+    # ⚠️ (09-Dec) meta.json refresh - COD total / delivered / non-delivered
+    #    / unique bags. Pehle aggregate SQL me "FROM shipments" missing
+    #    tha -> sab ZERO likhe jaate the. Ab har startup par apne aap
+    #    sahi values refresh ho jaate hain (ingest ka wait nahi karna).
+    try:
+        from core import sq as _sqm
+        _m = _sqm.meta_stats()
+        _m.setdefault("source",
+                      "TMS multi-track (bulk search) via VPN relay tunnel")
+        with open(os.path.join(store.DATA_DIR, "meta.json"), "w",
+                  encoding="utf-8") as _f:
+            json.dump(_m, _f, ensure_ascii=False, indent=1)
+        _sqm.set_meta("overview", _m)
+        print("[META] meta.json refreshed: total=%s delivered=%s cod=%s "
+              "bags=%s" % (_m.get("total"), _m.get("delivered"),
+                           _m.get("cod_total"), _m.get("unique_bags")),
+              flush=True)
+    except Exception as e:
+        print("[META] meta.json refresh failed: %s: %s"
               % (type(e).__name__, e), flush=True)
     print("[VIS] exclusion index warm-up done", flush=True)
 

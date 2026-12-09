@@ -350,8 +350,12 @@ def _run(progress):
                 st["admin_stopped"] = True
             elif (st.get("cursor_multi", 0) >= len(ids)
                     and (not st.get("with_detail")
-                         or st.get("cursor_detail", 0) >=
-                         len(_read_lines(FOUND_FILE)))):
+                         or (st.get("cursor_detail", 0) >=
+                             len(_read_lines(FOUND_FILE))
+                             # ⚠️ (09-Dec) failed detail IDs abhi baaki
+                             # hain to job "done" NAHI hona chahiye -
+                             # unke customer contact abhi store nahi hue.
+                             and not (st.get("detail_failed") or [])))):
                 st["status"] = "done"
                 st["phase"] = "done"
                 st["finished"] = _stamp()
@@ -387,6 +391,8 @@ def _phase_multi(st, ids, progress):
         return
     st["phase"] = "multi"
     _write_state(st)
+    # ⚠️ (09-Dec) pehle se likhe IDs ka set - duplicate append nahi hoga
+    _seen = set(_read_lines(FOUND_FILE))
     found_file = open(FOUND_FILE, "a", encoding="utf-8")
     try:
         while cur < len(ids):
@@ -426,10 +432,26 @@ def _phase_multi(st, ids, progress):
                 st["saved_new"] = st.get("saved_new", 0) + (saved.get("new") or 0)
                 st["saved_updated"] = st.get("saved_updated", 0) + \
                     (saved.get("updated") or 0)
-                found_file.write("\n".join(sorted(recs.keys())))
-                found_file.write("\n")
-                found_file.flush()
+                # ⚠️ (09-Dec) BUG FIX: cursor PEHLE persist karo, phir
+                #    found file me likho. Pehle likhte the aur BAAD me
+                #    cursor save hota tha - beech me app restart (Hostinger
+                #    ~45 min) ho gaya to wahi chunk dobara chalta aur
+                #    SAME IDs file me DUPLICATE ho jate (relay bandwidth
+                #    waste + multi_found count galat).
+                cur += len(chunk)
+                st["cursor_multi"] = cur
+                st["multi_done"] = cur
                 st["multi_found"] = st.get("multi_found", 0) + len(recs)
+                st["error"] = ""
+                _write_state(st)
+                # de-dup: pehle se likhe IDs dobara mat likho
+                _new_ids = [x for x in sorted(recs.keys()) if x not in _seen]
+                if _new_ids:
+                    found_file.write("\n".join(_new_ids))
+                    found_file.write("\n")
+                    found_file.flush()
+                    for _x in _new_ids:
+                        _seen.add(_x)
             else:
                 # Relay / TMS available nahi hai - ruk jao. Warna 1 lakh IDs
                 # ke 100 chunks "not found" mark hote aur list khatam ho jaati.
@@ -443,11 +465,6 @@ def _phase_multi(st, ids, progress):
                 print("[IMPORT] paused at %d - relay/TMS unavailable"
                       % cur, flush=True)
                 break
-            cur += len(chunk)
-            st["cursor_multi"] = cur
-            st["multi_done"] = cur
-            st["error"] = ""
-            _write_state(st)
             if cur % RELOAD_EVERY == 0:
                 try:
                     store.reload()
@@ -500,6 +517,16 @@ def _phase_detail(st, progress):
                     pass
 
     ids = found[cur:]
+    # ⚠️ (09-Dec) BUG FIX: pehle `cursor_detail` ek INDEX hai aur `done`
+    #    har ATTEMPTED ID ka count hai (failures bhi). Isliye relay/TMS
+    #    down hone par un customers ke contact PERMANENTLY chhoot jate
+    #    the - resume un IDs ke PEECHE se shuru hota tha, aur job "done"
+    #    ho jata tha. Ab failed IDs alag list me re-queue hoti hain aur
+    #    resume pe dobara try hoti hain.
+    _failed = list(st.get("detail_failed") or [])
+    if _failed:
+        ids = ids + [x for x in _failed if x not in set(ids)]
+    _failed = []
     last_fail = 0
     ex = ThreadPoolExecutor(max_workers=DETAIL_WORKERS)
     try:
@@ -518,12 +545,16 @@ def _phase_detail(st, progress):
             elif err:
                 errors += 1
                 last_fail += 1
+                # ⚠️ failed ID re-queue (resume pe retry hoga)
+                if sid not in _failed:
+                    _failed.append(sid)
             done += 1
             since_ckpt += 1
             since_reload += 1
             if since_ckpt >= CKPT_EVERY:
                 since_ckpt = 0
                 st["cursor_detail"] = done
+                st["detail_failed"] = list(_failed)
                 st["errors"] = st.get("errors", 0) + errors
                 errors = 0
                 _write_state(st)
@@ -553,6 +584,7 @@ def _phase_detail(st, progress):
         ex.shutdown(wait=True)
     flush(force=True)
     st["cursor_detail"] = done
+    st["detail_failed"] = list(_failed)
     st["errors"] = st.get("errors", 0) + errors
     _write_state(st)
 

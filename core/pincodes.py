@@ -80,7 +80,13 @@ def set_pin(pincode, dp="", tc="", note=""):
         d["pincodes"] = m
         d["count"] = len(m)
         d["updated"] = _stamp()
-        _write(d)
+        # ⚠️ (09-Dec) BUG FIX: pehle `_write` ka result ignore hota tha -
+        #    admin ko "saved" dikhta tha par private/pincode_team.json
+        #    change nahi hua tha -> agla batch GALAT team ko route hota.
+        if not _write(d):
+            return {"ok": False,
+                    "error": "Could not save the pincode map "
+                             "(storage error)"}
     return {"ok": True, "pincode": pin, "record": rec}
 
 
@@ -93,7 +99,12 @@ def remove_pin(pincode):
         d["pincodes"] = m
         d["count"] = len(m)
         d["updated"] = _stamp()
-        _write(d)
+        # ⚠️ (09-Dec) write fail par "ok" mat bolo (pehle `ok: had`
+        #    ka matlab tha "existed", par write fail par entry wahi rehti)
+        if not _write(d):
+            return {"ok": False, "pincode": pin,
+                    "error": "Could not save the pincode map "
+                             "(storage error)"}
     return {"ok": had, "pincode": pin}
 
 

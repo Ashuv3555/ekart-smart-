@@ -1380,7 +1380,15 @@ def daily_tick(now=None, force=False):
     """
     now = float(now or time.time())
     lt = time.localtime(now)
-    day = time.strftime("%Y-%m-%d", lt)
+    # ⚠️ (09-Dec) BUG FIX: `day` key server-LOCAL (UTC) time se banti thi.
+    #    Server TZ = UTC hai, team IST me kaam karti hai -> raat 00:00-05:30
+    #    IST me "aaj" ka run agle UTC din ke "last_day" me likha jata tha
+    #    -> admin "Run now" (force=True) dabane par SAME IST din me do baar
+    #    run ho jata tha (double bag pulls = double TMS load).
+    #    Ab `day` = IST calendar day (core/isttime.py single source).
+    #    NOTE: `lt.tm_hour` (DAILY_HOUR check) jaan-boojh kar UTC rahega
+    #    - DAILY_HOUR=4 UTC = 09:30 IST (scheduler UTC par design hai).
+    day = isttime.today()
     ds = _read_json(DAILY_STATE, {})
     if not force and daily_paused():
         return {"ok": True, "skipped": True, "reason": "daily auto-run is paused"}

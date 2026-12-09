@@ -84,13 +84,19 @@ def _fetch(sid):
         # shipment app data me nahi hai - nayi row bana do
         try:
             ingest.merge_shipments({sid: rec}, store.DATA_DIR)
-        except Exception:
-            pass
+        except Exception as e:
+            # ⚠️ (09-Dec) storage error pe chup-chaap ignore mat karo -
+            #    pehle ye "customer detail nahi mila" dikhta tha aur 180s
+            #    cooldown lag jata tha (user ko galat message milta tha).
+            return {"ok": False, "shipment_id": sid,
+                    "error": "Could not store the shipment: %s" % e}
     # customer contact -> PRIVATE PII file (purana data kabhi mita nahi)
     try:
         ingest.merge_details({sid: rec})
-    except Exception:
-        pass
+    except Exception as e:
+        # ⚠️ (09-Dec) storage error = alag reason (user ko batana hai)
+        return {"ok": False, "shipment_id": sid,
+                "error": "Could not store the customer detail: %s" % e}
     try:
         store.reload()
     except Exception:
@@ -111,6 +117,13 @@ def _run_job(sid, progress):
     with _lock:
         _inflight.pop(sid, None)
     if out.get("ok") and out.get("has_contact"):
+        with _lock:
+            _fail_until.pop(sid, None)
+    elif out.get("error") and "Could not store" in str(out.get("error")):
+        # ⚠️ (09-Dec) STORAGE failure par cooldown NAHI lagta - warna user
+        #    ko 180 second "customer detail nahi mila" dikhta rehta hai
+        #    jabki asli problem server ka storage hai (turant retry
+        #    karne se theek ho sakta hai).
         with _lock:
             _fail_until.pop(sid, None)
     else:

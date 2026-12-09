@@ -89,7 +89,13 @@ def _read(path, default):
 def _write(path, data):
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = "%s.%d.tmp" % (path, os.getpid())
+        # ⚠️ (09-Dec) BUG FIX: temp file ka naam sirf PID se banta tha.
+        #    Ek hi process ke 2 threads SAME temp path use karte ->
+        #    ek thread os.replace kar deta hai, doosre ko FileNotFoundError
+        #    milta hai -> index write chup-chaap DROP ho jata tha.
+        #    Baaki modules (leads/bulkdraft/pincodes/ingest) thread-id
+        #    use karte hain - wahi pattern yahan bhi.
+        tmp = "%s.%d.%d.tmp" % (path, os.getpid(), threading.get_ident())
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=1)
         os.replace(tmp, path)
@@ -218,10 +224,15 @@ def manifest(app):
             rec["blocks"] = blocks
             rec["block_size"] = BLOCK_SIZE
             rec["block_count"] = len(blocks)
-            d = _index()
-            d.setdefault("apps", {})
-            d["apps"][app] = rec
-            _write_index(d)
+            # ⚠️ (09-Dec) BUG FIX: ye index write pehle LOCK ke bina
+            #    hota tha - publish/remove ke saath race kar sakta tha
+            #    (ek thread ka os.replace doosre ka temp file uda deta
+            #    tha -> index write chup-chaap drop).
+            with _lock:
+                d = _index()
+                d.setdefault("apps", {})
+                d["apps"][app] = rec
+                _write_index(d)
     return {
         "ok": True,
         "app": app,
@@ -294,7 +305,14 @@ def publish(app, src_path, filename=None, version_code=None, version_name=None,
         d = _index()
         d.setdefault("apps", {})
         d["apps"][app] = rec
-        _write_index(d)
+        # ⚠️ (09-Dec) BUG FIX: index write ka result pehle ignore hota
+        #    tha - publish "ok": True bolta tha par APK disk par tha
+        #    aur INDEX me entry hi nahi thi -> mobile app ko update
+        #    kabhi dikhai nahi deta (admin ko "published" dikhta raha).
+        if not _write_index(d):
+            return {"ok": False,
+                    "error": "the APK was copied but the release index "
+                             "could not be saved (storage error)"}
     return {"ok": True, "update": _public(rec), "record": rec}
 
 
@@ -312,7 +330,11 @@ def remove(app):
                 pass
         d.setdefault("apps", {})
         d["apps"].pop(app, None)
-        _write_index(d)
+        # ⚠️ (09-Dec) index write fail par "removed" mat bolo
+        if not _write_index(d):
+            return {"ok": False,
+                    "error": "the release index could not be saved "
+                             "(storage error)"}
     return {"ok": True, "removed": app}
 
 

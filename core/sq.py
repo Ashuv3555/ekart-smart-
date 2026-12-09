@@ -113,8 +113,16 @@ CREATE TABLE IF NOT EXISTS hid_item (item_key TEXT PRIMARY KEY);
 -- status/RTO-only hidden IDs (bags view ke liye - derived + raw status)
 CREATE TABLE IF NOT EXISTS hidstat_ship (shipment_id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS hidstat_item (item_key TEXT PRIMARY KEY);
-CREATE INDEX IF NOT EXISTS ix_vis_item_ship ON vis_item(shipment_id);
-CREATE INDEX IF NOT EXISTS ix_hid_item_ship ON hid_item(shipment_id);
+
+-- ⚠️ (09-Dec) BUG FIX: ye do INDEX statements galat column pe the
+--    (`vis_item`/`hid_item` me sirf `item_key` hai, `shipment_id` nahi).
+--    `executescript` pehli galti pe ABORT ho jata tha -> aage ka
+--    `CREATE TABLE meta` KABHI execute nahi hota tha -> fresh install
+--    par meta table hi nahi banti -> data_version / vis_sig /
+--    vis_watermark sab dead (0 / "" / False) rehte the.
+--    Index ab item_key pe hai (wahi column exist karta hai).
+CREATE INDEX IF NOT EXISTS ix_vis_item_key ON vis_item(item_key);
+CREATE INDEX IF NOT EXISTS ix_hid_item_key ON hid_item(item_key);
 
 CREATE TABLE IF NOT EXISTS meta (
   k TEXT PRIMARY KEY,
@@ -173,15 +181,44 @@ def _create_tables(conn, path):
             except Exception:
                 pass
         conn.commit()
-    except Exception:
-        pass
+    except Exception as e:
+        # ⚠️ (09-Dec) pehle `except: pass` tha - schema create fail hone
+        #    par app chup-chaap chalta rehta tha (tables hi nahi thin).
+        #    Ab loud log (init() phir bhi crash nahi karega, par issue
+        #    visible hoga).
+        try:
+            print("[SQ] schema create FAILED for %s: %s: %s"
+                  % (path, type(e).__name__, e), flush=True)
+        except Exception:
+            pass
 
 
 def init():
     """Schema ready karo (idempotent)."""
-    connect(DB_FILE)
+    conn = connect(DB_FILE)
     connect(PII_FILE)
+    _migrate_numeric_text(conn)
     return True
+
+
+# ⚠️ (09-Dec) One-time cleanup: purane rows me `days_in_transit` /
+#    `hours_to_promise` / `hours_since_update` TEXT ('') the - builder
+#    unknown ke liye '' deta tha. Text values SQL comparison me big
+#    problem the (`'' >= 14` TRUE -> sab "14+" bucket me). Ab unknown
+#    NULL hota hai. Ye purane rows ko NULL me convert karta hai.
+def _migrate_numeric_text(conn):
+    try:
+        for col in ("days_in_transit", "hours_to_promise",
+                    "hours_since_update"):
+            cur = conn.execute(
+                "UPDATE shipments SET %s=NULL WHERE typeof(%s)='text'"
+                % (col, col))
+            if cur.rowcount:
+                print("[SQ] migrated %d TEXT %s value(s) -> NULL"
+                      % (cur.rowcount, col), flush=True)
+        conn.commit()
+    except Exception:
+        pass
 
 
 def db_ready():
@@ -265,11 +302,33 @@ def row_to_db(row):
         "shipment_id", "status", "delivery_hub", "current_hub", "bag_id",
         "item_names", "order_ids", "delivery_pincode", "hub_notes",
         "cs_notes", "on_hold_by_ops_reason")).lower()
+
     def num(k, d=0.0):
         try:
             return float(row.get(k) or d)
         except Exception:
             return d
+
+    def num_or_null(k):
+        """Numeric column - unknown ho to NULL (text '' NAHI).
+
+        ⚠️ (09-Dec) BUG FIX: ye 3 field RAW pass hote the - builder
+           unknown ke liye `""` deta hai jo SQLite me TEXT column me
+           store hota tha. Phir `IFNULL(days_in_transit,0)` TEXT ko
+           NAHI badalta (IFNULL sirf NULL badalta hai) -> `'' >= 14`
+           SQLite me TRUE hai -> SAARE unknown-age shipments "14+ days"
+           bucket me ginte the (430/430!). Aur `IFNULL(x,0) <= 30`
+           filter unhe chhod deta tha.
+           Ab unknown = SQL NULL -> IFNULL sahi kaam karta hai.
+        """
+        v = row.get(k)
+        if v is None or v == "":
+            return None
+        try:
+            return float(v)
+        except Exception:
+            return None
+
     return (
         str(row.get("shipment_id") or ""),
         str(row.get("status") or ""),
@@ -285,10 +344,10 @@ def row_to_db(row):
         num("total_price"),
         str(row.get("latest_update_time") or ""),
         num("number_of_attempts"),
-        row.get("days_in_transit"),
-        row.get("hours_to_promise"),
+        num_or_null("days_in_transit"),
+        num_or_null("hours_to_promise"),
         int(num("items_count")),
-        row.get("hours_since_update"),
+        num_or_null("hours_since_update"),
         int(num("bag_shipments_in_batch")),
         q,
         json.dumps(row, ensure_ascii=False, separators=(",", ":")),
@@ -330,51 +389,162 @@ def item_to_db(item):
 
 
 # ── writes ───────────────────────────────────────────────────────────────
+def _merge_row(old, new):
+    """Partial naye record se purane acche fields MAT kaato.
+
+    ⚠️ (09-Dec) BUG FIX: pehle upsert har column ko `excluded.*` se
+       overwrite karta tha. TMS se aaya PARTIAL record (multi-track me
+       kabhi-kabhi kuch fields missing hote hain) purane acche values
+       WIPE kar deta tha - e.g. COD total 1234.5 -> 0.0, hub -> "",
+       status -> "". `merge_detail_records` (PII) sahi "skip empty"
+       semantics use karta hai - wahi yahan bhi.
+
+    Naya value SIRF tab overwrite karta hai jab wo non-empty ho
+    (None / "" / [] / {} NAHI).
+    """
+    if not old:
+        return dict(new or {})
+    out = dict(old)
+    for k, v in (new or {}).items():
+        if v is None or v == "" or v == [] or v == {}:
+            continue
+        out[k] = v
+    return out
+
+
+def _existing_ship_rows(conn, ids):
+    """{shipment_id: row_json(dict)} - sirf existing rows ke liye."""
+    out = {}
+    for i in range(0, len(ids), 500):
+        part = ids[i:i + 500]
+        qs = ",".join("?" for _ in part)
+        try:
+            for rr in conn.execute(
+                    "SELECT shipment_id, row_json FROM shipments WHERE "
+                    "shipment_id IN (%s)" % qs, part):
+                try:
+                    out[rr[0]] = json.loads(rr[1] or "{}")
+                except Exception:
+                    out[rr[0]] = {}
+        except Exception:
+            pass
+    return out
+
+
+def _merge_ship_rows(conn, rows):
+    """(merged_rows, existing_ids) - non-destructive merge + sanitize."""
+    ids = [str(r.get("shipment_id")) for r in rows]
+    _old = _existing_ship_rows(conn, ids)
+    existing = set(_old.keys())
+    merged = []
+    for r in rows:
+        sid = str(r.get("shipment_id"))
+        merged.append(_merge_row(_old.get(sid), r))
+    # ⚠️ SECURITY: merge ke baad PII/txn fields dobara hatao -
+    #    purana row_json me (purane build se) ye fields aa sakte
+    #    hain. `_sanitize_public` ingest me lagta hai, par yahan
+    #    merge ke baad zaroor hatao (PII web root me nahi jana chahiye).
+    try:
+        from core.ingest import _sanitize_public
+        _sanitize_public(merged)
+    except Exception:
+        pass
+    return merged, existing
+
+
+def _ship_upsert_tx(conn, rows):
+    """Shipment rows ek connection/transaction me likho (no commit)."""
+    ids = [str(r.get("shipment_id")) for r in rows]
+    merged, existing = _merge_ship_rows(conn, rows)
+    payload = [row_to_db(r) for r in merged]
+    conn.executemany(
+        "INSERT INTO shipments (%s) VALUES (%s) "
+        "ON CONFLICT(shipment_id) DO UPDATE SET "
+        "status=excluded.status, status_group=excluded.status_group, "
+        "delivery_hub=excluded.delivery_hub, current_hub=excluded.current_hub, "
+        "bag_id=excluded.bag_id, delivery_pincode=excluded.delivery_pincode, "
+        "is_delivered=excluded.is_delivered, promise_met=excluded.promise_met, "
+        "tier_type=excluded.tier_type, shipment_type=excluded.shipment_type, "
+        "total_price=excluded.total_price, "
+        "latest_update_time=excluded.latest_update_time, "
+        "number_of_attempts=excluded.number_of_attempts, "
+        "days_in_transit=excluded.days_in_transit, "
+        "hours_to_promise=excluded.hours_to_promise, "
+        "items_count=excluded.items_count, "
+        "hours_since_update=excluded.hours_since_update, "
+        "bag_shipments_in_batch=excluded.bag_shipments_in_batch, "
+        "q=excluded.q, row_json=excluded.row_json"
+        % (SHIP_COLS, ",".join("?" for _ in range(21))), payload)
+    # ⚡ visible/hidden side tables INCREMENTALLY update (O(new rows))
+    # (merged rows se - status sahi ho)
+    vis_sync_shipments(conn, merged)
+    new = len([i for i in ids if i not in existing])
+    return new, len(ids) - new, len(ids)
+
+
 def upsert_shipments(rows):
     """rows: list of shipment dicts -> DB. Returns {new, updated}."""
     rows = [r for r in (rows or []) if r.get("shipment_id")]
     if not rows:
         return {"new": 0, "updated": 0}
     conn = connect(DB_FILE)
-    ids = [str(r.get("shipment_id")) for r in rows]
-    existing = set()
     with _write_lock:
-        for i in range(0, len(ids), 500):
-            part = ids[i:i + 500]
-            qs = ",".join("?" for _ in part)
-            try:
-                for rr in conn.execute(
-                        "SELECT shipment_id FROM shipments WHERE shipment_id IN "
-                        "(%s)" % qs, part):
-                    existing.add(rr[0])
-            except Exception:
-                pass
-        payload = [row_to_db(r) for r in rows]
-        conn.executemany(
-            "INSERT INTO shipments (%s) VALUES (%s) "
-            "ON CONFLICT(shipment_id) DO UPDATE SET "
-            "status=excluded.status, status_group=excluded.status_group, "
-            "delivery_hub=excluded.delivery_hub, current_hub=excluded.current_hub, "
-            "bag_id=excluded.bag_id, delivery_pincode=excluded.delivery_pincode, "
-            "is_delivered=excluded.is_delivered, promise_met=excluded.promise_met, "
-            "tier_type=excluded.tier_type, shipment_type=excluded.shipment_type, "
-            "total_price=excluded.total_price, "
-            "latest_update_time=excluded.latest_update_time, "
-            "number_of_attempts=excluded.number_of_attempts, "
-            "days_in_transit=excluded.days_in_transit, "
-            "hours_to_promise=excluded.hours_to_promise, "
-            "items_count=excluded.items_count, "
-            "hours_since_update=excluded.hours_since_update, "
-            "bag_shipments_in_batch=excluded.bag_shipments_in_batch, "
-            "q=excluded.q, row_json=excluded.row_json"
-            % (SHIP_COLS, ",".join("?" for _ in range(21))), payload)
-        # ⚡ visible/hidden side tables INCREMENTALLY update (O(new rows))
-        vis_sync_shipments(conn, rows)
+        new, updated, total = _ship_upsert_tx(conn, rows)
         bump_data_version(conn)
         vis_watermark_set(data_version(conn))
         conn.commit()
-    new = len([i for i in ids if i not in existing])
-    return {"new": new, "updated": len(ids) - new, "total": len(ids)}
+    return {"new": new, "updated": updated, "total": total}
+
+
+def _merge_item_rows(conn, items):
+    """Non-destructive merge - sirf INHI item keys ke purane rows padho.
+
+    ⚠️ (09-Dec) PERF: pehle `SELECT item_key, row_json FROM items`
+       (POORI table + saara JSON parse) har item-upsert par hota tha -
+       78k+ items par har bulk pull me seconds+ lag. Ab sirf
+       affected keys padhe jaate hain.
+    """
+    keys = []
+    for it in items:
+        keys.append("%s|%s" % (it.get("shipment_id") or "",
+                               str(it.get("item_id") or "")))
+    _old = {}
+    for i in range(0, len(keys), 500):
+        part = keys[i:i + 500]
+        qs = ",".join("?" for _ in part)
+        try:
+            for r in conn.execute(
+                    "SELECT item_key, row_json FROM items WHERE item_key IN "
+                    "(%s)" % qs, part):
+                try:
+                    _old[r[0]] = json.loads(r[1] or "{}")
+                except Exception:
+                    _old[r[0]] = {}
+        except Exception:
+            pass
+    merged = []
+    for it, _k in zip(items, keys):
+        merged.append(_merge_row(_old.get(_k), it))
+    return merged
+
+
+def _item_upsert_tx(conn, items):
+    """Item rows ek connection/transaction me likho (no commit)."""
+    merged = _merge_item_rows(conn, items)
+    payload = [item_to_db(i) for i in merged]
+    conn.executemany(
+        "INSERT INTO items (%s) VALUES (%s) "
+        "ON CONFLICT(item_key) DO UPDATE SET "
+        "shipment_id=excluded.shipment_id, status=excluded.status, "
+        "status_group=excluded.status_group, "
+        "delivery_hub=excluded.delivery_hub, item_type=excluded.item_type, "
+        "item_description=excluded.item_description, "
+        "item_price=excluded.item_price, total_price=excluded.total_price, "
+        "q=excluded.q, row_json=excluded.row_json"
+        % (ITEM_COLS, ",".join("?" for _ in range(13))), payload)
+    # ⚡ visible/hidden side tables INCREMENTALLY update (O(new rows))
+    vis_sync_items(conn, merged)
+    return len(merged)
 
 
 def upsert_items(items):
@@ -383,24 +553,38 @@ def upsert_items(items):
     if not items:
         return {"total": 0}
     conn = connect(DB_FILE)
-    payload = [item_to_db(i) for i in items]
     with _write_lock:
-        conn.executemany(
-            "INSERT INTO items (%s) VALUES (%s) "
-            "ON CONFLICT(item_key) DO UPDATE SET "
-            "shipment_id=excluded.shipment_id, status=excluded.status, "
-            "status_group=excluded.status_group, "
-            "delivery_hub=excluded.delivery_hub, item_type=excluded.item_type, "
-            "item_description=excluded.item_description, "
-            "item_price=excluded.item_price, total_price=excluded.total_price, "
-            "q=excluded.q, row_json=excluded.row_json"
-            % (ITEM_COLS, ",".join("?" for _ in range(13))), payload)
-        # ⚡ visible/hidden side tables INCREMENTALLY update (O(new rows))
-        vis_sync_items(conn, items)
+        total = _item_upsert_tx(conn, items)
         bump_data_version(conn)
         vis_watermark_set(data_version(conn))
         conn.commit()
-    return {"total": len(items)}
+    return {"total": total}
+
+
+def upsert_shipments_and_items(rows, items):
+    """Shipments + items EK HI transaction me (atomic).
+
+    ⚠️ (09-Dec) BUG FIX: pehle `ingest.merge_shipments` do alag
+       transactions me likhta tha (shipments commit, phir items
+       commit). Beech me crash / kill ho to shipments update ho
+       chuke hote par items stale rehte - aur visible/hidden side
+       tables bhi half-updated hote. Ab EK commit.
+    """
+    rows = [r for r in (rows or []) if r.get("shipment_id")]
+    items = [i for i in (items or []) if i.get("shipment_id")]
+    if not rows and not items:
+        return {"new": 0, "updated": 0, "items": 0}
+    conn = connect(DB_FILE)
+    with _write_lock:
+        new = updated = total = 0
+        if rows:
+            new, updated, total = _ship_upsert_tx(conn, rows)
+        itotal = _item_upsert_tx(conn, items) if items else 0
+        bump_data_version(conn)
+        vis_watermark_set(data_version(conn))
+        conn.commit()
+    return {"new": new, "updated": updated, "total": total,
+            "items": itotal}
 
 
 def upsert_details(detail_map):
@@ -506,14 +690,24 @@ def meta_stats():
             "SUM(CASE WHEN is_delivered='NO' AND %s<>'NOT_FOUND' THEN 1 "
             "ELSE 0 END), "
             "COUNT(DISTINCT IFNULL(bag_id,'')) "
+            "FROM shipments"     # ⚠️ (09-Dec) BUG FIX: "FROM shipments"
+            #    MISSING tha! SQL fail hota tha ("no such column:
+            #    total_price") aur `except: pass` sab ZERO chhod deta
+            #    tha -> meta.json / meta table me COD total, delivered,
+            #    non-delivered, unique bags sab 0 likhe jaate the.
             % (STATUS_EXPR, STATUS_EXPR, STATUS_EXPR)).fetchone()
         cod = float(r[0] or 0)
         deliv = int(r[1] or 0)
         miss = int(r[2] or 0)
         nd = int(r[3] or 0)
         bags = int(r[4] or 0)
-    except Exception:
-        pass
+    except Exception as e:
+        # ⚠️ (09-Dec) chup-chaap zero MAT likho - log karo
+        try:
+            print("[SQ] meta_stats aggregate failed: %s: %s"
+                  % (type(e).__name__, e), flush=True)
+        except Exception:
+            pass
     return {
         "total": total,
         "found": max(0, total - miss),
@@ -683,7 +877,13 @@ def _chunks(seq, n=500):
 
 
 def _side_fill(conn, tbl, key, ids):
-    """IDs ko side table me daalo (INSERT OR IGNORE)."""
+    """IDs ko side table me daalo (INSERT OR IGNORE).
+
+    ⚠️ (09-Dec) pehle error CHHUPATA tha (`except: print`) - side
+       tables chup-chaap khali/stale reh jaati thi -> listing galat,
+       aur "Delete excluded data" galat set delete kar sakta tha.
+       Ab FAILURE RETURN karta hai (caller dirty-flag set karta hai).
+    """
     for part in _chunks(ids, 500):
         if not part:
             continue
@@ -692,10 +892,10 @@ def _side_fill(conn, tbl, key, ids):
                 "INSERT OR IGNORE INTO %s (%s) VALUES (?)" % (tbl, key),
                 [(x,) for x in part])
         except Exception as e:
-            # ⚠️ (08-Dec) pehle ye error CHHUPATA tha - side tables
-            # chup-chaap khali reh jaati thi (galat data delete ka risk).
             print("[VIS] side fill failed (%s.%s): %s" % (tbl, key, e),
                   flush=True)
+            return False
+    return True
 
 
 def _side_drop(conn, tbl, key, ids):
@@ -710,27 +910,81 @@ def _side_drop(conn, tbl, key, ids):
         except Exception as e:
             print("[VIS] side drop failed (%s.%s): %s" % (tbl, key, e),
                   flush=True)
+            return False
+    return True
+
+
+# ── side-table DIRTY marker (09-Dec) ─────────────────────────────────────
+# Agar side table sync kabhi fail ho to wo table "dirty" ho jati hai.
+# Dirty table par fast (index-backed) path use NAHI hota - legacy SQL
+# (core/rules.py - single source of truth) use hota hai + background
+# me rebuild schedule hota hai. Isse listing galat nahi hoti.
+_SIDE_DIRTY = "side_dirty"
+
+
+def side_dirty(kind):
+    """Ye side table stale hai? (True = rebuild zaroori)."""
+    try:
+        conn = connect(DB_FILE)
+        r = conn.execute("SELECT v FROM meta WHERE k=?",
+                         (_SIDE_DIRTY + ":" + str(kind),)).fetchone()
+        return bool(r and r[0] and str(r[0]) not in ("", "0"))
+    except Exception:
+        return False
+
+
+def side_dirty_set(kind, val=True):
+    """Side table dirty flag set/clear."""
+    try:
+        conn = connect(DB_FILE)
+        conn.execute(
+            "INSERT INTO meta (k, v) VALUES (?, ?) "
+            "ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+            (_SIDE_DIRTY + ":" + str(kind), "1" if val else "0"))
+        conn.commit()
+        return True
+    except Exception:
+        return False
 
 
 def _side_sync_pair(conn, kind, vis_ids, hid_ids, stat_ids=None):
     """vis_* aur hid_* tables ko ek hi transaction me update karo.
 
     `stat_ids` -> status/RTO rule se hidden IDs (hidstat_* table).
+
+    ⚠️ (09-Dec) koi bhi chunk fail hua to table ko DIRTY mark karte
+       hain (side_dirty_set) - fast path tab tak use nahi hoga.
     """
     tbl, key = VIS_TABLES[kind]
     hid_tbl, hid_key = HID_TABLES[kind]
     stat_tbl, stat_key = HSTAT_TABLES[kind]
+    ok = True
     with _write_lock:
-        _side_fill(conn, tbl, key, vis_ids)
-        _side_drop(conn, tbl, key, hid_ids)
-        _side_fill(conn, hid_tbl, hid_key, hid_ids)
-        _side_drop(conn, hid_tbl, hid_key, vis_ids)
+        ok = _side_fill(conn, tbl, key, vis_ids) and ok
+        ok = (_side_drop(conn, tbl, key, hid_ids) and ok)
+        ok = _side_fill(conn, hid_tbl, hid_key, hid_ids) and ok
+        ok = (_side_drop(conn, hid_tbl, hid_key, vis_ids) and ok)
         # status/RTO-only table: sirf status rule se hidden IDs
         if stat_ids is not None:
-            _side_fill(conn, stat_tbl, stat_key, stat_ids)
-            _side_drop(conn, stat_tbl, stat_key, vis_ids)
-            _side_drop(conn, stat_tbl, stat_key,
-                       [i for i in hid_ids if i not in set(stat_ids)])
+            ok = _side_fill(conn, stat_tbl, stat_key, stat_ids) and ok
+            ok = (_side_drop(conn, stat_tbl, stat_key, vis_ids) and ok)
+            # ⚠️ (09-Dec) PERF BUG FIX: pehle `set(stat_ids)` LIST
+            #    COMPREHENSION ke ANDAR banta tha -> 5000 hidden x 5000
+            #    status IDs = 7.0 s sirf is expression me (O(n^2)).
+            #    Bulk pull me ingest minute-me minutes le raha tha aur
+            #    write lock hold karke baaki sab writers block kar raha
+            #    tha. Ab set ek baar ban jata hai.
+            _stat_set = set(stat_ids)
+            ok = (_side_drop(conn, stat_tbl, stat_key,
+                             [i for i in hid_ids if i not in _stat_set])
+                  and ok)
+        if not ok:
+            try:
+                side_dirty_set(kind, True)
+                print("[VIS] %s side tables DIRTY (rebuild pending)"
+                      % kind, flush=True)
+            except Exception:
+                pass
 
 
 def vis_sync_shipments(conn, rows):
@@ -871,6 +1125,15 @@ def delete_shipment_ids(ids):
         for i in range(0, len(ids), 500):
             part = ids[i:i + 500]
             qs = ",".join("?" for _ in part)
+            # ⚠️ (09-Dec) item keys PEHLE collect karo - items table
+            #    delete hone ke baad lookup nahi hoga.
+            try:
+                _ikeys = [r[0] for r in conn.execute(
+                    "SELECT item_key FROM items WHERE shipment_id IN (%s)"
+                    % qs, part).fetchall()]
+            except Exception as e:
+                print("[SQ] item key lookup failed: %s" % e, flush=True)
+                _ikeys = []
             cur = conn.execute("DELETE FROM shipments WHERE shipment_id IN (%s)"
                                % qs, part)
             gone_s += cur.rowcount or 0
@@ -878,15 +1141,31 @@ def delete_shipment_ids(ids):
                                % qs, part)
             gone_i += cur.rowcount or 0
             # side tables - deleted IDs ka hisaab hatao
+            # ⚠️ (09-Dec) BUG FIX: `vis_item`/`hid_item` me
+            #    `shipment_id` COLUMN HI NAHI HAI (sirf `item_key`) -
+            #    delete hamesha fail hota tha aur `except: pass` se
+            #    chup-chaap reh jata tha -> STALE side rows bachte rehte
+            #    (08-Dec ke data-loss bug ka exact source).
             for tbl, key in (("vis_ship", "shipment_id"),
-                             ("hid_ship", "shipment_id"),
-                             ("vis_item", "shipment_id"),
-                             ("hid_item", "shipment_id")):
+                             ("hid_ship", "shipment_id")):
                 try:
                     conn.execute("DELETE FROM %s WHERE %s IN (%s)"
                                  % (tbl, key, qs), part)
-                except Exception:
-                    pass
+                except Exception as e:
+                    print("[SQ] side delete failed (%s.%s): %s"
+                          % (tbl, key, e), flush=True)
+            # item side rows - item_key se
+            if _ikeys:
+                for tbl in ("vis_item", "hid_item"):
+                    for part2 in _chunks(_ikeys, 500):
+                        _q2 = ",".join("?" for _ in part2)
+                        try:
+                            conn.execute(
+                                "DELETE FROM %s WHERE item_key IN (%s)"
+                                % (tbl, _q2), part2)
+                        except Exception as e:
+                            print("[SQ] item side delete failed (%s): %s"
+                                  % (tbl, e), flush=True)
         bump_data_version(conn)
         vis_watermark_set(data_version(conn), conn)
         conn.commit()
@@ -1007,18 +1286,30 @@ def detail_count():
 
 def query_shipments(where="", params=(), order="shipment_id ASC",
                     limit=50, offset=0):
-    """(rows, total)."""
+    """(rows, total).
+
+    ⚠️ (09-Dec) BUG FIX: pehle `if limit:` tha -> limit=0 ka matlab tha
+       "LIMIT clause hi mat lagao" (poora table!) aur OFFSET bhi drop
+       ho jata tha. Ab:
+         limit = None -> unlimited (LIMIT -1)
+         limit = 0    -> koi row nahi
+         offset alag apply hota hai
+    """
     conn = connect(DB_FILE)
     total = shipment_count(where, params)
     sql = "SELECT row_json FROM shipments"
     if where:
         sql += " WHERE " + where
     sql += " ORDER BY " + (order or "shipment_id ASC")
-    if limit:
-        sql += " LIMIT ? OFFSET ?"
-        params = list(params) + [int(limit), int(offset)]
+    params = list(params)
+    if limit is None:
+        sql += " LIMIT -1"
     else:
-        params = list(params)
+        sql += " LIMIT ?"
+        params.append(max(0, int(limit)))
+    if offset:
+        sql += " OFFSET ?"
+        params.append(max(0, int(offset)))
     try:
         cur = conn.execute(sql, params)
     except Exception:
@@ -1069,18 +1360,31 @@ def iter_items(where="", params=(), order=""):
             continue
 
 
-def query_items(where="", params=(), order="rowid ASC", limit=50, offset=0):
-    """(rows, total) - item rows, sirf ek page (RAM low)."""
+def query_items(where="", params=(), order="item_key ASC", limit=50, offset=0):
+    """(rows, total) - item rows, sirf ek page (RAM low).
+
+    ⚠️ (09-Dec) BUG FIX: `if limit:` -> limit=0 ka matlab tha "no LIMIT"
+       (poora table) aur OFFSET drop. Ab limit=None -> unlimited,
+       limit=0 -> koi row nahi, offset alag apply hota hai.
+       Default order bhi `rowid` se `item_key` par badla (rowid
+       insertion-order ka artefact hai - delete+re-insert se pagination
+       unstable ho jati thi).
+    """
     conn = connect(DB_FILE)
     total = item_count(where, params)
     sql = "SELECT row_json FROM items"
     if where:
         sql += " WHERE " + where
-    sql += " ORDER BY " + (order or "rowid ASC")
+    sql += " ORDER BY " + (order or "item_key ASC")
     args = list(params)
-    if limit:
-        sql += " LIMIT ? OFFSET ?"
-        args += [int(limit), int(offset)]
+    if limit is None:
+        sql += " LIMIT -1"
+    else:
+        sql += " LIMIT ?"
+        args.append(max(0, int(limit)))
+    if offset:
+        sql += " OFFSET ?"
+        args.append(max(0, int(offset)))
     try:
         cur = conn.execute(sql, args)
     except Exception:
