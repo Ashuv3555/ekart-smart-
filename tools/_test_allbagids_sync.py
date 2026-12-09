@@ -172,10 +172,14 @@ allbagids._auto_pending.clear()
 allbagids._save_row_info(next_row=20, max_row=19)
 
 r = allbagids.reconcile(force=True)
-ok("reconcile missing count = 1 (BAG010)", r.get("missing") == 1, r)
-ok("missing ID queue me gaya", "BAG010" in allbagids._auto_pending,
+# (09-Dec round 8) ledger me "sent" par sheet me NAHI wale IDs (BAG006-
+# 009) bhi re-queue hote hain - self-heal (wahi 37,871 delete ka fix).
+ok("reconcile missing count = 5 (BAG006-010)", r.get("missing") == 5, r)
+ok("missing IDs queue me gaye",
+   all(x in allbagids._auto_pending
+       for x in ("BAG006", "BAG007", "BAG008", "BAG009", "BAG010")),
    sorted(allbagids._auto_pending))
-ok("reconcile ne force-queue kiya (queued=1)", r.get("queued") == 1, r)
+ok("reconcile ne force-queue kiya (queued=5)", r.get("queued") == 5, r)
 info = allbagids._row_info()
 ok("pointer sheet ke last row se match (6+1=7)",
    int(info.get("next_row") or 0) == 7, info)

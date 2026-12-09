@@ -263,6 +263,41 @@ def _exclusion_sql(table="shipments"):
     return _legacy_exclusion_sql(table)
 
 
+def _orphan_item_sql():
+    """ORPHAN items filter - jinke shipment VISIBLE nahi hai.
+
+    ⚠️ (09-Dec) USER BUG: items list me 2,625 items dikh rahe the jabki
+       sirf 683 items ke shipment VISIBLE the (649 shipments). 2,536
+       items ORPHAN the:
+         * 1,121 -> unke shipment HIDDEN the (Exclusion rules)
+         * 2,247 -> unka shipment row hi nahi hai (stale/garbage rows)
+       Isi liye "items 3,297 vs shipments 703" mismatch dikhta tha.
+
+       ⚠️ Ye filter LISTING ke liye hai - Exclusions menu ka hidden-count
+          (hidden_item_count) sirf RULES se hide hone wale items ginta
+          hai (orphan alag - delete nahi hote).
+    """
+    fast = _fast_exclusion_sql("shipments")
+    if fast is not None:
+        return fast[0], list(fast[1])
+    w, p = _legacy_exclusion_sql("shipments")
+    if not w:
+        return "", []
+    return ("shipment_id IN (SELECT shipment_id FROM shipments WHERE %s)"
+            % w), list(p)
+
+
+def _items_listing_sql():
+    """Items LISTING ka SQL (exclusion rules + orphan filter)."""
+    w, p = _exclusion_sql("items")
+    ow, op = _orphan_item_sql()
+    if not ow:
+        return w, list(p)
+    if w:
+        return ("(%s) AND (%s)" % (w, ow)), list(p) + list(op)
+    return ow, list(op)
+
+
 class _View:
     """Lazy list-like view - list() chahiye to list(view) karo."""
 
@@ -271,6 +306,11 @@ class _View:
 
     # -- helpers --
     def _where(self):
+        # ⚠️ (09-Dec) items listing me ORPHAN items (hidden/missing
+        #    shipment) filter hote hain - warna items list me garbage
+        #    rows dikhte the (2,536 orphan vs 683 real).
+        if self.kind == "items":
+            return _items_listing_sql()
         return _exclusion_sql(self.kind)
 
     def __iter__(self):
@@ -1041,7 +1081,7 @@ def query_items(q=None, status=None, group=None, hub=None, stype=None,
                 hub = [val]
             else:
                 stype = [val]
-    where, params = _exclusion_sql("items")
+    where, params = _items_listing_sql()
     parts = [where] if where else []
     args = list(params)
 
@@ -1100,7 +1140,7 @@ def query_items(q=None, status=None, group=None, hub=None, stype=None,
 def item_facets():
     """Item-level distinct values + counts."""
     load()
-    w, p = _exclusion_sql("items")
+    w, p = _items_listing_sql()
     return sq.item_facets_sql(w, p)
 
 
@@ -1114,7 +1154,7 @@ def all_item_ids():
     """Sirf item keys (RAM-light)."""
     load()
     conn = sq.connect(sq.DB_FILE)
-    w, p = _exclusion_sql("items")
+    w, p = _items_listing_sql()
     sql = "SELECT item_key FROM items"
     if w:
         sql += " WHERE " + w

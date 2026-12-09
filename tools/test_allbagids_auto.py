@@ -160,16 +160,24 @@ ok("start_auto restores pending", allbagids.start_auto() is True)
 ok("pending restored in RAM", "BAG999" in allbagids._auto_pending
    or allbagids.pending_ids() == [], allbagids.pending_ids())
 
-# ── 5. manual push resets ledger + next_row ─────────────────────────────
+# ── 5. manual push = APPEND-ONLY (09-Dec round 8 data-loss fix) ────────
+# ⚠️ Purana manual push A1 se REWRITE karta tha + stale pointer se extra
+#    rows blank karta tha -> 37,871 bag IDs DELETE. Ab manual push sirf
+#    naye (sheet me missing) IDs TAIL pe append karta hai.
 allbagids._write_lines(allbagids.SENT_FILE, ["X1", "X2"])
 allbagids._save_row_info(next_row=99, max_row=98)
 allbagids._run(["M1", "M2", "M3"])
-ok("manual push wrote header + 3",
-   FAKE.cells.get((1, 1)) == "BAG_ID" and FAKE.cells.get((2, 1)) == "M1",
+_vals = [FAKE.cells.get((r, 1)) for r in range(1, 20)]
+ok("manual push purane IDs intact rakhta hai (APPEND-only)",
+   FAKE.cells.get((1, 1)) == "BAG_ID" and FAKE.cells.get((2, 1)) == "BAG001",
    (FAKE.cells.get((1, 1)), FAKE.cells.get((2, 1))))
+ok("manual push naye IDs tail pe likhta hai",
+   "M1" in _vals and "M2" in _vals and "M3" in _vals, _vals)
+ok("manual push koi purana ID delete nahi karta",
+   all(x in _vals for x in ("BAG001", "BAG002", "BAG003")), _vals)
 info2 = allbagids._row_info()
-ok("manual push reset next_row = 5", int(info2.get("next_row") or 0) == 5,
-   info2)
+ok("manual push pointer = sheet last row + 1 (9)",
+   int(info2.get("next_row") or 0) == 9, info2)
 # (09-Dec) Naya rule: manual push ledger RESET nahi karta - purane
 # "sent" IDs bhi ledger me rehte hain (reconcile unhe sheet se match
 # karta hai). Sirf ye check karo ki naye 3 IDs ledger me hain.

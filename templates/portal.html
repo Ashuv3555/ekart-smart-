@@ -218,7 +218,7 @@ async function loadLead(id) {
   const box = $('#tcLead');
   box.innerHTML = '<div class="muted">Loading…</div>';
   try {
-    const url = id ? '/api/app/leads?limit=200' : '/api/app/leads?limit=200';
+    const url = id ? '/api/app/leads?limit=1000' : '/api/app/leads?limit=1000';
     const d = await api(url);
     const rows = d.rows || [];
     $('#tcCount').textContent = rows.length + ' open leads';
@@ -299,7 +299,7 @@ async function loadDP() {
   const tb = $('#dpTbl tbody');
   tb.innerHTML = '<tr><td colspan="9" class="dim pad">Loading…</td></tr>';
   try {
-    const d = await api('/api/app/leads?limit=200');
+    const d = await api('/api/app/leads?limit=1000');
     DP_ROWS = d.rows || [];
     const hubs = Array.from(new Set(DP_ROWS.map(r => r.hub).filter(Boolean)));
     const pick = $('#dpHub');
@@ -307,7 +307,11 @@ async function loadDP() {
     pick.innerHTML = '<option value="">All my hubs</option>' +
       hubs.map(h => `<option value="${esc(h)}">${esc(h)}</option>`).join('');
     if (cur) pick.value = cur;
-    $('#dpSub').textContent = DP_ROWS.length + ' parcels · ' + hubs.length + ' hubs';
+    // (09-Dec) scope clear: area parcels vs strictly-assigned
+    const _asg = (d.assigned_total === undefined || d.assigned_total === null)
+      ? '?' : d.assigned_total;
+    $('#dpSub').textContent = DP_ROWS.length + ' parcels in your area · '
+      + _asg + ' assigned to you · ' + hubs.length + ' hubs';
     renderDP();
   } catch (e) {
     tb.innerHTML = `<tr><td colspan="9" class="dim pad">${esc(e.message)}</td></tr>`;

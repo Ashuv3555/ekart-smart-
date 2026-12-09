@@ -1501,6 +1501,33 @@ def api_bags_all_bag_ids_reconcile():
                         "error": "%s: %s" % (type(e).__name__, e)}), 500
 
 
+@app.route("/api/bags/all-bag-ids/restore", methods=["POST"])
+def api_bags_all_bag_ids_restore():
+    """Sheet me MISSING bag IDs wapas daalna (APPEND-only).
+
+    \u26a0\ufe0f (09-Dec) 37,871 bag IDs ek destructive manual push se
+       delete ho gaye the (sheet A1 se rewrite + extra rows blank).
+       Ye endpoint un IDs ko (list ya private/ me .txt file se) wapas
+       sheet ke END me append karta hai - purane rows KABHI overwrite
+       nahi hote, kuch delete nahi hota.
+    """
+    p = request.get_json(silent=True) or {}
+    ids = p.get("ids") or []
+    src = str(p.get("file") or "").strip()
+    try:
+        if not ids and src:
+            from core import paths
+            ids = os.path.join(paths.PRIVATE_DIR, os.path.basename(src))
+        if not ids:
+            return jsonify({"ok": False,
+                            "error": "ids ya file do"}), 400
+        r = allbagids.restore_missing(ids, background=True)
+        return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+    except Exception as e:
+        return jsonify({"ok": False,
+                        "error": "%s: %s" % (type(e).__name__, e)}), 500
+
+
 @app.route("/api/bags/all-bag-ids/rebuild", methods=["POST"])
 def api_bags_all_bag_ids_rebuild():
     """ALL_BAG_IDS tab ko CLEAN karke dobara banao (sorted + unique).
@@ -4432,7 +4459,10 @@ def api_app_leads():
         limit = int(request.args.get("limit", 1))
     except Exception:
         limit = 1
-    limit = max(1, min(limit, 200))
+    # ⚠️ (09-Dec) cap 200 -> 1000: DP ke area me 580 parcels
+    #    hain, app sirf 200 dikhata tha ("200" vs web ka "3" mismatch).
+    #    TC role default limit=1 hi rehta hai (lead-by-lead).
+    limit = max(1, min(limit, 1000))
     a = leads.assignments()
     sm = ops.status_map()
     cm = ops.calls_map()
@@ -4472,9 +4502,19 @@ def api_app_leads():
             rows.sort(key=lambda r: (pin_order.get(str(r.get("pincode") or ""),
                                                    9999),
                                      str(r["tracking_id"])))
+            # ⚠️ (09-Dec) "200 vs 3" mismatch clear karne ke liye
+            #    scope bataya gaya: area_total = hub/pincode/assignment ke
+            #    hisaab se aane wale SAARE parcels; assigned_total = sirf
+            #    STRICTLY assigned (web dashboard wahi number dikhata hai).
+            _assigned_rows = [r for r in rows
+                              if str(r.get("tracking_id") or "") in my_assigned]
             return jsonify({"ok": True, "role": "dp", "hubs": my_hubs,
                             "pincodes": sorted(my_pins),
-                            "total": len(rows), "rows": rows[:limit]})
+                            "scope": "area+assigned",
+                            "total": len(rows),
+                            "area_total": len(rows),
+                            "assigned_total": len(_assigned_rows),
+                            "rows": rows[:limit]})
 
     if role in ("tc", "both"):
         # ?fresh=1 -> sirf wo leads jo abhi tak call/status nahi hue.
