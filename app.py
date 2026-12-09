@@ -45,10 +45,12 @@ from core import products as products_mod
 from core import itemfilter
 from core import isttime
 
-# Hostinger ke nginx front proxy ka hard timeout 60 second hai (uske
-# baad 504/307 milta hai). Isliye har search ko usse pehle complete karna
-# zaroori hai - jo data time bache me mil gaya wahi return karte hain.
-SEARCH_BUDGET_SEC = int(os.environ.get("EKART_SEARCH_BUDGET_SEC", "45"))
+# Hostinger ke LiteSpeed front proxy ka hard timeout ~60 second hai (uske
+# baad apna HTML 504 page bhejta hai -> browser JSON parse nahi kar pata).
+# Isliye har search ko usse pehle complete karna zaroori hai - jo data time
+# bache me mil gaya wahi return karte hain. Budget 40 s: TMS ke liye 40 s,
+# merge/save + JSON render ke liye bhi ~15 s bacha (60 s cutoff se pehle).
+SEARCH_BUDGET_SEC = int(os.environ.get("EKART_SEARCH_BUDGET_SEC", "40"))
 
 app = Flask(__name__, template_folder="templates", static_folder="static")
 app.config["JSON_SORT_KEYS"] = False
@@ -786,7 +788,7 @@ def api_smart_search():
 
             def _one(bid):
                 try:
-                    return bid, tms.bag_one(bid)
+                    return bid, tms.bag_one(bid, deadline=deadline)
                 except Exception as e:
                     return bid, {"_error": "%s: %s" % (type(e).__name__, e)}
 
@@ -848,7 +850,9 @@ def api_smart_search():
                                        owner="web-bag-bulk")
             if stats.get("deadline_hit"):
                 note = ("Time limit reached - showing results for %d of %d bags. "
-                        "Search the remaining bags in a second batch."
+                        "Search the remaining bags in a second batch, or use "
+                        "the background \"Bulk Bag search\" job (it has no "
+                        "time limit and finishes on its own)."
                         % (len(recs), len(ids)))
             elif stats.get("partial"):
                 note = ("%d bag ID(s) did not come back in the TMS response - "
@@ -918,7 +922,8 @@ def api_smart_search():
             from concurrent.futures import ThreadPoolExecutor
             # tracking detail + bridge number - parallel (time bachega)
             with ThreadPoolExecutor(max_workers=4) as ex:
-                f_tr = {ex.submit(tms.track_one, sid): sid for sid in ids}
+                f_tr = {ex.submit(tms.track_one, sid, deadline=deadline): sid
+                        for sid in ids}
                 f_br = (ex.submit(tms.bridge_many, ids, bridge_phone,
                                   deadline=deadline, stats=stats)
                         if with_bridge else None)
@@ -946,7 +951,12 @@ def api_smart_search():
                     d["pin"] = b.get("pin")
         else:   # shipment_bulk
             ids = ids[:3000]
-            recs = tms.multi_track(ids, owner="web-bulk-search")
+            recs = tms.multi_track(ids, deadline=deadline,
+                                  owner="web-bulk-search")
+            if stats.get("deadline_hit"):
+                note = ("Time limit reached - showing results for %d of %d "
+                        "tracking IDs. Search the remaining IDs in a second "
+                        "batch." % (len(recs), len(ids)))
             details = [_ship_card(sid, recs[sid]) for sid in ids
                        if sid in recs]
             missing = [sid for sid in ids if sid not in recs]

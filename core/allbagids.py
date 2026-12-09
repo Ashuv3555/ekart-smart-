@@ -76,7 +76,13 @@ _auto_state = {"last_push": "", "auto_total": 0, "auto_pending": 0,
                "auto_errors": 0, "next_row": 0}
 # sweep state (safety net)
 _sweep_state = {"ship_rowid": 0, "ship_init": False, "at": 0.0, "sig": None,
-                "found": 0, "swept_at": "", "swept_total": 0}
+                 "found": 0, "swept_at": "", "swept_total": 0, "runs": 0}
+# ⚠️ (09-Dec) GAP FIX: sweep shipments table me sirf `rowid > watermark`
+#    rows dekhta tha. UPDATE hui row (same rowid) kabhi scan hi nahi
+#    hoti - to uska bag ID (jo baad me bhara) miss ho jata tha.
+#    Har FULL_SCAN_EVERY sweep par poora DISTINCT bag_id scan (chhota
+#    cost - index/seq scan ~50 ms) - updated rows bhi pakad me aate hain.
+FULL_SCAN_EVERY = int(os.environ.get("EKART_ALL_BAG_IDS_FULLSCAN", "10") or 10)
 
 
 def _stamp():
@@ -440,6 +446,9 @@ def _sweep(force=False):
     if not force and (now - _sweep_state.get("at", 0)) < SWEEP_GAP:
         return 0
     ids = set()
+    _sweep_state["runs"] = int(_sweep_state.get("runs") or 0) + 1
+    _full = (FULL_SCAN_EVERY > 0
+             and (_sweep_state["runs"] % FULL_SCAN_EVERY) == 0)
     # 1) bags.json dataset (RAM me hai - mtime change pe hi dobara padha
     #    jata hai)
     try:
@@ -450,9 +459,20 @@ def _sweep(force=False):
                 ids.add(bid)
     except Exception:
         pass
-    # 2) shipments table - sirf naye rows (rowid watermark)
+    # 2) shipments table - naye rows (rowid watermark) + har FULL_SCAN
+    #    par POORA distinct bag_id scan (updated rows bhi)
     try:
         conn = sq.connect(sq.DB_FILE)
+        if _full:
+            try:
+                for rr in conn.execute(
+                        "SELECT DISTINCT bag_id FROM shipments "
+                        "WHERE bag_id IS NOT NULL AND bag_id != ''"):
+                    bid = str(rr[0] or "").strip().upper()
+                    if bid:
+                        ids.add(bid)
+            except Exception:
+                pass
         last = int(_sweep_state.get("ship_rowid") or 0)
         if not _sweep_state.get("ship_init"):
             # pehli baar: full scan nahi (crores rows par mehna) -
@@ -483,6 +503,7 @@ def _sweep(force=False):
     _sweep_state["at"] = now
     _sweep_state["swept_at"] = _stamp()
     _sweep_state["swept_total"] = len(ids)
+    _sweep_state["full_scan"] = bool(_full)
     if not ids:
         return 0
     try:

@@ -1112,7 +1112,8 @@ def _json(resp):
 
 
 def _api(method, path, body=None, timeout=240, retries=2, allow_refresh=True,
-         poll_sleep=None, owner="", wait_cap=None, stop_check=None):
+         poll_sleep=None, owner="", wait_cap=None, stop_check=None,
+         deadline=None):
     """Central TMS call - session/cookie/csrf manage + auto refresh.
 
     ⚠️ POST (multi-track) par TMS 205 `EBADCSRFTOKEN` ("invalid csrf
@@ -1132,6 +1133,18 @@ def _api(method, path, body=None, timeout=240, retries=2, allow_refresh=True,
     url = TMS_BASE + path
     cap = int(wait_cap or PROXY_WAIT)
     wait = min(int(timeout), cap)
+    # ── HARD TIME BUDGET (09-Dec "Unexpected token '<'" fix) ─────────────
+    # Web server (LiteSpeed) 60 s par request kaat kar HTML 504 page
+    # bhejta hai -> browser ko JSON nahi milta ("Unexpected token '<'").
+    # Is liye EK bhi TMS call apne deadline se upar wait nahi karegi -
+    # warna wave 300 s tak block ho jati thi (BULK_PROXY_WAIT) aur web
+    # request HTML error page par mar jati thi.
+    if deadline:
+        left = deadline - time.time()
+        if left <= 0:
+            return {"status_code": 0, "text": "", "error": "DEADLINE",
+                    "detail": "time budget over"}
+        wait = min(wait, max(3, int(left)))
     last = {"status_code": 0, "text": "", "error": "NO_CALL"}
     is_post = method.upper() == "POST"
     for attempt in range(retries):
@@ -1256,7 +1269,8 @@ def _api(method, path, body=None, timeout=240, retries=2, allow_refresh=True,
 
 
 def _api_many(method, path, bodies, timeout=240, retries=2, allow_refresh=True,
-              owner="", wait_cap=None, stop_check=None, poll_sleep=None):
+              owner="", wait_cap=None, stop_check=None, poll_sleep=None,
+              deadline=None):
     """N TMS calls EK relay wave me (batched push + batched fetch).
 
     ⚠️ 06-Dec SPEED FIX: pehle har chunk apna alag `_api()` call karta
@@ -1273,10 +1287,19 @@ def _api_many(method, path, bodies, timeout=240, retries=2, allow_refresh=True,
         return [_api(method, path, body=bodies[0], timeout=timeout,
                      retries=retries, allow_refresh=allow_refresh,
                      poll_sleep=poll_sleep, owner=owner, wait_cap=wait_cap,
-                     stop_check=stop_check)]
+                     stop_check=stop_check, deadline=deadline)]
     url = TMS_BASE + path
     cap = int(wait_cap or PROXY_WAIT)
     wait = min(int(timeout), cap)
+    # ── HARD TIME BUDGET (09-Dec web 504 fix) ────────────────────────
+    # LiteSpeed 60 s par request kaat kar HTML 504 page bhejta hai.
+    # Is liye wave BULK_PROXY_WAIT (300 s) tak wait NAHI karegi.
+    if deadline:
+        left = deadline - time.time()
+        if left <= 0:
+            return [{"status_code": 0, "text": "", "error": "DEADLINE",
+                     "detail": "time budget over"} for _ in bodies]
+        wait = min(wait, max(3, int(left)))
     is_post = method.upper() == "POST"
     last = [{"status_code": 0, "text": "", "error": "NO_CALL"}
             for _ in bodies]
@@ -1362,7 +1385,7 @@ def _api_many(method, path, bodies, timeout=240, retries=2, allow_refresh=True,
                 last[i] = _api(method, path, body=bodies[i], timeout=timeout,
                                retries=1, allow_refresh=allow_refresh,
                                owner=owner, wait_cap=wait_cap,
-                               stop_check=stop_check)
+                               stop_check=stop_check, deadline=deadline)
             except Exception as e:
                 last[i] = {"status_code": 0, "text": "",
                            "error": type(e).__name__, "detail": str(e)[:200]}
@@ -1475,7 +1498,8 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
     def call(ch):
         r = _api("POST", "/hub-ops-routes-api/sal-proxy/v1/shipment/multi-track",
                  body=ch, timeout=timeout, owner=owner,
-                 wait_cap=BULK_PROXY_WAIT, stop_check=stop_check)
+                 wait_cap=BULK_PROXY_WAIT, stop_check=stop_check,
+                 deadline=deadline)
         _bump("calls")
         d = _json(r)
         return r.get("status_code") == 200, d, r
@@ -1675,14 +1699,16 @@ def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
                                     "shipment/multi-track",
                                     body=wave[0][0], timeout=timeout, owner=owner,
                                     wait_cap=BULK_PROXY_WAIT,
-                                    stop_check=stop_check)]
+                                    stop_check=stop_check,
+                                    deadline=deadline)]
                     else:
                         _rs = _api_many("POST",
                                         "/hub-ops-routes-api/sal-proxy/v1/"
                                         "shipment/multi-track",
                                         [it[0] for it in wave], timeout=timeout,
                                         owner=owner, wait_cap=BULK_PROXY_WAIT,
-                                        stop_check=stop_check)
+                                        stop_check=stop_check,
+                                        deadline=deadline)
                     _bump("calls", len(wave))
                 except TmsSearchError:
                     raise
@@ -1837,7 +1863,8 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
         r = _api("POST", "/hub-ops-routes-api/sal-proxy/v1/"
                  "loadservice/bag/multi-track",
                  body={"bag_tracking_ids": ch}, timeout=timeout, owner=owner,
-                 wait_cap=BULK_PROXY_WAIT, stop_check=stop_check)
+                 wait_cap=BULK_PROXY_WAIT, stop_check=stop_check,
+                 deadline=deadline)
         _bump("calls")
         d = _json(r)
         return r.get("status_code") == 200, d, r
@@ -2006,7 +2033,8 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
                                     body={"bag_tracking_ids": wave[0][0]},
                                     timeout=timeout, owner=owner,
                                     wait_cap=BULK_PROXY_WAIT,
-                                    stop_check=stop_check)]
+                                    stop_check=stop_check,
+                                    deadline=deadline)]
                     else:
                         _rs = _api_many("POST",
                                         "/hub-ops-routes-api/sal-proxy/v1/"
@@ -2015,7 +2043,8 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
                                          for it in wave],
                                         timeout=timeout, owner=owner,
                                         wait_cap=BULK_PROXY_WAIT,
-                                        stop_check=stop_check)
+                                        stop_check=stop_check,
+                                        deadline=deadline)
                     _bump("calls", len(wave))
                 except TmsSearchError:
                     raise
@@ -2129,7 +2158,7 @@ def detail_many(ids, timeout=180, owner="", stop_check=None,
 
 
 def _detail_raw(sid, timeout=300, circuit=True, poll_sleep=None,
-                stop_check=None, owner=""):
+                stop_check=None, owner="", deadline=None):
     """Per-ID full detail (events, customer, hubs) - raw.
 
     Ye endpoint aksar 500 deta hai (multi-track chalta hai). Do fail ke baad
@@ -2153,7 +2182,8 @@ def _detail_raw(sid, timeout=300, circuit=True, poll_sleep=None,
     _DETAIL_STATE["last_try"] = now
     r = _api("GET", "/hub-ops-routes-api/sal-proxy/v1/shipment/%s/track" % sid,
              timeout=timeout, allow_refresh=False, retries=1,
-             poll_sleep=poll_sleep, stop_check=stop_check, owner=owner)
+             poll_sleep=poll_sleep, stop_check=stop_check, owner=owner,
+             deadline=deadline)
     if r.get("status_code") != 200:
         if r.get("error") == "STOPPED":
             return {"_error": "stopped"}
@@ -2223,7 +2253,8 @@ def merge_shipment(mt_s, dt):
     return rec
 
 
-def track_one(shipment_id, timeout=300, with_detail=True, owner=""):
+def track_one(shipment_id, timeout=300, with_detail=True, owner="",
+              deadline=None):
     """SINGLE tracking ID - complete record.
 
     2 calls (parallel): multi-track (status/items/hubs) + per-ID track
@@ -2242,8 +2273,10 @@ def track_one(shipment_id, timeout=300, with_detail=True, owner=""):
     skip_detail = time.time() < (_DETAIL_STATE.get("broken_until") or 0)
     try:
         with ThreadPoolExecutor(max_workers=2) as ex:
-            f1 = ex.submit(multi_track, [sid], None, timeout, None, owner=owner)
-            f2 = (ex.submit(_detail_raw, sid, timeout, owner=owner)
+            f1 = ex.submit(multi_track, [sid], None, timeout, None, deadline,
+                           owner=owner)
+            f2 = (ex.submit(_detail_raw, sid, timeout, owner=owner,
+                            deadline=deadline)
                   if (with_detail and not skip_detail) else None)
             mts = f1.result() or {}
             dt = f2.result() if f2 is not None else {}
@@ -2274,7 +2307,7 @@ def track_many(ids, workers=None, timeout=300, progress=None, deadline=None,
         return {}
     n = workers or int(os.environ.get("EKART_DETAIL_WORKERS", "6"))
     n = max(1, min(n, len(ids)))
-    mts = multi_track(ids, timeout=timeout, owner=owner)
+    mts = multi_track(ids, timeout=timeout, owner=owner, deadline=deadline)
     if progress:
         progress(0, len(ids), "status fetched")
 
@@ -2282,7 +2315,8 @@ def track_many(ids, workers=None, timeout=300, progress=None, deadline=None,
         if deadline and time.time() >= deadline:
             return sid, {"_error": "skipped - time limit"}
         try:
-            dt = _detail_raw(sid, timeout=timeout, owner=owner)
+            dt = _detail_raw(sid, timeout=timeout, owner=owner,
+                             deadline=deadline)
         except Exception as e:
             dt = {"_error": "%s: %s" % (type(e).__name__, e)}
         return sid, dt
@@ -2302,7 +2336,7 @@ def track_many(ids, workers=None, timeout=300, progress=None, deadline=None,
     return out
 
 
-def bag_one(bag_id, timeout=300):
+def bag_one(bag_id, timeout=300, deadline=None):
     """SINGLE bag ID - bag detail + shipment list.
 
     Bulk endpoint (loadservice/bag/multi-track) hi use hota hai - 1 ID ke
@@ -2311,12 +2345,13 @@ def bag_one(bag_id, timeout=300):
     bid = str(bag_id or "").strip()
     if not bid or not secret():
         return {}
-    recs = bag_multi_track([bid], chunk=1, timeout=timeout, owner="bag-one")
+    recs = bag_multi_track([bid], chunk=1, timeout=timeout, owner="bag-one",
+                            deadline=deadline)
     b = recs.get(bid)
     if b:
         return b
     r = _api("GET", "/hub-ops-routes-api/sal-proxy/v1/load-service/bag/%s" % bid,
-             timeout=timeout)
+             timeout=timeout, deadline=deadline)
     if r.get("status_code") != 200:
         return {"_error": "HTTP %s %s" % (r.get("status_code"),
                                           (r.get("text") or "")[:160])}
@@ -2334,7 +2369,8 @@ def bag_one(bag_id, timeout=300):
     return {}
 
 
-def bridge_one(shipment_id, phone="", timeout=180, owner=""):
+def bridge_one(shipment_id, phone="", timeout=180, owner="",
+                 deadline=None):
     """Bridge number + PIN (single shipment ke liye).
 
     1) GET /v1/get-bridge-details/{id}?number={phone}  -> {bridge_number, pin}
@@ -2351,7 +2387,8 @@ def bridge_one(shipment_id, phone="", timeout=180, owner=""):
     out = {"bridge": "", "pin": "", "source": ""}
     if ph:
         r = _api("GET", "/hub-ops-routes-api/sal-proxy/v1/get-bridge-details/"
-                 "%s?number=%s" % (sid, ph), timeout=timeout, owner=owner)
+                 "%s?number=%s" % (sid, ph), timeout=timeout, owner=owner,
+                 deadline=deadline)
         d = _json(r)
         res = d.get("results")
         if isinstance(res, list) and res and isinstance(res[0], dict):
@@ -2365,7 +2402,8 @@ def bridge_one(shipment_id, phone="", timeout=180, owner=""):
             out["source"] = "get-bridge-details"
     if not out["bridge"]:
         r = _api("GET", "/hub-ops-routes-api/sal-proxy/v1/"
-                 "shipment/%s/bridge-number" % sid, timeout=timeout, owner=owner)
+                 "shipment/%s/bridge-number" % sid, timeout=timeout, owner=owner,
+                 deadline=deadline)
         d = _json(r)
         v = (d.get("bridge_number") or d.get("bridge")
              or d.get("phone_number") or "")
@@ -2414,7 +2452,8 @@ def bridge_many(shipment_ids, phone="", timeout=180, progress=None,
                 skipped = len(ids) - i
                 break
             wave = ids[i:i + n]
-            futs = {ex.submit(bridge_one, sid, phone, timeout, owner): sid
+            futs = {ex.submit(bridge_one, sid, phone, timeout, owner,
+                               deadline): sid
                     for sid in wave}
             for f in as_completed(futs):
                 sid = futs[f]

@@ -364,12 +364,30 @@ def merge_shipments(records, data_dir):
     # ── AUTO-PUSH: shipment se aayi nayi bag IDs sheet me ───────────────
     # Shipment records me bhi bag_id hota hai - ek naya bag ID yahan se
     # bhi aata hai (sirf bags.json se nahi).
+    #
+    # ⚠️ (09-Dec) GAP FIX: pehle sirf `new_rows` (BRAND-NEW rows) lete
+    #    the. Ek shipment jo pehle bag_id ke BINA aaya (partial record)
+    #    aur baad me UPDATE hua -> wo row nayi nahi thi -> uska bag ID
+    #    KABHI sheet me nahi gaya (na hook se, na sweep se - sweep bhi
+    #    sirf naye rowid dekhta hai). Ab SAARI incoming records dekhte
+    #    hain (new + updated) - ledger duplicate filter karta hai.
     try:
         _bids = set()
         for _r in (new_rows or []):
             _b = str(_r.get("bag_id") or "").strip().upper()
             if _b:
                 _bids.add(_b)
+        for _rec in (records or {}).values():
+            if not isinstance(_rec, dict):
+                continue
+            _b = str(_rec.get("bag_id") or "").strip().upper()
+            if _b:
+                _bids.add(_b)
+            _bi = _rec.get("bag_info") or {}
+            if isinstance(_bi, dict):
+                _b = str(_bi.get("tracking_id") or "").strip().upper()
+                if _b:
+                    _bids.add(_b)
         if _bids:
             from core import allbagids
             allbagids.note_new(sorted(_bids))

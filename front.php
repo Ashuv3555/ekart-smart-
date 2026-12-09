@@ -391,7 +391,7 @@ if (!empty($_SERVER['CONTENT_LENGTH']) && $_SERVER['CONTENT_LENGTH'] > 0 && $req
  *
  * @return array{0:int,1:array<int,string>,2:string}|null
  */
-function ekart_call_app(string $socket, string $uri, string $method, array $headers, string $body): ?array
+function ekart_call_app(string $socket, string $uri, string $method, array $headers, string $body, float $timeout = 52.0): ?array
 {
     if (!function_exists('curl_init')) {
         return null;
@@ -406,8 +406,12 @@ function ekart_call_app(string $socket, string $uri, string $method, array $head
         CURLOPT_HEADER           => true,
         CURLOPT_CUSTOMREQUEST    => $method,
         CURLOPT_HTTPHEADER       => $headers,
-        CURLOPT_TIMEOUT          => 180,
-        CURLOPT_CONNECTTIMEOUT   => 10,
+        // ⚠️ (09-Dec) 180 s -> 52 s. LiteSpeed 60 s par PHP request ko
+        //    kaat kar APNA HTML 504 page bhejta hai -> browser ko JSON
+        //    nahi milta ("Unexpected token '<'"). 52 s par hum KHUD JSON
+        //    504 bhej dete hain (user ko clear message milta hai).
+        CURLOPT_TIMEOUT          => (int)ceil($timeout),
+        CURLOPT_CONNECTTIMEOUT   => 8,
         CURLOPT_FOLLOWLOCATION   => false,
     ];
     if ($method !== 'GET' && $method !== 'HEAD' && $body !== '') {
@@ -416,6 +420,10 @@ function ekart_call_app(string $socket, string $uri, string $method, array $head
     curl_setopt_array($ch, $options);
     $raw = curl_exec($ch);
     if ($raw === false) {
+        // errno 28 = CURLE_OPERATION_TIMEDOUT (app SLOW, mara hua nahi)
+        // errno 7  = CURLE_COULDNT_CONNECT (socket/app dead)
+        $GLOBALS['ekart_curl_errno'] = (int)curl_errno($ch);
+        $GLOBALS['ekart_curl_error'] = (string)curl_error($ch);
         curl_close($ch);
         return null;
     }
@@ -460,7 +468,28 @@ function ekart_call_app(string $socket, string $uri, string $method, array $head
 }
 
 
+$GLOBALS['ekart_curl_errno'] = 0;
+$GLOBALS['ekart_curl_error'] = '';
+
 $result = ekart_call_app($APP_SOCKET, $requestUri, $method, $forwardHeaders, (string)$requestBody);
+
+if ($result === null && (int)$GLOBALS['ekart_curl_errno'] === 28) {
+    // ── TIMEOUT (09-Dec) ───────────────────────────────────────────────
+    // App SLOW hai (mara hua nahi) - restart/retry mat karo, warna total
+    // time 60 s cross kar jayega aur LiteSpeed HTML 504 bhej dega.
+    // Turant JSON 504 bhejo - browser ko clear message milega.
+    http_response_code(504);
+    header('Content-Type: application/json; charset=utf-8');
+    header('Retry-After: 10');
+    echo json_encode([
+        'ok' => false,
+        'error' => 'The search took too long (server time limit reached). '
+                 . 'Please search fewer IDs at a time, or use the background '
+                 . 'bulk search job which has no time limit.',
+        'reason' => 'TIMEOUT',
+    ]);
+    exit;
+}
 
 if ($result === null) {
     // app abhi band hai - ek baar restart karke dobara try
@@ -468,15 +497,15 @@ if ($result === null) {
         @unlink($APP_SOCKET);
         ekart_start_app($DOMAIN_DIR, $APP_DIR, $APP_SOCKET, $PYTHON, $ServeFile, $LOG_FILE);
     }
-    if (ekart_wait_for_app($APP_SOCKET, 25.0)) {
-        $result = ekart_call_app($APP_SOCKET, $requestUri, $method, $forwardHeaders, (string)$requestBody);
+    if (ekart_wait_for_app($APP_SOCKET, 20.0)) {
+        $result = ekart_call_app($APP_SOCKET, $requestUri, $method, $forwardHeaders, (string)$requestBody, 20.0);
     }
 }
 
 if ($result === null) {
     // App abhi bhi reachable nahi - ek last retry (busy socket / deploy race)
     usleep(700000);
-    $result = ekart_call_app($APP_SOCKET, $requestUri, $method, $forwardHeaders, (string)$requestBody);
+    $result = ekart_call_app($APP_SOCKET, $requestUri, $method, $forwardHeaders, (string)$requestBody, 20.0);
 }
 
 if ($result === null) {

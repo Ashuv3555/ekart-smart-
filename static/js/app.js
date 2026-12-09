@@ -89,6 +89,51 @@ async function apiRetry(path, opts, tries) {
   throw last;
 }
 
+/* ── LONG request helper (09-Dec web 504 fix) ───────────────────────
+   LiteSpeed 60 s par request kaat kar APNA HTML 504 page bhejta hai -
+   `r.json()` us page par "Unexpected token '<', "<html> <h"... is not
+   valid JSON" deta tha (Smart Search -> Bulk Bags). Ye helper:
+     * text pehle padhta hai (JSON.parse crash nahi karta),
+     * 502/503/504 par CLEAR message + background-job hint,
+     * browser-side timeout (AbortController) - screen hang nahi hoga.
+*/
+async function apiLong(path, opts, timeoutMs) {
+  const ms = timeoutMs || 75000;
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), ms);
+  let r;
+  try {
+    r = await fetch(path, Object.assign({}, opts || {}, { signal: ctl.signal }));
+  } catch (e) {
+    clearTimeout(timer);
+    if (e && e.name === 'AbortError') {
+      throw new Error('Request time out ho gaya (' + Math.round(ms / 1000) +
+        's). Kam IDs karke try karein, ya background "Bulk Bag search" job ' +
+        'use karein (usme time limit nahi hai).');
+    }
+    throw e;
+  }
+  clearTimeout(timer);
+  let raw = '';
+  try { raw = await r.text(); } catch (e) { raw = ''; }
+  let data = null;
+  try {
+    data = raw ? JSON.parse(raw) : null;
+  } catch (e) {
+    if (r.status === 504 || r.status === 502 || r.status === 503) {
+      throw new Error('Server ne request 60 second se zyada chalne diya (HTTP ' +
+        r.status + ') - is batch ke liye background "Bulk Bag search" job use ' +
+        'karein ya kam IDs karke try karein.');
+    }
+    throw new Error('Server ne JSON ke bajaye error page bheja (HTTP ' +
+      r.status + ') - page refresh karke dobara try karein.');
+  }
+  if (!r.ok && r.status !== 404) {
+    throw new Error((data && data.error) || ('HTTP ' + r.status));
+  }
+  return data;
+}
+
 /* ── STATUS VISUAL HELPERS ── */
 function groupChip(g) {
   const map = {
@@ -2268,11 +2313,12 @@ async function runSmartSearch() {
   if (!ids) { msg.className = 'msg bad show'; msg.textContent = 'Enter an ID'; return; }
   btn.disabled = true; btn.textContent = 'Searching…';
   msg.className = 'msg show';
-  msg.textContent = 'Relay → VPN laptop → TMS is running… (may take 1-3 minutes)';
+  msg.textContent = 'Relay → VPN laptop → TMS is running… (up to 40 seconds - ' +
+    'for thousands of IDs use the background Bulk Bag search job)';
   out.innerHTML = '<div class="card"><div class="pad muted">Searching…</div></div>';
   checkVpn();
   try {
-    const r = await fetch('/api/smart-search', {
+    const d = await apiLong('/api/smart-search', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         mode: SM_MODE, ids,
@@ -2280,8 +2326,7 @@ async function runSmartSearch() {
         bridge_phone: $('#searchBridgePhone').value.trim(),
         save: $('#searchSave').checked
       })
-    });
-    const d = await r.json();
+    }, 75000);
     if (!d.ok) {
       msg.className = 'msg bad show'; msg.textContent = d.error || 'fail';
       out.innerHTML = '';
