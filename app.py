@@ -154,6 +154,10 @@ def _guard():
     # karta hai - admin session ki zaroorat nahi.
     if p.startswith("/api/app/"):
         return None
+    # POD photo - admin ya app user (sirf apne parcel ki photo - endpoint
+    # khud ownership check karta hai).
+    if p.startswith("/api/delivery/pod/"):
+        return None
     # first-run setup - sirf jab admin credential set nahi hai
     if p == "/api/setup" and not auth.configured():
         return None
@@ -3838,8 +3842,7 @@ def api_app_heartbeat():
         st = "live"
     ops.touch(u.get("mobile"), state=st,
               current_lead=p.get("current_lead") or "")
-    return jsonify({"ok": True, "state": st, "at": time.strftime(
-        "%Y-%m-%d %H:%M:%S")})
+    return jsonify({"ok": True, "state": st, "at": isttime.stamp()})
 
 
 @app.route("/api/app/crash", methods=["POST"])
@@ -4044,7 +4047,7 @@ def api_app_update_upload():
             "version_code": request.args.get("version_code") or "",
             "version_name": request.args.get("version_name") or "",
             "received": index + 1,
-            "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "at": isttime.stamp(),
         }
         with open(os.path.join(part_dir, "meta.json"), "w",
                   encoding="utf-8") as f:
@@ -4858,7 +4861,7 @@ def api_reload():
         ov = store.overview()
         return jsonify({"ok": True, "shipments": ov.get("total"),
                         "has_detail": ov.get("has_detail"),
-                        "reloaded_at": time.strftime("%Y-%m-%d %H:%M:%S")})
+                        "reloaded_at": isttime.stamp()})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
 
@@ -5245,11 +5248,11 @@ def api_export_rows():
                         "error": "No matching rows"}), 400
     bio, fname = exporter.generic_xlsx(rows, columns=columns,
                                       filename="ekart-%s-%s.xlsx"
-                                      % (kind, time.strftime("%Y%m%d-%H%M%S")),
+                                      % (kind, isttime.stamp("%Y%m%d-%H%M%S")),
                                       sheet_title=kind[:31],
                                       title="%s - %d rows - %s"
                                       % (kind.title(), len(rows),
-                                         time.strftime("%Y-%m-%d %H:%M")))
+                                         isttime.stamp("%Y-%m-%d %H:%M")))
     return send_file(io.BytesIO(bio), as_attachment=True,
                      download_name=fname, mimetype=(
                          "application/vnd.openxmlformats-officedocument."
@@ -5350,37 +5353,50 @@ def api_app_delivery():
     if err:
         return err
     p = request.get_json(silent=True) or {}
-    sid = (p.get("tracking_id") or p.get("shipment_id") or "").strip()
+    sid = _txt(p.get("tracking_id") or p.get("shipment_id"))
     if not sid:
         return jsonify({"ok": False, "error": "tracking_id is required"}), 400
-    st = (p.get("status") or "delivered").strip().lower()
+    # ⚠️ (09-Dec) SECURITY: POD + COD kisi bhi parcel ka record nahi
+    #    kar sakte - sirf apne parcel ka.
+    allowed, why = _app_can_act(u, sid)
+    if not allowed:
+        return jsonify({"ok": False, "error": why}), 403
+    st = _txt(p.get("status") or "delivered").lower()
     photos = p.get("photos") or []
     if isinstance(photos, str):
         photos = [photos]
+    if not isinstance(photos, list):
+        photos = []
     out = {"ok": True, "tracking_id": sid}
     if st == "failed":
         r = delivery.record_failure(sid, by=u.get("mobile"),
-                                    reason=p.get("reason") or "",
-                                    reattempt_at=p.get("reattempt_at") or "",
-                                    note=p.get("note") or "",
-                                    customer_name=p.get("customer_name") or "")
+                                    reason=_txt(p.get("reason")),
+                                    reattempt_at=_txt(p.get("reattempt_at")),
+                                    note=_txt(p.get("note")),
+                                    customer_name=_txt(p.get("customer_name")))
         out["delivery"] = r.get("delivery")
         ops.set_status(sid, ops.STATUS_NOT_DELIVERED,
                        outcome=ops.STATUS_NOT_DELIVERED,
                        by=u.get("mobile"), name=u.get("name") or "",
-                       note=p.get("note") or "")
+                       note=_txt(p.get("note")))
+        # ⚠️ (09-Dec) BUG FIX: `out["status"]` kabhi set nahi hota tha ->
+        #    `out.get("status") or STATUS_DELIVERED` hamesha "delivered"
+        #    deta tha -> FAILED delivery par bhi auto-assign + bridge
+        #    fetch trigger ho jata tha (parcel delivered nahi hua tha!).
+        out["status"] = ops.STATUS_NOT_DELIVERED
     else:
         r = delivery.record_delivery(sid, by=u.get("mobile"),
                                      cod_amount=p.get("cod_amount"),
                                      photos_list=photos,
-                                     signature=p.get("signature") or "",
-                                     note=p.get("note") or "",
-                                     customer_name=p.get("customer_name") or "")
+                                     signature=_txt(p.get("signature")),
+                                     note=_txt(p.get("note")),
+                                     customer_name=_txt(p.get("customer_name")))
         out["delivery"] = r.get("delivery")
         out["photos_saved"] = r.get("photos_saved")
         ops.set_status(sid, ops.STATUS_DELIVERED, outcome=ops.STATUS_DELIVERED,
                        by=u.get("mobile"), name=u.get("name") or "",
-                       note=p.get("note") or "")
+                       note=_txt(p.get("note")))
+        out["status"] = ops.STATUS_DELIVERED
     ops.touch(u.get("mobile"), state="working", current_lead=sid)
     try:
         out["advance"] = advance.on_status_changed([sid], out.get("status") or
@@ -5397,6 +5413,10 @@ def api_app_delivery_one(sid):
     u, err = _app_guard()
     if err:
         return err
+    # ⚠️ (09-Dec) SECURITY: COD amount kisi bhi parcel ka nahi padh sakta.
+    allowed, why = _app_can_act(u, sid)
+    if not allowed:
+        return jsonify({"ok": False, "error": why}), 403
     rec = delivery.get(sid)
     expected = rec.get("cod_expected")
     if expected is None:
@@ -5425,6 +5445,18 @@ def api_delivery_pod(sid, name):
     """Proof-of-delivery photo (admin session ya app token ke saath)."""
     if not (auth.is_admin() or _app_user()):
         return jsonify({"ok": False, "error": "login required"}), 401
+    # ⚠️ (09-Dec) SECURITY: app user sirf APNE parcel ki POD photo
+    #    dekh sakta hai - pehle koi bhi token kisi bhi photo download
+    #    kar sakta tha (PII: customer address / signature).
+    if not auth.is_admin():
+        u = _app_user()
+        allowed, why = _app_can_act(u, sid)
+        if not allowed:
+            return jsonify({"ok": False, "error": why}), 403
+        # photo ka naam usi tracking ID se start hona chahiye
+        safe_sid = re.sub(r"[^A-Za-z0-9_.-]", "_", str(sid or ""))[:80]
+        if not safe_sid or not str(name or "").startswith(safe_sid):
+            return jsonify({"ok": False, "error": "photo not found"}), 404
     p = delivery.photo_path(name)
     if not p:
         return jsonify({"ok": False, "error": "photo not found"}), 404

@@ -3093,6 +3093,10 @@ _leads.save_team([
     {"mobile": "3333333333", "name": "DP One", "role": "dp", "active": True},
     {"mobile": "4444444444", "name": "TC One", "role": "tc", "active": True},
 ])
+# ⚠️ (09-Dec) ownership check: DP ko sirf APNE parcel ka POD/COD
+#    update karne do - test ke tracking ID ko uspe assign karo.
+_leads.save_assignments({"ZZTOP15D001": {"dp": "3333333333", "tc": ""},
+                         "ZZTOP15D002": {"dp": "3333333333", "tc": ""}})
 _c28 = flask_app.test_client()
 _r = _c28.post("/api/app/signup", json={"name": "DP One",
                                        "mobile": "3333333333",
@@ -3144,6 +3148,20 @@ if _r.status_code in (401, 403):
     ok("POST /api/app/delivery (token ke bina) -> block")
 else:
     bad("POST /api/app/delivery open hai! (%s)" % _r.status_code)
+
+# ⚠️ (09-Dec) ownership: kisi aur ka parcel -> 403 (POD/COD likha nahi)
+_r = _c28.post("/api/app/delivery", headers=_h,
+               json={"tracking_id": "ZZNOTMINE01", "status": "delivered",
+                     "cod_amount": 999})
+if _r.status_code == 403:
+    ok("POST /api/app/delivery (doosre ka parcel) -> 403 block")
+else:
+    bad("POST /api/app/delivery doosre ka parcel open hai! (%s)" % _r.status_code)
+_r = _c28.get("/api/app/delivery/ZZNOTMINE01", headers=_h)
+if _r.status_code == 403:
+    ok("GET /api/app/delivery/<id> (doosre ka COD) -> 403 block")
+else:
+    bad("GET /api/app/delivery/<id> doosre ka COD open hai! (%s)" % _r.status_code)
 
 # callback queue - telecaller app
 _c28t = flask_app.test_client()

@@ -145,6 +145,53 @@ r = client.post("/api/app/submit",
                 headers={"Authorization": "Bearer " + tok_a})
 ok("submit garbage tracking_id -> no 500", r.status_code < 500, r.status_code)
 
+print("\n=== 8) POD / COD endpoints bhi guarded ===")
+# doosre ka parcel -> POD record nahi ban sakta
+r = client.post("/api/app/delivery",
+                json={"tracking_id": "SID_OTHER", "status": "delivered",
+                      "cod_amount": 9999},
+                headers={"Authorization": "Bearer " + tok_a})
+ok("app/delivery on other parcel -> 403", r.status_code == 403,
+   "%s %s" % (r.status_code, (r.get_json() or {}).get("error")))
+from core import delivery as _dl  # noqa: E402
+ok("other parcel ki COD/POD record NAHI bani",
+   not _dl.get("SID_OTHER").get("cod_amount"),
+   _dl.get("SID_OTHER"))
+
+# COD padhna bhi blocked
+r = client.get("/api/app/delivery/SID_OTHER",
+               headers={"Authorization": "Bearer " + tok_a})
+ok("app/delivery/<sid> (COD leak) -> 403", r.status_code == 403,
+   "%s %s" % (r.status_code, (r.get_json() or {}).get("error")))
+
+# POD photo download bhi blocked (app user -> sirf apne parcel ki photo)
+r = client.get("/api/delivery/pod/SID_OTHER/SID_OTHER_pod_1_dp.jpg",
+               headers={"Authorization": "Bearer " + tok_a})
+ok("POD photo of other parcel -> denied", r.status_code in (401, 403, 404),
+   r.status_code)
+r = client.get("/api/delivery/pod/SID_OWN/SID_OWN_pod_1_dp.jpg",
+               headers={"Authorization": "Bearer " + tok_a})
+ok("POD photo apne parcel ke liye -> file-not-found (404) matlab auth ok",
+   r.status_code == 404, r.status_code)
+# admin session se POD route reachable hai (404 = file missing, 401 nahi)
+with client.session_transaction() as sess:
+    sess["admin"] = True
+    sess["admin_id"] = "scopetest"
+r = client.get("/api/delivery/pod/SID_OWN/SID_OWN_pod_1_dp.jpg")
+ok("admin POD route reachable (404 file missing, not 401)", r.status_code == 404,
+   r.status_code)
+
+print("\n=== 9) apna parcel -> POD allowed ===")
+r = client.post("/api/app/delivery",
+                json={"tracking_id": "SID_OWN", "status": "failed",
+                      "reason": "customer not available"},
+                headers={"Authorization": "Bearer " + tok_a})
+ok("app/delivery on own parcel -> 200", r.status_code == 200,
+   "%s %s" % (r.status_code, (r.get_json() or {}).get("error")))
+b = r.get_json() or {}
+ok("failed delivery ka status 'not_delivered' (delivered hook nahi)",
+   b.get("status") == "not_delivered", b.get("status"))
+
 print("=" * 76)
 print("PASS=%d FAIL=%d" % (PASS, FAIL))
 print("=" * 76)
