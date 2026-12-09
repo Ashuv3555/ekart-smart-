@@ -1708,6 +1708,35 @@ async function deleteSelectedItems() {
   } catch (e) { toast('Delete failed: ' + e.message, 'bad'); }
 }
 
+/* Selected products ke orders -> delivery boy (pincode) + telecaller */
+async function assignSelectedItems() {
+  const ids = ilSelectedShipments();
+  if (!ids.length) { toast('Select at least one product first', 'bad'); return; }
+  const btn = $('#ilAssignBtn');
+  if (btn) btn.disabled = true;
+  try {
+    const r = await api('/api/item-list/assign', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'selected', keys: Array.from(IL_SEL),
+                             filter: ilFilterParams() })
+    });
+    if (!r || !r.ok) throw new Error((r && r.error) || 'assign fail');
+    const dp = Object.entries(r.dp_split || {})
+      .map(([k, v]) => k + ':' + v).join(', ') || '-';
+    const tc = Object.entries(r.tc_split || {})
+      .map(([k, v]) => k + ':' + v).join(', ') || '-';
+    toast(`Assigned ${Number(r.assigned || 0).toLocaleString('en-IN')} orders`
+      + ` · DP ${dp} · TC ${tc}`
+      + (r.stock_blocked ? ` · ${r.stock_blocked} out-of-stock (DP skipped)` : ''),
+      'ok');
+    boot();
+  } catch (e) {
+    toast('Assign failed: ' + e.message, 'bad');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 /* Single search for the selected products - background job (60s limit safe) */
 async function runItemSingleSearch() {
   const ids = ilSelectedShipments();
@@ -7459,6 +7488,8 @@ function init() {
   };
   const ilRun = $('#ilSingleBtn');
   if (ilRun) ilRun.onclick = runItemSingleSearch;
+  const ilAssign = $('#ilAssignBtn');
+  if (ilAssign) ilAssign.onclick = assignSelectedItems;
   const ilDel = $('#ilDeleteBtn');
   if (ilDel) ilDel.onclick = deleteSelectedItems;
 
@@ -7527,6 +7558,31 @@ function init() {
   if (advAreaDesc) advAreaDesc.onclick = () => sortAreas(-1);
   const rtApply = $('#rtApplyBtn');
   if (rtApply) rtApply.onclick = applyRoutes;
+  const rtSheetPins = $('#rtSheetPinsBtn');
+  if (rtSheetPins) rtSheetPins.onclick = async () => {
+    rtSheetPins.disabled = true;
+    const msg = $('#rtAreaMsg');
+    if (msg) msg.textContent = 'Google Sheet se pincode map import ho raha hai\u2026';
+    try {
+      const r = await api('/api/dpareas/import-sheet', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: '{}'
+      });
+      if (!r || !r.ok) throw new Error((r && r.error) || 'import fail');
+      if (msg) {
+        msg.textContent = r.imported + ' pincode(s) import hue'
+          + (r.skipped_not_in_team ? ' \u00b7 ' + r.skipped_not_in_team +
+             ' team me nahi the (skip)' : '');
+      }
+      toast('Pincode map imported: ' + r.imported + ' pincode(s)', 'ok');
+      await loadRoutes();
+    } catch (e) {
+      if (msg) msg.textContent = 'Import fail: ' + e.message;
+      toast('Pincode import fail: ' + e.message, 'bad');
+    } finally {
+      rtSheetPins.disabled = false;
+    }
+  };
   /* ── delivery boy bridge numbers (bulk) ── */
   const brPv = $('#brPreviewBtn');
   if (brPv) brPv.onclick = brPreview;

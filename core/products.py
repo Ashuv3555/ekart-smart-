@@ -460,10 +460,11 @@ def products(max_age=None):
         with _lock:
             _mem["items"] = items or None
             _mem["at"] = at
-    ttl = int(max_age if max_age is not None else TTL)
-    stale = (not items) or (ttl and (time.time() - at) > ttl)
-    if stale:
-        refresh_async()          # background - request turant return
+    # ⚠️ (10-Dec) USER RULE: stock / product list = ONE-TIME access.
+    #    Pehle cache stale hone par (6 ghante TTL) har call background
+    #    me sheet padh raha tha. Ab refresh SIRF admin ke explicit
+    #    button se (/api/products/refresh) hota hai - app har request
+    #    par Google Sheet ko chhoo nahi.
     return list(items or [])
 
 

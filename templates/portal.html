@@ -88,6 +88,7 @@
         <select id="dpHub" class="sel"><option value="">All my hubs</option></select>
         <input id="dpSearch" class="sel" placeholder="Tracking ID / item…">
         <button class="btn ghost sm" id="dpRefresh">Refresh</button>
+        <button class="btn primary sm hidden" id="dpBridgeBtn"></button>
       </div>
       <div class="table-wrap"><table class="tbl hover" id="dpTbl">
         <thead><tr><th>Tracking ID</th><th>Item</th><th class="num">COD</th>
@@ -307,11 +308,22 @@ async function loadDP() {
     pick.innerHTML = '<option value="">All my hubs</option>' +
       hubs.map(h => `<option value="${esc(h)}">${esc(h)}</option>`).join('');
     if (cur) pick.value = cur;
-    // (09-Dec) scope clear: area parcels vs strictly-assigned
+    // (10-Dec) app me sirf ASSIGNED orders (dashboard se wahi number)
     const _asg = (d.assigned_total === undefined || d.assigned_total === null)
-      ? '?' : d.assigned_total;
-    $('#dpSub').textContent = DP_ROWS.length + ' parcels in your area · '
-      + _asg + ' assigned to you · ' + hubs.length + ' hubs';
+      ? DP_ROWS.length : d.assigned_total;
+    const _area = (d.area_total === undefined || d.area_total === null)
+      ? '?' : d.area_total;
+    $('#dpSub').textContent = _asg + ' orders assigned to you · '
+      + _area + ' more in your area · ' + hubs.length + ' hubs';
+    // bridge number day-scoped hai - stale ho to button dikhao
+    const _br = $('#dpBridgeBtn');
+    if (_br) {
+      const miss = !d.bridge || d.bridge_expired;
+      _br.style.display = miss ? '' : 'none';
+      _br.textContent = miss
+        ? (d.bridge_expired ? 'Get today\'s bridge number' : 'Get bridge number')
+        : '';
+    }
     renderDP();
   } catch (e) {
     tb.innerHTML = `<tr><td colspan="9" class="dim pad">${esc(e.message)}</td></tr>`;
@@ -356,6 +368,24 @@ async function dpStatus(id, st) {
   }
 }
 $('#dpRefresh').onclick = loadDP;
+$('#dpBridgeBtn').onclick = async () => {
+  const b = $('#dpBridgeBtn');
+  b.disabled = true;
+  b.textContent = 'Fetching…';
+  try {
+    const d = await api('/api/app/bridge', {method: 'POST', body: '{}'});
+    if (d.bridge) {
+      toast('Bridge number: ' + (d.bridge_display || d.bridge), 'ok');
+    } else {
+      toast('Bridge number nahi mila: ' + (d.error || 'VPN OFF / koi parcel nahi'),
+        'bad');
+    }
+    await loadDP();
+  } catch (e) {
+    toast('Bridge error: ' + e.message, 'bad');
+    b.disabled = false;
+  }
+};
 $('#dpSearch').oninput = renderDP;
 $('#dpHub').onchange = renderDP;
 

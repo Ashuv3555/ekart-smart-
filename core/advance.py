@@ -919,13 +919,21 @@ def assign_rows(rows, by="advance", tc=None, dp_by_pincode=True,
                 continue
             pin = str(row.get("pincode") or "").strip()
             dp = str(row.get("dp") or "").strip()
+            # ⚠️ (10-Dec) ROSTER GUARD: hub-map / pincode-map ka DP
+            #    number sirf tabhi use hota hai jab wo ADMIN KE ROSTER
+            #    me hai. Nahi to stale number (purane sheet ke DP) par
+            #    parcel chala jata tha.
+            if dp and dps and dp not in dps:
+                dp = ""
             if dp:
                 # server ne khud DP chuna hai (hub-wise / pincode-wise) - use it
                 fixed_dp += 1
             else:
                 if dp_by_pincode and pin and pin in pin_map:
-                    dp = pin_map[pin]
-                    hits += 1
+                    _pd = str(pin_map[pin] or "").strip()
+                    if _pd and (not dps or _pd in dps):
+                        dp = _pd
+                        hits += 1
                 if not dp and dps:
                     dp = dps[dp_i % len(dps)]
                     dp_i += 1

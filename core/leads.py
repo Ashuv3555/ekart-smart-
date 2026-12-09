@@ -92,11 +92,17 @@ def _note_sheet_fail(msg):
         _sheet_state["last_err"] = str(msg)[:160]
         _sheet_state["down_until"] = time.time() + SHEET_DOWN_SEC
 
-# DP name map (Delivery_partners sheet tab) - background refresh + cache
+# DP name map (Delivery_partners sheet tab) - ONE-TIME snapshot
 _dpn_cache = {"map": None, "at": 0, "busy": False}
 DPN_CACHE_FILE = os.path.join(PRIVATE_DIR, "dp_names.json")
-DPN_TTL = 1800                 # 30 min cache
+DPN_TTL = 1800                 # 30 min cache (ab sirf status dikhane ke liye)
 DPN_TIMEOUT = 40               # sheet read timeout (seconds)
+
+# ⚠️ (10-Dec) USER RULE: "Google Sheet se sirf ONE-TIME reference lena".
+#    pincode -> DP map ab sheet se LIVE nahi padha jaata. Sheet ka
+#    'hubs' tab ek BAAR import hota hai (admin button) aur uska
+#    snapshot private/pincode_map.json me rehta hai.
+PINMAP_FILE = os.path.join(PRIVATE_DIR, "pincode_map.json")
 
 
 # ── file helpers ────────────────────────────────────────────────────────
@@ -817,35 +823,33 @@ def _read_dpn_sheet():
 
 
 def dp_name_map(max_age=None):
-    """{mobile: delivery-partner name} - NON-BLOCKING (cached).
+    """{mobile: delivery-partner name} - LOCAL SNAPSHOT only.
 
-    Pehli call par cache/file se turant return karta hai; background
-    thread sheet se refresh karta hai (sheet 503 de to purana cache
-    chalta rahta hai).
+    ⚠️ (10-Dec) USER RULE: "Google Sheet se sirf ONE-TIME reference".
+       Pehle har 30 min background me Delivery_partners tab LIVE
+       padha jaata tha. Ab sirf admin ke explicit button se import
+       hota hai (import_dp_names_from_sheet) -> private/dp_names.json.
     """
-    now = time.time()
-    ttl = DPN_TTL if max_age is None else max_age
-    c = _dpn_cache
     with _lock:
-        fresh = (c.get("map") is not None
-                 and now - (c.get("at") or 0) < ttl)
-    if fresh:
-        return c["map"]
-    # stale cache ya file cache turant use karo
-    m = c.get("map")
+        m = _dpn_cache.get("map")
     if m is None:
         m = _read_dpn_file()
-        if m:
-            with _lock:
-                c["map"] = m
-    else:
-        m = dict(m)
-    # background refresh (sirf ek thread)
-    with _lock:
-        if not c.get("busy"):
-            c["busy"] = True
-            threading.Thread(target=_dpn_refresh, daemon=True).start()
+        with _lock:
+            _dpn_cache["map"] = m
+            _dpn_cache["at"] = time.time()
     return m
+
+
+def import_dp_names_from_sheet():
+    """ONE-TIME sheet read (Delivery_partners tab) -> local snapshot."""
+    m = _read_dpn_sheet()
+    if m:
+        with _lock:
+            _dpn_cache["map"] = m
+            _dpn_cache["at"] = time.time()
+        _write_dpn_file(m)
+    return {"ok": bool(m), "count": len(m),
+            "file": "private/dp_names.json"}
 
 
 def _dpn_refresh():
@@ -918,35 +922,78 @@ def _pincode_map_bg():
     threading.Thread(target=_run, daemon=True).start()
 
 
-def pincode_map(max_wait=0):
-    """pincode -> {user, mobile} - CACHED + NON-BLOCKING.
+def _read_pinmap_file():
+    """private/pincode_map.json - one-time imported sheet snapshot."""
+    try:
+        with open(PINMAP_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+    except Exception:
+        return {}
+    m = d.get("map") if isinstance(d, dict) else {}
+    return m if isinstance(m, dict) else {}
 
-    ⚠️ (09-Dec) PURANA BUG: sheet read fail hone par map = {} tha
-       (falsy) -> `if _pin_cache["map"] and ...` FALSE hota tha ->
-       cache BYPASS -> har request 30 s ka sheet timeout pay karti thi
-       (/api/advance* = 31 s, /api/bulk-assign/preview = 30.5 s).
-       Ab: cache VALID hai chahe map KHAALI ho (negative caching) -
-       refresh BACKGROUND me hota hai (request 0 s).
 
-    `max_wait` > 0 -> caller ko fresh map chahiye (tab tak wait, bounded).
+def _write_pinmap_file(m):
+    try:
+        _write(PINMAP_FILE, {"updated": isttime.stamp(),
+                             "count": len(m or {}), "map": m or {}}, indent=1)
+    except Exception:
+        pass
+
+
+def import_pincode_map_from_sheet(timeout=60):
+    """ONE-TIME sheet read ('hubs' tab) -> local snapshot.
+
+    ⚠️ Sirf admin ke explicit button se call hota hai - kabhi bhi
+       background / auto-assign path se nahi.
     """
-    now = time.time()
-    with _lock:
-        fresh = (now - float(_pin_cache.get("at") or 0)) < 600
-        cur = _pin_cache.get("map")
-    if cur is None:
-        cur = {}
-    if fresh:
-        return cur
-    if max_wait:
-        m = _read_pincode_map(timeout=max(3, int(max_wait)))
+    m = _read_pincode_map(timeout=timeout)
+    if m:
+        _write_pinmap_file(m)
         with _lock:
             _pin_cache["map"] = m
             _pin_cache["at"] = time.time()
-        return m
-    # stale -> background refresh, abhi last known map return karo
-    _pincode_map_bg()
-    return cur
+    return {"ok": bool(m), "count": len(m), "map": m,
+            "file": "private/pincode_map.json"}
+
+
+def pincode_map(max_wait=0):
+    """pincode -> {user, mobile} - LOCAL ONLY (no sheet read!).
+
+    ⚠️ (10-Dec) ROOT CAUSE FIX (stale sheet DP numbers):
+       Ye function pehle SHEET ke 'hubs' tab ko LIVE padhta tha -
+       har auto-assign par (max_wait=12 = blocking network read).
+       Us stale tab me admin ke ROSTER se alag purane DP numbers
+       the - aur auto_assign un numbers par parcel assign kar raha
+       tha, chahe admin ne Routes & Areas me sirf ek hi delivery
+       boy rakha ho.
+
+       Ab: source of truth = ADMIN ka local Routes & Areas
+       (private/dp_areas.json). Agar wahan kuch nahi hai to ONE-TIME
+       imported sheet snapshot (private/pincode_map.json) use hota
+       hai - woh bhi admin ke button se hi refresh hota hai.
+
+    `max_wait` parameter ab IGNORED hai (backward compatibility).
+    """
+    out = {}
+    # 1) admin ki local areas (PRIMARY - always fresh, admin editable)
+    try:
+        from core import dpareas as _dp
+        for pin, mob in (_dp.pincode_map() or {}).items():
+            if pin and mob:
+                out[str(pin).strip()] = {"user": "", "mobile": _norm_mobile(mob)}
+    except Exception:
+        pass
+    # 2) one-time imported sheet snapshot (fallback)
+    if not out:
+        for pin, rec in (_read_pinmap_file() or {}).items():
+            mob = _norm_mobile((rec or {}).get("mobile")
+                               if isinstance(rec, dict) else rec)
+            if pin and mob:
+                out[str(pin).strip()] = {
+                    "user": (rec.get("user") or "") if isinstance(rec, dict) else "",
+                    "mobile": mob}
+    return out
 
 
 def auto_assign(shipment_rows, by="admin", use_pincode=True):
@@ -993,7 +1040,13 @@ def auto_assign(shipment_rows, by="admin", use_pincode=True):
             pin = str(s.get("delivery_pincode") or "").strip()
             dp = ""
             if pin and pin in pinmap:
-                dp = pinmap[pin]["mobile"]
+                _m = _norm_mobile(pinmap[pin].get("mobile"))
+                # ⚠️ (10-Dec) ROSTER GUARD: pincode map me jo mobile hai
+                #    wo team me nahi hai -> IGNORE (stale sheet number).
+                #    Nahi to parcel ek aise DP ko chala jata jo admin
+                #    ne team me rakha hi nahi (stale sheet number case).
+                if _m and any(_m == (d or {}).get("mobile") for d in dps):
+                    dp = _m
             if not dp:
                 dp = dps[dp_i % len(dps)]["mobile"]
                 dp_i += 1

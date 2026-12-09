@@ -1499,16 +1499,20 @@ try:
     else:
         bad("POST /api/advance/areas/order -> %s %s" % (r.status_code, _body))
 
-    # 8. delivery boy app ko area ke pincodes wale parcels dikhte hain
+    # 8. delivery boy app = STRICTLY ASSIGNED parcels (10-Dec rule)
+    #    area ke parcels sirf area_total me count hote hain, list me nahi.
     _saved_cur = _ops.current_user
     _saved_all = store.all_shipments
     _saved_pinmap = _dpa2.pincode_map
     _saved_order = _dpa2.dp_order
+    _saved_asg8 = leads.assignments
     try:
         _ops.current_user = lambda: {"mobile": "1111111111", "name": "DP One",
                                      "role": "dp", "active": True}
         _dpa2.pincode_map = lambda *a, **k: {"110001": "1111111111"}
         _dpa2.dp_order = lambda: ["1111111111", "2222222222"]
+        leads.assignments = lambda: {
+            "AA0000000001": {"dp": "1111111111", "tc": ""}}
         store.all_shipments = lambda: [
             {"shipment_id": "AA0000000001", "delivery_pincode": "110001",
              "delivery_hub": "HUB X", "status": "OUT_FOR_DELIVERY"},
@@ -1517,13 +1521,15 @@ try:
         r = c.get("/api/app/leads?limit=50")
         _body = r.get_json() or {}
         _ids = [x.get("tracking_id") for x in (_body.get("rows") or [])]
-        if (r.status_code == 200 and "AA0000000001" in _ids
-                and "AA0000000002" not in _ids
+        if (r.status_code == 200 and _ids == ["AA0000000001"]
+                and _body.get("scope") == "assigned"
+                and (_body.get("area_total") or 0) >= 1
                 and "110001" in (_body.get("pincodes") or [])):
-            ok("GET /api/app/leads -> delivery boy ko area ke pincodes ke "
-               "parcels dikhte hain")
+            ok("GET /api/app/leads -> delivery boy ko sirf ASSIGNED parcels "
+               "dikhte hain (area_total alag)")
         else:
-            bad("GET /api/app/leads dp -> %s %s" % (r.status_code, _ids))
+            bad("GET /api/app/leads dp -> %s %s %s"
+                % (r.status_code, _ids, _body.get("scope")))
 
         # 9. telecaller ki calling order = delivery boy route order
         _saved_assign2 = leads.assignments
@@ -1548,6 +1554,10 @@ try:
         store.all_shipments = _saved_all
         _dpa2.pincode_map = _saved_pinmap
         _dpa2.dp_order = _saved_order
+        # ⚠️ (10-Dec) section 8 me `leads.assignments` monkeypatch kiya
+        #    tha - restore nahi hua tha -> aage ke assignment / capacity /
+        #    audit tests fail ho rahe the.
+        leads.assignments = _saved_asg8
 finally:
     _dpa2.leads.team = _team_saved
     _dpa2.STATE_FILE = _dpa_state_saved
@@ -1879,10 +1889,13 @@ try:
     _asg_file = os.path.join(_cf_tmp, "assignments_test.json")
     try:
         leads.ASSIGN_FILE = _asg_file
+        # ⚠️ (10-Dec) roster guard: row ka DP sirf tabhi use hota hai
+        #    jab wo ROSTER me ho - is liye dps me daala hai.
         _out = _adv.assign_rows([{"shipment_id": "CF0000000003",
                                   "pincode": "722150",
                                   "dp": "1111111111"}],
-                                by="test", dp_by_pincode=False)
+                                by="test", dp_by_pincode=False,
+                                dps=["1111111111"])
         _rec = {}
         try:
             with open(_asg_file, encoding="utf-8") as _f:

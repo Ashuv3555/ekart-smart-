@@ -1312,7 +1312,13 @@ def _all_item_groups():
                                          s.get("status_group") or "UNKNOWN")
     buckets = {}
     for it in items():
-        name = (it.get("item_type") or it.get("item_description") or "").strip()
+        # ⚠️ (10-Dec) BUG FIX: pehle item_type PEHLE use hota tha ->
+        #   "ext_sps" / "General" / "Packages" jaise TYPE values hi
+        #   "product name" ban gaye -> ITEM LIST sirf 66 groups /
+        #   260 shipments dikhati thi aur keyword search ("japan",
+        #   "patch") 0 result deta tha. Ab DESCRIPTION (asli product
+        #   naam) PEHLE, item_type sirf fallback.
+        name = (it.get("item_description") or it.get("item_type") or "").strip()
         if not name or matcher.is_noise(name):
             continue
         key = matcher.normalize_item(name) or name.lower()

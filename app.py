@@ -1329,13 +1329,15 @@ def api_bridge_dp_list():
     #    bridge number chahiye (telecaller bhi customer ko call karta hai).
     side = "tc" if str(request.args.get("side") or "dp").lower() == "tc" else "dp"
     mem = {m["mobile"]: m for m in leads.team()}
-    # DP names - team + Delivery_partners sheet (cached, non-blocking)
+    # ⚠️ (10-Dec) Sirf ROSTER members dikhte hain. Pehle Delivery_partners
+    #    sheet ke SAARE DPs (purane/stale numbers) yahan aa jaate the
+    #    jabki admin ne team me sirf ek hi delivery boy rakha hai.
     if side == "dp":
         try:
             for _mob, _nm in (leads.dp_names() or {}).items():
                 if _mob not in mem:
-                    mem[_mob] = {"mobile": _mob, "name": _nm, "role": "dp"}
-                elif not mem[_mob].get("name"):
+                    continue
+                if not mem[_mob].get("name"):
                     mem[_mob]["name"] = _nm
         except Exception:
             pass
@@ -1368,29 +1370,95 @@ def api_bridge_dp_list():
             "bridge_date": brec.get("date") or "",
             "assigned": counts.get(mob, 0),
         })
-    # ⚠️ Team me sirf 1 DP ho par sheet me ~10 DPs ho sakte hain -
-    #    unka naam bhi dikhao (assigned 0 ho to bhi).
-    if side == "dp":
-        for mob, nm in (leads.dp_names() or {}).items():
-            if any(r["mobile"] == mob for r in out):
-                continue
-            brec = advance.bridge_record("dp", mob)
-            area = areas.get(mob) or {}
-            out.append({
-                "mobile": mob, "name": nm or mob, "role": "dp",
-                "active": area.get("active", True) is not False,
-                "pincodes": area.get("pincodes") or [],
-                "pincode_count": len(area.get("pincodes") or []),
-                "bridge": advance.bridge_for("dp", mob),
-                "bridge_display": brec.get("display") or "",
-                "bridge_pin": brec.get("pin") or "",
-                "bridge_expired": bool(brec.get("expired")),
-                "bridge_date": brec.get("date") or "",
-                "assigned": counts.get(mob, 0),
-            })
+    # ⚠️ (10-Dec) Sheet ke extra DPs (team me nahi) list me nahi aate -
+    #    sirf admin ka ROSTER dikhta hai.
     out.sort(key=lambda r: (-r["assigned"], str(r["name"]).lower()))
     return jsonify({"ok": True, "rows": out, "side": side,
                     "bridge_table": advance.bridge_table()})
+
+
+# ── ONE-TIME sheet imports (admin explicit button se) ──────────────────
+@app.route("/api/dpareas/import-sheet", methods=["POST"])
+def api_dpareas_import_sheet():
+    """Sheet 'hubs' tab se pincode -> DP map EK BAAR import karo.
+
+    ⚠️ (10-Dec) USER RULE: Google Sheet sirf reference hai. Ye route
+       ADMIN ke button se hi call hota hai - koi background / auto
+       path ise call nahi karta. Import ke baad map LOCAL
+       (private/dp_areas.json + private/pincode_map.json) se chalta hai.
+
+    Sirf ROSTER ke DPs ka area banaya jaata hai - sheet ke stray
+    stale numbers jo team me nahi hain, wo ignore ho jaate hain.
+    """
+    try:
+        from core import dpareas as _dp
+        r = leads.import_pincode_map_from_sheet(timeout=90)
+        n = 0
+        skipped = []
+        if r.get("ok"):
+            roster = set(m["mobile"] for m in leads.team())
+            for pin, rec in (r.get("map") or {}).items():
+                mob = re.sub(r"\D", "", str((rec or {}).get("mobile") or ""))
+                if len(mob) == 12 and mob.startswith("91"):
+                    mob = mob[2:]
+                if not pin or len(mob) != 10:
+                    continue
+                if mob not in roster:
+                    skipped.append(mob)
+                    continue
+                _dp.save_area(mob, pincodes=[pin])
+                n += 1
+        return jsonify({"ok": True, "imported": n, "skipped_not_in_team":
+                        len(set(skipped)), "sheet_rows": r.get("count") or 0,
+                        "error": r.get("error") or ""})
+    except Exception as e:
+        return jsonify({"ok": False, "error": "%s: %s"
+                        % (type(e).__name__, str(e)[:200])}), 502
+
+
+@app.route("/api/products/import-sheet", methods=["POST"])
+def api_products_import_sheet():
+    """Stock / product list sheet se EK BAAR refresh (admin button)."""
+    try:
+        r = products_mod.refresh()
+        return jsonify(r)
+    except Exception as e:
+        return jsonify({"ok": False, "error": "%s: %s"
+                        % (type(e).__name__, str(e)[:200])}), 502
+
+
+@app.route("/api/app/bridge", methods=["POST"])
+def api_app_bridge():
+    """Aaj ka bridge number banao (delivery boy / telecaller).
+
+    ⚠️ (10-Dec) Bridge DAY-SCOPED hai - raat 12 baje ke baad purana
+       number expire ho jata hai. Pehle app me sirf '—' dikhta tha
+       aur koi button nahi tha. Ab one-click button se naya bridge
+       ban jaata hai (VPN chahiye - VPN off par clear error).
+    """
+    u, err = _app_guard()
+    if err:
+        return err
+    mob = u.get("mobile")
+    role = u.get("role") or "dp"
+    side = "tc" if role == "tc" else "dp"
+    try:
+        from core import bridgebulk
+        res = bridgebulk.run_bridge_bulk(mob, scope="assigned", limit=30,
+                                         side=side)
+    except Exception as e:
+        return jsonify({"ok": False, "error": "%s: %s"
+                        % (type(e).__name__, str(e)[:200])}), 502
+    brec = advance.bridge_record(side, mob)
+    return jsonify({"ok": bool(res.get("ok")), "side": side,
+                    "made": res.get("made") or 0,
+                    "error": res.get("error") or "",
+                    "bridge": advance.bridge_for(side, mob),
+                    "bridge_display": brec.get("display") or "",
+                    "bridge_pin": brec.get("pin") or "",
+                    "bridge_expired": bool(brec.get("expired")),
+                    "bridge_date": brec.get("date") or "",
+                    "target": res.get("target") or {}})
 
 
 @app.route("/api/items")
@@ -1758,6 +1826,56 @@ def api_item_list_resolve():
         "filter": nf,
         "filter_chips": itemfilter.summary(nf),
     })
+
+
+@app.route("/api/item-list/assign", methods=["POST"])
+def api_item_list_assign():
+    """Selected products ke orders -> delivery boy + telecaller.
+
+    ⚠️ (10-Dec) USER FLOW: "item search -> product select -> order
+       apne aap delivery boy ke paas (jis ke pincode assigned hain) ->
+       phir telecaller ke paas".
+
+    Rules:
+      * DP  -> admin ke LOCAL Routes & Areas (pincode-wise). Sheet ka
+               koi stale number use NAHI hota (roster guard).
+      * TC  -> roster ke telecaller (equal load).
+      * Stock gate: out-of-stock order ka DP nahi hoga, telecaller
+        assignment chalti rahegi.
+
+    Body: {"mode": "selected" | "filtered", "keys": [...], "filter": {...}}
+    """
+    p = request.get_json(silent=True) or {}
+    filt = p.get("filter") or {}
+    mode = str(p.get("mode") or "selected").lower()
+    if mode not in ("selected", "filtered"):
+        mode = "selected"
+    rows, nf = _item_filtered(filt)
+    if mode == "selected":
+        want = set(str(k) for k in (p.get("keys") or []))
+        rows = [r for r in rows if r["key"] in want]
+    ids = []
+    seen = set()
+    for r in rows:
+        for sid in (r.get("shipments") or []):
+            if sid not in seen:
+                seen.add(sid)
+                ids.append(sid)
+    if not ids:
+        return jsonify({"ok": False, "error": "Is filter se koi shipment nahi "
+                        "mila - assign nahi hua"}), 400
+    try:
+        from core import bulkassign
+        res = bulkassign.assign(ids, dp="", tc="", by="admin-itemlist",
+                                note="item list assign")
+    except Exception as e:
+        return jsonify({"ok": False, "error": "%s: %s"
+                        % (type(e).__name__, str(e)[:200])}), 500
+    res = res or {}
+    res["mode"] = mode
+    res["products"] = len(rows)
+    res["shipments"] = len(ids)
+    return jsonify(res) if res.get("ok") else (jsonify(res), 400)
 
 
 @app.route("/api/item-list/delete", methods=["POST"])
@@ -2645,8 +2763,9 @@ def api_team():
     a = leads.assignments()
     st["assigned_shipments"] = len(a)
     st["sheet_available"] = leads.sheet_available()
-    st["source"] = ("google-sheet" if leads.sheet_available()
-                    else "local file (data/private/team.json)")
+    # ⚠️ (10-Dec) roster LOCAL file se chalta hai - sheet sirf
+    #    one-time import ke liye (explicit button).
+    st["source"] = "local file (data/private/team.json)"
     return jsonify(st)
 
 
@@ -4482,8 +4601,10 @@ def api_app_leads():
             my_pins = set()
         my_assigned = set(sid for sid, rec in a.items()
                           if rec.get("dp") == mob)
-        if my_hubs or my_pins or my_assigned:
-            rows = []
+        # ⚠️ (10-Dec) AREA COUNT (sirf info ke liye) - app me dikhane
+        #    ke liye, list me NAHI.
+        area_total = 0
+        try:
             for s in store.all_shipments():
                 sid = s.get("shipment_id")
                 h = s.get("delivery_hub") or ""
@@ -4496,24 +4617,41 @@ def api_app_leads():
                     continue
                 if store.is_excluded(sid):
                     continue
+                area_total += 1
+        except Exception:
+            area_total = 0
+        if my_assigned:
+            rows = []
+            # ⚠️ (10-Dec) APP = STRICTLY ASSIGNED orders. Pehle app
+            #    AREA-WIDE list dikhati thi (570 rows) jabki dashboard
+            #    me sirf 12 assigned the -> "200 vs 12" mismatch.
+            for s in store.all_shipments():
+                sid = s.get("shipment_id")
+                if sid not in my_assigned:
+                    continue
+                stt = (sm.get(sid) or {}).get("status") or ""
+                if stt in (ops.STATUS_DELIVERED, ops.STATUS_CANCELLED):
+                    continue
+                if store.is_excluded(sid):
+                    continue
                 rows.append(_lead_row(sid, s, a.get(sid), mem, sm, cm, bm))
             # delivery boy ke area ke pincodes ke order me parcels
             pin_order = {p: i for i, p in enumerate(sorted(my_pins))}
             rows.sort(key=lambda r: (pin_order.get(str(r.get("pincode") or ""),
                                                    9999),
                                      str(r["tracking_id"])))
-            # ⚠️ (09-Dec) "200 vs 3" mismatch clear karne ke liye
-            #    scope bataya gaya: area_total = hub/pincode/assignment ke
-            #    hisaab se aane wale SAARE parcels; assigned_total = sirf
-            #    STRICTLY assigned (web dashboard wahi number dikhata hai).
-            _assigned_rows = [r for r in rows
-                              if str(r.get("tracking_id") or "") in my_assigned]
+            _brec = advance.bridge_record("dp", mob)
             return jsonify({"ok": True, "role": "dp", "hubs": my_hubs,
                             "pincodes": sorted(my_pins),
-                            "scope": "area+assigned",
+                            "scope": "assigned",
                             "total": len(rows),
-                            "area_total": len(rows),
-                            "assigned_total": len(_assigned_rows),
+                            "area_total": area_total,
+                            "assigned_total": len(rows),
+                            "bridge": advance.bridge_for("dp", mob),
+                            "bridge_display": _brec.get("display") or "",
+                            "bridge_pin": _brec.get("pin") or "",
+                            "bridge_expired": bool(_brec.get("expired")),
+                            "bridge_date": _brec.get("date") or "",
                             "rows": rows[:limit]})
 
     if role in ("tc", "both"):
