@@ -395,6 +395,8 @@ def team_changes(limit=100, kind="", role=""):
                 "detail": e.get("note") or "",
                 "from_status": e.get("from_status") or "",
                 "to_status": e.get("to_status") or "",
+                "from_outcome": e.get("from_outcome") or "",
+                "to_outcome": e.get("to_outcome") or "",
             })
     except Exception:
         pass
@@ -440,13 +442,20 @@ def set_status(tracking_id, status=STATUS_CALLED, outcome="", by="",
     # ("admin1" ko norm_mobile "1" bana deta tha - isliye admin ke liye
     #  raw value rakhte hain).
     who = _s(by) if admin else norm_mobile(by)
-    rec = {"status": st, "outcome": _s(outcome),
-           "by": who, "name": _s(name),
-           "note": _s(note), "at": _stamp()}
+    out_val = _s(outcome)
     old = {}
     if admin:
         old = get_status(sid)
+        # admin ne outcome nahi diya -> naye status ke saath consistent
+        # rakhte hain (purana outcome record me + audit me bachega).
+        if not out_val:
+            out_val = st
+    rec = {"status": st, "outcome": out_val,
+           "by": who, "name": _s(name),
+           "note": _s(note), "at": _stamp()}
+    if admin:
         rec["prev_status"] = old.get("status") or ""
+        rec["prev_outcome"] = old.get("outcome") or ""
         rec["edited_at"] = rec["at"]
         rec["edited_by"] = who
     with _lock:
@@ -464,6 +473,8 @@ def set_status(tracking_id, status=STATUS_CALLED, outcome="", by="",
             "by": rec["by"], "name": rec["name"],
             "from_status": old.get("status") or "",
             "to_status": st,
+            "from_outcome": old.get("outcome") or "",
+            "to_outcome": rec["outcome"],
             "outcome": rec["outcome"], "note": rec["note"],
         })
     return {"ok": True, "status": rec, "previous": old.get("status") or ""}

@@ -157,6 +157,9 @@ ok("admin set_status ok", r.get("ok") is True, r)
 ok("admin set_status -> previous status", r.get("previous") == "called", r)
 _rec = ops.status_map().get("R15LEAD001") or {}
 ok("admin set_status -> prev_status record me", _rec.get("prev_status") == "called", _rec)
+ok("admin set_status -> prev_outcome record me", _rec.get("prev_outcome") == "", _rec)
+ok("admin set_status -> outcome naye status ke saath consistent",
+   _rec.get("outcome") == "confirmed", _rec)
 ok("admin set_status -> edited_by", _rec.get("edited_by") == "admin1", _rec)
 ok("admin set_status -> edited_at", bool(_rec.get("edited_at")), _rec)
 ok("admin set_status -> status set hua", _rec.get("status") == "confirmed", _rec)
@@ -176,6 +179,8 @@ _edits = [c for c in (_audit.get("changes") or []) if c.get("kind") == "status_e
 ok("audit file me 4 status_edit", len(_edits) == 4, len(_edits))
 ok("audit me from/to status", _edits[0].get("from_status") == "called"
    and _edits[0].get("to_status") == "confirmed", _edits[0] if _edits else None)
+ok("audit me from/to outcome", _edits[0].get("to_outcome") == "confirmed",
+   _edits[0] if _edits else None)
 
 # ── team changes list (TC call + DP delivery + admin edit) ──────────────
 ops.log_call("R15LEAD001", by="1234567891", name="TC Ram",
@@ -211,7 +216,7 @@ _bad = [k for k in _rec if k in ("shipment_status", "tms_status", "tms",
 ok("lead_status record me TMS field nahi", not _bad, _bad)
 ok("lead_status record me sirf hamare fields",
    set(_rec.keys()) <= {"status", "outcome", "by", "name", "note", "at",
-                        "prev_status", "edited_at", "edited_by"},
+                        "prev_status", "prev_outcome", "edited_at", "edited_by"},
    sorted(_rec.keys()))
 
 _delivery_file = os.path.join(os.environ["EKART_PRIVATE_DIR"], "delivery.json")
