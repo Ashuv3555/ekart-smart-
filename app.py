@@ -2932,6 +2932,99 @@ def api_calls_recent():
                     "per_user": stats.get("per_user") or []})
 
 
+# ── MASTER DASHBOARD (round-14) ───────────────────────────────────────────
+# Delivery activity + Telecaller activity + Total sales / collection +
+# Delivery-boy FIXED per-order salary + manual STOCK (item/keyword/qty/price).
+@app.route("/api/master/dashboard", methods=["GET"])
+def api_master_dashboard():
+    """Master dashboard ka poora payload.
+
+    ?range=today | 7d | 30d | all   (IST calendar days)
+    ?dp=<mobile>                   (sirf ek delivery boy)
+    """
+    from core import masterdash
+    rng = (request.args.get("range") or "7d").strip().lower()
+    dp = (request.args.get("dp") or "").strip()
+    try:
+        out = masterdash.dashboard(rng=rng, dp_filter=dp)
+    except Exception as e:
+        return jsonify({"ok": False,
+                        "error": "%s: %s" % (type(e).__name__, str(e)[:160])}), 500
+    return jsonify(out)
+
+
+@app.route("/api/master/salary", methods=["GET", "POST"])
+def api_master_salary():
+    """Delivery boy ka FIXED per-order rate (salary) set / read.
+
+    POST body: {"rates": {"<mobile>": 25, "<mobile2>": 30}}
+               ya {"mobile": "...", "per_order": 25}
+    """
+    from core import masterdash
+    if request.method == "GET":
+        return jsonify({"ok": True, "rates": masterdash.salary_rates()})
+    p = request.get_json(silent=True) or {}
+    rates = p.get("rates")
+    if not isinstance(rates, dict):
+        mob = str(p.get("mobile") or "").strip()
+        if mob:
+            rates = {mob: p.get("per_order") or p.get("rate") or 0}
+    if not isinstance(rates, dict):
+        return jsonify({"ok": False, "error": "rates chahiye"}), 400
+    r = masterdash.set_salary_rates(rates)
+    return jsonify(r)
+
+
+@app.route("/api/master/stock", methods=["GET"])
+def api_master_stock():
+    """Manual stock rows + live demand (orders count per keyword)."""
+    from core import stock
+    try:
+        rows = stock.summary()
+    except Exception as e:
+        return jsonify({"ok": False,
+                        "error": "%s: %s" % (type(e).__name__, str(e)[:160])}), 500
+    return jsonify({"ok": True, "rows": rows,
+                    "count": len(rows),
+                    "value": stock.stock_value(),
+                    "low_count": len([x for x in rows if x.get("low_stock")]),
+                    "updated": stock.load().get("updated") or ""})
+
+
+@app.route("/api/master/stock/search", methods=["GET"])
+def api_master_stock_search():
+    """Keyword ke against LIVE order counts (save se pehle dekhna)."""
+    from core import stock
+    kw = (request.args.get("keyword") or request.args.get("kw") or "").strip()
+    if not kw:
+        return jsonify({"ok": False, "error": "keyword daalo"}), 400
+    d = stock.demand_for_keyword(kw)
+    return jsonify({"ok": True, "keyword": kw, "demand": d,
+                    "orders": d.get("orders") or []})
+
+
+@app.route("/api/master/stock/save", methods=["POST"])
+def api_master_stock_save():
+    """Stock row create / update (item name + keyword + qty + price)."""
+    from core import stock
+    p = request.get_json(silent=True) or {}
+    r = stock.save_row(p)
+    if not r.get("ok"):
+        return jsonify(r), 400
+    return jsonify(r)
+
+
+@app.route("/api/master/stock/delete", methods=["POST"])
+def api_master_stock_delete():
+    """Stock row delete."""
+    from core import stock
+    p = request.get_json(silent=True) or {}
+    r = stock.delete_row(p.get("id"))
+    if not r.get("ok"):
+        return jsonify(r), 400
+    return jsonify(r)
+
+
 # ── BAGS_CREATOR (Google Sheet tab "bags_creator" -> bag IDs + check) ────
 @app.route("/api/bags-creator", methods=["GET"])
 def api_bags_creator():

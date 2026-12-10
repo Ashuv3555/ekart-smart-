@@ -81,16 +81,6 @@ def check_item(item_text, items=None, idx=None):
     if POLICY == "off":
         return {"ok": True, "reason": "", "label": "gate off",
                 "available": None, "products": []}
-    if items is None or idx is None:
-        items, idx = _items()
-    if not items:
-        # ⚠️ stock data hi nahi hai - strict policy me BLOCK (fail closed).
-        if _unknown_allowed():
-            return {"ok": True, "reason": "", "label": "stock data unavailable",
-                    "available": None, "products": []}
-        return {"ok": False, "reason": REASON["no_data"],
-                "label": "stock data unavailable",
-                "available": None, "products": []}
     t = str(item_text or "").strip()
     if not t:
         # ⚠️ Item name hi nahi hai - matlab product pata hi nahi hai ->
@@ -101,6 +91,50 @@ def check_item(item_text, items=None, idx=None):
                     "available": None, "products": []}
         return {"ok": False, "reason": REASON["no_item"],
                 "label": "no item name", "available": None, "products": []}
+    # ⚠️ (10-Dec round-14) MANUAL STOCK = HIGHEST PRIORITY.
+    #    User ka apna stock entry (core/stock.py) sheet snapshot se ZYADA
+    #    fresh hai - keyword exact whole-word/phrase match hota hai.
+    #    Stock khatam -> BLOCK (out of stock).
+    #    NOTE: ye sheet data se PEHLE check hota hai - sheet down ho tab
+    #    bhi manual stock se assignment chalega.
+    try:
+        from core import stock as _mstock
+        _mv = _mstock.availability(t)
+        if _mv.get("row"):
+            if _mv.get("available") is True:
+                return {"ok": True, "reason": "", "label": "in stock (manual)",
+                        "available": True,
+                        "qty": _mv.get("qty"),
+                        "remaining": _mv.get("remaining"),
+                        "products": [{"keyword": _mv["row"].get("keyword"),
+                                      "key": _mv["row"].get("keyword"),
+                                      "category": "manual stock",
+                                      "available": True,
+                                      "qty": _mv.get("qty"),
+                                      "note": "manual"}]}
+            return {"ok": False, "reason": REASON["out_of_stock"],
+                    "label": "out of stock (manual)",
+                    "available": False,
+                    "qty": _mv.get("qty"),
+                    "remaining": _mv.get("remaining"),
+                    "products": [{"keyword": _mv["row"].get("keyword"),
+                                  "key": _mv["row"].get("keyword"),
+                                  "category": "manual stock",
+                                  "available": False,
+                                  "qty": _mv.get("qty"),
+                                  "note": "manual"}]}
+    except Exception:
+        pass
+    if items is None or idx is None:
+        items, idx = _items()
+    if not items:
+        # ⚠️ stock data hi nahi hai - strict policy me BLOCK (fail closed).
+        if _unknown_allowed():
+            return {"ok": True, "reason": "", "label": "stock data unavailable",
+                    "available": None, "products": []}
+        return {"ok": False, "reason": REASON["no_data"],
+                "label": "stock data unavailable",
+                "available": None, "products": []}
     av = products.availability(t, items=items, idx=idx)
     a = av.get("available")
     if a is True:

@@ -30,11 +30,19 @@ Filter params (query string ya JSON body dono me same):
 ⚠️ (10-Dec round-13) BUG FIX: `kw` pehle apply() me KABHI use nahi hota
    tha - sirf chip me dikhta tha. Isliye web ka ITEM SEARCH box kuch filter
    hi nahi karta tha. Ab:
-     * kw     -> multi-keyword AND (har keyword item NAME me substring)
-     * phrase -> ek exact phrase (spaces ke saath) NAME me substring
+     * kw     -> multi-keyword AND (har keyword POORA WORD item NAME me)
+     * phrase -> ek exact phrase (spaces ke saath) NAME me
    Multi-word keyword (space wala) naturally exact phrase behave karta hai.
+
+⚠️ (10-Dec round-14) WHOLE WORD / PHRASE matching (core/phrasematch.py):
+   user rule - "keyword poora aana chahiye, alag-alag uske letters nahi
+   lene hain". Ab:
+     "diabetic"           -> "Diabetic Patches" MATCH, "Prediabetic" NO
+     "detox foot patches" -> "Detox Foot Patches (Pack of 2)" MATCH
 """
 import re
+
+from core import phrasematch
 
 # ── filter defaults ─────────────────────────────────────────────────────────
 DEFAULTS = {
@@ -247,11 +255,15 @@ def apply(rows, f):
             # ⚠️ `nf["kw"]` STRING hai - iterate karne se per-character
             #    match hota tha. List me split karo (comma/semicolon se).
             kws = _words(nf["kw"])
-            if kws and not all(k in hay for k in kws):
+            # ⚠️ (10-Dec round-14) WHOLE WORD / PHRASE match - "diabetic"
+            #    sirf "Diabetic Patches" me match kare, "Prediabetic" me
+            #    NAHI (user rule: "alag-alag uske letters nahi lene").
+            if kws and not all(phrasematch.hit(hay, k) for k in kws):
                 continue
         # ── EXACT PHRASE ──────────────────────────────────────────────────
         if nf["phrase"]:
-            if nf["phrase"] not in _name_haystack(r):
+            # whole-phrase match (letters nahi, poora phrase)
+            if not phrasematch.hit(_name_haystack(r), nf["phrase"]):
                 continue
         out.append(r)
     # ── sort ────────────────────────────────────────────────────────────

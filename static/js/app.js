@@ -7807,6 +7807,8 @@ function showView(v) {
   if (v === 'routes') { loadRoutes(); loadCreateUsers(); }
   if (v === 'advance') loadAdvance();
   if (v === 'reports') loadReports(REP_TAB);
+  if (v === 'masterdashboard') loadMasterDash();
+  if (v === 'stock') loadStock();
   if (v === 'hr') { loadHR(); loadAppAccess(); }
   if (v === 'health') loadHealth();
   if (v === 'logs') { loadLogs(); logAutoToggle(($('#logAuto') || {}).checked); }
@@ -9091,6 +9093,32 @@ async function stockGateCleanup() {
     $('#teamModal').classList.add('hidden');
     loadLeads();
   };
+
+  /* ── MASTER DASHBOARD + STOCK (round-14) ─────────────────────────────── */
+  const mdRange = $('#mdRange');
+  if (mdRange) {
+    mdRange.querySelectorAll('[data-rng]').forEach(b => {
+      b.onclick = () => {
+        MD.range = b.dataset.rng || '30d';
+        mdRange.querySelectorAll('[data-rng]').forEach(x =>
+          x.classList.toggle('is-on', x === b));
+        loadMasterDash();
+      };
+    });
+  }
+  const mdRefresh = $('#mdRefreshBtn');
+  if (mdRefresh) mdRefresh.onclick = () => loadMasterDash();
+  const mdSalSave = $('#mdSalSaveBtn');
+  if (mdSalSave) mdSalSave.onclick = saveMdSalary;
+
+  const stSaveBtn = $('#stSaveBtn');
+  if (stSaveBtn) stSaveBtn.onclick = stSave;
+  const stClearBtn = $('#stClearBtn');
+  if (stClearBtn) stClearBtn.onclick = stClearForm;
+  const stDemandBtn = $('#stDemandBtn');
+  if (stDemandBtn) stDemandBtn.onclick = stDemand;
+  const stKw = $('#stKeyword');
+  if (stKw) stKw.onkeydown = e => { if (e.key === 'Enter') stDemand(); };
 }
 
 document.addEventListener('DOMContentLoaded', () => {

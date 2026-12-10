@@ -1,0 +1,453 @@
+"""MANUAL STOCK MASTER  (round-14, 10-Dec-2026)
+
+USER RULE: "stock jahan-jahan link ho raha hai sab jagah sahi se karna hai"
+
+Ye module user ka APNA stock table manage karta hai (sheet snapshot se alag):
+
+    private/manual_stock.json
+    {
+      "updated": "2026-12-10 17:00:00",
+      "rows": [
+        {"id": "STK0001",
+         "item_name": "Diabetic Patches Lower Blood Glucose",
+         "keyword": "diabetic patches",
+         "quantity": 1000,       # kitna stock hai (available pieces)
+         "price": 249.0,         # per piece price
+         "note": "",
+         "active": true,
+         "at": "2026-12-10 17:00:00"}
+      ]
+    }
+
+KEYWORD = POORA WORD / PHRASE (core/phrasematch.py):
+  "diabetic"           -> "Diabetic Patches ..." MATCH, "Prediabetic" NO
+  "detox foot patches" -> "Detox Foot Patches (Pack of 2)" MATCH
+
+DEMAND (live orders):
+  Har keyword ke against live order counts nikalte hain -
+  total / pending / dispatched / delivered / cancelled.
+  `remaining = quantity - (orders jo abhi stock consume karenge)`.
+
+STOCK GATE LINK:
+  core/stockgate.py yahan se manual stock padhta hai - user ka apna stock
+  sheet snapshot se ZYADA authoritative hai (manual = latest live entry).
+"""
+import json
+import os
+import threading
+import time
+
+from core import isttime, paths, phrasematch
+
+PRIVATE_DIR = paths.PRIVATE_DIR
+FILE = os.path.join(PRIVATE_DIR, "manual_stock.json")
+
+_lock = threading.RLock()
+_mem = {"rows": None, "at": 0.0}
+
+# stock consume karne wale order statuses (in transit / delivered)
+_ASSIGNED_STATES = ("expected", "in_transit", "manifest", "shipped",
+                    "dispatched", "out_for_delivery", "delivered",
+                    "undelivered", "delivery_attempted")
+
+
+def _stamp():
+    """IST timestamp (server UTC hai - isttime hi sahi source hai)."""
+    return isttime.stamp()
+
+
+def _replace(tmp, path):
+    import platform
+    for _ in range(6):
+        try:
+            os.replace(tmp, path)
+            return True
+        except PermissionError:
+            time.sleep(0.25)
+        except Exception:
+            return False
+    return False
+
+
+def _write(d):
+    try:
+        os.makedirs(os.path.dirname(FILE), exist_ok=True)
+        tmp = FILE + ".%d.%d.tmp" % (os.getpid(), threading.get_ident())
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False, indent=1)
+        if _replace(tmp, FILE):
+            return True
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+    except Exception:
+        return False
+    return False
+
+
+def _blank():
+    return {"updated": "", "rows": []}
+
+
+def load():
+    """Raw file data."""
+    with _lock:
+        if _mem["rows"] is not None and (time.time() - _mem["at"]) < 30:
+            return _mem["rows"]
+        d = _blank()
+        try:
+            if os.path.exists(FILE):
+                with open(FILE, encoding="utf-8") as f:
+                    raw = json.load(f) or {}
+                rows = raw.get("rows")
+                if not isinstance(rows, list):
+                    rows = []
+                d = {"updated": raw.get("updated") or "", "rows": rows}
+        except Exception:
+            d = _blank()
+        _mem["rows"] = d
+        _mem["at"] = time.time()
+        return d
+
+
+def save(d):
+    """Persist (atomic)."""
+    with _lock:
+        d = dict(d or {})
+        d["updated"] = _stamp()
+        if _write(d):
+            _mem["rows"] = d
+            _mem["at"] = time.time()
+            return True
+        return False
+
+
+def _new_id():
+    return "STK%04d" % (int(time.time() * 1000) % 100000)
+
+
+def rows(active_only=False):
+    """Stock rows (list)."""
+    out = []
+    for r in (load().get("rows") or []):
+        if not isinstance(r, dict):
+            continue
+        if active_only and r.get("active") is False:
+            continue
+        out.append(r)
+    return out
+
+
+def _clean_num(v, default=0):
+    try:
+        if v is None or v == "":
+            return default
+        return float(v)
+    except Exception:
+        return default
+
+
+def save_row(data):
+    """Create / update ek stock row.
+
+    data = {"id": optional, "item_name": str, "keyword": str,
+            "quantity": num, "price": num, "note": str, "active": bool}
+
+    DEDUCTION MODEL (round-14):
+      `quantity` = user ka TOTAL stock (jab usne enter kiya).
+      Row banne ke waqt live order counts ka snapshot (base_*) store hota
+      hai - sirf uske BAAD ke dispatch/delivered orders stock deduct
+      karte hain. Isse purane (purane din ke) deliveries naye stock ko
+      ghaata nahi.
+      User stock badhna chahta hai to quantity badha do (delta add hoga).
+    """
+    data = data or {}
+    item_name = str(data.get("item_name") or "").strip()
+    keyword = str(data.get("keyword") or "").strip()
+    if not item_name and not keyword:
+        return {"ok": False, "error": "Item name ya keyword daalo"}
+    if not keyword:
+        keyword = item_name
+    qty = _clean_num(data.get("quantity"), 0)
+    price = _clean_num(data.get("price"), 0)
+    with _lock:
+        d = load()
+        rs = list(d.get("rows") or [])
+        rid = str(data.get("id") or "").strip()
+        now = _stamp()
+        rec = None
+        if rid:
+            for i, x in enumerate(rs):
+                if str(x.get("id") or "") == rid:
+                    rec = x
+                    rs.pop(i)
+                    break
+        if rec is None:
+            rec = {"id": _new_id(), "at": now}
+            # naya row -> baseline snapshot (purane deliveries deduct na karein)
+            base = _baseline(keyword)
+            rec.update(base)
+        elif str(rec.get("keyword") or "") != keyword:
+            # keyword badla -> naya baseline
+            rec.update(_baseline(keyword))
+        rec.update({
+            "item_name": item_name,
+            "keyword": keyword,
+            "quantity": qty,
+            "price": price,
+            "note": str(data.get("note") or "").strip(),
+            "active": bool(data.get("active", True)),
+            "updated_at": now,
+        })
+        rs.append(rec)
+        save({"rows": rs})
+        return {"ok": True, "row": rec}
+
+
+def delete_row(rid):
+    """Row delete."""
+    rid = str(rid or "").strip()
+    with _lock:
+        d = load()
+        rs = list(d.get("rows") or [])
+        keep = [x for x in rs if str(x.get("id") or "") != rid]
+        if len(keep) == len(rs):
+            return {"ok": False, "error": "row nahi mila"}
+        save({"rows": keep})
+        return {"ok": True, "deleted": rid}
+
+
+# ── DEMAND (live order counts per keyword) ─────────────────────────────────
+_DEMAND_CACHE = {"key": None, "at": 0.0, "map": {}}
+DEMAND_TTL = 45          # seconds
+
+
+def _item_name(s):
+    return str(s.get("item_names") or "").strip()
+
+
+def _demand_map():
+    """shipment_id -> {name, status, price, pincode} (items map included)."""
+    key = "d"
+    with _lock:
+        if (_DEMAND_CACHE["key"] == key
+                and (time.time() - _DEMAND_CACHE["at"]) < DEMAND_TTL):
+            return _DEMAND_CACHE["map"]
+    out = {}
+    try:
+        from core import store
+        store.load()
+        for s in store.all_shipments():
+            sid = str(s.get("shipment_id") or "")
+            if not sid:
+                continue
+            nm = _item_name(s)
+            if not nm:
+                # kuch shipment rows me item_names nahi hota - items table
+                # se full row se bhar lo (stock keyword matching ke liye).
+                try:
+                    full = store.get_full(sid) or {}
+                    nm = _item_name(full)
+                    if not nm and full.get("total_price") is None:
+                        price = _clean_num(s.get("total_price"), 0)
+                    else:
+                        price = _clean_num(full.get("total_price"),
+                                           _clean_num(s.get("total_price"), 0))
+                except Exception:
+                    price = _clean_num(s.get("total_price"), 0)
+            else:
+                price = _clean_num(s.get("total_price"), 0)
+            out[sid] = {
+                "name": nm,
+                "status": str(s.get("status") or ""),
+                "status_group": str(s.get("status_group") or ""),
+                "price": price,
+                "pincode": str(s.get("delivery_pincode") or ""),
+            }
+    except Exception:
+        out = {}
+    with _lock:
+        _DEMAND_CACHE.update({"key": key, "at": time.time(), "map": out})
+    return out
+
+
+def demand_for_keyword(keyword, only_active=True):
+    """Ek keyword ke against live order counts.
+
+    Returns:
+      {"keyword", "total", "pending", "dispatched", "delivered",
+       "cancelled", "cod", "orders": [{sid, name, status, price}]}
+    """
+    kw = str(keyword or "").strip()
+    out = {"keyword": kw, "total": 0, "pending": 0, "dispatched": 0,
+           "delivered": 0, "cancelled": 0, "cod": 0.0, "orders": []}
+    if not kw:
+        return out
+    dm = _demand_map()
+    for sid, rec in dm.items():
+        nm = rec.get("name") or ""
+        if not nm:
+            continue
+        if not phrasematch.hit(nm, kw):
+            continue
+        st = (rec.get("status") or "").lower()
+        sg = (rec.get("status_group") or "").lower()
+        blob = (st + " " + sg)
+        price = rec.get("price") or 0
+        out["total"] += 1
+        out["cod"] += price
+        if "cancel" in blob or "rto" in blob or "return" in blob:
+            out["cancelled"] += 1
+        elif "deliver" in blob and "undeliver" not in blob:
+            out["delivered"] += 1
+        elif any(x in blob for x in ("in transit", "transit", "manifest",
+                                     "shipped", "dispatch", "out for",
+                                     "delivery attempt", "expected",
+                                     "pickup", "pick up")):
+            out["dispatched"] += 1
+        else:
+            out["pending"] += 1
+        out["orders"].append({"shipment_id": sid, "name": nm,
+                              "status": rec.get("status") or "",
+                              "price": price})
+    out["cod"] = round(out["cod"], 2)
+    out["orders"].sort(key=lambda x: x.get("shipment_id") or "")
+    if len(out["orders"]) > 300:
+        out["orders"] = out["orders"][:300]
+    return out
+
+
+def _baseline(keyword):
+    """Naya stock row banne ke waqt live order counts ka snapshot."""
+    d = demand_for_keyword(keyword)
+    return {
+        "base_pending": int(d.get("pending") or 0),
+        "base_dispatched": int(d.get("dispatched") or 0),
+        "base_delivered": int(d.get("delivered") or 0),
+        "base_at": _stamp(),
+    }
+
+
+def _compute(r, d):
+    """Stock math - ek hi jagah (summary + availability dono)."""
+    qty = _clean_num(r.get("quantity"), 0)
+    # baseline se BAAD ke dispatch/delivered orders stock ghataate hain
+    disp_new = max(0, int(d.get("dispatched") or 0)
+                   - int(r.get("base_dispatched") or 0))
+    del_new = max(0, int(d.get("delivered") or 0)
+                  - int(r.get("base_delivered") or 0))
+    consumed = disp_new + del_new
+    remaining = qty - consumed
+    # abhi bhi stock chahiye un orders ko (pending = stock abhi gaya nahi)
+    open_orders = int(d.get("pending") or 0)
+    shortfall = max(0, open_orders - remaining)
+    low = remaining <= 0 or shortfall > 0
+    lim = _clean_num(r.get("low_stock_limit"), 0)
+    if lim and remaining <= lim:
+        low = True
+    return {
+        "qty": qty,
+        "consumed": consumed,
+        "remaining": remaining,
+        "open_orders": open_orders,
+        "shortfall": shortfall,
+        "low_stock": low,
+    }
+
+
+def summary():
+    """Har stock row ke saath live demand + remaining."""
+    out = []
+    for r in rows():
+        kw = str(r.get("keyword") or "")
+        d = demand_for_keyword(kw)
+        qty = _clean_num(r.get("quantity"), 0)
+        price = _clean_num(r.get("price"), 0)
+        m = _compute(r, d)
+        rec = dict(r)
+        rec.update({
+            "quantity": qty,
+            "price": price,
+            "stock_value": round(qty * price, 2),
+            "orders_total": d["total"],
+            "orders_pending": d["pending"],
+            "orders_dispatched": d["dispatched"],
+            "orders_delivered": d["delivered"],
+            "orders_cancelled": d["cancelled"],
+            "orders_cod": d["cod"],
+            "consumed": m["consumed"],
+            "remaining": m["remaining"],
+            "open_orders": m["open_orders"],
+            "shortfall": m["shortfall"],
+            "low_stock": m["low_stock"],
+            "low_stock_limit": _clean_num(r.get("low_stock_limit"), 0),
+        })
+        out.append(rec)
+    out.sort(key=lambda x: str(x.get("item_name") or "").lower())
+    return out
+
+
+def stock_value():
+    """Total stock value (quantity * price)."""
+    total = 0.0
+    for r in rows():
+        if r.get("active") is False:
+            continue
+        total += _clean_num(r.get("quantity"), 0) * _clean_num(r.get("price"), 0)
+    return round(total, 2)
+
+
+# ── STOCK GATE LINK ────────────────────────────────────────────────────────
+def match_stock(item_text):
+    """Item name se matching manual stock row.
+
+    Returns row ya {}. MANUAL stock sheet snapshot se authoritative hai.
+    """
+    best = {}
+    for r in rows(active_only=True):
+        kw = str(r.get("keyword") or "").strip()
+        if not kw:
+            continue
+        if phrasematch.hit(item_text or "", kw):
+            # lamba keyword = better match
+            if len(kw) > len(str(best.get("keyword") or "")):
+                best = r
+    return best
+
+
+def availability(item_text):
+    """Manual stock se availability + remaining quantity.
+
+    Returns {"available": True/False/None, "qty": float|None,
+             "label": str, "row": row|{}}
+
+    `available = False` jab stock khatam ho YA open (pending) orders ke
+    liye stock na bache - tab assignment block hoti hai (stock gate).
+    """
+    row = match_stock(item_text)
+    if not row:
+        return {"available": None, "qty": None,
+                "label": "not in manual stock", "row": {}}
+    kw = str(row.get("keyword") or "")
+    d = demand_for_keyword(kw)
+    m = _compute(row, d)
+    remaining = m["remaining"]
+    ok = remaining > 0 and m["shortfall"] <= 0
+    if remaining <= 0:
+        label = "out of stock (manual)"
+    elif m["shortfall"] > 0:
+        label = "stock short by %s (manual)" % int(m["shortfall"])
+    else:
+        label = "in stock (manual)"
+    return {
+        "available": ok,
+        "qty": m["qty"],
+        "remaining": remaining,
+        "consumed": m["consumed"],
+        "open_orders": m["open_orders"],
+        "shortfall": m["shortfall"],
+        "label": label,
+        "row": row,
+        "demand": d,
+    }

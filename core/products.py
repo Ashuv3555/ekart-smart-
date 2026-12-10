@@ -556,7 +556,33 @@ def availability(item_text, items=None, idx=None):
       available = True   -> sab matched products stock me hain
       available = False  -> koi matched product stock me nahi
       available = None   -> koi match hi nahi (ya unclear)
+
+    ⚠️ (10-Dec round-14) MANUAL STOCK (core/stock.py) HIGHEST PRIORITY
+       hai - user ka apna stock entry sheet snapshot se ZYADA fresh hai.
+       Isse Item Search / dispatch panels bhi manual stock ke saath sync
+       rehte hain (end-to-end stock linkage).
     """
+    try:
+        from core import stock as _mstock
+        _mv = _mstock.availability(item_text or "")
+        if _mv.get("row"):
+            _row = _mv["row"]
+            return {
+                "available": _mv.get("available"),
+                "products": [{"keyword": _row.get("keyword"),
+                              "key": _row.get("keyword"),
+                              "category": "manual stock",
+                              "available": _mv.get("available"),
+                              "qty": _mv.get("qty"),
+                              "note": "manual"}],
+                "qty": _mv.get("qty"),
+                "remaining": _mv.get("remaining"),
+                "label": ("available" if _mv.get("available") is True else
+                          "not available" if _mv.get("available") is False else
+                          "check stock"),
+            }
+    except Exception:
+        pass
     its = items if items is not None else products()
     ms = match(item_text, its, idx=idx)
     if not ms:

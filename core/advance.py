@@ -1020,14 +1020,18 @@ def auto_assign_dp(ids, by="advance-auto", hub_first=False):
     """Delivery-boy assignment for the given tracking IDs.
 
     Order (pehle wala pehle):
-      1. HUB-wise  - Routes & Areas card 3 me jis hub ka DP set hai
-      2. PINCODE-wise - delivery-boy area ka pincode map
+      1. PINCODE-wise - delivery-boy area ka pincode map  ★ PRIMARY
+      2. HUB-wise     - Routes & Areas card 3 me jis hub ka DP set hai
       3. Route order me round-robin (last fallback)
 
-    hub_first=True  -> confirm hone wale order me HUB wala DP pehle:
-                       hub DP set hai to wahi lagta hai (purana
-                       pincode-wise DP replace ho jaata hai), warna
-                       pincode map, warna purana DP rehne deta hai.
+    ⚠️ (10-Dec round-14) USER RULE: "order confirm hote hi order PINCODE
+       WISE delivery boy ko chala jayega - automatic". Isliye confirm
+       path (hub_first=True) me bhi PEHLE pincode map chalta hai, hub map
+       sirf fallback hai. Pichle versions me hub pehle tha.
+
+    hub_first=True  -> confirm hone wale order me purana DP override hota
+                       hai (naya pincode/hub DP lagta hai). Warna purana
+                       DP rehne deta hai.
 
     Already assigned rows skip hote hain (jab DP set hai to chhod do) -
     sirf hub_first mode me override hota hai.
@@ -1057,11 +1061,14 @@ def auto_assign_dp(ids, by="advance-auto", hub_first=False):
         rec = a.get(sid) or {}
         pin = _pin_for(sid)
         hub = _hub_for(sid)
-        dp = hm.get(hub) or ""
-        if dp:
-            hub_hits += 1
+        # ⚠️ (10-Dec round-14) PINCODE-WISE PEHLE - user rule: confirm
+        #    hote hi order us pincode ke delivery boy ko jaayega.
+        #    HUB map sirf fallback hai (jab pincode map me DP na ho).
+        dp = pm.get(pin) or ""
         if not dp:
-            dp = pm.get(pin) or ""
+            dp = hm.get(hub) or ""
+            if dp:
+                hub_hits += 1
         if not dp:
             if hub_first:
                 # koi map nahi mila - purana DP (agar hai) rehne do

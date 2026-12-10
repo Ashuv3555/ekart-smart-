@@ -24,12 +24,14 @@ import time
 try:                                    # package import
     from core import match as matcher
     from core import paths
+    from core import phrasematch
     from core import rules
     from core import settings as settings_mod
     from core import sq
 except ImportError:                     # direct module import
     from . import match as matcher  # type: ignore
     from . import paths  # type: ignore
+    from . import phrasematch  # type: ignore
     from . import rules  # type: ignore
     from . import settings as settings_mod  # type: ignore
     from . import sq  # type: ignore
@@ -1434,10 +1436,12 @@ def item_groups(q=None, min_count=1, keywords=None):
                 # ⚠️ (10-Dec round-13) STRICT - normalized `key` nahi,
                 #    ASLI item naam (variants) + clean title. Isse
                 #    "Diabetic Patches" sirf wahi items me match karta hai.
+                # ⚠️ (10-Dec round-14) WHOLE WORD / PHRASE - "diabetic"
+                #    "Prediabetic" me match NAHI karega.
                 hay = ("%s %s" % (g["title"],
                                   " ".join(v["name"] for v in g["variants"]))
                        ).lower()
-                return all(k in hay for k in kws)
+                return all(phrasematch.hit(hay, k) for k in kws)
             out = [g for g in out if _hit(g)]
     if min_count:
         out = [g for g in out if g["count"] >= int(min_count)]
