@@ -265,6 +265,32 @@ dash_today = masterdash.dashboard(rng="today")
 ok("range 'today' payload ok", dash_today.get("ok") is True)
 ok("range 'today' -> range field", dash_today.get("range") == "today")
 
+# ── SALES range-aware honi chahiye (Today vs All alag) ─────────────────────
+try:
+    from core import sq as _sq
+    from core import isttime as _ist
+    import core.store as _store_mod
+    _t_s = _ist.today()
+    _sq.upsert_shipments([
+        {"shipment_id": "R14S001", "total_price": 1000.0,
+         "item_names": "Test Item A", "status": "Expected",
+         "first_receive_time": _t_s + " 09:00:00"},
+        {"shipment_id": "R14S002", "total_price": 500.0,
+         "item_names": "Test Item B", "status": "Expected",
+         "first_receive_time": "2020-01-01 09:00:00"},
+    ])
+    _store_mod.load(force=True)
+    _s_all = (masterdash.dashboard(rng="all").get("sales") or {})
+    _s_today = (masterdash.dashboard(rng="today").get("sales") or {})
+    ok("sales 'all' = 1500 (2 fake orders)",
+       float(_s_all.get("sales_total") or 0) == 1500.0, _s_all)
+    ok("sales 'today' = 1000 (range filter)",
+       float(_s_today.get("sales_total") or 0) == 1000.0, _s_today)
+    ok("orders 'today' = 1", int(_s_today.get("orders_total") or 0) == 1, _s_today)
+    ok("orders 'all' = 2", int(_s_all.get("orders_total") or 0) == 2, _s_all)
+except Exception as _e:
+    ok("range-aware sales test chala", False, repr(_e))
+
 # ═════════════════════════════════════════════════ 5) ROUTES + ADVANCE
 section("5) app routes + advance pincode-first")
 from core import advance

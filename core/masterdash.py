@@ -250,8 +250,24 @@ def _team_map():
     return out
 
 
+def _order_date(s):
+    """Order ka date (IST, 'YYYY-MM-DD') - range filter ke liye.
+
+    TMS me 'order created at' hota hi nahi - closest fields:
+      first_receive_time  (order network me aaya)
+      latest_update_time  (last status update)
+      promise_date        (delivery promise)
+    Pehla available field use hota hai; koi nahi to '' (range me chhootega).
+    """
+    for k in ("first_receive_time", "latest_update_time", "promise_date"):
+        v = str((s or {}).get(k) or "").strip()
+        if len(v) >= 10:
+            return v[:10]
+    return ""
+
+
 def _shipment_index():
-    """shipment_id -> {name, price, pincode, hub}"""
+    """shipment_id -> {name, price, pincode, hub, at}"""
     out = {}
     try:
         from core import store
@@ -267,6 +283,8 @@ def _shipment_index():
                 "hub": str(s.get("delivery_hub") or ""),
                 "status": str(s.get("status") or ""),
                 "status_group": str(s.get("status_group") or ""),
+                "at": _order_date(s),
+                "updated_at": str(s.get("latest_update_time") or ""),
             }
     except Exception:
         pass
@@ -368,15 +386,18 @@ def dashboard(rng="7d", dp_filter=""):
     tc_rows.sort(key=lambda x: (-x.get("calls", 0), x.get("name", "")))
 
     # ── sales + collection ────────────────────────────────────────────────
+    # SALES range-aware hai: sirf us period me aaye orders ka value.
     ship = _shipment_index()
     sales_total = 0.0
     sales_delivered = 0.0
     orders_total = 0
     delivered_ids = set()
-    for r in drows:
-        if r.get("status") == "delivered":
-            delivered_ids.add(r.get("tracking_id") or "")
+    for sid, rec in (delivery_records() or {}).items():
+        if isinstance(rec, dict) and str(rec.get("status") or "") == "delivered":
+            delivered_ids.add(str(sid))
     for sid, s in ship.items():
+        if not _in_range(s.get("at"), start):
+            continue
         price = s.get("price") or 0
         sales_total += price
         orders_total += 1

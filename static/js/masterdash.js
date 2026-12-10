@@ -69,7 +69,7 @@ async function loadMasterDash() {
   if (sub) {
     sub.innerHTML = `Range: <b>${esc(d.from === 'all' ? 'All time' : d.from)}` +
       ` → ${esc(d.to)}</b> (IST) · delivery activity, telecaller activity, ` +
-      `sales / collection aur DP per-order salary.`;
+      `sales (us range me aaye orders) / collection aur DP per-order salary.`;
   }
 
   /* delivery activity */
