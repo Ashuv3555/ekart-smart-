@@ -124,6 +124,11 @@ kbd{position:absolute;right:11px;top:50%;transform:translateY(-50%);
 .btn.primary{background:var(--acc);border-color:var(--acc);color:#fff}
 .btn.primary:hover{background:var(--acc2)}
 .btn.ghost{background:transparent}
+/* ⚠️ ghost + primary dono ek sath ho to background transparent reh jata
+   tha aur white text white page par GAYAB ho jata tha (active report tab).
+   Ab active ghost button ka accent background wapas aa gaya. */
+.btn.ghost.primary{background:var(--acc);border-color:var(--acc);color:#fff}
+.btn.ghost.primary:hover{background:var(--acc2)}
 .btn.sm{padding:6px 11px;font-size:12px}
 .btn:disabled{opacity:.55;cursor:not-allowed}
 .icon-btn{background:var(--card);border:1px solid var(--line);color:var(--fg2);
