@@ -529,6 +529,9 @@ ok("delivered list: hamare TC ka status bhi dikhta hai",
 ok("delivered list: status column HAMARA status hai (delivered)",
    all((x.get("status") or "") == "delivered" for x in _rows),
    [(x.get("tracking_id"), x.get("status")) for x in _rows][:6])
+ok("delivered list: TMS status field bhi nahi hai",
+   all("tms_status" not in x and "status_group" not in x for x in _rows),
+   list((_rows or [{}])[0].keys())[:8])
 ok("delivered list: note - sirf hamare team",
    "HAMARE" in (j_note2 := (_j.get("note") or "")), j_note2)
 

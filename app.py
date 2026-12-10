@@ -4244,8 +4244,6 @@ def api_delivered():
             "note": d.get("note") or "",
             "calls": len(lst),
             "feedback": last.get("feedback") or "",
-            # TMS status sirf info ke liye (list me dikhata nahi)
-            "tms_status": s.get("status") or "",
         }
 
     # ── 2) HAMARA telecaller / admin (lead_status.json) ───────────────────
@@ -4281,7 +4279,6 @@ def api_delivered():
             "note": rec.get("note") or "",
             "calls": len(lst),
             "feedback": last.get("feedback") or "",
-            "tms_status": s.get("status") or "",
         }
 
     out = list(rows.values())
