@@ -36,7 +36,7 @@ from core import (advance, adminsec, allbagids, appupdate, auth, backup,
                    bagfollow, bagscreator,
                    bulkassign, bulkbags, bulkdraft, bulkimport, bulkpull,
                    callbacks, capacity, contact, contact_bulk, crashes,
-                   dailysummary, delivery, dpareas, exporter, export_job,
+                   dailysummary, delivery, dpareas, exporter, export_job, ourareas,
                    ingest, jobs, leads, ops, pincodes, purge,
                    queues, refreshstatus, relay, retryq, settings,
                    sheets_mirror, sq, store,
@@ -1873,6 +1873,12 @@ def _item_rows(filt=None):
             "groups": g["groups"],
             "variants": [{"name": v["name"], "count": v["count"]}
                          for v in g["variants"]],
+            # ⚠️ (10-Dec round-13) same-name AUTO COUNT
+            "same_name": g.get("same_name") or (g["variants"][0]["name"]
+                                                if g["variants"] else ""),
+            "same_name_count": g.get("same_name_count")
+            or (g["variants"][0]["count"] if g["variants"] else 0),
+            "name_count": g.get("name_count") or len(g["variants"]),
             "shipments": g["shipments"],
         })
     # ── PRODUCT AVAILABILITY (Master Data sheet `products` tab) ──────────
@@ -2786,6 +2792,144 @@ def api_bulk_bags_clear():
     return jsonify(bulkbags.clear())
 
 
+# ── OUR AREAS (telecaller calling areas - pincodes + item keywords) ─────
+@app.route("/api/our-areas", methods=["GET"])
+def api_our_areas():
+    """OUR AREAS - telecaller ke liye pincode areas + item keywords.
+
+    Admin yahan pincode add karta hai -> "Apply" dabane par matching
+    orders (pincode + item) AUTOMATICALLY telecallers ko assign hote hain
+    (EQUAL distribution - sabse kam load wala pehle).
+    """
+    s = ourareas.summary()
+    # live counts (matching orders) - 60 s cache. `?match=0` -> skip
+    # (halka call - sirf badge ke liye).
+    want_match = str(request.args.get("match") or "1").lower() not in (
+        "0", "false", "no")
+    if want_match:
+        try:
+            matched = ourareas.matching_shipments(limit=20000)
+            s["matched_orders"] = len(matched)
+            by_area = {}
+            for m in matched:
+                by_area[m.get("area") or ""] = by_area.get(
+                    m.get("area") or "", 0) + 1
+            s["matched_by_area"] = by_area
+        except Exception as e:
+            s["matched_orders"] = 0
+            s["matched_by_area"] = {}
+            s["error"] = "%s: %s" % (type(e).__name__, str(e)[:120])
+    else:
+        s["matched_orders"] = -1      # -1 = not computed (light call)
+        s["matched_by_area"] = {}
+    # har telecaller ke paas kitne leads hain (equal distribution check)
+    try:
+        a = leads.assignments() or {}
+        loads = ourareas._tc_loads(a)
+        for t in s.get("telecallers") or []:
+            t["active_leads"] = loads.get(t.get("mobile"), 0)
+    except Exception:
+        pass
+    return jsonify({"ok": True, "areas": s})
+
+
+@app.route("/api/our-areas/save", methods=["POST"])
+def api_our_areas_save():
+    """Area create / update: {"name", "pincodes", "keywords", "active"}"""
+    p = request.get_json(silent=True) or {}
+    r = ourareas.save_area(p.get("name"), pincodes=p.get("pincodes"),
+                           keywords=p.get("keywords"),
+                           active=p.get("active"))
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+@app.route("/api/our-areas/delete", methods=["POST"])
+def api_our_areas_delete():
+    p = request.get_json(silent=True) or {}
+    r = ourareas.delete_area(p.get("name"))
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+@app.route("/api/our-areas/apply", methods=["POST"])
+def api_our_areas_apply():
+    """Matching orders -> telecallers (EQUAL distribution).
+
+    Body: {"areas": ["Dwarka"], "assign_dp": true, "dry_run": false,
+           "bridges": true}
+    """
+    p = request.get_json(silent=True) or {}
+    names = p.get("areas")
+    if isinstance(names, str):
+        names = [x.strip() for x in names.split(",") if x.strip()]
+    dry = str(p.get("dry_run") or "").lower() in ("1", "true", "yes")
+    want_bridges = str(p.get("bridges") or "1").lower() not in ("0", "false", "no")
+    r = ourareas.apply(area_names=names or None,
+                       assign_dp=str(p.get("assign_dp", True)).lower() not in
+                       ("0", "false", "no"),
+                       dry_run=dry)
+    if not r.get("ok"):
+        return jsonify(r), 400
+    # telecaller ke bridge numbers (side=tc) - background me (TMS chahiye)
+    if want_bridges and not dry and r.get("assigned"):
+        def _bridge_work():
+            try:
+                from core import bridgebulk
+                for t in r.get("telecallers") or []:
+                    if not t.get("assigned"):
+                        continue
+                    try:
+                        bridgebulk.run_bridge_bulk(
+                            t["mobile"], scope="assigned", limit=200,
+                            side="tc")
+                    except Exception as e:
+                        print("[OUR-AREAS] bridge fail (%s): %s"
+                              % (t.get("name"), e), flush=True)
+            except Exception as e:
+                print("[OUR-AREAS] bridge job fail: %s" % e, flush=True)
+        import threading as _th
+        _th.Thread(target=_bridge_work, daemon=True).start()
+        r["bridges_queued"] = True
+    return jsonify(r)
+
+
+# ── CALL LOG (live - kaun kis number par kab call kiya) ──────────────────
+@app.route("/api/calls/recent", methods=["GET"])
+def api_calls_recent():
+    """Latest calls - dashboard ke live call-log card ke liye."""
+    try:
+        limit = int(request.args.get("limit") or 40)
+    except Exception:
+        limit = 40
+    limit = max(1, min(limit, 300))
+    rows = ops.call_report(limit=limit)
+    # number + landmark + who + kab
+    out = []
+    for c in rows:
+        out.append({
+            "at": c.get("at") or "",
+            "tracking_id": c.get("tracking_id") or "",
+            "by": c.get("by") or "",
+            "name": c.get("name") or "",
+            "customer_mobile": c.get("customer_mobile") or "",
+            "landmark": c.get("landmark") or "",
+            "alt_address": c.get("alt_address") or "",
+            "feedback": c.get("feedback") or "",
+            "outcome": c.get("outcome") or "",
+            "call_no": c.get("call_no") or 1,
+            "calls_for_lead": c.get("calls_for_lead") or 1,
+        })
+    try:
+        stats = ops.call_stats() or {}
+    except Exception:
+        stats = {}
+    if not isinstance(stats, dict):
+        stats = {}
+    return jsonify({"ok": True, "rows": out, "total": len(out),
+                    "total_calls": stats.get("total_calls") or 0,
+                    "leads_called": stats.get("leads_called") or 0,
+                    "per_user": stats.get("per_user") or []})
+
+
 # ── BAGS_CREATOR (Google Sheet tab "bags_creator" -> bag IDs + check) ────
 @app.route("/api/bags-creator", methods=["GET"])
 def api_bags_creator():
@@ -3153,7 +3297,12 @@ def _lead_row(sid, s=None, a=None, mem=None, status_map=None, calls_map=None,
                                "source": "tc-side"}
     except Exception:
         side_bridge = {}
-    if side_bridge:
+    # ⚠️ (10-Dec round-13) BUG FIX: pehle DP ka APNA bridge har order
+    #    par override kar deta tha (`br = side_bridge`) - isliye app me
+    #    har order par SAME number dikhta tha (user: "2 numbers aa rahe
+    #    hain, number+PIN chahiye"). Ab PEHLE order ka apna bridge
+    #    (har tracking ID ka alag bridge + PIN), uske baad side bridge.
+    if not br.get("bridge") and side_bridge:
         br = side_bridge
     bridge_display = advance.bridge_display_str(br.get("bridge") or "",
                                                  br.get("pin") or "")

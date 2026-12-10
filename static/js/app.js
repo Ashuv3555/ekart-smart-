@@ -12,6 +12,9 @@ const S = {
   prefixes: [], pos4: [],
   shipCols: [
     ['shipment_id', 'Shipment', 'mono'],
+    // ⚠️ (10-Dec round-13) ITEM NAME column - user ne isko maanga tha
+    //    (list me item name nahi dikh raha tha).
+    ['item_names', 'Item name', 'wrap'],
     ['status', 'Status', ''],
     ['delivery_hub', 'Hub', ''],
     ['current_hub', 'Current hub', ''],
@@ -191,6 +194,8 @@ async function boot() {
     await Promise.all([loadWatch(), loadShipments()]);
     try { loadDashDp(); } catch (e) { /* optional */ }
     try { loadBagsCreator(); } catch (e) { /* optional */ }
+    try { loadCallLog(); } catch (e) { /* optional */ }
+    try { loadOurAreasBadge(); } catch (e) { /* optional */ }
     checkVpn();
   } catch (e) {
     toast('Load fail: ' + e.message, 'bad');
@@ -954,6 +959,7 @@ function fullRowHtml(s) {
     <td class="sel"><input type="checkbox" class="ls-row" data-lskey="shipments"
       data-sid="${esc(s.shipment_id)}"></td>
     <td class="mono">${esc(s.shipment_id)}</td>
+    <td class="wrap" title="${esc(s.item_names || '')}">${esc(s.item_names || '—')}</td>
     <td><span class="wrap" title="${esc(s.status)}">${esc(s.status || '—')}</span></td>
     <td class="wrap" title="${esc(s.delivery_hub)}">${esc(s.delivery_hub || '—')}</td>
     <td class="wrap dim" title="${esc(s.current_hub)}">${esc(s.current_hub || '—')}</td>
@@ -1461,12 +1467,14 @@ function renderItemList() {
         ? `<div class="dim" style="font-size:11px">${r.variants.length} name variants</div>`
         : ''}</td>
     <td>${stockChip(r)}</td>
+    <td class="num" title="${esc(r.same_name || r.title)}">${r.same_name_count != null
+      ? r.same_name_count : (r.variants && r.variants[0] ? r.variants[0].count : 0)}</td>
     <td class="num">${r.count}</td>
     <td class="num">${esc(Number(r.cod || 0).toLocaleString('en-IN'))}</td>
     <td class="dim">${esc((r.hubs || []).slice(0, 3).map(h => h[0]).join(' · ') || '—')}</td>
     <td>${(r.groups || []).slice(0, 3).map(g =>
       `<span class="chip">${esc(g[0])} ${g[1]}</span>`).join(' ')}</td>
-  </tr>`).join('') || '<tr><td colspan="7" class="dim pad">No products</td></tr>';
+  </tr>`).join('') || '<tr><td colspan="8" class="dim pad">No products</td></tr>';
   $$('#ilTbl tbody input[type=checkbox]').forEach(cb => cb.onclick = ev => {
     ev.stopPropagation();
     if (cb.checked) IL_SEL.add(cb.dataset.key); else IL_SEL.delete(cb.dataset.key);
@@ -1503,7 +1511,7 @@ function stockChip(r) {
 const IL_STORE_KEY = 'ekart.itemlist.filter';
 const IL_FIELDS = ['ilFStock', 'ilFMinCount', 'ilFMaxCount', 'ilFMinCod',
   'ilFMaxCod', 'ilFHub', 'ilFGrp', 'ilFVars', 'ilFExcl', 'ilFIncl',
-  'ilFSort', 'ilSearch'];
+  'ilFSort', 'ilSearch', 'ilPhrase'];
 
 /* filter + page save (reload ke baad bhi wahi rahe) */
 function ilSaveState() {
@@ -1554,6 +1562,7 @@ function ilFilterParams() {
     min_variants: g('ilFVars'),
     excl: g('ilFExcl'),
     incl: g('ilFIncl'),
+    phrase: g('ilPhrase'),
     sort: g('ilFSort'),
   };
 }
@@ -2520,6 +2529,204 @@ async function loadBagsCreator() {
     }
   } catch (e) {
     tb.innerHTML = `<tr><td colspan="6" class="dim pad">${esc(e.message)}</td></tr>`;
+  }
+}
+
+/* ══ OUR AREAS (telecaller pincode areas + item keywords) ═══════════════ */
+const OA = { areas: [], sel: null };
+
+/** Halka badge update (matching scan nahi - sirf count). */
+async function loadOurAreasBadge() {
+  try {
+    const r = await api('/api/our-areas?match=0');
+    const a = r.areas || {};
+    const b = $('#badgeOurAreas');
+    if (b) b.textContent = a.count || 0;
+  } catch (e) { /* optional */ }
+}
+
+async function loadOurAreas() {
+  const tb = $('#oaTbl tbody');
+  if (!tb) return;
+  try {
+    const r = await api('/api/our-areas');
+    const a = r.areas || {};
+    OA.areas = a.areas || [];
+    const kp = [
+      ['Areas', a.count || 0, `${a.active_count || 0} active`, 'info'],
+      ['Pincodes', a.pincode_count || 0, 'calling ke liye', 'purple'],
+      ['Item keywords', (a.keywords || []).length, 'jo bhi likha', 'warn'],
+      ['Matching orders', a.matched_orders || 0, 'pincode + item match', 'ok'],
+      ['Telecallers', (a.telecallers || []).length, 'active (equal leads)', 'ok'],
+    ];
+    if ($('#oaKpis')) $('#oaKpis').innerHTML = kp.map(x => `
+      <div class="kpi ${x[3]}">
+        <div class="kpi-label">${esc(x[0])}</div>
+        <div class="kpi-val">${esc(x[1])}</div>
+        <div class="kpi-sub">${esc(x[2])}</div>
+      </div>`).join('');
+    const byArea = a.matched_by_area || {};
+    tb.innerHTML = OA.areas.map(x => `<tr data-name="${esc(x.name)}">
+      <td><b>${esc(x.name)}</b>
+        <div class="dim" style="font-size:11px">${esc((x.pincodes || []).slice(0, 6).join(', '))}${(x.pincodes || []).length > 6 ? ' …' : ''}</div></td>
+      <td class="num">${x.pincode_count || 0}</td>
+      <td>${(x.keywords || []).length
+        ? (x.keywords || []).map(k => `<span class="chip">${esc(k)}</span>`).join(' ')
+        : '<span class="dim">—</span>'}</td>
+      <td class="num">${Number(byArea[x.name] || 0).toLocaleString('en-IN')}</td>
+      <td class="num">${(a.telecallers || []).length}</td>
+      <td><input type="checkbox" class="oaAct" data-name="${esc(x.name)}"
+          ${x.active ? 'checked' : ''}></td>
+      <td style="white-space:nowrap">
+        <button class="btn sm ghost" data-oaEdit="${esc(x.name)}">Edit</button>
+        <button class="btn sm primary" data-oaApply="${esc(x.name)}">Apply</button>
+        <button class="btn sm ghost" data-oaDel="${esc(x.name)}">Delete</button>
+      </td>
+    </tr>`).join('') ||
+      '<tr><td colspan="7" class="dim pad">Koi area nahi — upar se banao</td></tr>';
+    const sub = $('#oaSub');
+    if (sub) {
+      sub.innerHTML = `Yahan aap area banate ho aur usme <b>pincodes</b> add
+        karte ho (aur optional <b>item keywords</b>). Jaise hi aap
+        <b>Apply</b> dabate ho — jis order ka pincode area me hai AUR item
+        name me wo keywords hain, wo order <b>automatically telecallers ko
+        assign</b> ho jaata hai (sabko EQUAL leads). Telecaller jab lead
+        <b>Confirmed</b> karta hai, order <b>delivery boy ko assign</b> ho
+        jaata hai (automatic).<br><b>${Number(a.matched_orders || 0).toLocaleString('en-IN')}</b>
+        order abhi match ho rahe hain · ${(a.telecallers || []).map(t =>
+          `${esc(t.name)} (${Number(t.active_leads || 0)})`).join(', ') || 'telecaller nahi'}`;
+    }
+    $$('#oaTbl button[data-oaEdit]').forEach(b => b.onclick = () => oaEdit(b.dataset.oaEdit));
+    $$('#oaTbl button[data-oaApply]').forEach(b => b.onclick = () => oaApply([b.dataset.oaApply]));
+    $$('#oaTbl button[data-oaDel]').forEach(b => b.onclick = () => oaDelete(b.dataset.oaDel));
+    $$('#oaTbl input.oaAct').forEach(c => c.onchange = async () => {
+      try {
+        await api('/api/our-areas/save', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: c.dataset.name, active: c.checked })
+        });
+        toast('Area active/inactive ho gaya', 'ok');
+        loadOurAreas();
+      } catch (e) { toast('Fail: ' + e.message, 'bad'); }
+    });
+    const b = $('#badgeOurAreas');
+    if (b) b.textContent = a.count || 0;
+  } catch (e) {
+    tb.innerHTML = `<tr><td colspan="7" class="dim pad">${esc(e.message)}</td></tr>`;
+  }
+}
+
+function oaEdit(name) {
+  const a = OA.areas.find(x => x.name === name);
+  if (!a) return;
+  OA.sel = name;
+  $('#oaName').value = a.name;
+  $('#oaPins').value = (a.pincodes || []).join(', ');
+  $('#oaKw').value = (a.keywords || []).join(', ');
+  $('#oaActive').checked = !!a.active;
+  $('#oaMsg').className = 'msg show';
+  $('#oaMsg').textContent = `Editing "${a.name}" — Save dabao`;
+}
+
+async function oaSave() {
+  const name = ($('#oaName').value || '').trim();
+  if (!name) { toast('Area ka naam likho', 'bad'); return; }
+  const pins = ($('#oaPins').value || '').trim();
+  const kw = ($('#oaKw').value || '').trim();
+  try {
+    const r = await api('/api/our-areas/save', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, pincodes: pins, keywords: kw,
+        active: $('#oaActive').checked })
+    });
+    if (!r.ok) throw new Error(r.error || 'fail');
+    toast(`Area "${name}" save ho gaya · ${r.area.pincode_count} pincode(s)`, 'ok');
+    $('#oaMsg').className = 'msg ok show';
+    $('#oaMsg').textContent = `Saved "${name}" · ${r.area.pincode_count} pincodes · ${r.area.keyword_count} keyword(s)`;
+    oaClearForm();
+    loadOurAreas();
+  } catch (e) {
+    $('#oaMsg').className = 'msg bad show';
+    $('#oaMsg').textContent = e.message;
+  }
+}
+
+function oaClearForm() {
+  OA.sel = null;
+  ['#oaName', '#oaPins', '#oaKw'].forEach(id => { const e = $(id); if (e) e.value = ''; });
+  const a = $('#oaActive'); if (a) a.checked = true;
+}
+
+async function oaDelete(name) {
+  if (!confirm(`Area "${name}" delete karein?`)) return;
+  try {
+    const r = await api('/api/our-areas/delete', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name })
+    });
+    if (!r.ok) throw new Error(r.error || 'fail');
+    toast('Area delete ho gaya', 'ok');
+    loadOurAreas();
+  } catch (e) { toast('Fail: ' + e.message, 'bad'); }
+}
+
+async function oaApply(names, dry) {
+  const msg = $('#oaMsg');
+  if (msg) {
+    msg.className = 'msg show';
+    msg.textContent = dry ? 'Preview chal raha hai…' : 'Telecallers ko assign kar raha hai…';
+  }
+  try {
+    const r = await api('/api/our-areas/apply', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ areas: names || null, dry_run: !!dry, bridges: !dry })
+    });
+    if (!r.ok) throw new Error(r.error || 'fail');
+    const per = (r.per_telecaller || []).map(t =>
+      `${t.name}: ${t.assigned}`).join(' · ') || '—';
+    const txt = dry
+      ? `Preview: ${r.matched} order match · assign hoga: ${per}`
+      : `${r.assigned} order telecallers ko assign (of ${r.matched} match) · ${per}` +
+        (r.bridges_queued ? ' · bridge numbers background me' : '');
+    if (msg) { msg.className = 'msg ok show'; msg.textContent = txt; }
+    toast(txt, 'ok');
+    const inf = $('#oaApplyInfo');
+    if (inf) inf.textContent = txt;
+    loadOurAreas();
+  } catch (e) {
+    if (msg) { msg.className = 'msg bad show'; msg.textContent = e.message; }
+    else toast('Fail: ' + e.message, 'bad');
+  }
+}
+
+/* ══ CALL LOG (live) ═══════════════════════════════════════════════════ */
+let CL_TIMER = null;
+
+function clPoll(on) {
+  if (CL_TIMER) { clearInterval(CL_TIMER); CL_TIMER = null; }
+  if (on) CL_TIMER = setInterval(loadCallLog, 10000);
+}
+
+async function loadCallLog() {
+  const tb = $('#clTbl tbody');
+  if (!tb) return;
+  try {
+    const r = await api('/api/calls/recent?limit=40');
+    const rows = r.rows || [];
+    tb.innerHTML = rows.map(c => `<tr>
+      <td class="mono" style="font-size:11px">${esc(c.at || '')}</td>
+      <td>${esc(c.name || c.by || '—')}</td>
+      <td class="mono">${esc(c.customer_mobile || '—')}</td>
+      <td class="mono" style="font-size:11px">${esc(c.tracking_id || '')}</td>
+      <td>${esc(c.landmark || '—')}</td>
+      <td>${c.outcome ? `<span class="chip">${esc(c.outcome)}</span>` : '<span class="dim">—</span>'}</td>
+      <td class="wrap">${esc((c.feedback || '').slice(0, 90))}</td>
+    </tr>`).join('') ||
+      '<tr><td colspan="7" class="dim pad">Abhi tak koi call log nahi</td></tr>';
+    const up = $('#clUpdated');
+    if (up) up.textContent = `${rows.length} calls · ${new Date().toLocaleTimeString('en-IN')}`;
+  } catch (e) {
+    tb.innerHTML = `<tr><td colspan="7" class="dim pad">${esc(e.message)}</td></tr>`;
   }
 }
 
@@ -7591,8 +7798,9 @@ function showView(v) {
   if (v === 'bulk') loadBulkSection();
   if (v === 'leads') loadLeads();
   if (v === 'labels') loadLabels();
-  if (v === 'dashboard') { loadDashDp(); loadBagsCreator(); bcPoll(true); }
-  else bcPoll(false);
+  if (v === 'dashboard') { loadDashDp(); loadBagsCreator(); bcPoll(true); clPoll(true); }
+  else { bcPoll(false); clPoll(false); }
+  if (v === 'ourareas') loadOurAreas();
   if (v === 'team') loadTeamSection();
   if (v === 'routes') { loadRoutes(); loadCreateUsers(); }
   if (v === 'advance') loadAdvance();
@@ -7851,8 +8059,21 @@ function init() {
   const ilKwClear = $('#ilClearKw');
   if (ilKwClear) ilKwClear.onclick = () => {
     if (ilSearch) ilSearch.value = '';
+    const ilPhrase = $('#ilPhrase');
+    if (ilPhrase) ilPhrase.value = '';
     ilRunSearch();
   };
+  const ilPhraseBox = $('#ilPhrase');
+  if (ilPhraseBox) {
+    let ilPT = null;
+    ilPhraseBox.oninput = () => {
+      clearTimeout(ilPT);
+      ilPT = setTimeout(ilRunSearch, 400);
+    };
+    ilPhraseBox.onkeydown = e => {
+      if (e.key === 'Enter') { e.preventDefault(); ilRunSearch(); }
+    };
+  }
   const ilAvail = $('#ilAvailOnly');
   if (ilAvail) ilAvail.onchange = () => {
     // checkbox ON -> Stock select bhi 'yes'
@@ -8440,6 +8661,18 @@ function init() {
       else toast(e.message, 'bad');
     }
   };
+  const oaSave = $('#oaSaveBtn');
+  if (oaSave) oaSave.onclick = oaSave;
+  const oaClear = $('#oaClearBtn');
+  if (oaClear) oaClear.onclick = oaClearForm;
+  const oaReload = $('#oaReloadBtn');
+  if (oaReload) oaReload.onclick = loadOurAreas;
+  const oaApplyAll = $('#oaApplyAllBtn');
+  if (oaApplyAll) oaApplyAll.onclick = () => oaApply(null, false);
+  const oaDry = $('#oaDryBtn');
+  if (oaDry) oaDry.onclick = () => oaApply(null, true);
+  const clRefresh = $('#clRefreshBtn');
+  if (clRefresh) clRefresh.onclick = loadCallLog;
   const bcRefresh = $('#bcRefreshBtn');
   if (bcRefresh) bcRefresh.onclick = async () => {
     try {

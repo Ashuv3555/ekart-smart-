@@ -807,6 +807,8 @@ def _shipment_filter(q=None, status=None, group=None, hub=None, tier=None,
         "bag_shipments_in_batch": "bag_shipments_in_batch",
         "latest_update_time": "latest_update_time",
         "delivery_pincode": "delivery_pincode",
+        # ⚠️ (10-Dec round-13) ITEM NAME sort (items table se join).
+        "item_names": sq.ITEM_NAMES_SQL,
     }
     col = sort_cols.get(str(sort or "shipment_id"), "shipment_id")
     direction = "DESC" if str(order or "asc").lower() == "desc" else "ASC"
@@ -842,6 +844,7 @@ def query(q=None, status=None, group=None, hub=None, tier=None,
         # ⚠️ (09-Dec) `limit=0` pehle "no LIMIT" tha (poora table RAM
         #    me) - ab `limit=None` = unlimited (SQLite LIMIT -1).
         rows, _ = sq.query_shipments(wsql, args, order_sql, limit=None)
+        fill_item_names(rows)
         return {"total": total, "page": 1, "per_page": total,
                 "pages": 1, "rows": rows}
     per_page = max(1, min(int(per_page or 50), 500))
@@ -849,8 +852,57 @@ def query(q=None, status=None, group=None, hub=None, tier=None,
     start = (page - 1) * per_page
     rows, _ = sq.query_shipments(wsql, args, order_sql, limit=per_page,
                                  offset=start)
+    # ⚠️ (10-Dec round-13) ITEM NAME column - rows me item_names bhar do.
+    fill_item_names(rows)
     return {"total": total, "page": page, "per_page": per_page,
             "pages": (total + per_page - 1) // per_page, "rows": rows}
+
+
+def shipment_item_names_map():
+    """{sid: "item1 | item2"} - poore dataset ka (2 min cache).
+
+    ⚠️ (10-Dec round-13) shipments row_json me item_names NAHI hota -
+       items table me hota hai. OUR AREAS / item search ko chahiye.
+    """
+    hit = _cache_get("shipment_item_names")
+    if hit is not None:
+        return hit
+    load()
+    out = {}
+    for it in items():
+        sid = it.get("shipment_id")
+        if not sid:
+            continue
+        nm = it.get("item_description") or it.get("item_type") or ""
+        if not nm:
+            continue
+        nm = str(nm).strip()
+        if not nm:
+            continue
+        cur = out.get(sid)
+        if cur is None:
+            out[sid] = nm
+        elif nm not in cur.split(" | "):
+            out[sid] = cur + " | " + nm
+    return _cache_set("shipment_item_names", out)
+
+
+def fill_item_names(rows):
+    """Rows me 'item_names' bhar do (batch query)."""
+    rows = rows or []
+    if not rows:
+        return rows
+    ids = [str(r.get("shipment_id") or "") for r in rows]
+    if len(ids) <= 3000:
+        names = sq.item_names_map(ids)
+    else:
+        names = shipment_item_names_map()
+    for r in rows:
+        sid = str(r.get("shipment_id") or "")
+        if r.get("item_names"):
+            continue
+        r["item_names"] = names.get(sid, "")
+    return rows
 
 
 def query_iter(q=None, status=None, group=None, hub=None, tier=None,
@@ -1348,6 +1400,11 @@ def _all_item_groups():
             [{"name": k, "count": v, "title": matcher.clean_title(k)}
              for k, v in g["variants"].items()], key=lambda x: -x["count"])
         g["title"] = matcher.clean_title(g["variants"][0]["name"])
+        # ⚠️ (10-Dec round-13) AUTO COUNT - is EXACT name wale items/orders
+        #    kitne hain (same-name match count).
+        g["same_name_count"] = int(g["variants"][0]["count"] or 0)
+        g["same_name"] = g["variants"][0]["name"]
+        g["name_count"] = len(g["variants"])
         g["cod"] = round(g["cod"], 2)
         g["hubs"] = sorted(g["hubs"].items(), key=lambda kv: -kv[1])[:8]
         g["groups"] = sorted(g["groups"].items(), key=lambda kv: -kv[1])
@@ -1374,8 +1431,11 @@ def item_groups(q=None, min_count=1, keywords=None):
         kws = [str(k).strip().lower() for k in keywords if str(k or "").strip()]
         if kws:
             def _hit(g):
-                hay = ("%s %s %s" % (g["key"], g["title"],
-                                     " ".join(v["name"] for v in g["variants"]))
+                # ⚠️ (10-Dec round-13) STRICT - normalized `key` nahi,
+                #    ASLI item naam (variants) + clean title. Isse
+                #    "Diabetic Patches" sirf wahi items me match karta hai.
+                hay = ("%s %s" % (g["title"],
+                                  " ".join(v["name"] for v in g["variants"]))
                        ).lower()
                 return all(k in hay for k in kws)
             out = [g for g in out if _hit(g)]

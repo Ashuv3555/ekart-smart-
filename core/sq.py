@@ -1284,6 +1284,50 @@ def detail_count():
         return 0
 
 
+# ⚠️ (10-Dec round-13) ITEM NAME - shipments table me item ka naam
+#    nahi hai (items table me hai). Ye expression dono ko join karta hai
+#    -> ORDER BY item name + page rows me item_names fill.
+ITEM_NAMES_SQL = (
+    "(SELECT GROUP_CONCAT(x.nm, ' | ') FROM ("
+    "SELECT DISTINCT COALESCE(NULLIF(i.item_description,''), i.item_type) AS nm "
+    "FROM items i WHERE i.shipment_id = shipments.shipment_id "
+    "AND COALESCE(NULLIF(i.item_description,''), i.item_type) <> ''"
+    ") x)"
+)
+
+
+def item_names_map(shipment_ids):
+    """{sid: "item1 | item2"} - batch (1-2 query per 400 IDs)."""
+    ids = []
+    seen = set()
+    for x in (shipment_ids or []):
+        s = str(x or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            ids.append(s)
+    if not ids:
+        return {}
+    out = {}
+    conn = connect(DB_FILE)
+    for i in range(0, len(ids), 400):
+        part = ids[i:i + 400]
+        qs = ",".join("?" for _ in part)
+        try:
+            # ⚠️ SQLite me `SELECT a, DISTINCT b` SYNTAX ERROR hai -
+            #    DISTINCT hamesha pehle column ke aage hota hai.
+            for r in conn.execute(
+                    "SELECT shipment_id, GROUP_CONCAT(nm, ' | ') FROM ("
+                    "SELECT DISTINCT shipment_id, COALESCE("
+                    "NULLIF(item_description,''), item_type) AS nm "
+                    "FROM items WHERE shipment_id IN (%s) "
+                    "AND COALESCE(NULLIF(item_description,''), item_type) <> ''"
+                    ") GROUP BY shipment_id" % qs, part):
+                out[str(r[0] or "")] = str(r[1] or "")
+        except Exception:
+            continue
+    return out
+
+
 def query_shipments(where="", params=(), order="shipment_id ASC",
                     limit=50, offset=0):
     """(rows, total).

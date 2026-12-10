@@ -22,8 +22,17 @@ Filter params (query string ya JSON body dono me same):
   min_variants  name-variant count minimum
   excl        comma list - ye words wale products EXCLUDE
   incl        comma list - sirf ye products (key/title me substring)
+  phrase      EXACT phrase - poora string item NAME me hona chahiye
+              (e.g. "Diabetic Patches" -> sirf wahi items)
   sort        count_desc | count_asc | cod_desc | cod_asc
               | title_asc | title_desc
+
+⚠️ (10-Dec round-13) BUG FIX: `kw` pehle apply() me KABHI use nahi hota
+   tha - sirf chip me dikhta tha. Isliye web ka ITEM SEARCH box kuch filter
+   hi nahi karta tha. Ab:
+     * kw     -> multi-keyword AND (har keyword item NAME me substring)
+     * phrase -> ek exact phrase (spaces ke saath) NAME me substring
+   Multi-word keyword (space wala) naturally exact phrase behave karta hai.
 """
 import re
 
@@ -32,7 +41,7 @@ DEFAULTS = {
     "kw": "", "q": "", "stock": "any",
     "min_count": 1, "max_count": "", "min_cod": "", "max_cod": "",
     "hub": "", "grp": "", "min_variants": "",
-    "excl": "", "incl": "", "sort": "count_desc",
+    "excl": "", "incl": "", "phrase": "", "sort": "count_desc",
 }
 
 STOCK_OPTIONS = ("any", "yes", "no", "unknown", "not_in_list")
@@ -131,6 +140,7 @@ def norm_filter(f):
         if g("min_variants", "") != "" else 0,
         "excl": _words(gl("excl")),
         "incl": _words(gl("incl")),
+        "phrase": re.sub(r"\s+", " ", g("phrase")).lower(),
         "sort": sort,
     }
 
@@ -144,6 +154,21 @@ def _row_text(r):
         else:
             parts.append(str(v))
     return " ".join(parts).lower()
+
+
+def _name_haystack(r):
+    """Item ke ASLI names (jo TMS me likhe hain) + title.
+
+    ⚠️ Normalized `key` include nahi - user ko EXACT name chahiye
+       ("Diabetic Patches" jaisa likha hai).
+    """
+    parts = [str(r.get("title") or "")]
+    for v in (r.get("variants") or []):
+        if isinstance(v, dict):
+            parts.append(str(v.get("name") or ""))
+        else:
+            parts.append(str(v))
+    return " | ".join(parts).lower()
 
 
 def _stock_bucket(r):
@@ -214,6 +239,20 @@ def apply(rows, f):
         if nf["q"]:
             if nf["q"].lower() not in _row_text(r):
                 continue
+        # ── KEYWORD search (multi-keyword AND) ───────────────────────────
+        # ⚠️ (10-Dec round-13) pehle YEH apply hi nahi hota tha - ITEM
+        #    SEARCH box kuch filter nahi karta tha.
+        if nf["kw"]:
+            hay = _name_haystack(r)
+            # ⚠️ `nf["kw"]` STRING hai - iterate karne se per-character
+            #    match hota tha. List me split karo (comma/semicolon se).
+            kws = _words(nf["kw"])
+            if kws and not all(k in hay for k in kws):
+                continue
+        # ── EXACT PHRASE ──────────────────────────────────────────────────
+        if nf["phrase"]:
+            if nf["phrase"] not in _name_haystack(r):
+                continue
         out.append(r)
     # ── sort ────────────────────────────────────────────────────────────
     s = nf["sort"]
@@ -270,6 +309,8 @@ def summary(nf):
         add("excl", "exclude: %s" % ", ".join(nf["excl"]))
     if nf["incl"]:
         add("incl", "only: %s" % ", ".join(nf["incl"]))
+    if nf["phrase"]:
+        add("phrase", 'exact phrase: "%s"' % nf["phrase"])
     if nf["sort"] != "count_desc":
         lbl = {"count_asc": "fewest shipments first",
                "cod_desc": "highest COD first", "cod_asc": "lowest COD first",
