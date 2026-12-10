@@ -4733,7 +4733,8 @@ def api_app_submit():
     ops.touch(u.get("mobile"), state="working", current_lead=sid)
 
     # delivered hua to pincode-wise DP assignment + bridge numbers
-    advance.on_status_changed([sid], status, by=u.get("mobile") or "tc")
+    # ⚠️ (10-Dec) pincode change check bhi har status change par chalta hai
+    hook = advance.on_status_changed([sid], status, by=u.get("mobile") or "tc")
 
     # next lead auto-load (sirf fresh lead - jis par status nahi badla)
     a = leads.assignments()
@@ -4751,7 +4752,8 @@ def api_app_submit():
         break
     return jsonify({"ok": True, "tracking_id": sid, "status": status,
                     "outcome": outcome, "next": nxt,
-                    "remaining": len(_rows)})
+                    "remaining": len(_rows),
+                    "pincode_check": (hook or {}).get("pincode_check") or {}})
 
 
 @app.route("/api/app/status", methods=["POST"])

@@ -1070,6 +1070,10 @@ def auto_assign(shipment_rows, by="admin", use_pincode=True):
             rec["dp"] = _norm_mobile(dp)
             if tc:
                 rec["tc"] = _norm_mobile(tc)
+            # ⚠️ (10-Dec) pincode baseline store karo - status change par
+            #    pincode change detect hoga (core/pinwatch.py).
+            if pin:
+                rec["pincode"] = pin
             rec["at"] = now
             rec["by"] = by
             a[sid] = rec

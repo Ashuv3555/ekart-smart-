@@ -1790,11 +1790,23 @@ def on_status_changed(ids, status, by="system"):
     "delivered"  -> DP ne deliver mark kiya.
     """
     st = str(status or "").strip().lower()
-    if st not in DELIVERED_STATES:
-        return {"ok": True, "skipped": "not a delivered status"}
     ids = [str(i).strip() for i in (ids or []) if str(i).strip()]
     if not ids:
         return {"ok": True, "skipped": "no tracking IDs"}
+    # ⚠️ (10-Dec) PINCODE CHANGE CHECK - HAR status change par (cancel /
+    #    update par pincode badal sakta hai). Agar naya pincode delivery
+    #    boy ke area me nahi hai -> order us DP se HAT jata hai
+    #    (telecaller chalti rehti hai).
+    pin_chk = {}
+    try:
+        from core import pinwatch
+        pin_chk = pinwatch.revalidate(ids, by=by, status=st)
+    except Exception as e:
+        pin_chk = {"ok": False,
+                   "error": "%s: %s" % (type(e).__name__, str(e)[:160])}
+    if st not in DELIVERED_STATES:
+        return {"ok": True, "skipped": "not a delivered status",
+                "pincode_check": pin_chk}
 
     def work():
         try:

@@ -522,6 +522,22 @@ def _phase_multi(st, progress):
             store.reload()
         except Exception:
             pass
+        # ⚠️ (10-Dec) PINCODE CHANGE CHECK - TMS multi-track ne status +
+        #    pincode update kiya hai. Naya pincode DP ke area me nahi hai
+        #    to order delivery boy se hat jana chahiye (user rule).
+        try:
+            from core import pinwatch
+            _pc = pinwatch.revalidate(list(recs.keys()), by="tms-refresh",
+                                      status="", source="tms-refresh")
+            if _pc.get("removed"):
+                st["pincode_changed_removed"] = int(
+                    st.get("pincode_changed_removed") or 0) + int(
+                        _pc.get("removed") or 0)
+                print("[REFRESH] pincode change - %d order(s) delivery boy "
+                      "se hataye" % _pc.get("removed"), flush=True)
+        except Exception as e:
+            print("[REFRESH] pincode check failed: %s"
+                  % str(e)[:140], flush=True)
         print("[REFRESH] multi %d/%d (got %d)"
               % (st["multi_done"], st.get("total") or 0, len(recs)), flush=True)
         if progress:
