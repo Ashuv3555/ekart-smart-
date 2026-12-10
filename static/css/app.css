@@ -131,6 +131,9 @@ kbd{position:absolute;right:11px;top:50%;transform:translateY(-50%);
 .btn.ghost.primary:hover{background:var(--acc2)}
 .btn.sm{padding:6px 11px;font-size:12px}
 .btn:disabled{opacity:.55;cursor:not-allowed}
+/* sortable table headers (Call Reports - asc / desc) */
+.tbl th.sortable{cursor:pointer;user-select:none;white-space:nowrap}
+.tbl th.sortable:hover{color:var(--acc)}
 .icon-btn{background:var(--card);border:1px solid var(--line);color:var(--fg2);
   width:34px;height:34px;border-radius:8px;cursor:pointer;font-size:15px;
   display:grid;place-items:center}

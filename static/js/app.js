@@ -4977,7 +4977,51 @@ const REP_STATUS_LABEL = {
   pending: 'Pending', called: 'Called', confirmed: 'Confirmed',
   delivered: 'Delivered', not_delivered: 'Not Delivered',
   cancelled: 'Cancelled', rto: 'RTO',
+  blank: 'NEW / Blank (dobara calling)',
 };
+
+/* ── ADVANCED FILTERS + SORT (round-15) ─────────────────────────────────
+   ?sort=<field>&dir=asc|desc  +  ?outcome= ?who= ?hub= ?date_from= ?date_to=
+   ───────────────────────────────────────────────────────────────────── */
+const REP_FILTERS = {
+  outcome: '', who: '', hub: '', date_from: '', date_to: '',
+  sort: '', dir: '',
+};
+
+function repFilterParams() {
+  const out = {};
+  Object.keys(REP_FILTERS).forEach(k => {
+    const v = (REP_FILTERS[k] || '').trim();
+    if (v) out[k] = v;
+  });
+  return out;
+}
+
+function repFilterSyncUI() {
+  const set = (id, v) => {
+    const el = $('#' + id);
+    if (el && el.value !== (v || '')) el.value = v || '';
+  };
+  set('repFilterOutcome', REP_FILTERS.outcome);
+  set('repFilterWho', REP_FILTERS.who);
+  set('repFilterHub', REP_FILTERS.hub);
+  set('repFilterFrom', REP_FILTERS.date_from);
+  set('repFilterTo', REP_FILTERS.date_to);
+  set('repSort', REP_FILTERS.sort);
+  const dirEl = $('#repSortDir');
+  if (dirEl) dirEl.value = REP_FILTERS.dir || 'desc';
+  const n = Object.keys(REP_FILTERS).filter(k =>
+    k !== 'sort' && k !== 'dir' && REP_FILTERS[k]).length;
+  const chip = $('#repFilterCount');
+  if (chip) chip.textContent = n ? `${n} filter(s) lage` : '';
+}
+
+function repReload() {
+  ls('reports').page = 1;
+  ls('reports').sel.clear();
+  repFilterSyncUI();
+  loadReports(REP_TAB);
+}
 
 async function repSetStatus(ids, note) {
   const list = (ids || []).filter(x => x);
@@ -4985,10 +5029,15 @@ async function repSetStatus(ids, note) {
   const st = (($('#repStatusSel') || {}).value || '').trim();
   if (!st) { toast('Pehle status choose karo', 'bad'); return false; }
   const lbl = REP_STATUS_LABEL[st] || st;
-  if (!confirm(`${list.length} lead(s) ka status "${lbl}" kar dein?\n\n` +
-    `(Ye hamara status hai - TMS ka delivery/cancellation status alag hai.)`)) {
-    return false;
+  let ask = `${list.length} lead(s) ka status "${lbl}" kar dein?\n\n` +
+    `(Ye hamara status hai - TMS ka delivery/cancellation status alag hai.)`;
+  if (st === 'blank') {
+    ask = `${list.length} lead(s) ka status BLANK kar dein?\n\n` +
+      `Iska matlab: lead ka status hat jayega aur wahi lead\n` +
+      `TELECALLER KE QUEUE ME WAPAS AA JAYEGI (dobara call ho sakti hai).\n` +
+      `(Jo lead deliver ho chuki hai wo blank nahi hogi.)`;
   }
+  if (!confirm(ask)) return false;
   const msg = $('#repStatusMsg');
   if (msg) { msg.className = 'hint'; msg.textContent = 'Saving…'; }
   try {
@@ -5000,11 +5049,15 @@ async function repSetStatus(ids, note) {
       }),
     });
     if (!r.ok) throw new Error(r.error || 'fail');
+    const n = Number(r.updated != null ? r.updated : list.length);
+    const sk = Number(r.skipped || 0);
     if (msg) {
       msg.className = 'hint';
-      msg.textContent = `✓ ${Number(r.updated || list.length)} lead(s) → ${lbl}`;
+      msg.textContent = `✓ ${n.toLocaleString('en-IN')} lead(s) → ${lbl}` +
+        (sk ? ` · ${sk} skip (deliver ho chuki hai)` : '');
     }
-    toast(`${Number(r.updated || list.length)} lead status → ${lbl}`, 'ok');
+    toast(`${n.toLocaleString('en-IN')} lead status → ${lbl}` +
+      (sk ? ` · ${sk} skip` : ''), 'ok');
     loadReports();
     return true;
   } catch (e) {
@@ -5019,31 +5072,58 @@ async function loadReports(tab) {
   const cfg = REP_TABS[REP_TAB];
   const tb = $('#repTbl tbody');
   const withAction = !!cfg.action;
+  // ── sortable headers (click = asc / desc toggle) ─────────────────────
+  const sortKey = REP_FILTERS.sort || '';
+  const sortDir = REP_FILTERS.dir || 'desc';
   $('#repHead').innerHTML =
     '<th class="sel"><input type="checkbox" class="ls-all" data-lskey="reports"></th>' +
     cfg.cols
-      .map(c => `<th class="${c[2] === 'num' ? 'num' : ''}">${esc(c[1])}</th>`).join('') +
+      .map(c => {
+        const cls = c[2] === 'num' ? 'num' : (c[2] || '');
+        const on = sortKey === c[0];
+        const arrow = on ? (sortDir === 'asc' ? ' ↑' : ' ↓') : '';
+        return `<th class="${cls} sortable" data-sort="${esc(c[0])}" ` +
+          `title="Click = sort (ascending / descending)">${esc(c[1])}${arrow}</th>`;
+      }).join('') +
     (withAction ? '<th>Status</th>' : '');
   tb.innerHTML = '<tr><td colspan="10" class="dim pad">Loading…</td></tr>';
   $$('.view [data-rep]').forEach(b =>
     b.classList.toggle('primary', b.dataset.rep === REP_TAB));
   try {
     const q = (($('#repSearch') || {}).value || '').trim();
-    const r = await api(cfg.url + '?' + lsParams('reports', {q: q}));
+    const extra = repFilterParams();
+    if (q) extra.q = q;
+    const r = await api(cfg.url + '?' + lsParams('reports', extra));
     const rows = r.rows || [];
     $('#repSub').textContent =
       `${Number(r.total || 0).toLocaleString('en-IN')} rows · ${REP_TAB} report` +
       (r.stats ? ` · ${r.stats.total_calls || 0} calls by ` +
         `${(r.stats.per_user || []).length} telecallers` : '');
     const sc = r.status_counts || {};
-    const kp = [
-      ['Confirmed', sc.confirmed || 0, 'sent to the delivery boy', 'purple'],
-      ['Delivered', sc.delivered || 0, 'marked delivered', 'ok'],
-      ['Not Delivered', sc.not_delivered || 0, 'call failed', 'warn'],
-      ['Cancelled', sc.cancelled || 0, 'order cancelled', 'bad'],
-      ['Called', sc.called || 0, 'call logged', 'info'],
-      ['Calls', (r.stats && r.stats.total_calls) || 0, 'total attempts', ''],
-    ];
+    // ── TEAM CHANGES tab: apne KPIs (calls / delivery / admin edits) ────
+    let kp;
+    if (REP_TAB === 'changes') {
+      const kindCount = k => rows.filter(x => (x.kind || '') === k).length;
+      const people = new Set(rows.map(x => x.who || '').filter(Boolean));
+      kp = [
+        ['Total changes', Number(r.total || rows.length || 0),
+          'team + admin ke updates', 'info'],
+        ['Calls (TC)', kindCount('call'), 'telecaller ke call logs', 'purple'],
+        ['Delivery (DP)', kindCount('delivery'), 'delivery boy ke updates', 'ok'],
+        ['Status', kindCount('status'), 'lead status change', 'warn'],
+        ['Admin edits', kindCount('status_edit'), 'admin ke correction', 'bad'],
+        ['People', people.size, 'jitne logon ne change kiya', ''],
+      ];
+    } else {
+      kp = [
+        ['Confirmed', sc.confirmed || 0, 'sent to the delivery boy', 'purple'],
+        ['Delivered', sc.delivered || 0, 'marked delivered', 'ok'],
+        ['Not Delivered', sc.not_delivered || 0, 'call failed', 'warn'],
+        ['Cancelled', sc.cancelled || 0, 'order cancelled', 'bad'],
+        ['Called', sc.called || 0, 'call logged', 'info'],
+        ['Calls', (r.stats && r.stats.total_calls) || 0, 'total attempts', ''],
+      ];
+    }
     $('#repKpis').innerHTML = kp.map(c => `
       <div class="kpi ${c[3]}">
         <div class="kpi-label">${esc(c[0])}</div>
@@ -5068,6 +5148,31 @@ async function loadReports(tab) {
     lsSetIds('reports', rows.map(x => x.tracking_id).filter(Boolean));
     lsWireChecks('reports');
     lsPager('reports', r);
+    // ── sortable column headers (ascending / descending) ────────────────
+    $$('#repHead th[data-sort]').forEach(th => th.onclick = () => {
+      const k = th.dataset.sort;
+      if (REP_FILTERS.sort === k) {
+        REP_FILTERS.dir = REP_FILTERS.dir === 'asc' ? 'desc' : 'asc';
+      } else {
+        REP_FILTERS.sort = k;
+        REP_FILTERS.dir = 'asc';
+      }
+      repReload();
+    });
+    // ── "who" filter dropdown - is page ke logon se bharo ───────────────
+    const whoSel = $('#repFilterWho');
+    if (whoSel) {
+      const cur = REP_FILTERS.who;
+      const names = [...new Set(rows.map(x => x.name || x.who || '')
+        .filter(Boolean))].sort();
+      whoSel.innerHTML = '<option value="">— sabhi —</option>' +
+        names.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
+      whoSel.value = cur || '';
+      if (cur && !names.includes(cur)) {
+        whoSel.innerHTML += `<option value="${esc(cur)}">${esc(cur)}</option>`;
+        whoSel.value = cur;
+      }
+    }
     $$('#repTbl tbody tr[data-sid]').forEach(tr => tr.onclick = () =>
       openShipment(tr.dataset.sid));
     $$('#repTbl tbody button[data-rep-set]').forEach(b => b.onclick = ev => {
@@ -9002,6 +9107,43 @@ async function stockGateCleanup() {
     repSearch.oninput = () => {
       clearTimeout(rT);
       rT = setTimeout(() => { ls('reports').page = 1; loadReports(REP_TAB); }, 300);
+    };
+  }
+  // ── ADVANCED FILTERS + SORT (round-15) ───────────────────────────────
+  const repFilterMap = {
+    repFilterOutcome: 'outcome', repFilterWho: 'who', repFilterHub: 'hub',
+    repFilterFrom: 'date_from', repFilterTo: 'date_to',
+  };
+  Object.keys(repFilterMap).forEach(id => {
+    const el = $('#' + id);
+    if (!el) return;
+    const key = repFilterMap[id];
+    el.onchange = () => {
+      REP_FILTERS[key] = (el.value || '').trim();
+      repReload();
+    };
+  });
+  const repSortSel = $('#repSort');
+  if (repSortSel) {
+    repSortSel.onchange = () => {
+      REP_FILTERS.sort = (repSortSel.value || '').trim();
+      if (REP_FILTERS.sort && !REP_FILTERS.dir) REP_FILTERS.dir = 'asc';
+      repReload();
+    };
+  }
+  const repSortDir = $('#repSortDir');
+  if (repSortDir) {
+    repSortDir.onchange = () => {
+      REP_FILTERS.dir = (repSortDir.value || 'desc').trim();
+      repReload();
+    };
+  }
+  const repFilterClear = $('#repFilterClear');
+  if (repFilterClear) {
+    repFilterClear.onclick = () => {
+      Object.keys(REP_FILTERS).forEach(k => { REP_FILTERS[k] = ''; });
+      REP_FILTERS.dir = 'desc';
+      repReload();
     };
   }
   // ── ADMIN: lead status change - BULK (selected rows) ─────────────────

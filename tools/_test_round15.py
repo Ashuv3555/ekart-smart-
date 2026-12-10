@@ -207,9 +207,48 @@ ok("team_changes: role admin", _ed and _ed[0].get("role") == "admin", _ed[:1])
 _only_admin = ops.team_changes(limit=100, kind="status_edit")
 ok("team_changes: kind filter", len(_only_admin) == len(_ed), (len(_only_admin), len(_ed)))
 
+# ═════════════════════════════════════════════════ 2b) STATUS BLANK
+section("2b) ops.clear_status - lead vapis blank (dobara calling)")
+
+ops.set_status("R15BLANK001", status="confirmed", by="1234567891")
+ok("blank: pehle status set hai",
+   (ops.status_map().get("R15BLANK001") or {}).get("status") == "confirmed",
+   ops.status_map().get("R15BLANK001"))
+rb = ops.clear_status("R15BLANK001", by="admin1", note="dobara calling",
+                       admin=True)
+ok("blank: ok", rb.get("ok") is True, rb)
+ok("blank: previous status bataya", rb.get("previous") == "confirmed", rb)
+ok("blank: status_map se entry hat gayi",
+   "R15BLANK001" not in ops.status_map(), list(ops.status_map())[:6])
+_aud = json.load(io.open(ops.AUDIT_FILE, encoding="utf-8"))
+_cl = [c for c in (_aud.get("changes") or []) if c.get("kind") == "status_clear"]
+ok("blank: audit me status_clear", len(_cl) == 1, len(_cl))
+ok("blank: audit me from_status",
+   _cl and _cl[0].get("from_status") == "confirmed", _cl[:1])
+
+# delivered lead blank nahi hoti (safety) - force se hoti hai
+try:
+    from core import delivery
+    delivery.record_delivery("R15BLANK002", by="1234567893",
+                              customer_name="Test Customer", cod_amount=99)
+except Exception as _e:
+    print("    (delivery mock skip: %s)" % _e)
+ops.set_status("R15BLANK002", status="delivered", by="1234567893")
+_rd = ops.clear_status("R15BLANK002", by="admin1", admin=True)
+ok("blank: DELIVER hui lead block hoti hai", _rd.get("ok") is False, _rd)
+ok("blank: block hone par status nahi hatta",
+   (ops.status_map().get("R15BLANK002") or {}).get("status") == "delivered",
+   ops.status_map().get("R15BLANK002"))
+_rd2 = ops.clear_status("R15BLANK002", by="admin1", admin=True, force=True)
+ok("blank: force se deliver lead bhi blank hoti hai", _rd2.get("ok") is True, _rd2)
+
+_rows2 = ops.team_changes(limit=500)
+ok("team_changes: status_clear row dikhta hai",
+   any(x.get("kind") == "status_clear" for x in _rows2),
+   sorted(set([x.get("kind") for x in _rows2])))
+
 # ═════════════════════════════════════════════════ 3) TMS SEPARATION
 section("3) status separation - TMS status vs HAMARA status")
-
 _rec = ops.status_map().get("R15LEAD001") or {}
 _bad = [k for k in _rec if k in ("shipment_status", "tms_status", "tms",
                                  "shipment_state", "ekart_status")]
@@ -284,6 +323,28 @@ for _i in ("R15HTTP002", "R15HTTP003", "R15HTTP004"):
 r = _c.post("/api/lead-status", json={"ids": [], "status": "called"})
 ok("lead-status bina ids -> 400", r.status_code == 400, r.status_code)
 
+# ── STATUS BLANK (dobara calling) ───────────────────────────────────────
+ops.set_status("R15HTTPBLANK", status="confirmed", by="1234567891")
+r = _c.post("/api/lead-status", json={"ids": ["R15HTTPBLANK"], "status": "blank",
+                                      "note": "dobara call karo"})
+_j = r.get_json() or {}
+ok("lead-status blank -> 200", r.status_code == 200, r.status_code)
+ok("lead-status blank -> updated=1", int(_j.get("updated") or 0) == 1, _j)
+ok("lead-status blank -> status hat gaya",
+   "R15HTTPBLANK" not in ops.status_map(), list(ops.status_map())[:8])
+ok("lead-status blank -> message", "blank" in (j2 := (_j.get("message") or "")).lower(), j2)
+
+# blank bulk
+for _i in ("R15HTTPBL1", "R15HTTPBL2"):
+    ops.set_status(_i, status="not_delivered", by="1234567891")
+r = _c.post("/api/lead-status", json={"ids": ["R15HTTPBL1", "R15HTTPBL2"],
+                                      "status": "blank"})
+_j = r.get_json() or {}
+ok("lead-status blank bulk -> updated=2", int(_j.get("updated") or 0) == 2, _j)
+ok("lead-status blank bulk -> dono hat gaye",
+   ("R15HTTPBL1" not in ops.status_map())
+   and ("R15HTTPBL2" not in ops.status_map()), list(ops.status_map())[:8])
+
 r = _c.get("/api/team-changes?limit=50")
 ok("team-changes admin -> 200", r.status_code == 200, r.status_code)
 _j = r.get_json() or {}
@@ -292,6 +353,60 @@ ok("team-changes me admin edit dikhta hai",
    any(x.get("kind") == "status_edit" for x in (_j.get("rows") or [])), _j.get("count"))
 ok("team-changes note: TMS alag hai",
    "alag" in (j_note := (_j.get("note") or "")).lower(), j_note)
+
+# ═════════════════════════════════════════════════ 4b) SORT + FILTERS
+section("4b) Call Reports - advanced filters + asc/desc sort")
+
+ops.log_call("R15SORT002", by="1234567891", name="TC Ram",
+             feedback="Busy", outcome="not_delivered")
+ops.log_call("R15SORT003", by="1234567892", name="TC Shyam",
+             feedback="Wrong Number", outcome="wrong_number")
+ops.log_call("R15SORT001", by="1234567891", name="TC Ram",
+             feedback="Confirmed", outcome="confirmed")
+
+r = _c.get("/api/calls?per_page=50&sort=tracking_id&dir=asc")
+_j = r.get_json() or {}
+_ids = [x.get("tracking_id") for x in (_j.get("rows") or [])]
+ok("sort asc: tracking_id ascending", _ids == sorted(_ids), _ids[:6])
+ok("sort: response me sort/dir bataya",
+   _j.get("sort") == "tracking_id" and _j.get("dir") == "asc", _j.get("sort"))
+
+r = _c.get("/api/calls?per_page=50&sort=tracking_id&dir=desc")
+_j = r.get_json() or {}
+_ids2 = [x.get("tracking_id") for x in (_j.get("rows") or [])]
+ok("sort desc: tracking_id descending", _ids2 == sorted(_ids2, reverse=True),
+   _ids2[:6])
+
+r = _c.get("/api/calls?per_page=50&outcome=confirmed")
+_j = r.get_json() or {}
+_rows = _j.get("rows") or []
+ok("filter outcome=confirmed", _rows and all(
+    (x.get("outcome") or "") == "confirmed" for x in _rows),
+    [x.get("outcome") for x in _rows])
+ok("filter outcome: wrong_number alag",
+   all((x.get("outcome") or "") != "wrong_number" for x in _rows), _rows[:2])
+
+r = _c.get("/api/calls?per_page=50&who=" + "TC%20Shyam")
+_j = r.get_json() or {}
+_rows = _j.get("rows") or []
+ok("filter who=TC Shyam", _rows and all(
+    (x.get("name") or "") == "TC Shyam" for x in _rows),
+    [(x.get("name"), x.get("by")) for x in _rows])
+
+r = _c.get("/api/calls?per_page=50&date_from=2000-01-01&date_to=2000-01-02")
+_j = r.get_json() or {}
+ok("filter date range (future range = 0 rows)", int(_j.get("total") or 0) == 0,
+   _j.get("total"))
+
+r = _c.get("/api/team-changes?per_page=50&sort=at&dir=asc")
+_j = r.get_json() or {}
+_ats = [x.get("at") or "" for x in (_j.get("rows") or [])]
+ok("team-changes sort asc", _ats == sorted(_ats), _ats[:4])
+r = _c.get("/api/team-changes?per_page=50&kind=status_clear")
+_j = r.get_json() or {}
+ok("team-changes kind=status_clear filter",
+   all((x.get("kind") or "") == "status_clear" for x in (_j.get("rows") or [])),
+   [x.get("kind") for x in (_j.get("rows") or [])][:5])
 
 # ═════════════════════════════════════════════════ 5) FRONTEND WIRING
 section("5) frontend wiring - Call Reports + bags_creator card")
@@ -303,6 +418,11 @@ ok("app.js: bulk apply button", "repStatusApply" in _js)
 ok("app.js: team-changes report tab", "changes: {" in _js and "/api/team-changes" in _js)
 ok("app.js: bags_creator auto skip KPI", "Auto skip" in _js)
 ok("app.js: bags_creator start me skip count", "skipped_shipped" in _js)
+ok("app.js: blank status handling", "blank" in _js and "dobara calling" in _js)
+ok("app.js: sortable headers", "data-sort" in _js and "sortable" in _js)
+ok("app.js: advanced filter params", all(x in _js for x in (
+    "repFilterOutcome", "repFilterWho", "repFilterHub",
+    "repFilterFrom", "repFilterTo", "repSortDir")))
 
 _html = io.open(os.path.join(BASE, "templates", "index.html"), encoding="utf-8").read()
 ok("index.html: status select", 'id="repStatusSel"' in _html)
@@ -310,6 +430,12 @@ ok("index.html: bulk apply button", 'id="repStatusApply"' in _html)
 ok("index.html: team changes tab", "Team changes" in _html)
 ok("index.html: TMS alag ka warning", "TMS ka delivery" in _html)
 ok("index.html: bags_creator auto skip note", "Auto skip" in _html)
+ok("index.html: blank option (dobara calling)", 'value="blank"' in _html)
+ok("index.html: advanced filter controls", all(x in _html for x in (
+    'id="repFilterOutcome"', 'id="repFilterWho"', 'id="repFilterFrom"',
+    'id="repFilterTo"', 'id="repFilterHub"', 'id="repSort"',
+    'id="repSortDir"', 'id="repFilterClear"')))
+ok("index.html: NEW / blank label", "NEW / Blank" in _html)
 
 # ═════════════════════════════════════════════════ 6) TC APP (static)
 section("6) TeleCaller app - NEXT LEAD + AUTO DIAL")

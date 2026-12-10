@@ -386,12 +386,14 @@ def team_changes(limit=100, kind="", role=""):
             if not isinstance(e, dict):
                 continue
             nm = e.get("name") or e.get("by") or "admin"
+            _kind = e.get("kind") or "status_edit"
             rows.append({
-                "at": e.get("at") or "", "kind": "status_edit",
+                "at": e.get("at") or "", "kind": _kind,
                 "tracking_id": e.get("tracking_id") or "",
                 "who": nm, "by": e.get("by") or "",
                 "role": "admin",
-                "change": e.get("to_status") or "",
+                "change": (e.get("to_status") or "") if _kind != "status_clear"
+                          else "blank",
                 "detail": e.get("note") or "",
                 "from_status": e.get("from_status") or "",
                 "to_status": e.get("to_status") or "",
@@ -478,6 +480,60 @@ def set_status(tracking_id, status=STATUS_CALLED, outcome="", by="",
             "outcome": rec["outcome"], "note": rec["note"],
         })
     return {"ok": True, "status": rec, "previous": old.get("status") or ""}
+
+
+def clear_status(tracking_id, by="", note="", admin=False, force=False):
+    """Lead ka status BLANK kar do (dobara calling ke liye).
+
+    ⚠️ USER RULE (11-Dec): "STATUS VAPIS BLANK KARNA HO TOH USKA BHI DEKH
+       LENA - LEAD KO VAPIS BLANK KARNA HO TOH TAAKI DUBARA CALLING HO
+       SAKE SAME LEAD PR JO DELIVER NAHI HUI HAI".
+
+    Status entry hatane se lead TC ke "fresh leads" queue me wapas aa
+    jaati hai (app me: `_tc_lead_is_fresh` -> no status = fresh), to
+    telecaller usi lead par dobara call kar sakta hai.
+
+    SAFETY: agar lead DELIVER ho chuki hai (hamara delivery record) to
+    blank nahi hota - warna deliver ki hui order dobara call ho jaati.
+    Admin "force" se override kar sakta hai.
+    """
+    sid = str(tracking_id or "").strip()
+    if not sid:
+        return {"ok": False, "error": "tracking id is required"}
+    old = get_status(sid)
+    if not force:
+        try:
+            from core import delivery
+            d = delivery.get(sid) or {}
+            if (d.get("status") or "") == delivery.STATUS_DELIVERED:
+                return {"ok": False,
+                        "error": "ye lead DELIVER ho chuki hai - status blank "
+                                 "nahi kar sakte (force se kar sakte ho)"}
+        except Exception:
+            pass
+    with _lock:
+        data = _read(STATUS_FILE, {})
+        m = data.get("status") or {}
+        existed = m.pop(sid, None) is not None
+        data["status"] = m
+        data["count"] = len(m)
+        data["updated"] = _stamp()
+        _write(STATUS_FILE, data)
+    if admin:
+        _audit_append({
+            "at": _stamp(), "kind": "status_clear",
+            "tracking_id": sid,
+            "by": _s(by), "name": "",
+            "from_status": (old or {}).get("status") or "",
+            "to_status": "",
+            "from_outcome": (old or {}).get("outcome") or "",
+            "to_outcome": "",
+            "note": _s(note),
+        })
+    return {"ok": True, "cleared": existed,
+            "previous": (old or {}).get("status") or "",
+            "message": "Lead ka status blank ho gaya - dobara calling ho "
+                       "sakti hai."}
 
 
 def status_counts():

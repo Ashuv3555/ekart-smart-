@@ -712,6 +712,73 @@ def _paginate(rows, default_per=50, max_per=500):
             "pages": pages, "rows": rows[start:start + per_page]}
 
 
+# ── REPORT ADVANCED FILTERS + SORT (round-15, Call Reports) ──────────────
+def _report_filters(rows, who_fields=("name", "by", "who"),
+                    outcome_fields=("outcome", "status", "lead_status",
+                                    "change", "source"),
+                    at_fields=("at", "delivered_at", "failed_at", "updated",
+                               "published")):
+    """Advanced filters (server side) - Call Reports ke sab endpoints.
+
+    ?who=      - telecaller / delivery boy / admin (naam ya mobile)
+    ?outcome=  - status / outcome (called, confirmed, delivered, ...)
+    ?hub=      - hub name (substring)
+    ?date_from= / ?date_to= - IST date range (YYYY-MM-DD)
+    """
+    a = request.args
+    who = (a.get("who") or "").strip().lower()
+    if who:
+        rows = [r for r in rows
+                if any(who == str(r.get(f) or "").strip().lower()
+                       for f in who_fields)]
+    out = (a.get("outcome") or "").strip().lower()
+    if out:
+        rows = [r for r in rows
+                if any(out == str(r.get(f) or "").strip().lower()
+                       for f in outcome_fields)]
+    hub = (a.get("hub") or "").strip().lower()
+    if hub:
+        rows = [r for r in rows
+                if hub in str(r.get("hub") or "").strip().lower()]
+    df = (a.get("date_from") or "").strip()[:10]
+    dt = (a.get("date_to") or "").strip()[:10]
+    if df or dt:
+        def _dates(r):
+            out = []
+            for f in at_fields:
+                d = str(r.get(f) or "").strip()[:10]
+                if d:
+                    out.append(d)
+            return out
+        if df:
+            rows = [r for r in rows
+                    if any(d >= df for d in _dates(r))]
+        if dt:
+            rows = [r for r in rows
+                    if any(d <= dt for d in _dates(r))]
+    return rows
+
+
+def _report_sort(rows):
+    """?sort=<field>&dir=asc|desc  (num / date / text - sab supported)."""
+    a = request.args
+    key = (a.get("sort") or "").strip()
+    if not key:
+        return rows
+    dirn = "asc" if (a.get("dir") or "").strip().lower() == "asc" else "desc"
+
+    def _k(r):
+        v = r.get(key)
+        if v is None or v == "":
+            return (2, "", 0.0)
+        try:
+            return (0, "", float(v))
+        except Exception:
+            return (1, str(v).strip().lower(), 0.0)
+
+    return sorted(rows, key=_k, reverse=(dirn == "desc"))
+
+
 # default searchable fields (har endpoint apne fields de sakta hai)
 _DEFAULT_SEARCH_FIELDS = ("shipment_id", "tracking_id", "item", "item_names",
                           "hub", "delivery_hub", "bag_id", "dp", "dp_name",
@@ -4032,11 +4099,16 @@ def api_calls():
             if not store.is_excluded(r.get("tracking_id"))]
     rows = _filter_rows(rows, ("tracking_id", "feedback", "by", "name",
                                "outcome", "hub", "item"))
+    rows = _report_filters(rows, who_fields=("name", "by"),
+                            outcome_fields=("outcome",))
+    rows = _report_sort(rows)
     if limit and limit > 0:
         rows = rows[:limit]
     pg = _paginate(rows)
     pg["stats"] = ops.call_stats()
     pg["status_counts"] = ops.status_counts()
+    pg["sort"] = request.args.get("sort") or ""
+    pg["dir"] = request.args.get("dir") or ""
     return jsonify(pg)
 
 
@@ -4070,9 +4142,14 @@ def api_calls_summary():
     rows.sort(key=lambda r: (-r["calls"], r["tracking_id"]))
     rows = _filter_rows(rows, ("tracking_id", "item", "hub", "lead_status",
                                "name", "by", "feedback"))
+    rows = _report_filters(rows, who_fields=("name", "by"),
+                            outcome_fields=("lead_status", "outcome"))
+    rows = _report_sort(rows)
     pg = _paginate(rows)
     pg["stats"] = ops.call_stats()
     pg["status_counts"] = ops.status_counts()
+    pg["sort"] = request.args.get("sort") or ""
+    pg["dir"] = request.args.get("dir") or ""
     return jsonify(pg)
 
 
@@ -4109,11 +4186,16 @@ def api_delivered():
     rows.sort(key=lambda r: str(r.get("tracking_id")))
     rows = _filter_rows(rows, ("tracking_id", "item", "hub", "source",
                                "marked_by", "marked_by_name", "feedback"))
+    rows = _report_filters(rows, who_fields=("marked_by_name", "marked_by"),
+                            outcome_fields=("source", "status_group"))
+    rows = _report_sort(rows)
     pg = _paginate(rows)
     pg["status_counts"] = ops.status_counts()
     pg["stats"] = ops.call_stats()
     pg["app_marked"] = sum(1 for r in rows if r["source"] == "app")
     pg["tms_marked"] = sum(1 for r in rows if r["source"] == "tms")
+    pg["sort"] = request.args.get("sort") or ""
+    pg["dir"] = request.args.get("dir") or ""
     return jsonify(pg)
 
 
@@ -4149,9 +4231,15 @@ def api_cancelled():
     rows.sort(key=lambda r: str(r.get("tracking_id")))
     rows = _filter_rows(rows, ("tracking_id", "item", "hub", "cancelled_by",
                                "cancelled_by_name", "note", "feedback"))
+    rows = _report_filters(rows, who_fields=("cancelled_by_name",
+                                              "cancelled_by"),
+                            outcome_fields=("status", "status_group"))
+    rows = _report_sort(rows)
     pg = _paginate(rows)
     pg["status_counts"] = ops.status_counts()
     pg["stats"] = ops.call_stats()
+    pg["sort"] = request.args.get("sort") or ""
+    pg["dir"] = request.args.get("dir") or ""
     return jsonify(pg)
 
 
@@ -4198,9 +4286,15 @@ def api_confirmed():
     rows = _filter_rows(rows, ("tracking_id", "item", "hub", "dp", "dp_name",
                                "tc", "tc_name", "confirmed_by",
                                "confirmed_by_name", "feedback"))
+    rows = _report_filters(rows, who_fields=("confirmed_by_name",
+                                              "confirmed_by", "tc_name", "tc"),
+                            outcome_fields=("status", "status_group"))
+    rows = _report_sort(rows)
     pg = _paginate(rows)
     pg["status_counts"] = ops.status_counts()
     pg["stats"] = ops.call_stats()
+    pg["sort"] = request.args.get("sort") or ""
+    pg["dir"] = request.args.get("dir") or ""
     return jsonify(pg)
 
 
@@ -4300,7 +4394,11 @@ def api_lead_status():
        badalta. Isliye fake / mistaken change ko theek karna safe hai.
 
     Body: {"ids": ["id1", ...], "status": "confirmed", "outcome": "",
-           "note": "", "by": "", "name": ""}
+           "note": "", "by": "", "name": "", "force": false}
+
+    ⚠️ status = "blank" -> lead ka status HATA do (dobara calling ke liye).
+       Lead TC ke queue me wapas aa jaati hai. Jo lead DELIVER ho chuki
+       hai use blank nahi karte (force se admin override kar sakta hai).
     """
     p = request.get_json(silent=True) or {}
     ids = _split_ids(p.get("ids"))
@@ -4309,7 +4407,28 @@ def api_lead_status():
     st = (p.get("status") or ops.STATUS_CALLED).lower()
     admin_id = session.get("admin_id") or "admin"
     by = p.get("by") or admin_id
+    force = bool(p.get("force"))
     out = []
+    if st in ("blank", "clear", "reset", "none", "empty"):
+        # ── STATUS BLANK (dobara calling) ───────────────────────────────
+        for sid in ids:
+            r = ops.clear_status(sid, by=by, note=p.get("note") or "",
+                                 admin=True, force=force)
+            out.append({"tracking_id": sid,
+                        "status": "" if r.get("ok") else "error",
+                        "previous": r.get("previous") or "",
+                        "cleared": bool(r.get("cleared")),
+                        "error": r.get("error") or ""})
+        _bad = [o for o in out if o.get("error")]
+        return jsonify({
+            "ok": not _bad,
+            "updated": len(out) - len(_bad),
+            "skipped": len(_bad),
+            "status": "blank",
+            "rows": out,
+            "message": ("%d lead ka status blank ho gaya - dobara calling ho "
+                        "sakti hai." % (len(out) - len(_bad))),
+        })
     for sid in ids:
         r = ops.set_status(sid, st, outcome=p.get("outcome") or "",
                            by=by,
@@ -4357,6 +4476,10 @@ def api_team_changes():
                                  ("tracking_id", "who", "change", "detail",
                                   "role", "kind")).lower()
         rows = [r for r in rows if _hit(r)]
+    rows = _report_filters(rows, who_fields=("who", "by"),
+                            outcome_fields=("change", "kind", "role"),
+                            at_fields=("at",))
+    rows = _report_sort(rows)
     total = len(rows)
     pages = max(1, (total + per_page - 1) // per_page)
     if page > pages:
@@ -4365,6 +4488,8 @@ def api_team_changes():
     return jsonify({"ok": True, "rows": rows, "count": len(rows),
                     "total": total, "page": page, "pages": pages,
                     "per_page": per_page,
+                    "sort": request.args.get("sort") or "",
+                    "dir": request.args.get("dir") or "",
                     "note": "Ye HAMARE team ke updates hain - TMS ka "
                             "delivery/cancellation status alag hai."})
 
