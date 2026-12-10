@@ -255,7 +255,7 @@ def _order_date(s):
 
     TMS me 'order created at' hota hi nahi - closest fields:
       first_receive_time  (order network me aaya)
-      latest_update_time  (last status update)
+      latest_update_time  (last status update / movement)
       promise_date        (delivery promise)
     Pehla available field use hota hai; koi nahi to '' (range me chhootega).
     """
@@ -264,7 +264,6 @@ def _order_date(s):
         if len(v) >= 10:
             return v[:10]
     return ""
-
 
 def _shipment_index():
     """shipment_id -> {name, price, pincode, hub, at}"""
@@ -396,7 +395,10 @@ def dashboard(rng="7d", dp_filter=""):
         if isinstance(rec, dict) and str(rec.get("status") or "") == "delivered":
             delivered_ids.add(str(sid))
     for sid, s in ship.items():
-        if not _in_range(s.get("at"), start):
+        # order range me aaya (first_receive_time) YA us period me koi
+        # movement hua (latest_update_time) -> dono "is period ka order"
+        if start and not (_in_range(s.get("at"), start)
+                          or _in_range(s.get("updated_at"), start)):
             continue
         price = s.get("price") or 0
         sales_total += price
