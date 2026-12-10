@@ -4160,7 +4160,8 @@ def api_calls_summary():
             "item": s.get("item_names"),
             "hub": s.get("delivery_hub"),
             "cod": s.get("total_price"),
-            "status_group": s.get("status_group"),
+            # ⚠️ status_group bhi ab HAMARA status (TMS ka nahi)
+            "status_group": rec.get("status") or "called",
             "calls": len(lst),
             "lead_status": rec.get("status") or "called",
             # filter_status = HAMARA lead status (TMS status_group alag hai)
@@ -4187,51 +4188,120 @@ def api_calls_summary():
 
 @app.route("/api/delivered")
 def api_delivered():
-    """Delivered tracking ID list (TMS + app se mark kiye gaye)."""
+    """DELIVERED list - SIRF HAMARE team ka mark (delivery boy / telecaller).
+
+    ⚠️ USER RULE (11-Dec): "Call Reports - Delivery & Cancellation DELIVERED
+       LIST MAI MARKED BY TMS AA RAHA HAI JO KI NAHI CHAIYE HUME ... CALL
+       REPORTS MAI SIRF STATUS HUMARA AYEGA DELIVERY AND TELECALLER TEAM KA"
+       -> TMS ke according delivered orders YAHAN list me NAHI aate.
+       TMS ka shipment status ALAG jagah hai (shipment view + "Refresh all
+       shipment statuses") - wo kabhi hamare status me mix nahi hota.
+
+    Source of truth (hamare hi records):
+      * delivery.json  -> delivery boy ka POD mark (status=delivered)
+      * lead_status.json -> telecaller / admin ka status=delivered
+    """
     store.load()
     sm = ops.status_map()
     cm = ops.calls_map()
-    rows = []
-    for s in store.all_shipments():
-        sid = s.get("shipment_id")
-        rec = sm.get(sid) or {}
-        app_delivered = rec.get("status") == ops.STATUS_DELIVERED
-        tms_delivered = str(s.get("is_delivered") or "").upper() == "YES"
-        if not (app_delivered or tms_delivered):
-            continue
+    mem = {m["mobile"]: m for m in leads.team()}
+    try:
+        from core import delivery as _delivery
+        drecs = _delivery._all() or {}
+        _del_st = _delivery.STATUS_DELIVERED
+    except Exception:
+        drecs = {}
+        _del_st = "delivered"
+    rows = {}
+
+    def _base(sid):
+        s = store.get_full(sid) or {}
         lst = cm.get(sid) or []
         last = lst[-1] if lst else {}
-        rows.append({
+        return s, lst, last
+
+    # ── 1) HAMARA delivery boy (POD mark - delivery.json) ────────────────
+    for sid, d in drecs.items():
+        if (d.get("status") or "") != _del_st:
+            continue
+        by = str(d.get("by") or "").strip()
+        who = mem.get(by) or {}
+        s, lst, last = _base(sid)
+        rows[sid] = {
             "tracking_id": sid,
             "item": s.get("item_names"),
             "hub": s.get("delivery_hub"),
-            "cod": s.get("total_price"),
-            "status": s.get("status"),
-            "status_group": s.get("status_group"),
-            "source": "app" if app_delivered else "tms",
-            # filter_status = HAMARA status (app-marked) ya delivered (TMS)
-            # ⚠️ TMS ka status/status_group ALAG hai - kabhi filter me mix nahi
-            "filter_status": rec.get("status") or ("delivered"
-                                                   if tms_delivered else ""),
-            "marked_by": rec.get("by") or "",
-            "marked_by_name": rec.get("name") or "",
-            "at": rec.get("at") or s.get("latest_update_time") or "",
+            "pincode": s.get("delivery_pincode"),
+            "cod": s.get("total_price") if s.get("total_price") is not None
+                   else d.get("cod_amount"),
+            # ⚠️ "status" = HAMARA status (TMS ka nahi)
+            "status": ops.STATUS_DELIVERED,
+            "filter_status": ops.STATUS_DELIVERED,
+            "source": "Delivery boy",
+            "marked_by": by,
+            "marked_by_name": who.get("name") or by,
+            "at": d.get("delivered_at") or d.get("updated") or "",
+            "note": d.get("note") or "",
             "calls": len(lst),
             "feedback": last.get("feedback") or "",
-        })
-    rows.sort(key=lambda r: str(r.get("tracking_id")))
-    rows = _filter_rows(rows, ("tracking_id", "item", "hub", "source",
-                               "marked_by", "marked_by_name", "feedback"))
+            # TMS status sirf info ke liye (list me dikhata nahi)
+            "tms_status": s.get("status") or "",
+        }
+
+    # ── 2) HAMARA telecaller / admin (lead_status.json) ───────────────────
+    for sid, rec in sm.items():
+        if (rec.get("status") or "") != ops.STATUS_DELIVERED:
+            continue
+        if sid in rows:
+            continue
+        by = str(rec.get("by") or "").strip()
+        who = mem.get(by) or {}
+        role = str(who.get("role") or "").lower()
+        s, lst, last = _base(sid)
+        if role == "dp":
+            src = "Delivery boy"
+        elif role == "tc":
+            src = "Telecaller"
+        elif rec.get("edited_by"):
+            src = "Admin"
+        else:
+            src = "Team"
+        rows[sid] = {
+            "tracking_id": sid,
+            "item": s.get("item_names"),
+            "hub": s.get("delivery_hub"),
+            "pincode": s.get("delivery_pincode"),
+            "cod": s.get("total_price"),
+            "status": ops.STATUS_DELIVERED,
+            "filter_status": ops.STATUS_DELIVERED,
+            "source": src,
+            "marked_by": by,
+            "marked_by_name": who.get("name") or rec.get("name") or by,
+            "at": rec.get("at") or "",
+            "note": rec.get("note") or "",
+            "calls": len(lst),
+            "feedback": last.get("feedback") or "",
+            "tms_status": s.get("status") or "",
+        }
+
+    out = list(rows.values())
+    out.sort(key=lambda r: str(r.get("tracking_id")))
+    rows = _filter_rows(out, ("tracking_id", "item", "hub", "source",
+                              "marked_by", "marked_by_name", "feedback",
+                              "note"))
     rows = _report_filters(rows, who_fields=("marked_by_name", "marked_by"),
                             outcome_fields=("filter_status",))
     rows = _report_sort(rows)
     pg = _paginate(rows)
     pg["status_counts"] = ops.status_counts()
     pg["stats"] = ops.call_stats()
-    pg["app_marked"] = sum(1 for r in rows if r["source"] == "app")
-    pg["tms_marked"] = sum(1 for r in rows if r["source"] == "tms")
+    pg["by_dp"] = sum(1 for r in rows if r["source"] == "Delivery boy")
+    pg["by_tc"] = sum(1 for r in rows if r["source"] == "Telecaller")
+    pg["by_admin"] = sum(1 for r in rows if r["source"] == "Admin")
     pg["sort"] = request.args.get("sort") or ""
     pg["dir"] = request.args.get("dir") or ""
+    pg["note"] = ("Ye list sirf HAMARE team ka hai (delivery boy / telecaller "
+                  "/ admin). TMS ke according delivered orders isme nahi hain.")
     return jsonify(pg)
 
 
@@ -4255,11 +4325,8 @@ def api_cancelled():
             "item": s.get("item_names"),
             "hub": s.get("delivery_hub"),
             "cod": s.get("total_price"),
-            "status": s.get("status"),
-            "status_group": s.get("status_group"),
-            "cancelled_by": rec.get("by") or "",
-            "cancelled_by_name": rec.get("name") or "",
-            # filter_status = HAMARA status (cancelled) - TMS status alag
+            # ⚠️ "status" = HAMARA status (cancelled) - TMS ka nahi
+            "status": ops.STATUS_CANCELLED,
             "filter_status": rec.get("status") or ops.STATUS_CANCELLED,
             "at": rec.get("at") or "",
             "note": rec.get("note") or "",
@@ -4307,8 +4374,8 @@ def api_confirmed():
             "hub": s.get("delivery_hub"),
             "pincode": s.get("delivery_pincode"),
             "cod": s.get("total_price"),
-            "status": s.get("status"),
-            "status_group": s.get("status_group"),
+            # ⚠️ "status" = HAMARA status (confirmed) - TMS ka nahi
+            "status": ops.STATUS_CONFIRMED,
             "confirmed_by": rec.get("by") or "",
             "confirmed_by_name": rec.get("name") or "",
             # filter_status = HAMARA status (confirmed) - TMS status alag

@@ -496,6 +496,66 @@ ok("delivered tab: outcome=not_delivered filter alag",
    [(x.get("filter_status"), x.get("source"))
     for x in (_j.get("rows") or [])][:4])
 
+# ── (11-Dec) DELIVERED LIST = SIRF HAMARE TEAM (TMS rows nahi) ──────────
+try:
+    from core import leads as _leads_t
+    _leads_t.add_member("TC Ram", "1234567891", role="tc")
+    _leads_t.add_member("DP Shyam", "1234567893", role="dp")
+except Exception as _e:
+    print("    (team mock skip: %s)" % _e)
+try:
+    from core import delivery as _dl
+    _dl.record_delivery("R15OURDEL", by="1234567893",
+                         customer_name="Test Customer", cod_amount=99)
+except Exception as _e:
+    print("    (delivery mock skip: %s)" % _e)
+ops.set_status("R15TCDEL", status="delivered", by="1234567891",
+               name="TC Ram")
+r = _c.get("/api/delivered?per_page=50")
+_j = r.get_json() or {}
+_rows = _j.get("rows") or []
+_srcs = [x.get("source") for x in _rows]
+ok("delivered list: koi 'tms' source nahi", "tms" not in _srcs, _srcs[:6])
+ok("delivered list: koi 'app' source nahi (human label chahiye)",
+   "app" not in _srcs, _srcs[:6])
+ok("delivered list: hamare DP ka mark dikhta hai",
+   any(x.get("tracking_id") == "R15OURDEL" and
+       x.get("source") == "Delivery boy" for x in _rows),
+   [(x.get("tracking_id"), x.get("source")) for x in _rows][:6])
+ok("delivered list: hamare TC ka status bhi dikhta hai",
+   any(x.get("tracking_id") == "R15TCDEL" and
+       x.get("source") == "Telecaller" for x in _rows),
+   [(x.get("tracking_id"), x.get("source")) for x in _rows][:6])
+ok("delivered list: status column HAMARA status hai (delivered)",
+   all((x.get("status") or "") == "delivered" for x in _rows),
+   [(x.get("tracking_id"), x.get("status")) for x in _rows][:6])
+ok("delivered list: note - sirf hamare team",
+   "HAMARE" in (j_note2 := (_j.get("note") or "")), j_note2)
+
+# cancelled + confirmed tabs bhi HAMARA status dikhayein
+ops.set_status("R15OURCAN", status="cancelled", by="1234567891",
+               name="TC Ram")
+r = _c.get("/api/cancelled?per_page=50")
+_j = r.get_json() or {}
+_rows = _j.get("rows") or []
+ok("cancelled list: status = HAMARA status (cancelled)",
+   all((x.get("status") or "") == "cancelled" for x in _rows),
+   [(x.get("tracking_id"), x.get("status")) for x in _rows][:4])
+ok("cancelled list: TMS status_group nahi",
+   all("status_group" not in x for x in _rows),
+   list((_rows or [{}])[0].keys())[:8])
+ops.set_status("R15OURCONF", status="confirmed", by="1234567891",
+               name="TC Ram")
+r = _c.get("/api/confirmed?per_page=50")
+_j = r.get_json() or {}
+_rows = _j.get("rows") or []
+ok("confirmed list: status = HAMARA status (confirmed)",
+   all((x.get("status") or "") == "confirmed" for x in _rows),
+   [(x.get("tracking_id"), x.get("status")) for x in _rows][:4])
+ok("confirmed list: TMS status_group nahi",
+   all("status_group" not in x for x in _rows),
+   list((_rows or [{}])[0].keys())[:8])
+
 # ── HIDE delivered + cancelled (button) ──────────────────────────────────
 ops.log_call("R15HIDEC", by="1234567891", name="TC Ram",
              feedback="Cancel kiya", outcome="cancelled")
@@ -597,6 +657,10 @@ ok("index.html: select all filtered button", 'id="repSelectAll"' in _html)
 ok("index.html: hide delivered+cancelled button", 'id="repHideDone"' in _html
    and "Hide delivered + cancelled" in _html)
 ok("index.html: leads board hide button", 'id="leadHideDone"' in _html)
+ok("app.js: delivered tab - Our status column", "'status', 'Our status'" in _js)
+ok("app.js: delivered tab - human 'Marked by' label",
+   "'source', 'Marked by'" in _js and "'marked_by_name', 'Who'" in _js)
+ok("app.js: status column friendly label", "REP_STATUS_LABEL[v]" in _js)
 
 # ═════════════════════════════════════════════════ 6) TC APP (static)
 section("6) TeleCaller app - NEXT LEAD + AUTO DIAL")

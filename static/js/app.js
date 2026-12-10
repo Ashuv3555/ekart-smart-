@@ -4921,6 +4921,7 @@ const REP_TABS = {
     action: true,
     cols: [
       ['tracking_id', 'Tracking ID', 'mono'],
+      ['status', 'Our status', ''],
       ['hub', 'Hub', ''],
       ['pincode', 'Pincode', 'mono'],
       ['dp_name', 'Delivery boy', ''],
@@ -4936,8 +4937,9 @@ const REP_TABS = {
     action: true,
     cols: [
       ['tracking_id', 'Tracking ID', 'mono'],
+      ['status', 'Our status', ''],
       ['source', 'Marked by', ''],
-      ['marked_by_name', 'Name', ''],
+      ['marked_by_name', 'Who', ''],
       ['at', 'When', ''],
       ['calls', 'Calls', 'num'],
       ['feedback', 'Feedback', 'wrap'],
@@ -4950,6 +4952,7 @@ const REP_TABS = {
     action: true,
     cols: [
       ['tracking_id', 'Tracking ID', 'mono'],
+      ['status', 'Our status', ''],
       ['cancelled_by_name', 'Cancelled by', ''],
       ['cancelled_by', 'Mobile', 'mono'],
       ['at', 'When', ''],
@@ -5235,7 +5238,13 @@ async function loadReports(tab) {
       ${cfg.cols.map(c => {
         const v = row[c[0]];
         const cls = c[2] === 'num' ? 'num' : (c[2] || '');
-        return `<td class="${cls}">${esc(v == null || v === '' ? '—' : v)}</td>`;
+        // status column hamesha HAMARA status (friendly label)
+        let out = v;
+        if (c[0] === 'status' || c[0] === 'lead_status' ||
+            c[0] === 'filter_status') {
+          out = REP_STATUS_LABEL[v] || v;
+        }
+        return `<td class="${cls}">${esc(out == null || out === '' ? '—' : out)}</td>`;
       }).join('')}${(withAction && row.tracking_id)
         ? `<td><button class="btn sm ghost" data-rep-set="${esc(row.tracking_id)}"
              title="Is lead ka status change karo">Change</button></td>` : ''}</tr>`).join('') ||
