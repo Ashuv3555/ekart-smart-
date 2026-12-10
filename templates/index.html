@@ -435,6 +435,33 @@
 
         <div class="kpi-row" id="kpiRow"></div>
 
+        <!-- ─── DELIVERY BOYS & ASSIGNED ORDERS (web view of DP app) ─── -->
+        <div class="card" style="padding:14px 16px;margin-bottom:14px">
+          <div class="card-head"><h2>Delivery boys & their assigned orders</h2>
+            <span class="hint" style="display:flex;gap:7px">
+              <button class="btn sm primary" id="dashAllBridgeBtn">
+                Create bridge numbers — ALL delivery boys</button>
+              <button class="btn sm ghost" id="dashDpRefresh">↻ Refresh</button>
+            </span>
+          </div>
+          <p class="hint" style="margin:0 0 11px">
+            Ye wahi list hai jo delivery boy ko uske app me dikhti hai —
+            <b>“In app”</b> column = app ke andar active orders (delivered /
+            cancelled hatate hain). <b>View orders</b> par click karo →
+            order list khulegi, jahan checkbox se orders select karke
+            <b>Print selected labels</b> kar sakte ho, <b>Create bridge
+            numbers</b> se saare orders ke bridge number ban jaate hain,
+            aur <b>Remove call</b> / <b>Unassign</b> se order delivery boy ki
+            list se nikal jaata hai.
+          </p>
+          <div class="table-wrap"><table class="tbl hover" id="dashDpTbl">
+            <thead><tr><th>Delivery Boy</th><th>Mobile</th>
+              <th class="num">Assigned</th><th class="num">In app</th>
+              <th>Bridge + PIN</th><th></th></tr></thead>
+            <tbody></tbody></table></div>
+          <div id="dashDpMsg" class="msg"></div>
+        </div>
+
         <!-- ─── REFRESH ALL STATUSES (one click) ─── -->
         <div class="card" style="padding:16px 18px;margin-bottom:14px">
           <div class="card-head"><h2>Refresh all shipment statuses</h2>
@@ -910,6 +937,8 @@
             <span class="hint" style="display:flex;gap:7px">
               <input id="lblDpSearch" class="sel" style="max-width:200px"
                      placeholder="Search delivery boy…">
+              <button class="btn sm primary" id="lblAllBridgeBtn">
+                Create bridge numbers — ALL delivery boys</button>
               <button class="btn sm ghost" id="lblDpRefresh">↻ Refresh</button>
             </span>
           </div>
@@ -924,7 +953,7 @@
           </p>
           <div class="table-wrap"><table class="tbl hover" id="lblDpTbl">
             <thead><tr><th>Delivery Boy</th><th>Mobile</th>
-              <th class="num">Assigned orders</th>
+              <th class="num">Assigned orders</th><th class="num">In app</th>
               <th>Bridge + PIN</th><th>Labels</th><th></th></tr></thead>
             <tbody></tbody></table></div>
         </div>

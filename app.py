@@ -1285,6 +1285,132 @@ def api_bridge_bulk():
                     "dp": preview.get("name") or dp})
 
 
+@app.route("/api/bridge/all-dps", methods=["POST", "GET"])
+def api_bridge_all_dps():
+    """ONE CLICK - SAB delivery boys ke bridge numbers (assigned orders).
+
+    Body: {"scope": "assigned|pincodes|hub|all", "limit": 2000,
+           "side": "dp", "confirm": true}
+
+    confirm ke bina sirf PREVIEW (har DP ke counts). confirm=true par
+    BACKGROUND JOB chalta hai (nginx 60s limit safe).
+    """
+    from core import bridgebulk
+    p = request.get_json(silent=True) or {}
+    if request.method == "GET":
+        p = request.args.to_dict()
+    side = "tc" if str(p.get("side") or "dp").lower() == "tc" else "dp"
+    scope = str(p.get("scope") or "assigned").lower()
+    hub = str(p.get("hub") or "").strip()
+    try:
+        limit = int(p.get("limit") or 2000)
+    except Exception:
+        limit = 2000
+    limit = max(1, min(limit, 5000))
+    if not tms.secret():
+        return jsonify({"ok": False,
+                        "error": "EKART_RELAY_SECRET is not configured"}), 503
+    dps = [m for m in (leads.team() or [])
+           if m.get("role") in ("dp", "both")
+           and m.get("active", True) is not False]
+    rows = []
+    need_total = 0
+    for m in dps:
+        mob = str(m.get("mobile") or "")
+        t = bridgebulk.target_ids(mob, scope=scope, hub=hub, limit=limit,
+                                  side=side)
+        if not t.get("ok"):
+            rows.append({"mobile": mob, "name": m.get("name") or mob,
+                         "ok": False, "error": t.get("error") or "",
+                         "need_bridge": 0, "taking": 0})
+            continue
+        need_total += int(t.get("taking") or 0)
+        rows.append({"mobile": mob, "name": m.get("name") or mob,
+                     "ok": True, "assigned": t.get("matched") or 0,
+                     "already_have_bridge": t.get("already_have_bridge") or 0,
+                     "need_bridge": t.get("need_bridge") or 0,
+                     "taking": t.get("taking") or 0,
+                     "existing_bridge": t.get("existing_bridge_display") or ""})
+    if not str(p.get("confirm") or "").lower() in ("1", "true", "yes"):
+        return jsonify({"ok": True, "preview": True, "rows": rows,
+                        "dps": len(rows), "total_need": need_total,
+                        "scope": scope, "side": side})
+    if not need_total:
+        return jsonify({"ok": True, "started": False, "dps": len(rows),
+                        "total": 0, "message": "Sab delivery boys ke bridge "
+                        "numbers aaj ke liye pehle se maujood hain"})
+
+    def work(progress):
+        out = []
+        made = 0
+        for i, m in enumerate(dps):
+            mob = str(m.get("mobile") or "")
+            if progress:
+                progress(i, len(dps), "bridge - %s" % (m.get("name") or mob))
+            r = bridgebulk.run_bridge_bulk(mob, scope=scope, hub=hub,
+                                           limit=limit, side=side)
+            made += int(r.get("made") or 0)
+            out.append({"mobile": mob, "name": m.get("name") or mob,
+                        "made": r.get("made") or 0,
+                        "failed": r.get("failed") or 0,
+                        "bridge": r.get("bridge_display") or r.get("bridge")
+                        or "",
+                        "error": r.get("error") or ""})
+        return {"ok": True, "made": made, "dps": out,
+                "total_dps": len(dps)}
+
+    job_id = jobs.start(work, kind="bridge-all-dps",
+                        meta={"scope": scope, "side": side,
+                              "dps": len(dps), "total": need_total})
+    return jsonify({"ok": True, "started": True, "job_id": job_id,
+                    "dps": len(dps), "total": need_total, "side": side,
+                    "scope": scope})
+
+
+@app.route("/api/dp/remove-call", methods=["POST"])
+def api_dp_remove_call():
+    """Order ka call history (aur optional assignment) hatao.
+
+    Body: {"tracking_id": "...", "clear_calls": true,
+           "clear_assignment": false}
+
+    - `clear_calls` (default true)   -> call log entries delete
+    - `clear_assignment` (default false) -> delivery boy ki list se hatao
+    """
+    p = request.get_json(silent=True) or {}
+    sid = str(p.get("tracking_id") or p.get("shipment_id") or "").strip()
+    if not sid:
+        return jsonify({"ok": False, "error": "tracking_id is required"}), 400
+    clear_calls = str(p.get("clear_calls", True)).lower() not in ("0", "false",
+                                                                  "no")
+    clear_assignment = str(p.get("clear_assignment", False)).lower() in (
+        "1", "true", "yes")
+    rec = (leads.assignments() or {}).get(sid) or {}
+    dp = str(rec.get("dp") or "")
+    tc = str(rec.get("tc") or "")
+    n = 0
+    if clear_assignment:
+        n = leads.unassign([sid], by="admin-remove-call",
+                           note="remove assignment (web)", source="manual")
+    calls_removed = 0
+    if clear_calls:
+        try:
+            calls_removed = ops.remove_calls([sid]) or 0
+        except Exception:
+            calls_removed = 0
+    try:
+        leads.log_assignment("remove_call", [sid], dp=dp, tc=tc,
+                             by="admin-remove-call",
+                             note="remove call (call history) + assignment=%s"
+                                  % clear_assignment,
+                             source="manual", count=1)
+    except Exception:
+        pass
+    return jsonify({"ok": True, "removed": n, "calls_removed": calls_removed,
+                    "unassigned": bool(clear_assignment and n),
+                    "dp": dp, "tc": tc, "tracking_id": sid})
+
+
 @app.route("/api/orphan-shipments", methods=["GET"])
 def api_orphan_shipments():
     """Jin tracking IDs ke items hain par shipments row nahi (orphan).
@@ -3167,6 +3293,16 @@ def api_labels_pdf():
             in ("1", "true", "yes"),
             exclude_delivered=str(a.get("delivered", "")).lower()
             not in ("1", "true", "yes"))
+    elif ids and not dps:
+        # ⚠️ (10-Dec) MULTI-SELECT printing - admin ne web par checkboxes
+        #    se tracking IDs select kiye (koi DP select nahi kiya).
+        rows = labels_mod.label_rows(
+            ids=ids, limit=limit, hub=(a.get("hub") or "").strip(),
+            status=(a.get("status") or "").strip(), bridges=bridges,
+            confirmed_only=str(a.get("confirmed") or "").lower()
+            in ("1", "true", "yes"),
+            exclude_delivered=str(a.get("delivered", "")).lower()
+            not in ("1", "true", "yes"))
     else:
         for i, d in enumerate(dps):
             rows.extend(labels_mod.label_rows(
@@ -3216,6 +3352,16 @@ def api_labels_zip():
     if all_flag:
         rows = labels_mod.label_rows(
             ids=ids, limit=limit, bridges=bridges, all_assigned=True,
+            hub=(a.get("hub") or "").strip(),
+            status=(a.get("status") or "").strip(),
+            confirmed_only=str(a.get("confirmed") or "").lower()
+            in ("1", "true", "yes"),
+            exclude_delivered=str(a.get("delivered", "")).lower()
+            not in ("1", "true", "yes"))
+    elif ids and not dps:
+        # ⚠️ (10-Dec) MULTI-SELECT ZIP - selected tracking IDs only.
+        rows = labels_mod.label_rows(
+            ids=ids, limit=limit, bridges=bridges,
             hub=(a.get("hub") or "").strip(),
             status=(a.get("status") or "").strip(),
             confirmed_only=str(a.get("confirmed") or "").lower()
@@ -3296,6 +3442,25 @@ def api_dp_orders():
             lbl_missing["total"] = int(_st.get("missing") or 0)
         except Exception:
             lbl_missing["total"] = 0
+        # ⚠️ (10-Dec) "Active in app" count - DP APP jaisa (delivered /
+        #    cancelled hatate hain + missing rows nahi dikhte). Isi se user
+        #    ko web aur app ka count SAME dikhega.
+        _sm = ops.status_map() or {}
+        active_by_dp = {}
+        try:
+            for _s in store.all_shipments():
+                _sid = _s.get("shipment_id")
+                _d = str((a.get(_sid) or {}).get("dp") or "")
+                if not _d:
+                    continue
+                _stt = str((_sm.get(_sid) or {}).get("status") or "")
+                if _stt in (ops.STATUS_DELIVERED, ops.STATUS_CANCELLED):
+                    continue
+                if store.is_excluded(_sid):
+                    continue
+                active_by_dp[_d] = active_by_dp.get(_d, 0) + 1
+        except Exception:
+            active_by_dp = {}
         # ⚠️ Team + areas ke saare DPs bhi dikhao (0 assigned ke saath) -
         #    list kabhi khali nahi lagegi, admin ko pura roster dikhega.
         areas = _dp.area_map()
@@ -3313,6 +3478,7 @@ def api_dp_orders():
                 "mobile": mob,
                 "name": m.get("name") or ar.get("name") or mob,
                 "assigned": n,
+                "active_count": active_by_dp.get(mob, 0),
                 "labels": lbl_counts.get(mob, 0),
                 "role": role,
                 "active": (m.get("active", True) is not False
@@ -3328,6 +3494,8 @@ def api_dp_orders():
         rows.sort(key=lambda r: (-r["assigned"], str(r["name"]).lower()))
         return jsonify({"ok": True, "rows": rows,
                         "total": sum(r["assigned"] for r in rows),
+                        "active_total": sum(r.get("active_count") or 0
+                                            for r in rows),
                         "labels": sum(r["labels"] for r in rows),
                         "missing": lbl_missing.get("total", 0),
                         "with_orders": sum(1 for r in rows if r["assigned"]),
@@ -3393,6 +3561,38 @@ def api_dp_orders():
             "confirmed_at": _lrec.get("at") or "",
             "missing": False,
         })
+    # ⚠️ (10-Dec) DP APP se EXACT same count (159 jaisa). App ka logic:
+    #    sirf `store.all_shipments()` me mojood assigned orders, jo
+    #    lead-status delivered/cancelled nahi hain aur excluded nahi hain.
+    app_count = 0
+    try:
+        _all_sids = set(str(s.get("shipment_id") or "")
+                         for s in store.all_shipments())
+    except Exception:
+        _all_sids = set()
+    for sid in ids:
+        if store.is_excluded(sid):
+            continue
+        if sid not in _all_sids:
+            continue
+        if str((_sm.get(sid) or {}).get("status") or "").lower() in (
+                ops.STATUS_DELIVERED, ops.STATUS_CANCELLED):
+            continue
+        app_count += 1
+    # search (tracking ID / item / pincode / hub)
+    _q = str(request.args.get("q") or "").strip().lower()
+    if _q:
+        def _hit(r):
+            return _q in " ".join(str(r.get(k) or "") for k in (
+                "shipment_id", "item", "hub", "pincode", "tc",
+                "status", "lead_status")).lower()
+        rows = [r for r in rows if _hit(r)]
+    # sirf app-wale (active) orders
+    if str(request.args.get("active") or "").lower() in ("1", "true", "yes"):
+        rows = [r for r in rows
+                if not r.get("missing")
+                and str(r.get("lead_status") or "").lower()
+                not in ("delivered", "cancelled")]
     rows.sort(key=lambda r: str(r.get("shipment_id")))
     pg = _paginate(rows, default_per=100, max_per=1000)
     brec = advance.bridge_record("dp", dp)
@@ -3409,6 +3609,8 @@ def api_dp_orders():
     }
     pg["stats"] = {
         "assigned": len(rows),
+        "assigned_total": len(ids),
+        "app_count": app_count,
         "cod": round(sum(float(r.get("cod") or 0) for r in rows), 2),
         "delivered": sum(1 for r in rows
                          if str(r.get("status") or "").lower()

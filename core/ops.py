@@ -182,6 +182,34 @@ def log_call(tracking_id, by="", name="", feedback="", customer_mobile="",
     return {"ok": True, "count": len(m.get(sid) or []), "call": rec}
 
 
+def remove_calls(tracking_ids):
+    """Call log entries hatao (per tracking ID). Returns kitne call hataye.
+
+    ⚠️ (10-Dec) "Remove call" button - admin web par order ka call history
+    delete karta hai (assignment ke saath). Ye DESTRUCTIVE hai - isliye
+    sirf explicit admin action se call hota hai (audit log me likha jata
+    hai).
+    """
+    ids = [str(x).strip() for x in (tracking_ids or [])
+           if str(x or "").strip()]
+    if not ids:
+        return 0
+    n = 0
+    with _lock:
+        data = _read(CALLS_FILE, {})
+        m = data.get("calls") or {}
+        for sid in ids:
+            lst = m.get(sid) or []
+            if lst:
+                n += len(lst)
+                del m[sid]
+        data["calls"] = m
+        data["count"] = sum(len(v) for v in m.values())
+        data["updated"] = _stamp()
+        _write(CALLS_FILE, data)
+    return n
+
+
 def call_report(limit=0):
     """Poora call log - admin reporting ke liye."""
     m = calls_map()

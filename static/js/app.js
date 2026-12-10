@@ -189,6 +189,7 @@ async function boot() {
     renderPrefixUI(d);
     loadStatusFilter();
     await Promise.all([loadWatch(), loadShipments()]);
+    try { loadDashDp(); } catch (e) { /* optional */ }
     checkVpn();
   } catch (e) {
     toast('Load fail: ' + e.message, 'bad');
@@ -2010,14 +2011,17 @@ function renderLblDpTable() {
        <b>${esc(d.name)}</b></a></td>
     <td class="mono dim">${esc(d.mobile)}</td>
     <td class="num">${Number(d.assigned || 0).toLocaleString('en-IN')}</td>
+    <td class="num" title="Delivery boy ke app me active orders">${Number(d.active_count || 0).toLocaleString('en-IN')}</td>
     <td>${bridgeCell(d)}</td>
     <td><span class="hint">${Number(d.labels != null ? d.labels
         : (d.assigned || 0)).toLocaleString('en-IN')} label(s)</span></td>
     <td>
       <button class="btn sm primary" data-lblpdf="${esc(d.mobile)}">PDF</button>
       <button class="btn sm ghost" data-lblzip="${esc(d.mobile)}">ZIP</button>
+      <button class="btn sm ghost" data-dpbridge="${esc(d.mobile)}"
+        title="Is delivery boy ke saare assigned orders ke bridge numbers banao">Bridge</button>
     </td>
-  </tr>`).join('') || '<tr><td colspan="6" class="dim pad">No delivery boy has assigned orders</td></tr>';
+  </tr>`).join('') || '<tr><td colspan="7" class="dim pad">No delivery boy has assigned orders</td></tr>';
   $$('#lblDpTbl tbody a[data-dpname]').forEach(a => a.onclick = ev => {
     ev.preventDefault();
     openDpOrders(a.dataset.dpname);
@@ -2028,6 +2032,10 @@ function renderLblDpTable() {
   $$('#lblDpTbl tbody button[data-lblzip]').forEach(b => b.onclick = () =>
     downloadLabels('/api/labels/zip?dps=' + encodeURIComponent(b.dataset.lblzip),
       b.dataset.lblzip));
+  $$('#lblDpTbl tbody button[data-dpbridge]').forEach(b => b.onclick = ev => {
+    ev.stopPropagation();
+    bridgeOneDp(b.dataset.dpbridge);
+  });
   $$('#lblDpTbl tbody [data-copy]').forEach(b => b.onclick = () => {
     navigator.clipboard.writeText(b.dataset.copy)
       .then(() => toast('Copied: ' + b.dataset.copy, 'ok'))
@@ -2035,43 +2043,76 @@ function renderLblDpTable() {
   });
 }
 
-/* Delivery boy ke saare assigned orders -> popup */
+/* Delivery boy ke saare assigned orders -> popup (checkbox multi-select) */
+const DPO = { mobile: '', q: '', active: false, rows: [], sel: new Set() };
+
 async function openDpOrders(mobile) {
-  const body = $('#dpOrdersBody');
+  DPO.mobile = mobile; DPO.q = ''; DPO.active = false; DPO.sel.clear();
   const m = $('#dpOrdersModal');
   if (!m) return;
   m.classList.remove('hidden');
   $('#dpOrdersTitle').textContent = 'Assigned orders';
   $('#dpOrdersSub').textContent = 'Loading…';
-  body.innerHTML = '<div class="muted pad">Loading…</div>';
+  $('#dpOrdersBody').innerHTML = '<div class="muted pad">Loading…</div>';
+  await loadDpOrders();
+}
+
+function dpOrdSelIds() {
+  return Array.from(DPO.sel);
+}
+
+async function loadDpOrders() {
+  const body = $('#dpOrdersBody');
+  if (!body || !DPO.mobile) return;
+  const p = new URLSearchParams();
+  p.set('dp', DPO.mobile);
+  p.set('per_page', '1000');
+  if (DPO.q) p.set('q', DPO.q);
+  if (DPO.active) p.set('active', '1');
   try {
-    const r = await api('/api/dp/orders?dp=' + encodeURIComponent(mobile) +
-      '&per_page=200');
-    const dp = r.dp || {};
-    const st = r.stats || {};
-    $('#dpOrdersTitle').textContent = dp.name || mobile;
+    const r = await api('/api/dp/orders?' + p.toString());
+    const dp = r.dp || {}, st = r.stats || {};
+    $('#dpOrdersTitle').textContent = dp.name || DPO.mobile;
     $('#dpOrdersSub').textContent =
-      `${Number(r.total || 0).toLocaleString('en-IN')} assigned orders · ` +
+      `${Number(st.assigned_total || r.total || 0).toLocaleString('en-IN')} assigned · ` +
+      `${Number(st.app_count || 0).toLocaleString('en-IN')} app me active · ` +
       `COD ₹${Number(st.cod || 0).toLocaleString('en-IN')}` +
-      (st.missing ? ` · ${Number(st.missing).toLocaleString('en-IN')} ka data abhi nahi aaya` : '') +
+      (st.missing ? ` · ${Number(st.missing).toLocaleString('en-IN')} ka data nahi aaya` : '') +
       (dp.bridge_display ? ` · bridge ${dp.bridge_display}` :
         ' · bridge nahi hai (raat 12 baje wala naya banana padega)');
     const rows = r.rows || [];
+    DPO.rows = rows;
+    const vis = new Set(rows.map(o => o.shipment_id));
+    DPO.sel = new Set(Array.from(DPO.sel).filter(x => vis.has(x)));
     body.innerHTML = `
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;
            margin-bottom:10px">
-        <button class="btn sm primary" id="dpOrdPdf">Download labels PDF</button>
+        <input id="dpOrdSearch" class="sel" style="max-width:220px"
+               type="search" placeholder="Search tracking ID / item / pincode…"
+               value="${esc(DPO.q)}">
+        <label class="chk" title="Sirf wo orders jo delivery boy ke app me active hain">
+          <input type="checkbox" id="dpOrdActive"
+            ${DPO.active ? 'checked' : ''}> Sirf app wale</label>
+        <button class="btn sm primary" id="dpOrdBridge"
+          title="Is delivery boy ke saare assigned orders ke bridge numbers banao">
+          Create bridge numbers</button>
+        <button class="btn sm ghost" id="dpOrdPrintSel"
+          title="Checkbox se selected orders ke labels print karo">
+          Print selected labels</button>
+        <button class="btn sm ghost" id="dpOrdPdf">Download labels PDF</button>
         <button class="btn sm ghost" id="dpOrdZip">ZIP (this delivery boy)</button>
         <button class="btn sm ghost" id="dpOrdConfirmed">Only telecaller-confirmed</button>
-        <span class="hint">${Number(r.total || 0).toLocaleString('en-IN')} rows
-          (max 200 shown)</span>
+        <span class="hint" id="dpOrdSelInfo"></span>
       </div>
       <div class="table-wrap tall"><table class="tbl hover">
-        <thead><tr><th>Tracking ID</th><th>Item</th><th>Hub</th>
+        <thead><tr><th style="width:32px"><input type="checkbox" id="dpOrdSelAll"></th>
+          <th>Tracking ID</th><th>Item</th><th>Hub</th>
           <th>Delivery Pincode</th>
-          <th class="num">COD</th><th>Status</th><th>TC</th></tr></thead>
+          <th class="num">COD</th><th>Status</th><th>TC</th><th></th></tr></thead>
         <tbody>${rows.map(o => `<tr data-sid="${esc(o.shipment_id)}"
           ${o.missing ? 'style="opacity:.55"' : ''}>
+          <td><input type="checkbox" class="dpChk" data-sid="${esc(o.shipment_id)}"
+            ${DPO.sel.has(o.shipment_id) ? 'checked' : ''}></td>
           <td class="mono">${esc(o.shipment_id)}</td>
           <td class="wrap">${o.missing
             ? '<span class="dim">data nahi aaya abhi</span>'
@@ -2085,24 +2126,209 @@ async function openDpOrders(mobile) {
             ? `<span class="chip ok" title="${esc(o.confirmed_by || '')}">✓ confirmed</span>`
             : (o.lead_status ? `<span class="chip">${esc(o.lead_status)}</span>`
               : '<span class="dim">—</span>')}</td>
-        </tr>`).join('') || '<tr><td colspan="7" class="dim pad">No orders</td></tr>'}
-        </tbody></table></div>`;
-    $$('#dpOrdersBody tbody tr[data-sid]').forEach(tr => tr.onclick = () => {
+          <td style="white-space:nowrap">
+            <button class="btn sm ghost" data-dpRemoveCall="${esc(o.shipment_id)}"
+              title="Is order ki call history hatao">Remove call</button>
+            <button class="btn sm ghost" data-dpUnassign="${esc(o.shipment_id)}"
+              title="Delivery boy ki list se hatao">Unassign</button>
+          </td>
+        </tr>`).join('') || '<tr><td colspan="9" class="dim pad">No orders</td></tr>'}
+        </tbody></table></div>
+      <div id="dpOrdMsg" class="msg"></div>`;
+    const si = $('#dpOrdSelInfo');
+    const updSel = () => {
+      if (si) si.textContent = `${DPO.sel.size} selected`;
+    };
+    updSel();
+    const search = $('#dpOrdSearch');
+    if (search) {
+      search.oninput = () => {
+        clearTimeout(search._t);
+        search._t = setTimeout(() => {
+          DPO.q = search.value.trim();
+          loadDpOrders();
+        }, 350);
+      };
+    }
+    const act = $('#dpOrdActive');
+    if (act) act.onchange = () => { DPO.active = act.checked; loadDpOrders(); };
+    const all = $('#dpOrdSelAll');
+    if (all) all.onchange = () => {
+      if (all.checked) rows.forEach(o => DPO.sel.add(o.shipment_id));
+      else rows.forEach(o => DPO.sel.delete(o.shipment_id));
+      $$('#dpOrdersBody .dpChk').forEach(c => {
+        c.checked = DPO.sel.has(c.dataset.sid);
+      });
+      updSel();
+    };
+    $$('#dpOrdersBody .dpChk').forEach(c => c.onchange = () => {
+      if (c.checked) DPO.sel.add(c.dataset.sid); else DPO.sel.delete(c.dataset.sid);
+      updSel();
+    });
+    $$('#dpOrdersBody tbody tr[data-sid]').forEach(tr => tr.onclick = ev => {
+      if (ev.target.closest('input,button,a')) return;
       $('#dpOrdersModal').classList.add('hidden');
       openShipment(tr.dataset.sid);
     });
+    $$('#dpOrdersBody button[data-dpRemoveCall]').forEach(b => b.onclick = ev => {
+      ev.stopPropagation();
+      dpRemoveCall(b.dataset.dpRemoveCall, false);
+    });
+    $$('#dpOrdersBody button[data-dpUnassign]').forEach(b => b.onclick = ev => {
+      ev.stopPropagation();
+      dpRemoveCall(b.dataset.dpUnassign, true);
+    });
+    const br = $('#dpOrdBridge');
+    if (br) br.onclick = () => bridgeOneDp(DPO.mobile);
+    const ps = $('#dpOrdPrintSel');
+    if (ps) ps.onclick = () => {
+      const ids = dpOrdSelIds();
+      if (!ids.length) {
+        toast('Pehle orders select karo (checkbox)', 'bad');
+        return;
+      }
+      downloadLabels('/api/labels/pdf?ids=' +
+        ids.map(encodeURIComponent).join(','),
+        (DPO.mobile || 'labels') + '_selected', $('#dpOrdMsg'));
+    };
     const pdf = $('#dpOrdPdf'), zip = $('#dpOrdZip');
     const conf = $('#dpOrdConfirmed');
     if (pdf) pdf.onclick = () => downloadLabels(
-      '/api/labels/pdf?dp=' + encodeURIComponent(mobile), mobile);
+      '/api/labels/pdf?dp=' + encodeURIComponent(DPO.mobile), DPO.mobile);
     if (zip) zip.onclick = () => downloadLabels(
-      '/api/labels/zip?dps=' + encodeURIComponent(mobile), mobile);
+      '/api/labels/zip?dps=' + encodeURIComponent(DPO.mobile), DPO.mobile);
     if (conf) conf.onclick = () => downloadLabels(
-      '/api/labels/pdf?dp=' + encodeURIComponent(mobile) + '&confirmed=1',
-      mobile + '_confirmed');
+      '/api/labels/pdf?dp=' + encodeURIComponent(DPO.mobile) + '&confirmed=1',
+      DPO.mobile + '_confirmed');
   } catch (e) {
     body.innerHTML = `<div class="pad"><div class="msg bad show">
       ${esc(e.message)}</div></div>`;
+  }
+}
+
+/* "Remove call" / "Unassign" - delivery boy ki list se */
+async function dpRemoveCall(sid, unassign) {
+  const what = unassign ? 'delivery boy ki list se hatao' :
+    'call history delete karo';
+  if (!confirm(`${sid} — ${what}?`)) return;
+  try {
+    const r = await api('/api/dp/remove-call', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tracking_id: sid, clear_calls: true,
+                             clear_assignment: !!unassign })
+    });
+    if (!r.ok) throw new Error(r.error || 'fail');
+    toast(unassign ? 'Order delivery boy ki list se hata diya' :
+      'Call history hata di (' + Number(r.calls_removed || 0) + ')', 'ok');
+    DPO.sel.delete(sid);
+    await loadDpOrders();
+  } catch (e) {
+    toast('Fail: ' + e.message, 'bad');
+  }
+}
+
+/* Ek delivery boy ke saare assigned orders ke bridge numbers */
+async function bridgeOneDp(mobile) {
+  const box = $('#dashDpMsg');
+  try {
+    const pv = await api('/api/bridge/bulk?dp=' + encodeURIComponent(mobile) +
+      '&scope=assigned&limit=2000');
+    if (!pv.ok) throw new Error(pv.error || 'preview fail');
+    if (!pv.taking) {
+      toast(pv.message || 'Koi shipment nahi jise bridge number chahiye', 'ok');
+      return;
+    }
+    if (!confirm(`${pv.name || mobile} ke ${pv.taking} shipment(s) ke bridge ` +
+      `numbers banayein?`)) return;
+    const r = await api('/api/bridge/bulk', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dp: mobile, scope: 'assigned', limit: 2000,
+                             confirm: true })
+    });
+    if (!r.ok) throw new Error(r.error || 'fail');
+    toast(`Started — ${r.total} bridge number(s) ban rahe hain`, 'ok');
+    if (box) {
+      box.className = 'msg ok show';
+      box.textContent = `Bridge numbers ban rahe hain — ${r.total} shipment(s).`;
+    }
+    pollBrJob(r.job_id, null, box);
+  } catch (e) {
+    toast('Bridge fail: ' + e.message, 'bad');
+  }
+}
+
+/* ONE CLICK - SAB delivery boys ke bridge numbers */
+async function brRunAllDps(scope) {
+  const box = $('#dashDpMsg') || $('#lblMsg');
+  const sc = scope || 'assigned';
+  try {
+    const pv = await api('/api/bridge/all-dps?scope=' + encodeURIComponent(sc));
+    if (!pv.ok) throw new Error(pv.error || 'preview fail');
+    if (!Number(pv.total_need || 0)) {
+      if (box) {
+        box.className = 'msg warn show';
+        box.textContent = 'Sab delivery boys ke bridge numbers aaj ke liye ' +
+          'pehle se maujood hain.';
+      }
+      return;
+    }
+    const lines = (pv.rows || []).filter(x => x.taking)
+      .map(x => `${x.name}: ${x.taking}`).join('\n');
+    if (!confirm(`SAAB delivery boys ke bridge numbers banayein?\n\n${lines}`))
+      return;
+    const r = await api('/api/bridge/all-dps', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: sc, confirm: true })
+    });
+    if (!r.ok) throw new Error(r.error || 'fail');
+    if (box) {
+      box.className = 'msg ok show';
+      box.textContent = `Started — ${r.total} bridge number(s) ` +
+        `(${r.dps} delivery boys) background me ban rahe hain.`;
+    }
+    pollBrJob(r.job_id, null, box);
+  } catch (e) {
+    if (box) { box.className = 'msg bad show'; box.textContent = e.message; }
+    else toast(e.message, 'bad');
+  }
+}
+
+/* DASHBOARD - delivery boys & their assigned orders */
+let DASH_DP_ROWS = [];
+async function loadDashDp() {
+  const tb = $('#dashDpTbl tbody');
+  if (!tb) return;
+  tb.innerHTML = '<tr><td colspan="6" class="dim pad">Loading…</td></tr>';
+  try {
+    const r = await api('/api/dp/orders');
+    DASH_DP_ROWS = r.rows || [];
+    tb.innerHTML = DASH_DP_ROWS.map(d => `<tr>
+      <td><a href="#" data-dashdp="${esc(d.mobile)}" class="dp-name-link"
+         title="Click to see all assigned orders"><b>${esc(d.name)}</b></a></td>
+      <td class="mono dim">${esc(d.mobile)}</td>
+      <td class="num">${Number(d.assigned || 0).toLocaleString('en-IN')}</td>
+      <td class="num" title="Delivery boy ke app me active orders">${Number(d.active_count || 0).toLocaleString('en-IN')}</td>
+      <td>${bridgeCell(d)}</td>
+      <td style="white-space:nowrap">
+        <button class="btn sm ghost" data-dashview="${esc(d.mobile)}">View orders</button>
+        <button class="btn sm ghost" data-dashbridge="${esc(d.mobile)}">Bridge</button>
+        <button class="btn sm ghost" data-dashlbl="${esc(d.mobile)}">Labels</button>
+      </td>
+    </tr>`).join('') ||
+      '<tr><td colspan="6" class="dim pad">No delivery boy has assigned orders</td></tr>';
+    $$('#dashDpTbl a[data-dashdp]').forEach(a => a.onclick = ev => {
+      ev.preventDefault();
+      openDpOrders(a.dataset.dashdp);
+    });
+    $$('#dashDpTbl button[data-dashview]').forEach(b => b.onclick = () =>
+      openDpOrders(b.dataset.dashview));
+    $$('#dashDpTbl button[data-dashbridge]').forEach(b => b.onclick = () =>
+      bridgeOneDp(b.dataset.dashbridge));
+    $$('#dashDpTbl button[data-dashlbl]').forEach(b => b.onclick = () =>
+      downloadLabels('/api/labels/pdf?dp=' + encodeURIComponent(b.dataset.dashlbl),
+        b.dataset.dashlbl));
+  } catch (e) {
+    tb.innerHTML = `<tr><td colspan="6" class="dim pad">${esc(e.message)}</td></tr>`;
   }
 }
 
@@ -2121,8 +2347,8 @@ function lblQuery() {
   return p.toString();
 }
 
-async function downloadLabels(url, name) {
-  const msg = $('#lblMsg');
+async function downloadLabels(url, name, msgEl) {
+  const msg = msgEl || $('#lblMsg');
   if (msg) {
     msg.className = 'msg show';
     msg.textContent = 'PDF ban raha hai…';
@@ -7135,6 +7361,7 @@ function showView(v) {
   if (v === 'bulk') loadBulkSection();
   if (v === 'leads') loadLeads();
   if (v === 'labels') loadLabels();
+  if (v === 'dashboard') loadDashDp();
   if (v === 'team') loadTeamSection();
   if (v === 'routes') { loadRoutes(); loadCreateUsers(); }
   if (v === 'advance') loadAdvance();
@@ -7956,6 +8183,12 @@ function init() {
   if (lblDpSearch) lblDpSearch.oninput = () => renderLblDpTable();
   const lblDpRefresh = $('#lblDpRefresh');
   if (lblDpRefresh) lblDpRefresh.onclick = () => loadLabels();
+  const lblAllBridge = $('#lblAllBridgeBtn');
+  if (lblAllBridge) lblAllBridge.onclick = () => brRunAllDps('assigned');
+  const dashAllBridge = $('#dashAllBridgeBtn');
+  if (dashAllBridge) dashAllBridge.onclick = () => brRunAllDps('assigned');
+  const dashDpRefresh = $('#dashDpRefresh');
+  if (dashDpRefresh) dashDpRefresh.onclick = () => loadDashDp();
   const lblCheck = $('#lblCheckBtn');
   if (lblCheck) lblCheck.onclick = async () => {
     const msg = $('#lblMsg');
