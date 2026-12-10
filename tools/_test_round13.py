@@ -147,6 +147,19 @@ ok("DP assign hua", all(a[x].get("dp") for x in ("R13_001", "R13_002")),
 ok("area tag assignment me", a["R13_001"].get("area") == "Dwarka",
    a.get("R13_001"))
 
+# DEFAULT = DP assign OFF (TC confirm par DP jata hai - user rule)
+leads.save_assignments({})
+r = ourareas.apply(area_names=["Dwarka"])
+a = leads.assignments()
+ok("default apply: DP assign NAHI hua",
+   all(not a[x].get("dp") for x in ("R13_001", "R13_002")), a)
+ok("default apply: TC assign hua",
+   all(a[x].get("tc") for x in ("R13_001", "R13_002")), a)
+r = ourareas.apply(area_names=["Dwarka"], assign_dp=True)
+a = leads.assignments()
+ok("assign_dp=True se DP assign hua",
+   all(a[x].get("dp") for x in ("R13_001", "R13_002")), a)
+
 # 3rd order (item match nahi) assign nahi hona chahiye
 ok("non-matching order assign nahi hua", "R13_003" not in a, a.get("R13_003"))
 

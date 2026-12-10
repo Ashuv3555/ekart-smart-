@@ -357,12 +357,14 @@ def pick_tc(tcs, loads, rr):
 
 
 # ── APPLY: orders -> telecallers (equal) ────────────────────────────────
-def apply(area_names=None, by="our-areas", assign_dp=True, limit=5000,
+def apply(area_names=None, by="our-areas", assign_dp=False, limit=5000,
           dry_run=False):
     """Area ke matching orders TELECALLERS ko assign karo (EQUAL load).
 
     - TC: sabse kam load wala active telecaller (tie -> round robin)
-    - DP: pincode map se (roster guard) - fallback round-robin
+    - DP: DEFAULT OFF - delivery boy assignment TELECALLER ke "Confirmed"
+      status par hota hai (advance.on_status_changed -> auto_assign_dp),
+      jaisa user rule me hai. `assign_dp=True` se abhi bhi ho sakta hai.
     - Assignment ek hi file write me save hota hai (lost-update nahi).
     """
     tcs = telecallers()
@@ -401,9 +403,9 @@ def apply(area_names=None, by="our-areas", assign_dp=True, limit=5000,
             loads[tc] = loads.get(tc, 0) + 1
             rec = a.get(sid) or {"dp": "", "tc": ""}
             rec["tc"] = tc
+            pin = row.get("pincode") or ""
             if assign_dp:
                 dp = ""
-                pin = row.get("pincode") or ""
                 pm = (pinmap.get(pin) or {}) if pinmap else {}
                 if pm:
                     cand = str(pm.get("mobile") or "").strip()

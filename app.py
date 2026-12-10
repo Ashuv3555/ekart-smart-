@@ -2863,8 +2863,10 @@ def api_our_areas_apply():
         names = [x.strip() for x in names.split(",") if x.strip()]
     dry = str(p.get("dry_run") or "").lower() in ("1", "true", "yes")
     want_bridges = str(p.get("bridges") or "1").lower() not in ("0", "false", "no")
+    # ⚠️ (10-Dec round-13) DP assignment DEFAULT OFF - delivery boy ko
+    #    order TC ke "Confirmed" par jata hai (user rule).
     r = ourareas.apply(area_names=names or None,
-                       assign_dp=str(p.get("assign_dp", True)).lower() not in
+                       assign_dp=str(p.get("assign_dp", False)).lower() not in
                        ("0", "false", "no"),
                        dry_run=dry)
     if not r.get("ok"):

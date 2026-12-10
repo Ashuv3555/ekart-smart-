@@ -2679,7 +2679,9 @@ async function oaApply(names, dry) {
   try {
     const r = await api('/api/our-areas/apply', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ areas: names || null, dry_run: !!dry, bridges: !dry })
+      body: JSON.stringify({ areas: names || null, dry_run: !!dry,
+        // DP assignment TC ke "Confirmed" par hota hai (user rule)
+        assign_dp: false, bridges: !dry })
     });
     if (!r.ok) throw new Error(r.error || 'fail');
     const per = (r.per_telecaller || []).map(t =>
