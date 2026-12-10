@@ -253,7 +253,167 @@ def call_stats():
             "per_user": out}
 
 
-# ── LEAD STATUS ──────────────────────────────────────────────────────────
+# ── TEAM CHANGES (audit trail) ───────────────────────────────────────────
+# USER RULE (10-Dec): "DELIVERY BOY YA TELECALLER KOI BHI CHANGES KREGA
+# USKI LIST CHAIYE MUJHE" + admin ke khud ke status changes bhi.
+#
+# ⚠️ YE "HUMARA" update hai - TMS ka delivery / cancellation status alag
+#    hai (wo TMS se aata hai, refresh-all-statuses se update hota hai).
+#    Ye list sirf hamari team (TC + DP) ke updates + admin ke edits dikhati
+#    hai - TMS status ko kabhi touch nahi karti.
+AUDIT_FILE = os.path.join(PRIVATE_DIR, "team_changes.json")
+AUDIT_MAX = 3000
+
+
+def _audit_append(entry):
+    """Team change ka audit record (chhota, rotate hota hai)."""
+    try:
+        with _lock:
+            data = _read(AUDIT_FILE, {})
+            lst = data.get("changes") or []
+            lst.append(entry)
+            lst = lst[-AUDIT_MAX:]
+            data["changes"] = lst
+            data["count"] = len(lst)
+            data["updated"] = _stamp()
+            _write(AUDIT_FILE, data)
+        return True
+    except Exception:
+        return False
+
+
+def _team_roles():
+    """mobile -> {name, role} (leads.team se)."""
+    out = {}
+    try:
+        from core import leads
+        for m in (leads.team() or []):
+            mob = str(m.get("mobile") or "")
+            if mob:
+                out[mob] = {"name": str(m.get("name") or ""),
+                            "role": str(m.get("role") or "")}
+    except Exception:
+        pass
+    return out
+
+
+def team_changes(limit=100, kind="", role=""):
+    """Team ke saare changes - kaun, kab, kis lead par, kya change kiya.
+
+    Sources (sirf "humare" updates):
+      * calls.json     -> telecaller ka call / status update
+      * delivery.json  -> delivery boy ka delivered / failed update
+      * lead_status.json -> lead ka current status (last change)
+      * team_changes.json -> admin ke khud ke status edits (audit)
+    """
+    roles = _team_roles()
+    rows = []
+
+    def _who(mob, name="", default_role=""):
+        t = roles.get(str(mob or "")) or {}
+        return (name or t.get("name") or mob or "unknown",
+                t.get("role") or default_role)
+
+    # 1) telecaller calls
+    try:
+        for sid, lst in (calls_map() or {}).items():
+            for c in (lst or []):
+                nm, rl = _who(c.get("by"), c.get("name"))
+                rows.append({
+                    "at": c.get("at") or "", "kind": "call",
+                    "tracking_id": sid,
+                    "who": nm, "by": c.get("by") or "",
+                    "role": rl or "tc",
+                    "change": c.get("outcome") or c.get("feedback") or "call",
+                    "detail": c.get("feedback") or "",
+                    "landmark": c.get("landmark") or "",
+                })
+    except Exception:
+        pass
+
+    # 2) delivery boy updates
+    try:
+        from core import delivery
+        for sid, rec in (delivery._all() or {}).items():
+            if not isinstance(rec, dict):
+                continue
+            at = (rec.get("delivered_at") or rec.get("failed_at")
+                  or rec.get("updated") or "")
+            # ⚠️ delivery record ka "name" CUSTOMER ka naam hai - DP ka
+            #    naam roster se lena hai ( warna "who" me customer dikhta).
+            nm, rl = _who(rec.get("by"), "")
+            st = rec.get("status") or ""
+            rows.append({
+                "at": at, "kind": "delivery",
+                "tracking_id": sid,
+                "who": nm, "by": rec.get("by") or "",
+                "role": rl or "dp",
+                "change": st,
+                "detail": (rec.get("reason") or rec.get("note") or ""),
+                "cod": rec.get("cod_amount"),
+                "photos": len(rec.get("photos") or []),
+            })
+    except Exception:
+        pass
+
+    # 3) lead status (last change per lead)
+    try:
+        for sid, rec in (status_map() or {}).items():
+            if not isinstance(rec, dict):
+                continue
+            # admin ne edit kiya hai -> role "admin" (TC wala nahi)
+            _is_admin = bool(rec.get("edited_by"))
+            nm, rl = _who(rec.get("by"), rec.get("name"),
+                          "admin" if _is_admin else "tc")
+            prev = rec.get("prev_status") or ""
+            rows.append({
+                "at": rec.get("at") or "", "kind": "status",
+                "tracking_id": sid,
+                "who": nm, "by": rec.get("by") or "",
+                "role": rl,
+                "change": rec.get("status") or "",
+                "detail": rec.get("note") or "",
+                "from_status": prev,
+                "to_status": rec.get("status") or "",
+            })
+    except Exception:
+        pass
+
+    # 4) admin ke khud ke edits (audit)
+    try:
+        data = _read(AUDIT_FILE, {})
+        for e in (data.get("changes") or []):
+            if not isinstance(e, dict):
+                continue
+            nm = e.get("name") or e.get("by") or "admin"
+            rows.append({
+                "at": e.get("at") or "", "kind": "status_edit",
+                "tracking_id": e.get("tracking_id") or "",
+                "who": nm, "by": e.get("by") or "",
+                "role": "admin",
+                "change": e.get("to_status") or "",
+                "detail": e.get("note") or "",
+                "from_status": e.get("from_status") or "",
+                "to_status": e.get("to_status") or "",
+            })
+    except Exception:
+        pass
+
+    k = str(kind or "").strip().lower()
+    if k:
+        rows = [r for r in rows if (r.get("kind") or "") == k]
+    rl = str(role or "").strip().lower()
+    if rl:
+        rows = [r for r in rows if (r.get("role") or "") == rl]
+    rows.sort(key=lambda r: str(r.get("at") or ""), reverse=True)
+    try:
+        lim = int(limit or 100)
+    except Exception:
+        lim = 100
+    lim = max(1, min(lim, 1000))
+    return rows[:lim]
+
+
 def status_map():
     return _read(STATUS_FILE, {}).get("status") or {}
 
@@ -263,16 +423,32 @@ def get_status(tracking_id):
 
 
 def set_status(tracking_id, status=STATUS_CALLED, outcome="", by="",
-               name="", note=""):
+               name="", note="", admin=False, prev=None):
+    """Lead ka status set karo.
+
+    ⚠️ `admin=True` -> admin ne apna haath se status change kiya
+       (fake / mistaken change theek karna). Ye AUDIT me likha jata hai
+       taaki "Team changes" list me dikhe (kaun, kab, kya change kiya).
+    """
     sid = str(tracking_id or "").strip()
     if not sid:
         return {"ok": False, "error": "tracking id is required"}
     st = _s(status).lower() or STATUS_CALLED
     if st not in ALL_STATUSES:
         st = STATUS_CALLED
+    # TC / DP ka "by" = mobile (norm_mobile) - admin ka = raw admin id
+    # ("admin1" ko norm_mobile "1" bana deta tha - isliye admin ke liye
+    #  raw value rakhte hain).
+    who = _s(by) if admin else norm_mobile(by)
     rec = {"status": st, "outcome": _s(outcome),
-           "by": norm_mobile(by), "name": _s(name),
+           "by": who, "name": _s(name),
            "note": _s(note), "at": _stamp()}
+    old = {}
+    if admin:
+        old = get_status(sid)
+        rec["prev_status"] = old.get("status") or ""
+        rec["edited_at"] = rec["at"]
+        rec["edited_by"] = who
     with _lock:
         data = _read(STATUS_FILE, {})
         m = data.get("status") or {}
@@ -281,7 +457,16 @@ def set_status(tracking_id, status=STATUS_CALLED, outcome="", by="",
         data["count"] = len(m)
         data["updated"] = _stamp()
         _write(STATUS_FILE, data)
-    return {"ok": True, "status": rec}
+    if admin:
+        _audit_append({
+            "at": rec["at"], "kind": "status_edit",
+            "tracking_id": sid,
+            "by": rec["by"], "name": rec["name"],
+            "from_status": old.get("status") or "",
+            "to_status": st,
+            "outcome": rec["outcome"], "note": rec["note"],
+        })
+    return {"ok": True, "status": rec, "previous": old.get("status") or ""}
 
 
 def status_counts():

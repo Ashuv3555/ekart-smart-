@@ -104,6 +104,56 @@ def _hub_key(hub, ids):
     return "(no hub)"
 
 
+# ── SHIPPED BAGS (jinse shipment aa chuki hai -> AUTO SKIP) ──────────────
+# USER RULE (10-Dec): "jo IDs se shipment aa gyi hai vo bag IDs auto skip
+# karni hai, pr jinse nahi aaya hai vo vapis check ho".
+#
+# Source: local bag dataset (bags.json / DB) - jis bag record me
+# shipment_ids hain, us bag ki shipments aa chuki hain -> dobara TMS pe
+# check karne ki zaroorat nahi. Jin bag IDs ka record hi nahi hai ya
+# shipment_ids empty hain, unhe hi dobara check kiya jata hai.
+_SHIP_CACHE = {"at": 0.0, "ids": set()}
+SHIP_TTL = 60.0
+
+
+def shipped_bag_ids(force=False):
+    """Bag IDs jinse shipments aa chuki hain (upper-case set)."""
+    now = time.time()
+    if (not force and _SHIP_CACHE["ids"]
+            and (now - _SHIP_CACHE["at"]) < SHIP_TTL):
+        return _SHIP_CACHE["ids"]
+    out = set()
+    try:
+        from core import store
+        store.load()
+        bags, _idx = store.bag_dataset()
+        for b in (bags or []):
+            if not isinstance(b, dict):
+                continue
+            bid = str(b.get("bag_tracking_id") or b.get("bag_id") or "").strip()
+            if not bid:
+                continue
+            if b.get("shipment_ids"):
+                out.add(bid.upper())
+    except Exception:
+        pass
+    _SHIP_CACHE["ids"] = out
+    _SHIP_CACHE["at"] = now
+    return out
+
+
+def _split_shipped(ids):
+    """(skip_ids, todo_ids) - jinki shipments aa chuki hain vs nahi."""
+    shipped = shipped_bag_ids()
+    skip, todo = [], []
+    for i in (ids or []):
+        if str(i or "").strip().upper() in shipped:
+            skip.append(i)
+        else:
+            todo.append(i)
+    return skip, todo
+
+
 # ── SHEET READ ─────────────────────────────────────────────────────────────
 def read_sheet(timeout=25):
     """Range B2:CX1000 padho -> {"ok", "rows":[{hub, ids}]}."""
@@ -251,6 +301,10 @@ def status(refresh=True):
     found, missing = _checked_sets()
     ids = st.get("ids") or []
     idset = set(ids)
+    # ── jin bag IDs ki shipments aa chuki hain -> auto SKIP ────────────
+    shipped = shipped_bag_ids()
+    sh_ids = set(i for i in idset if str(i).strip().upper() in shipped)
+    todo_ids = idset - sh_ids
     # ── sirf apne IDs ke against counts ────────────────────────────────
     f_ids = idset & found
     m_ids = idset & missing
@@ -262,13 +316,20 @@ def status(refresh=True):
         ck = sum(1 for x in hids if x in ck_ids)
         fb = sum(1 for x in hids if x in f_ids)
         ms = sum(1 for x in hids if x in m_ids)
+        sh = sum(1 for x in hids if x in sh_ids)
+        # ⚠️ pending = jinhe abhi BHI check karna hai:
+        #    (total - already-shipped - checked-but-not-shipped)
+        ck_nonship = sum(1 for x in hids if x in ck_ids and x not in sh_ids)
         hubs.append({"hub": h.get("hub") or "", "name": h.get("name") or "",
                      "total": tot, "checked": ck, "found": fb,
-                     "missing": ms, "pending": max(0, tot - ck)})
+                     "missing": ms, "pending": max(0, tot - sh - ck_nonship),
+                     "shipped": sh, "todo": max(0, tot - sh)})
     total = int(st.get("sheet_total") or 0)
     # ── checking: sirf tab jab current bulk job BAGS_CREATOR ka hai ────
     cur_ids = _current_job_ids()
-    our_job = bool(cur_ids) and set(cur_ids) == idset and bool(idset)
+    # ⚠️ round-15: ab job SIRF "to_check" (jinse shipment nahi aayi) IDs
+    #    par chalta hai - to cur_ids idset ka SUBSET hota hai.
+    our_job = bool(cur_ids) and bool(idset) and set(cur_ids).issubset(idset)
     job_total = len(cur_ids) if our_job else 0
     done = int(bs.get("done") or 0) if our_job else len(ck_ids)
     if our_job:
@@ -296,6 +357,10 @@ def status(refresh=True):
         "checking": max(0, job_total - done),
         "found": found_n,
         "missing": missing_n,
+        # ── AUTO SKIP stats (jinse shipment aa chuki hai) ───────────────
+        "shipped": len(sh_ids),
+        "to_check": len(todo_ids),
+        "skipped_shipped": len(sh_ids),
         "errors": int(bs.get("errors") or 0) if our_job else 0,
         "ship_total": int(bs.get("ship_total") or 0) if our_job else 0,
         "ship_done": int(bs.get("ship_done") or 0) if our_job else 0,
@@ -311,7 +376,15 @@ def status(refresh=True):
 
 # ── START (sheet se IDs lekar bulk search) ────────────────────────────────
 def start(with_shipments=True, with_detail=False, timeout=25):
-    """Sheet se bag IDs padho + bulk search start (background queue)."""
+    """Sheet se bag IDs padho + bulk search start (background queue).
+
+    ⚠️ USER RULE (10-Dec): "jo IDs se shipment aa gyi hai vo bag IDs auto
+    skip karni hai, pr jinse nahi aaya hai vo vapis check ho".
+    => Jo bag IDs ki shipments aa chuki hain (local bag dataset me
+       shipment_ids hain) unhe SKIP kar dete hain - dobara TMS pe nahi
+       bhejte. Sirf jinke liye shipments nahi aayi, unhi ko check karte
+       hain.
+    """
     res = _refresh_now(timeout=timeout)
     if not res.get("ok"):
         return {"ok": False, "error": res.get("error") or "sheet read failed"}
@@ -321,8 +394,19 @@ def start(with_shipments=True, with_detail=False, timeout=25):
         return {"ok": False,
                 "error": "bags_creator tab me koi bag ID nahi mila "
                          "(range %s check karo)" % RANGE}
+    skip_ids, todo_ids = _split_shipped(ids)
+    if not todo_ids:
+        st["last_skip_shipped"] = len(skip_ids)
+        st["last_to_check"] = 0
+        st["last_started_at"] = _stamp()
+        save_state(st)
+        return {"ok": True, "started": False, "total": len(ids),
+                "skipped_shipped": len(skip_ids), "to_check": 0,
+                "message": "Sab %d bag ID ki shipments aa chuki hain - "
+                           "dobara check karne ko kuch nahi bacha."
+                           % len(skip_ids)}
     try:
-        r = bulkbags.start(ids, with_shipments=bool(with_shipments),
+        r = bulkbags.start(todo_ids, with_shipments=bool(with_shipments),
                             with_detail=bool(with_detail))
     except Exception as e:
         return {"ok": False,
@@ -330,8 +414,16 @@ def start(with_shipments=True, with_detail=False, timeout=25):
     if not r.get("ok"):
         return r
     st["started_at"] = _stamp()
-    st["start_total"] = len(ids)
+    st["start_total"] = len(todo_ids)
+    st["last_skip_shipped"] = len(skip_ids)
+    st["last_to_check"] = len(todo_ids)
+    st["last_started_at"] = _stamp()
     save_state(st)
-    return {"ok": True, "started": True, "total": len(ids),
+    return {"ok": True, "started": True, "total": len(todo_ids),
+            "sheet_total": len(ids),
+            "skipped_shipped": len(skip_ids), "to_check": len(todo_ids),
             "already": bool(r.get("already")), "queued": bool(r.get("queued")),
-            "bags": r.get("bags")}
+            "bags": r.get("bags"),
+            "message": ("%d bag ID check honge - %d jinki shipments aa "
+                        "chuki hain wo auto skip ho gaye."
+                        % (len(todo_ids), len(skip_ids)))}

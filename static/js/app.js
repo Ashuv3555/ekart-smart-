@@ -2482,6 +2482,10 @@ async function loadBagsCreator() {
     const kp = [
       ['Bag IDs (sheet)', c.sheet_total || 0,
         `${Number(c.sheet_cells || c.sheet_total || 0).toLocaleString('en-IN')} cells in range · ${c.sheet_rows || 0} rows`, 'info'],
+      ['To check', c.to_check != null ? c.to_check : c.sheet_total || 0,
+        'jinse shipment nahi aayi — dobara check honge', 'warn'],
+      ['Auto skip', c.skipped_shipped || 0,
+        'jinse shipment aa chuki hai — skip', 'ok'],
       ['Checked', c.checked || 0, 'check ho gayi', 'ok'],
       ['Checking', c.checking || 0, 'abhi ho rahi hai', 'warn'],
       ['Found (TMS)', c.found || 0, 'record mila', 'ok'],
@@ -2499,12 +2503,13 @@ async function loadBagsCreator() {
       <td><b>${esc(h.name || h.hub)}</b>${h.name && h.hub && h.name !== h.hub
         ? ` <span class="dim">(${esc(h.hub)})</span>` : ''}</td>
       <td class="num">${Number(h.total || 0).toLocaleString('en-IN')}</td>
+      <td class="num" title="jinse shipment aa chuki hai — auto skip">${Number(h.shipped || 0).toLocaleString('en-IN')}</td>
       <td class="num">${Number(h.checked || 0).toLocaleString('en-IN')}</td>
       <td class="num">${Number(h.found || 0).toLocaleString('en-IN')}</td>
       <td class="num">${Number(h.missing || 0).toLocaleString('en-IN')}</td>
       <td class="num">${Number(h.pending || 0).toLocaleString('en-IN')}</td>
     </tr>`).join('') ||
-      '<tr><td colspan="6" class="dim pad">Sheet read pending…</td></tr>';
+      '<tr><td colspan="7" class="dim pad">Sheet read pending…</td></tr>';
     const msg = $('#bcMsg');
     if (msg) {
       if (c.sheet_error) {
@@ -4877,6 +4882,7 @@ async function saveHubAssignment() {
 const REP_TABS = {
   calls: {
     url: '/api/calls',
+    action: true,
     cols: [
       ['tracking_id', 'Tracking ID', 'mono'],
       ['at', 'When', ''],
@@ -4892,6 +4898,7 @@ const REP_TABS = {
   },
   summary: {
     url: '/api/calls/summary',
+    action: true,
     cols: [
       ['tracking_id', 'Tracking ID', 'mono'],
       ['calls', 'Call count', 'num'],
@@ -4905,6 +4912,7 @@ const REP_TABS = {
   },
   confirmed: {
     url: '/api/confirmed',
+    action: true,
     cols: [
       ['tracking_id', 'Tracking ID', 'mono'],
       ['hub', 'Hub', ''],
@@ -4919,6 +4927,7 @@ const REP_TABS = {
   },
   delivered: {
     url: '/api/delivered',
+    action: true,
     cols: [
       ['tracking_id', 'Tracking ID', 'mono'],
       ['source', 'Marked by', ''],
@@ -4932,6 +4941,7 @@ const REP_TABS = {
   },
   cancelled: {
     url: '/api/cancelled',
+    action: true,
     cols: [
       ['tracking_id', 'Tracking ID', 'mono'],
       ['cancelled_by_name', 'Cancelled by', ''],
@@ -4943,17 +4953,77 @@ const REP_TABS = {
       ['hub', 'Hub', ''],
     ],
   },
+  // ── TEAM CHANGES (TC + DP ke updates + admin ke edits) ────────────────
+  changes: {
+    url: '/api/team-changes',
+    cols: [
+      ['at', 'When', ''],
+      ['who', 'Who', ''],
+      ['role', 'Role', ''],
+      ['tracking_id', 'Tracking ID', 'mono'],
+      ['change', 'Change', ''],
+      ['detail', 'Detail', 'wrap'],
+    ],
+  },
 };
 let REP_TAB = 'calls';
+
+/* ── ADMIN: lead status change (single + bulk) ─────────────────────────
+   ⚠️ Ye "HUMARA" lead status hai (TC / DP app ka update + admin ka
+   correction). TMS ka delivery / cancellation status ALAG hai - wo TMS
+   se aata hai aur isse kabhi touch nahi hota.
+   ───────────────────────────────────────────────────────────────────── */
+const REP_STATUS_LABEL = {
+  pending: 'Pending', called: 'Called', confirmed: 'Confirmed',
+  delivered: 'Delivered', not_delivered: 'Not Delivered',
+  cancelled: 'Cancelled', rto: 'RTO',
+};
+
+async function repSetStatus(ids, note) {
+  const list = (ids || []).filter(x => x);
+  if (!list.length) { toast('Pehle lead(s) choose karo', 'bad'); return false; }
+  const st = (($('#repStatusSel') || {}).value || '').trim();
+  if (!st) { toast('Pehle status choose karo', 'bad'); return false; }
+  const lbl = REP_STATUS_LABEL[st] || st;
+  if (!confirm(`${list.length} lead(s) ka status "${lbl}" kar dein?\n\n` +
+    `(Ye hamara status hai - TMS ka delivery/cancellation status alag hai.)`)) {
+    return false;
+  }
+  const msg = $('#repStatusMsg');
+  if (msg) { msg.className = 'hint'; msg.textContent = 'Saving…'; }
+  try {
+    const r = await api('/api/lead-status', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ids: list, status: st,
+        note: note || ('Admin correction - Call Reports (' + lbl + ')'),
+      }),
+    });
+    if (!r.ok) throw new Error(r.error || 'fail');
+    if (msg) {
+      msg.className = 'hint';
+      msg.textContent = `✓ ${Number(r.updated || list.length)} lead(s) → ${lbl}`;
+    }
+    toast(`${Number(r.updated || list.length)} lead status → ${lbl}`, 'ok');
+    loadReports();
+    return true;
+  } catch (e) {
+    if (msg) { msg.className = 'hint'; msg.textContent = 'Fail: ' + e.message; }
+    else toast('Fail: ' + e.message, 'bad');
+    return false;
+  }
+}
 
 async function loadReports(tab) {
   REP_TAB = tab || REP_TAB;
   const cfg = REP_TABS[REP_TAB];
   const tb = $('#repTbl tbody');
+  const withAction = !!cfg.action;
   $('#repHead').innerHTML =
     '<th class="sel"><input type="checkbox" class="ls-all" data-lskey="reports"></th>' +
     cfg.cols
-      .map(c => `<th class="${c[2] === 'num' ? 'num' : ''}">${esc(c[1])}</th>`).join('');
+      .map(c => `<th class="${c[2] === 'num' ? 'num' : ''}">${esc(c[1])}</th>`).join('') +
+    (withAction ? '<th>Status</th>' : '');
   tb.innerHTML = '<tr><td colspan="10" class="dim pad">Loading…</td></tr>';
   $$('.view [data-rep]').forEach(b =>
     b.classList.toggle('primary', b.dataset.rep === REP_TAB));
@@ -4991,13 +5061,19 @@ async function loadReports(tab) {
         const v = row[c[0]];
         const cls = c[2] === 'num' ? 'num' : (c[2] || '');
         return `<td class="${cls}">${esc(v == null || v === '' ? '—' : v)}</td>`;
-      }).join('')}</tr>`).join('') ||
+      }).join('')}${(withAction && row.tracking_id)
+        ? `<td><button class="btn sm ghost" data-rep-set="${esc(row.tracking_id)}"
+             title="Is lead ka status change karo">Change</button></td>` : ''}</tr>`).join('') ||
       '<tr><td colspan="10" class="dim pad">No data</td></tr>';
     lsSetIds('reports', rows.map(x => x.tracking_id).filter(Boolean));
     lsWireChecks('reports');
     lsPager('reports', r);
     $$('#repTbl tbody tr[data-sid]').forEach(tr => tr.onclick = () =>
       openShipment(tr.dataset.sid));
+    $$('#repTbl tbody button[data-rep-set]').forEach(b => b.onclick = ev => {
+      ev.stopPropagation();
+      repSetStatus([b.dataset.repSet]);
+    });
     const ex = $('#repExport');
     if (ex) ex.href = cfg.url;
   } catch (e) {
@@ -8658,7 +8734,16 @@ function init() {
         body: JSON.stringify({ with_shipments: true })
       });
       if (!r.ok) throw new Error(r.error || 'fail');
-      toast(`Started — ${Number(r.total || 0).toLocaleString('en-IN')} bag ID(s) check hone shuru`, 'ok');
+      const skip = Number(r.skipped_shipped || 0);
+      const todo = Number(r.to_check || r.total || 0);
+      toast(`Started — ${todo.toLocaleString('en-IN')} bag ID check honge` +
+        (skip ? ` · ${skip.toLocaleString('en-IN')} auto-skip (shipments aa chuki)` : ''),
+        'ok');
+      if (msg) {
+        msg.className = 'msg show';
+        msg.textContent = r.message ||
+          (`${todo} bag ID check honge · ${skip} auto-skip (shipments aa chuki)`);
+      }
       loadBagsCreator();
     } catch (e) {
       if (msg) { msg.className = 'msg bad show'; msg.textContent = e.message; }
@@ -8919,6 +9004,13 @@ async function stockGateCleanup() {
       rT = setTimeout(() => { ls('reports').page = 1; loadReports(REP_TAB); }, 300);
     };
   }
+  // ── ADMIN: lead status change - BULK (selected rows) ─────────────────
+  const repApply = $('#repStatusApply');
+  if (repApply) repApply.onclick = async () => {
+    const sel = Array.from(ls('reports').sel || []);
+    if (!sel.length) { toast('Pehle rows select karo (checkbox)', 'bad'); return; }
+    await repSetStatus(sel, 'Admin bulk correction - Call Reports');
+  };
   const aaSave = $('#aaSave');
   if (aaSave) aaSave.onclick = async () => {
     const msg = $('#aaMsg');

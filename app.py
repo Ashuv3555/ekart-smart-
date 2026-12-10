@@ -4292,22 +4292,81 @@ def api_hr():
 
 @app.route("/api/lead-status", methods=["POST"])
 def api_lead_status():
-    """Lead ka status set karo (admin side)."""
+    """Lead ka status set karo (admin side) - SINGLE ya BULK.
+
+    ⚠️ Ye "HUMARA" lead status hai (TC / DP app ka update + admin ka
+       correction). TMS ka delivery / cancellation status ALAG hai - wo
+       TMS se aata hai (refresh all statuses) aur is API se kabhi nahi
+       badalta. Isliye fake / mistaken change ko theek karna safe hai.
+
+    Body: {"ids": ["id1", ...], "status": "confirmed", "outcome": "",
+           "note": "", "by": "", "name": ""}
+    """
     p = request.get_json(silent=True) or {}
     ids = _split_ids(p.get("ids"))
     if not ids:
         return jsonify({"ok": False, "error": "Enter at least one tracking ID"}), 400
     st = (p.get("status") or ops.STATUS_CALLED).lower()
+    admin_id = session.get("admin_id") or "admin"
+    by = p.get("by") or admin_id
     out = []
     for sid in ids:
         r = ops.set_status(sid, st, outcome=p.get("outcome") or "",
-                           by=p.get("by") or session.get("admin_id") or "admin",
-                           name=p.get("name") or "", note=p.get("note") or "")
-        out.append(r.get("status"))
+                           by=by,
+                           name=p.get("name") or "",
+                           note=p.get("note") or "",
+                           admin=True)
+        out.append({"tracking_id": sid,
+                    "status": (r.get("status") or {}).get("status") or st,
+                    "previous": r.get("previous") or ""})
     # delivered hua to pincode-wise DP assignment + bridge numbers
     hook = advance.on_status_changed(ids, st, by="admin")
     return jsonify({"ok": True, "updated": len(out), "status": st,
-                    "advance": hook})
+                    "rows": out, "advance": hook})
+
+
+@app.route("/api/team-changes", methods=["GET"])
+def api_team_changes():
+    """Team ke changes ki list - kaun (TC/DP/admin) kab kya badla.
+
+    Source: calls.json (TC), delivery.json (DP), lead_status.json +
+    team_changes.json (admin edits). TMS ka delivery/cancellation status
+    is list me nahi hai (wo alag hai).
+    """
+    try:
+        limit = int(request.args.get("limit") or 0)
+    except Exception:
+        limit = 0
+    try:
+        per_page = int(request.args.get("per_page") or 50)
+    except Exception:
+        per_page = 50
+    per_page = max(10, min(per_page, 500))
+    try:
+        page = int(request.args.get("page") or 1)
+    except Exception:
+        page = 1
+    page = max(1, page)
+    rows = ops.team_changes(limit=limit or 1000,
+                            kind=request.args.get("kind") or "",
+                            role=request.args.get("role") or "")
+    q = (request.args.get("q") or "").strip().lower()
+    if q:
+        def _hit(r):
+            return q in " ".join(str(r.get(k) or "") for k in
+                                 ("tracking_id", "who", "change", "detail",
+                                  "role", "kind")).lower()
+        rows = [r for r in rows if _hit(r)]
+    total = len(rows)
+    pages = max(1, (total + per_page - 1) // per_page)
+    if page > pages:
+        page = pages
+    rows = rows[(page - 1) * per_page: page * per_page]
+    return jsonify({"ok": True, "rows": rows, "count": len(rows),
+                    "total": total, "page": page, "pages": pages,
+                    "per_page": per_page,
+                    "note": "Ye HAMARE team ke updates hain - TMS ka "
+                            "delivery/cancellation status alag hai."})
 
 
 # ══ AUTOMATIC ADVANCE FILTER ════════════════════════════════════════════

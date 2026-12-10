@@ -489,10 +489,15 @@
             C2..CX2 bhi same tarah check hote hain). Yahan LIVE dikhta hai:
             <b>kitni bag ID hai</b>, <b>kitni check ho rahi hai</b>,
             <b>kitni check ho gayi hai</b> — aur hub-wise breakdown.
+            <br>⚠️ <b>Auto skip</b>: jin bag IDs ki <b>shipments aa chuki hain</b>
+            (hamare data me un bag ki shipment IDs hain) wo <b>dobara check
+            nahi hote</b> — sirf jinke liye shipments nahi aayi, wahi dobara
+            check hote hain.
           </p>
           <div class="kpi-row" id="bcKpis"></div>
           <div class="table-wrap"><table class="tbl hover" id="bcHubTbl">
             <thead><tr><th>Hub</th><th class="num">Bag IDs</th>
+              <th class="num" title="jinse shipment aa chuki hai — auto skip">Auto skip</th>
               <th class="num">Checked</th><th class="num">Found</th>
               <th class="num">Missing</th><th class="num">Pending</th>
               </tr></thead>
@@ -1600,6 +1605,7 @@
           <button class="btn ghost sm" data-rep="confirmed">Confirmed orders</button>
           <button class="btn ghost sm" data-rep="delivered">Delivered list</button>
           <button class="btn ghost sm" data-rep="cancelled">Cancelled orders</button>
+          <button class="btn ghost sm" data-rep="changes">Team changes</button>
           <input id="repSearch" class="sel" style="max-width:240px"
                  placeholder="Search report…">
           <select class="sel ls-per" data-lsper="reports">
@@ -1610,11 +1616,33 @@
           </select>
           <a class="btn ghost sm" id="repExport" href="/api/calls">Export JSON ↓</a>
         </div>
+        <div class="card" style="padding:11px 14px;margin-bottom:14px;
+             display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <b style="font-size:13px">Change lead status:</b>
+          <select class="sel" id="repStatusSel" style="max-width:220px">
+            <option value="">— status choose karo —</option>
+            <option value="pending">Pending</option>
+            <option value="called">Called</option>
+            <option value="confirmed">Confirmed</option>
+            <option value="delivered">Delivered</option>
+            <option value="not_delivered">Not Delivered</option>
+            <option value="cancelled">Cancelled</option>
+            <option value="rto">RTO</option>
+          </select>
+          <button class="btn sm" id="repStatusApply">Apply to selected (bulk)</button>
+          <span class="hint" id="repStatusMsg"></span>
+          <div class="hint" style="flex-basis:100%;margin-top:4px">
+            ⚠️ Ye <b>HAMARA</b> lead status hai (TC / delivery boy ka update +
+            admin ka correction) — <b>TMS ka delivery / cancellation status
+            ALAG</b> hai (wo TMS se aata hai, "Refresh all shipment statuses"
+            se update hota hai) aur isse kabhi touch nahi hota.
+          </div>
+        </div>
         <div class="card tight">
           <div class="list-tools" data-lstools="reports">
             <span class="hint ls-count"></span>
-            <button class="btn sm ghost ls-prefix">Delete by prefix</button>
-            <button class="btn sm ls-del">Delete selected</button>
+            <span class="hint">Selection yahan <b>bulk status change</b> ke
+              liye hai — data delete nahi hota.</span>
           </div>
           <div class="table-wrap tall"><table class="tbl hover" id="repTbl">
             <thead><tr id="repHead"></tr></thead>
