@@ -545,6 +545,17 @@ ok("leads: outcome filter (khaali fields) sab rows rakhta hai",
    int(_j.get("total") or 0) == _lead_all,
    (int(_j.get("total") or 0), _lead_all))
 
+# ── TC fresh queue: blank lead dobara callable ───────────────────────────
+import app as _app_mod                 # noqa: E402
+ops.set_status("R15TCFRESH", status="not_delivered", by="1234567891")
+ok("TC queue: status ke saath lead fresh NAHI hai",
+   _app_mod._tc_lead_is_fresh({"tracking_id": "R15TCFRESH"},
+                              ops.status_map()) is False)
+ops.clear_status("R15TCFRESH", by="admin1", admin=True)
+ok("TC queue: blank ke baad lead FRESH hai (dobara call ho sakti hai)",
+   _app_mod._tc_lead_is_fresh({"tracking_id": "R15TCFRESH"},
+                              ops.status_map()) is True)
+
 # ═════════════════════════════════════════════════ 5) FRONTEND WIRING
 section("5) frontend wiring - Call Reports + bags_creator card")
 
