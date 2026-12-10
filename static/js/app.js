@@ -2471,7 +2471,8 @@ async function loadBagsCreator() {
     const r = await api('/api/bags-creator');
     const c = r.creator || {};
     const kp = [
-      ['Bag IDs (sheet)', c.sheet_total || 0, c.range || '', 'info'],
+      ['Bag IDs (sheet)', c.sheet_total || 0,
+        `${Number(c.sheet_cells || c.sheet_total || 0).toLocaleString('en-IN')} cells in range · ${c.sheet_rows || 0} rows`, 'info'],
       ['Checked', c.checked || 0, 'check ho gayi', 'ok'],
       ['Checking', c.checking || 0, 'abhi ho rahi hai', 'warn'],
       ['Found (TMS)', c.found || 0, 'record mila', 'ok'],
@@ -2504,11 +2505,17 @@ async function loadBagsCreator() {
         msg.className = 'msg show';
         msg.textContent = 'Sheet se bag IDs padh rahe hain…';
       } else {
+        let run = '';
+        if (c.running) run = ' · check chal raha hai';
+        else if (c.queued) run = ' · list queue me hai (current job ke baad chalegi)';
+        else if (c.other_job_running) run = ' · doosra bulk job chal raha hai';
+        else if (Number(c.checked || 0) > 0)
+          run = ' · check complete (' + Number(c.checked).toLocaleString('en-IN') + ')';
+        else run = ' · abhi start nahi hua — "Start checking" dabao';
         msg.className = 'msg show';
         msg.textContent = `Sheet read: ${c.sheet_read_at || '—'} · ` +
           `${Number(c.sheet_total || 0).toLocaleString('en-IN')} bag ID(s) · ` +
-          `${c.hub_count || 0} hub` +
-          (c.running ? ' · check chal raha hai' : '');
+          `${c.hub_count || 0} hub` + run;
       }
     }
   } catch (e) {

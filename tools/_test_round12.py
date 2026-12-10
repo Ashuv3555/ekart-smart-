@@ -49,7 +49,7 @@ print("=" * 76)
 print("ROUND 12 - DP orders filters/sort/bridge + bags_creator tab (offline)")
 print("=" * 76)
 
-from core import bagscreator, ingest, leads, ops, sq, store  # noqa: E402
+from core import bagscreator, bulkbags, ingest, leads, ops, sq, store  # noqa: E402
 
 ops.create_app_user("Ashu Verma", DP_MOB, "pass1234", role="both")
 leads.save_team([{"mobile": DP_MOB, "name": "Ashu Verma", "role": "both",
@@ -248,8 +248,10 @@ finally:
     leads._sheet = _leads_sheet
 ok("_refresh_now ok", rf.get("ok") is True, rf)
 ok("total = 5 bag IDs", rf.get("total") == 5, rf.get("total"))
+ok("cells = 5 (raw)", rf.get("cells") == 5, rf.get("cells"))
 st = bagscreator.status(refresh=False)
 ok("status sheet_total = 5", st.get("sheet_total") == 5, st.get("sheet_total"))
+ok("status sheet_cells = 5", st.get("sheet_cells") == 5, st.get("sheet_cells"))
 ok("status me 2 hubs", st.get("hub_count") == 2, st.get("hub_count"))
 hub_names = [h.get("hub") for h in (st.get("hubs") or [])]
 ok("hub A (column A se)", "HUB-A" in hub_names, hub_names)
@@ -260,6 +262,44 @@ ok("hub-wise total 3 + 2",
    [(h.get("hub"), h.get("total")) for h in (st.get("hubs") or [])])
 ok("status me checked/checking fields",
    "checked" in st and "checking" in st, sorted(st))
+
+# ── counts SCOPED: doosre bulk job ke numbers mix nahi hone chahiye ──────
+_ids_file = bulkbags.IDS_FILE
+_bulk_status = bulkbags.status
+try:
+    # doosra job chal raha hai (daily 5000 wala) - uske numbers ignore hone
+    bulkbags.IDS_FILE = os.path.join(TMP, "other_ids.txt")
+    with open(bulkbags.IDS_FILE, "w", encoding="utf-8") as f:
+        f.write("OTHER-1\nOTHER-2\n")
+    bulkbags.status = lambda: {"total": 5000, "done": 5000, "found": 4998,
+                                "missing": 2, "running": True, "status": "done"}
+    st2 = bagscreator.status(refresh=False)
+    ok("doosre job ke counts mix nahi hue",
+       st2.get("checked") == 0 and st2.get("found") == 0 and
+       st2.get("missing") == 0 and st2.get("checking") == 0,
+       {k: st2.get(k) for k in ("checked", "checking", "found", "missing")})
+    ok("other_job_running flag", st2.get("other_job_running") is True, st2.get("other_job_running"))
+    ok("running False (doosra job hai)", st2.get("running") is False, st2.get("running"))
+
+    # ab apna job chal raha hai (current list = sheet IDs)
+    bulkbags.IDS_FILE = os.path.join(TMP, "our_ids.txt")
+    _our_ids = bagscreator.state().get("ids") or []
+    with open(bulkbags.IDS_FILE, "w", encoding="utf-8") as f:
+        f.write("\n".join(_our_ids) + "\n")
+    bulkbags.status = lambda: {"total": 5, "done": 2, "found": 1, "missing": 1,
+                                "running": True, "status": "running",
+                                "phase": "multi", "ship_found": 0,
+                                "ship_total": 0, "ship_done": 0, "errors": 0}
+    st3 = bagscreator.status(refresh=False)
+    ok("apna job: checked = done", st3.get("checked") == 2, st3.get("checked"))
+    ok("apna job: checking = total - done", st3.get("checking") == 3,
+       st3.get("checking"))
+    ok("apna job: running True", st3.get("running") is True, st3.get("running"))
+    ok("apna job: found/missing job ke", st3.get("found") == 1 and
+       st3.get("missing") == 1, (st3.get("found"), st3.get("missing")))
+finally:
+    bulkbags.IDS_FILE = _ids_file
+    bulkbags.status = _bulk_status
 
 # sheet unavailable -> clean error (no crash)
 _leads_sheet = leads._sheet

@@ -163,12 +163,14 @@ def _refresh_now(timeout=25):
     ids = []
     hubs = {}
     seen = set()
+    cells = 0
     for r in rows:
         rids = r.get("ids") or []
         hub = _hub_key(r.get("hub"), rids)
         h = hubs.setdefault(hub, {"hub": hub, "name": r.get("hub") or "",
                                   "ids": [], "total": 0})
         for bid in rids:
+            cells += 1
             if bid in seen:
                 continue
             seen.add(bid)
@@ -177,13 +179,15 @@ def _refresh_now(timeout=25):
             h["total"] += 1
     st["sheet_read_at"] = _stamp()
     st["sheet_total"] = len(ids)
+    # ⚠️ raw cells (duplicate IDs included) - sheet me kitne bag ID cells hain
+    st["sheet_cells"] = cells
     st["sheet_rows"] = len(rows)
     st["sheet_error"] = ""
     st["sheet_error_at"] = ""
     st["ids"] = ids
     st["hubs"] = sorted(hubs.values(), key=lambda x: str(x["hub"]))
     save_state(st)
-    return {"ok": True, "total": len(ids), "rows": len(rows),
+    return {"ok": True, "total": len(ids), "cells": cells, "rows": len(rows),
             "hubs": len(hubs), "sheet_read_at": st["sheet_read_at"]}
 
 
@@ -222,8 +226,20 @@ def _checked_sets():
     return found, missing
 
 
+def _current_job_ids():
+    """Bulkbags ka ABHI chal raha list (IDs)."""
+    try:
+        return bulkbags._read_lines(bulkbags.IDS_FILE)
+    except Exception:
+        return []
+
+
 def status(refresh=True):
-    """Dashboard ke liye live counts."""
+    """Dashboard ke liye live counts.
+
+    ⚠️ Counts SIRF bags_creator ke apne bag IDs ke hain - bulk bags ka
+    daily/other job (5000 IDs/day) ka progress yahan MIX nahi hona chahiye.
+    """
     st = state()
     age = time.time() - float(st.get("_ts") or 0)
     if refresh and (not st.get("sheet_read_at") or age > READ_TTL):
@@ -233,25 +249,41 @@ def status(refresh=True):
     except Exception as e:
         bs = {"error": str(e)[:120]}
     found, missing = _checked_sets()
-    checked = found | missing
+    ids = st.get("ids") or []
+    idset = set(ids)
+    # ── sirf apne IDs ke against counts ────────────────────────────────
+    f_ids = idset & found
+    m_ids = idset & missing
+    ck_ids = f_ids | m_ids
     hubs = []
     for h in (st.get("hubs") or []):
-        ids = h.get("ids") or []
-        tot = int(h.get("total") or len(ids))
-        ck = sum(1 for x in ids if x in checked)
-        fb = sum(1 for x in ids if x in found)
-        ms = sum(1 for x in ids if x in missing)
+        hids = h.get("ids") or []
+        tot = int(h.get("total") or len(hids))
+        ck = sum(1 for x in hids if x in ck_ids)
+        fb = sum(1 for x in hids if x in f_ids)
+        ms = sum(1 for x in hids if x in m_ids)
         hubs.append({"hub": h.get("hub") or "", "name": h.get("name") or "",
                      "total": tot, "checked": ck, "found": fb,
                      "missing": ms, "pending": max(0, tot - ck)})
     total = int(st.get("sheet_total") or 0)
-    job_total = int(bs.get("total") or 0)
-    done = int(bs.get("done") or 0)
+    # ── checking: sirf tab jab current bulk job BAGS_CREATOR ka hai ────
+    cur_ids = _current_job_ids()
+    our_job = bool(cur_ids) and set(cur_ids) == idset and bool(idset)
+    job_total = len(cur_ids) if our_job else 0
+    done = int(bs.get("done") or 0) if our_job else len(ck_ids)
+    if our_job:
+        # job chal raha hai -> counters job ke (progress real-time)
+        found_n = int(bs.get("found") or 0)
+        missing_n = int(bs.get("missing") or 0)
+    else:
+        found_n = len(f_ids)
+        missing_n = len(m_ids)
     return {
         "ok": True,
         "tab": TAB,
         "range": RANGE,
         "sheet_total": total,
+        "sheet_cells": int(st.get("sheet_cells") or total),
         "sheet_rows": int(st.get("sheet_rows") or 0),
         "hub_count": len(hubs),
         "hubs": hubs,
@@ -262,16 +294,17 @@ def status(refresh=True):
         "job_total": job_total,
         "checked": done,
         "checking": max(0, job_total - done),
-        "found": int(bs.get("found") or 0),
-        "missing": int(bs.get("missing") or 0),
-        "errors": int(bs.get("errors") or 0),
-        "ship_total": int(bs.get("ship_total") or 0),
-        "ship_done": int(bs.get("ship_done") or 0),
-        "ship_found": int(bs.get("ship_found") or 0),
-        "running": bool(bs.get("running")),
-        "status": bs.get("status") or "idle",
-        "phase": bs.get("phase") or "",
+        "found": found_n,
+        "missing": missing_n,
+        "errors": int(bs.get("errors") or 0) if our_job else 0,
+        "ship_total": int(bs.get("ship_total") or 0) if our_job else 0,
+        "ship_done": int(bs.get("ship_done") or 0) if our_job else 0,
+        "ship_found": int(bs.get("ship_found") or 0) if our_job else 0,
+        "running": bool(bs.get("running")) and our_job,
+        "status": (bs.get("status") or "idle") if our_job else "idle",
+        "phase": (bs.get("phase") or "") if our_job else "",
         "queued": bool(bs.get("next_total")),
+        "other_job_running": bool(bs.get("running")) and not our_job,
         "started_at": st.get("started_at") or "",
     }
 
