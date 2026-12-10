@@ -282,6 +282,26 @@ def _audit_append(entry):
         return False
 
 
+def _audit_append_many(entries):
+    """Ek saath kai audit records (bulk status change - file 1 baar write)."""
+    try:
+        entries = [e for e in (entries or []) if isinstance(e, dict)]
+        if not entries:
+            return False
+        with _lock:
+            data = _read(AUDIT_FILE, {})
+            lst = data.get("changes") or []
+            lst.extend(entries)
+            lst = lst[-AUDIT_MAX:]
+            data["changes"] = lst
+            data["count"] = len(lst)
+            data["updated"] = _stamp()
+            _write(AUDIT_FILE, data)
+        return True
+    except Exception:
+        return False
+
+
 def _team_roles():
     """mobile -> {name, role} (leads.team se)."""
     out = {}
@@ -480,6 +500,123 @@ def set_status(tracking_id, status=STATUS_CALLED, outcome="", by="",
             "outcome": rec["outcome"], "note": rec["note"],
         })
     return {"ok": True, "status": rec, "previous": old.get("status") or ""}
+
+
+def set_status_bulk(ids, status=STATUS_CALLED, outcome="", by="", name="",
+                    note="", admin=True):
+    """Ek saath kai leads ka status change (BULK) - file ek hi baar write.
+
+    Single `set_status` ki same semantics, bas performance ke liye ek hi
+    read/write (1000+ leads bhi seconds me).
+    """
+    sid_list = []
+    for x in (ids or []):
+        s = str(x or "").strip()
+        if s and s not in sid_list:
+            sid_list.append(s)
+    if not sid_list:
+        return {"ok": False, "error": "no tracking ids", "rows": []}
+    st = _s(status).lower() or STATUS_CALLED
+    if st not in ALL_STATUSES:
+        st = STATUS_CALLED
+    who = _s(by) if admin else norm_mobile(by)
+    out_val = _s(outcome)
+    if admin and not out_val:
+        out_val = st
+    now = _stamp()
+    rows = []
+    audits = []
+    with _lock:
+        data = _read(STATUS_FILE, {})
+        m = data.get("status") or {}
+        for sid in sid_list:
+            old = m.get(sid) or {}
+            rec = {"status": st, "outcome": out_val, "by": who,
+                   "name": _s(name), "note": _s(note), "at": now}
+            if admin:
+                rec["prev_status"] = old.get("status") or ""
+                rec["prev_outcome"] = old.get("outcome") or ""
+                rec["edited_at"] = now
+                rec["edited_by"] = who
+            m[sid] = rec
+            rows.append({"tracking_id": sid, "status": st,
+                         "previous": old.get("status") or "",
+                         "outcome": out_val})
+            if admin:
+                audits.append({
+                    "at": now, "kind": "status_edit",
+                    "tracking_id": sid, "by": who, "name": _s(name),
+                    "from_status": old.get("status") or "",
+                    "to_status": st,
+                    "from_outcome": old.get("outcome") or "",
+                    "to_outcome": out_val,
+                    "outcome": out_val, "note": _s(note),
+                })
+        data["status"] = m
+        data["count"] = len(m)
+        data["updated"] = now
+        _write(STATUS_FILE, data)
+    if admin and audits:
+        _audit_append_many(audits)
+    return {"ok": True, "updated": len(rows), "status": st, "rows": rows}
+
+
+def clear_status_bulk(ids, by="", note="", admin=True, force=False):
+    """BULK blank (dobara calling) - delivered lead block (force se override)."""
+    sid_list = []
+    for x in (ids or []):
+        s = str(x or "").strip()
+        if s and s not in sid_list:
+            sid_list.append(s)
+    if not sid_list:
+        return {"ok": False, "error": "no tracking ids", "rows": []}
+    delivered = {}
+    delivered_st = "delivered"
+    try:
+        from core import delivery
+        delivered = delivery._all() or {}
+        delivered_st = delivery.STATUS_DELIVERED
+    except Exception:
+        delivered = {}
+    now = _stamp()
+    rows = []
+    audits = []
+    skipped = []
+    with _lock:
+        data = _read(STATUS_FILE, {})
+        m = data.get("status") or {}
+        for sid in sid_list:
+            old = m.get(sid) or {}
+            d = delivered.get(sid) or {}
+            if not force and (d.get("status") or "") == delivered_st:
+                skipped.append(sid)
+                rows.append({"tracking_id": sid, "status": "error",
+                             "previous": old.get("status") or "",
+                             "cleared": False,
+                             "error": "ye lead DELIVER ho chuki hai - status "
+                                      "blank nahi kar sakte (force se kar "
+                                      "sakte ho)"})
+                continue
+            existed = m.pop(sid, None) is not None
+            rows.append({"tracking_id": sid, "status": "",
+                         "previous": old.get("status") or "",
+                         "cleared": existed, "error": ""})
+            if admin:
+                audits.append({
+                    "at": now, "kind": "status_clear", "tracking_id": sid,
+                    "by": _s(by), "name": "",
+                    "from_status": old.get("status") or "", "to_status": "",
+                    "from_outcome": old.get("outcome") or "", "to_outcome": "",
+                    "note": _s(note),
+                })
+        data["status"] = m
+        data["count"] = len(m)
+        data["updated"] = now
+        _write(STATUS_FILE, data)
+    if admin and audits:
+        _audit_append_many(audits)
+    return {"ok": not skipped, "updated": len(rows) - len(skipped),
+            "skipped": len(skipped), "skipped_ids": skipped, "rows": rows}
 
 
 def clear_status(tracking_id, by="", note="", admin=False, force=False):

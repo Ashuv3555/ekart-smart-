@@ -354,6 +354,74 @@ ok("team-changes me admin edit dikhta hai",
 ok("team-changes note: TMS alag hai",
    "alag" in (j_note := (_j.get("note") or "")).lower(), j_note)
 
+# ═══════════════════════════════════════════ 4a) BULK ENGINE (fast write)
+section("4a) bulk status set / bulk blank (1000+ leads ek hi write)")
+
+_many = ["R15BULK%03d" % i for i in range(120)]
+_rb = ops.set_status_bulk(_many, status="not_delivered", by="1234567891",
+                           admin=False)
+ok("bulk set: ok", _rb.get("ok") is True, _rb.get("updated"))
+ok("bulk set: 120 update", int(_rb.get("updated") or 0) == 120,
+   _rb.get("updated"))
+_sm = ops.status_map()
+ok("bulk set: sab status not_delivered",
+   all((_sm.get(i) or {}).get("status") == "not_delivered" for i in _many),
+   list(_sm)[:4])
+
+_rb2 = ops.set_status_bulk(_many[:5], status="confirmed", by="admin1",
+                            admin=True, note="bulk correction")
+ok("bulk set admin: 5 update", int(_rb2.get("updated") or 0) == 5,
+   _rb2.get("updated"))
+_sm2 = ops.status_map()
+ok("bulk set admin: prev_status rakha",
+   (_sm2.get("R15BULK000") or {}).get("prev_status") == "not_delivered",
+   (_sm2.get("R15BULK000") or {}))
+ok("bulk set admin: outcome = status",
+   (_sm2.get("R15BULK000") or {}).get("outcome") == "confirmed",
+   (_sm2.get("R15BULK000") or {}))
+
+_rb3 = ops.clear_status_bulk(_many, by="admin1", note="dobara calling",
+                              admin=True)
+ok("bulk blank: 120 clear", int(_rb3.get("updated") or 0) == 120,
+   _rb3.get("updated"))
+ok("bulk blank: sab status hat gaye",
+   all(i not in ops.status_map() for i in _many), list(ops.status_map())[:6])
+
+# bulk blank - delivered lead block
+try:
+    from core import delivery
+    delivery.record_delivery("R15BULKDEL", by="1234567893",
+                              customer_name="Test Customer", cod_amount=99)
+except Exception as _e:
+    print("    (delivery mock skip: %s)" % _e)
+ops.set_status("R15BULKDEL", status="delivered", by="1234567893")
+_rb4 = ops.clear_status_bulk(["R15BULKDEL", "R15BULKOK"], by="admin1",
+                              admin=True)
+ok("bulk blank: delivered lead skip hui", int(_rb4.get("skipped") or 0) == 1,
+   _rb4.get("skipped"))
+ok("bulk blank: delivered lead ka status nahi hatta",
+   (ops.status_map().get("R15BULKDEL") or {}).get("status") == "delivered",
+   ops.status_map().get("R15BULKDEL"))
+_rb5 = ops.clear_status_bulk(["R15BULKDEL"], by="admin1", admin=True,
+                              force=True)
+ok("bulk blank: force se delivered bhi blank", int(_rb5.get("updated") or 0) == 1,
+   _rb5.get("updated"))
+
+# route - bulk 50 ids ek request
+_ids50 = ["R15HTTPB%02d" % i for i in range(50)]
+r = _c.post("/api/lead-status", json={"ids": _ids50, "status": "called"})
+_j = r.get_json() or {}
+ok("lead-status bulk 50 -> updated=50", int(_j.get("updated") or 0) == 50,
+   _j.get("updated"))
+ok("lead-status bulk 50 -> sab rows", len(_j.get("rows") or []) == 50,
+   len(_j.get("rows") or []))
+r = _c.post("/api/lead-status", json={"ids": _ids50, "status": "blank"})
+_j = r.get_json() or {}
+ok("lead-status bulk 50 blank -> updated=50", int(_j.get("updated") or 0) == 50,
+   _j.get("updated"))
+ok("lead-status bulk 50 blank -> sab hat gaye",
+   all(i not in ops.status_map() for i in _ids50), list(ops.status_map())[:6])
+
 # ═════════════════════════════════════════════════ 4b) SORT + FILTERS
 section("4b) Call Reports - advanced filters + asc/desc sort")
 
@@ -408,6 +476,75 @@ ok("team-changes kind=status_clear filter",
    all((x.get("kind") or "") == "status_clear" for x in (_j.get("rows") or [])),
    [x.get("kind") for x in (_j.get("rows") or [])][:5])
 
+# ── outcome filter HAMARA status par (TMS status nahi) ───────────────────
+ops.set_status("R15FILTDEL", status="delivered", by="1234567893")
+r = _c.get("/api/delivered?per_page=50&outcome=delivered")
+_j = r.get_json() or {}
+ok("delivered tab: outcome=delivered filter chalta hai",
+   all((x.get("filter_status") or "") == "delivered"
+       for x in (_j.get("rows") or [])),
+   [(x.get("tracking_id"), x.get("filter_status"), x.get("source"))
+    for x in (_j.get("rows") or [])][:4])
+ok("delivered tab: filter_status field present",
+   all("filter_status" in x for x in (_j.get("rows") or [])),
+   list((_j.get("rows") or [{}])[0].keys())[:8])
+r = _c.get("/api/delivered?per_page=50&outcome=not_delivered")
+_j = r.get_json() or {}
+ok("delivered tab: outcome=not_delivered filter alag",
+   all((x.get("filter_status") or "") == "not_delivered"
+       for x in (_j.get("rows") or [])),
+   [(x.get("filter_status"), x.get("source"))
+    for x in (_j.get("rows") or [])][:4])
+
+# ── HIDE delivered + cancelled (button) ──────────────────────────────────
+ops.log_call("R15HIDEC", by="1234567891", name="TC Ram",
+             feedback="Cancel kiya", outcome="cancelled")
+ops.log_call("R15HIDED", by="1234567891", name="TC Ram",
+             feedback="Delivered", outcome="delivered")
+r = _c.get("/api/calls?per_page=50")
+_j = r.get_json() or {}
+_all_ids = [x.get("tracking_id") for x in (_j.get("rows") or [])]
+ok("hide test: setup rows visible",
+   "R15HIDEC" in _all_ids and "R15HIDED" in _all_ids, _all_ids[:8])
+r = _c.get("/api/calls?per_page=50&hide=delivered,cancelled")
+_j = r.get_json() or {}
+_hid_ids = [x.get("tracking_id") for x in (_j.get("rows") or [])]
+ok("hide=delivered,cancelled: cancelled row chhupa",
+   "R15HIDEC" not in _hid_ids, _hid_ids[:8])
+ok("hide=delivered,cancelled: delivered row chhupa",
+   "R15HIDED" not in _hid_ids, _hid_ids[:8])
+ok("hide: baaki rows bache",
+   "R15SORT001" in _hid_ids, _hid_ids[:8])
+r = _c.get("/api/calls?per_page=50&hide=cancelled")
+_j = r.get_json() or {}
+_hid2 = [x.get("tracking_id") for x in (_j.get("rows") or [])]
+ok("hide=cancelled: sirf cancelled chhupa",
+   "R15HIDEC" not in _hid2 and "R15HIDED" in _hid2, _hid2[:8])
+
+# ── leads board me bhi hide ──────────────────────────────────────────────
+r = _c.get("/api/leads?per_page=50")
+_j = r.get_json() or {}
+_lead_all = int(_j.get("total") or 0)
+r = _c.get("/api/leads?per_page=50&hide=delivered,cancelled")
+_j = r.get_json() or {}
+_lead_hid = int(_j.get("total") or 0)
+ok("leads: hide filter rows kam karte hain", _lead_hid <= _lead_all,
+   (_lead_all, _lead_hid))
+ok("leads: hide ke baad koi delivered/cancelled row nahi",
+   all(str((x.get("status") or "") + " " + str((x.get("status_group") or ""))
+       ).lower().find("delivered") < 0
+       and str((x.get("status") or "") + " " +
+               str((x.get("status_group") or "")).lower()
+       ).find("cancel") < 0
+       for x in (_j.get("rows") or [])),
+   [(x.get("status"), x.get("status_group"))
+    for x in (_j.get("rows") or [])][:5])
+r = _c.get("/api/leads?per_page=50&outcome=delivered")
+_j = r.get_json() or {}
+ok("leads: outcome filter (khaali fields) sab rows rakhta hai",
+   int(_j.get("total") or 0) == _lead_all,
+   (int(_j.get("total") or 0), _lead_all))
+
 # ═════════════════════════════════════════════════ 5) FRONTEND WIRING
 section("5) frontend wiring - Call Reports + bags_creator card")
 
@@ -423,6 +560,15 @@ ok("app.js: sortable headers", "data-sort" in _js and "sortable" in _js)
 ok("app.js: advanced filter params", all(x in _js for x in (
     "repFilterOutcome", "repFilterWho", "repFilterHub",
     "repFilterFrom", "repFilterTo", "repSortDir")))
+ok("app.js: select all filtered rows", "repSelectAllFiltered" in _js
+   and "REP_SEL_ALL" in _js)
+ok("app.js: bulk ids = page selection + all filtered", "repSelectedIds" in _js)
+ok("app.js: who dropdown multiple fields", "marked_by_name" in _js
+   and "cancelled_by_name" in _js)
+ok("app.js: hide delivered+cancelled toggle", "repHideDone" in _js
+   and "delivered,cancelled" in _js)
+ok("app.js: leads board hide toggle", "leadHideDone" in _js
+   and "LEAD_HIDE_DONE" in _js)
 
 _html = io.open(os.path.join(BASE, "templates", "index.html"), encoding="utf-8").read()
 ok("index.html: status select", 'id="repStatusSel"' in _html)
@@ -436,6 +582,10 @@ ok("index.html: advanced filter controls", all(x in _html for x in (
     'id="repFilterTo"', 'id="repFilterHub"', 'id="repSort"',
     'id="repSortDir"', 'id="repFilterClear"')))
 ok("index.html: NEW / blank label", "NEW / Blank" in _html)
+ok("index.html: select all filtered button", 'id="repSelectAll"' in _html)
+ok("index.html: hide delivered+cancelled button", 'id="repHideDone"' in _html
+   and "Hide delivered + cancelled" in _html)
+ok("index.html: leads board hide button", 'id="leadHideDone"' in _html)
 
 # ═════════════════════════════════════════════════ 6) TC APP (static)
 section("6) TeleCaller app - NEXT LEAD + AUTO DIAL")

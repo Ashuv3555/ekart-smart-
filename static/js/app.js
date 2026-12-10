@@ -1847,6 +1847,9 @@ async function deleteShipmentList(ids) {
 
 /* ── LEADS (delivery boy + telecaller) ── */
 let LEAD_ROWS = [];
+/* ⚠️ (11-Dec) "Hide delivered + cancelled" toggle - leads board me
+   delivered / cancelled orders chhupane ke liye. */
+let LEAD_HIDE_DONE = false;
 const LEAD_SEL = ls('leads').sel;
 let TEAM = { dps: [], tcs: [], members: [] };
 
@@ -1856,7 +1859,10 @@ async function loadLeads() {
   try {
     const q = (($('#leadSearch') || {}).value || '').trim();
     const [lr, tr] = await Promise.all([
-      api('/api/leads?' + lsParams('leads', {q: q})),
+      api('/api/leads?' + lsParams('leads', {
+        q: q,
+        hide: LEAD_HIDE_DONE ? 'delivered,cancelled' : '',
+      })),
       api('/api/team')]);
     LEAD_ROWS = lr.rows || [];
     TEAM = tr;
@@ -4985,8 +4991,77 @@ const REP_STATUS_LABEL = {
    ───────────────────────────────────────────────────────────────────── */
 const REP_FILTERS = {
   outcome: '', who: '', hub: '', date_from: '', date_to: '',
-  sort: '', dir: '',
+  sort: '', dir: '', hide: '',
 };
+
+/* ── "SELECT ALL FILTERED" (saare pages ke rows select - bulk ke liye) ── */
+let REP_SEL_ALL = new Set();
+
+function repSelectedIds() {
+  const st = ls('reports');
+  const ids = new Set(st.sel || []);
+  REP_SEL_ALL.forEach(id => ids.add(id));
+  return Array.from(ids);
+}
+
+async function repSelectAllFiltered() {
+  const cfg = REP_TABS[REP_TAB];
+  if (!cfg) return;
+  const q = (($('#repSearch') || {}).value || '').trim();
+  const extra = repFilterParams();
+  if (q) extra.q = q;
+  const btn = $('#repSelectAll');
+  const msg = $('#repSelAllMsg');
+  if (btn) btn.disabled = true;
+  if (msg) msg.textContent = 'Sabhi filtered rows la rahe hain…';
+  const ids = [];
+  try {
+    let page = 1, pages = 1, per = 500;
+    do {
+      const p = new URLSearchParams(extra);
+      p.set('per_page', per);
+      p.set('page', page);
+      const r = await api(cfg.url + '?' + p.toString());
+      (r.rows || []).forEach(x => {
+        const id = x.tracking_id;
+        if (id) ids.push(id);
+      });
+      pages = r.pages || 1;
+      page = (r.page || page) + 1;
+    } while (page <= pages && pages > 1);
+  } catch (e) {
+    if (msg) msg.textContent = 'Fail: ' + e.message;
+    if (btn) btn.disabled = false;
+    return;
+  }
+  REP_SEL_ALL = new Set(ids);
+  if (REP_SEL_ALL.size > 2000) {
+    // safety - bahut bada bulk change
+    if (!confirm(`${REP_SEL_ALL.size.toLocaleString('en-IN')} rows select hue.\n\n` +
+      `Itna bada bulk status change karein? (filter aur tight kar sakte ho)`)) {
+      REP_SEL_ALL = new Set();
+      if (msg) msg.textContent = 'Cancel - koi row select nahi hui';
+      if (btn) btn.disabled = false;
+      return;
+    }
+  }
+  // current page ke checkboxes bhi tick kar do
+  const st = ls('reports');
+  st.ids.forEach(id => { if (REP_SEL_ALL.has(id)) st.sel.add(id); });
+  lsWireChecks('reports');
+  if (msg) {
+    msg.textContent = REP_SEL_ALL.size
+      ? `${REP_SEL_ALL.size.toLocaleString('en-IN')} row select hai (saare filtered rows)`
+      : 'Koi row nahi mili';
+  }
+  if (btn) btn.disabled = false;
+}
+
+function repClearSelAll() {
+  REP_SEL_ALL = new Set();
+  const msg = $('#repSelAllMsg');
+  if (msg) msg.textContent = '';
+}
 
 function repFilterParams() {
   const out = {};
@@ -5010,6 +5085,18 @@ function repFilterSyncUI() {
   set('repSort', REP_FILTERS.sort);
   const dirEl = $('#repSortDir');
   if (dirEl) dirEl.value = REP_FILTERS.dir || 'desc';
+  const hideBtn = $('#repHideDone');
+  if (hideBtn) {
+    const on = !!REP_FILTERS.hide;
+    hideBtn.classList.toggle('primary', on);
+    hideBtn.classList.toggle('ghost', !on);
+    hideBtn.textContent = on
+      ? '✅ Show delivered + cancelled'
+      : '🚫 Hide delivered + cancelled';
+    hideBtn.title = on
+      ? 'Abhi DELIVERED + CANCELLED orders CHHUPE hain - click karke wapas dikhao'
+      : 'Click karo - saare delivered + cancelled orders chhup jayenge';
+  }
   const n = Object.keys(REP_FILTERS).filter(k =>
     k !== 'sort' && k !== 'dir' && REP_FILTERS[k]).length;
   const chip = $('#repFilterCount');
@@ -5019,6 +5106,7 @@ function repFilterSyncUI() {
 function repReload() {
   ls('reports').page = 1;
   ls('reports').sel.clear();
+  repClearSelAll();
   repFilterSyncUI();
   loadReports(REP_TAB);
 }
@@ -5068,7 +5156,14 @@ async function repSetStatus(ids, note) {
 }
 
 async function loadReports(tab) {
-  REP_TAB = tab || REP_TAB;
+  const _newTab = tab || REP_TAB;
+  if (_newTab !== REP_TAB) {
+    // tab badla -> purana selection reset (alag tab ke rows)
+    REP_SEL_ALL = new Set();
+    ls('reports').sel.clear();
+    repClearSelAll();
+  }
+  REP_TAB = _newTab;
   const cfg = REP_TABS[REP_TAB];
   const tb = $('#repTbl tbody');
   const withAction = !!cfg.action;
@@ -5163,8 +5258,11 @@ async function loadReports(tab) {
     const whoSel = $('#repFilterWho');
     if (whoSel) {
       const cur = REP_FILTERS.who;
-      const names = [...new Set(rows.map(x => x.name || x.who || '')
-        .filter(Boolean))].sort();
+      const whoKeys = ['name', 'who', 'marked_by_name', 'cancelled_by_name',
+                       'confirmed_by_name', 'tc_name', 'dp_name'];
+      const names = [...new Set(rows.flatMap(x => whoKeys
+        .map(k => x[k]).filter(Boolean).map(v => String(v))))
+        .sort()];
       whoSel.innerHTML = '<option value="">— sabhi —</option>' +
         names.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
       whoSel.value = cur || '';
@@ -8798,6 +8896,20 @@ function init() {
     lT = setTimeout(() => { ls('leads').page = 1; loadLeads(); }, 320);
   };
   $('#leadFilter').onchange = () => { ls('leads').page = 1; renderLeadRows(); };
+  // ── Hide delivered + cancelled (leads board) ──────────────────────────
+  const leadHideDone = $('#leadHideDone');
+  if (leadHideDone) {
+    leadHideDone.onclick = () => {
+      LEAD_HIDE_DONE = !LEAD_HIDE_DONE;
+      leadHideDone.classList.toggle('primary', LEAD_HIDE_DONE);
+      leadHideDone.classList.toggle('ghost', !LEAD_HIDE_DONE);
+      leadHideDone.textContent = LEAD_HIDE_DONE
+        ? '✅ Show delivered + cancelled'
+        : '🚫 Hide delivered + cancelled';
+      ls('leads').page = 1;
+      loadLeads();
+    };
+  }
   const leadAll = $('#leadAll');
   if (leadAll) {
     leadAll.classList.add('ls-all');
@@ -9146,13 +9258,23 @@ async function stockGateCleanup() {
       repReload();
     };
   }
+  // ── HIDE delivered + cancelled (toggle button) ─────────────────────────
+  const repHideDone = $('#repHideDone');
+  if (repHideDone) {
+    repHideDone.onclick = () => {
+      REP_FILTERS.hide = REP_FILTERS.hide ? '' : 'delivered,cancelled';
+      repReload();
+    };
+  }
   // ── ADMIN: lead status change - BULK (selected rows) ─────────────────
   const repApply = $('#repStatusApply');
   if (repApply) repApply.onclick = async () => {
-    const sel = Array.from(ls('reports').sel || []);
+    const sel = repSelectedIds();
     if (!sel.length) { toast('Pehle rows select karo (checkbox)', 'bad'); return; }
     await repSetStatus(sel, 'Admin bulk correction - Call Reports');
   };
+  const repSelAll = $('#repSelectAll');
+  if (repSelAll) repSelAll.onclick = () => repSelectAllFiltered();
   const aaSave = $('#aaSave');
   if (aaSave) aaSave.onclick = async () => {
     const msg = $('#aaMsg');

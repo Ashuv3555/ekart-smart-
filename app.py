@@ -724,15 +724,16 @@ def _report_filters(rows, who_fields=("name", "by", "who"),
     ?outcome=  - status / outcome (called, confirmed, delivered, ...)
     ?hub=      - hub name (substring)
     ?date_from= / ?date_to= - IST date range (YYYY-MM-DD)
+    ?hide=      - comma list: delivered, cancelled, ... (ye rows HIDE)
     """
     a = request.args
     who = (a.get("who") or "").strip().lower()
-    if who:
+    if who and who_fields:
         rows = [r for r in rows
                 if any(who == str(r.get(f) or "").strip().lower()
                        for f in who_fields)]
     out = (a.get("outcome") or "").strip().lower()
-    if out:
+    if out and outcome_fields:
         rows = [r for r in rows
                 if any(out == str(r.get(f) or "").strip().lower()
                        for f in outcome_fields)]
@@ -740,9 +741,36 @@ def _report_filters(rows, who_fields=("name", "by", "who"),
     if hub:
         rows = [r for r in rows
                 if hub in str(r.get("hub") or "").strip().lower()]
+    # ── HIDE (delivered / cancelled orders chhupane ka button) ───────────
+    hide = (a.get("hide") or "").strip().lower()
+    if hide:
+        _hide_set = set()
+        for _h in hide.split(","):
+            _h = _h.strip().lower()
+            if not _h:
+                continue
+            _hide_set.add(_h)
+            if _h == "cancelled":
+                _hide_set.add("canceled")
+            if _h == "delivered":
+                _hide_set.add("delivery")
+        _status_fields = ("filter_status", "lead_status", "outcome", "status",
+                          "status_group", "source", "change", "delivery_status")
+
+        def _hidden(r):
+            for _f in _status_fields:
+                _v = str(r.get(_f) or "").strip().lower()
+                if _v and _v in _hide_set:
+                    return True
+            if str(r.get("is_delivered") or "").strip().upper() == "YES":
+                if "delivered" in _hide_set:
+                    return True
+            return False
+
+        rows = [r for r in rows if not _hidden(r)]
     df = (a.get("date_from") or "").strip()[:10]
     dt = (a.get("date_to") or "").strip()[:10]
-    if df or dt:
+    if (df or dt) and at_fields:
         def _dates(r):
             out = []
             for f in at_fields:
@@ -4095,12 +4123,14 @@ def api_calls():
     except Exception:
         limit = 0
     # excluded tracking IDs call log se bhi hide
-    rows = [r for r in ops.call_report(limit=0)
+    # ⚠️ filter_status = HAMARA status (call outcome) - TMS status alag
+    rows = [dict(r, filter_status=(r.get("outcome") or "")) for r in
+            ops.call_report(limit=0)
             if not store.is_excluded(r.get("tracking_id"))]
     rows = _filter_rows(rows, ("tracking_id", "feedback", "by", "name",
                                "outcome", "hub", "item"))
     rows = _report_filters(rows, who_fields=("name", "by"),
-                            outcome_fields=("outcome",))
+                            outcome_fields=("filter_status",))
     rows = _report_sort(rows)
     if limit and limit > 0:
         rows = rows[:limit]
@@ -4133,6 +4163,8 @@ def api_calls_summary():
             "status_group": s.get("status_group"),
             "calls": len(lst),
             "lead_status": rec.get("status") or "called",
+            # filter_status = HAMARA lead status (TMS status_group alag hai)
+            "filter_status": rec.get("status") or "called",
             "by": last.get("by") or "",
             "name": last.get("name") or "",
             "feedback": last.get("feedback") or "",
@@ -4143,7 +4175,7 @@ def api_calls_summary():
     rows = _filter_rows(rows, ("tracking_id", "item", "hub", "lead_status",
                                "name", "by", "feedback"))
     rows = _report_filters(rows, who_fields=("name", "by"),
-                            outcome_fields=("lead_status", "outcome"))
+                            outcome_fields=("filter_status",))
     rows = _report_sort(rows)
     pg = _paginate(rows)
     pg["stats"] = ops.call_stats()
@@ -4177,6 +4209,10 @@ def api_delivered():
             "status": s.get("status"),
             "status_group": s.get("status_group"),
             "source": "app" if app_delivered else "tms",
+            # filter_status = HAMARA status (app-marked) ya delivered (TMS)
+            # ⚠️ TMS ka status/status_group ALAG hai - kabhi filter me mix nahi
+            "filter_status": rec.get("status") or ("delivered"
+                                                   if tms_delivered else ""),
             "marked_by": rec.get("by") or "",
             "marked_by_name": rec.get("name") or "",
             "at": rec.get("at") or s.get("latest_update_time") or "",
@@ -4187,7 +4223,7 @@ def api_delivered():
     rows = _filter_rows(rows, ("tracking_id", "item", "hub", "source",
                                "marked_by", "marked_by_name", "feedback"))
     rows = _report_filters(rows, who_fields=("marked_by_name", "marked_by"),
-                            outcome_fields=("source", "status_group"))
+                            outcome_fields=("filter_status",))
     rows = _report_sort(rows)
     pg = _paginate(rows)
     pg["status_counts"] = ops.status_counts()
@@ -4223,6 +4259,8 @@ def api_cancelled():
             "status_group": s.get("status_group"),
             "cancelled_by": rec.get("by") or "",
             "cancelled_by_name": rec.get("name") or "",
+            # filter_status = HAMARA status (cancelled) - TMS status alag
+            "filter_status": rec.get("status") or ops.STATUS_CANCELLED,
             "at": rec.get("at") or "",
             "note": rec.get("note") or "",
             "feedback": last.get("feedback") or "",
@@ -4233,7 +4271,7 @@ def api_cancelled():
                                "cancelled_by_name", "note", "feedback"))
     rows = _report_filters(rows, who_fields=("cancelled_by_name",
                                               "cancelled_by"),
-                            outcome_fields=("status", "status_group"))
+                            outcome_fields=("filter_status",))
     rows = _report_sort(rows)
     pg = _paginate(rows)
     pg["status_counts"] = ops.status_counts()
@@ -4273,6 +4311,8 @@ def api_confirmed():
             "status_group": s.get("status_group"),
             "confirmed_by": rec.get("by") or "",
             "confirmed_by_name": rec.get("name") or "",
+            # filter_status = HAMARA status (confirmed) - TMS status alag
+            "filter_status": rec.get("status") or ops.STATUS_CONFIRMED,
             "at": rec.get("at") or "",
             "note": rec.get("note") or "",
             "feedback": last.get("feedback") or "",
@@ -4288,7 +4328,7 @@ def api_confirmed():
                                "confirmed_by_name", "feedback"))
     rows = _report_filters(rows, who_fields=("confirmed_by_name",
                                               "confirmed_by", "tc_name", "tc"),
-                            outcome_fields=("status", "status_group"))
+                            outcome_fields=("filter_status",))
     rows = _report_sort(rows)
     pg = _paginate(rows)
     pg["status_counts"] = ops.status_counts()
@@ -4411,14 +4451,10 @@ def api_lead_status():
     out = []
     if st in ("blank", "clear", "reset", "none", "empty"):
         # ── STATUS BLANK (dobara calling) ───────────────────────────────
-        for sid in ids:
-            r = ops.clear_status(sid, by=by, note=p.get("note") or "",
-                                 admin=True, force=force)
-            out.append({"tracking_id": sid,
-                        "status": "" if r.get("ok") else "error",
-                        "previous": r.get("previous") or "",
-                        "cleared": bool(r.get("cleared")),
-                        "error": r.get("error") or ""})
+        # bulk: file ek hi baar write (1000+ leads bhi fast)
+        r = ops.clear_status_bulk(ids, by=by, note=p.get("note") or "",
+                                  admin=True, force=force)
+        out = r.get("rows") or []
         _bad = [o for o in out if o.get("error")]
         return jsonify({
             "ok": not _bad,
@@ -4429,15 +4465,11 @@ def api_lead_status():
             "message": ("%d lead ka status blank ho gaya - dobara calling ho "
                         "sakti hai." % (len(out) - len(_bad))),
         })
-    for sid in ids:
-        r = ops.set_status(sid, st, outcome=p.get("outcome") or "",
-                           by=by,
-                           name=p.get("name") or "",
-                           note=p.get("note") or "",
-                           admin=True)
-        out.append({"tracking_id": sid,
-                    "status": (r.get("status") or {}).get("status") or st,
-                    "previous": r.get("previous") or ""})
+    # bulk status set (file 1 baar read/write - speed)
+    r = ops.set_status_bulk(ids, st, outcome=p.get("outcome") or "",
+                             by=by, name=p.get("name") or "",
+                             note=p.get("note") or "", admin=True)
+    out = r.get("rows") or []
     # delivered hua to pincode-wise DP assignment + bridge numbers
     hook = advance.on_status_changed(ids, st, by="admin")
     return jsonify({"ok": True, "updated": len(out), "status": st,
@@ -5762,6 +5794,9 @@ def api_leads():
     rows = _filter_rows(rows, ("shipment_id", "item", "hub", "pincode",
                                "bag_id", "dp", "dp_name", "tc", "tc_name",
                                "status", "status_group"))
+    # ── (11-Dec) "Hide delivered + cancelled" button ─────────────────────
+    rows = _report_filters(rows, who_fields=(), outcome_fields=(),
+                           at_fields=())
     pg = _paginate(rows)
     pg["stats"] = {
         "shipments": len(store.all_shipments()),

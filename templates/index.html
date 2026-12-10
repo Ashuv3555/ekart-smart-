@@ -957,6 +957,9 @@
               <option value="200">200 / page</option>
             </select>
             <button class="btn sm ghost ls-clear">Clear</button>
+            <button class="btn sm ghost" id="leadHideDone"
+                    title="Click karo - saare delivered + cancelled orders chhup jayenge">
+              🚫 Hide delivered + cancelled</button>
             <span class="hint ls-count"></span>
             <button class="btn sm ghost ls-prefix">Delete by prefix</button>
             <button class="btn sm ls-del" id="leadDeleteBtn">Delete selected</button>
@@ -1682,11 +1685,25 @@
             </select>
           </span>
           <button class="btn sm ghost" id="repFilterClear">Clear filters</button>
+          <button class="btn sm ghost" id="repHideDone"
+                  title="Click karo - saare delivered + cancelled orders chhup jayenge">
+            🚫 Hide delivered + cancelled</button>
           <span class="hint" id="repFilterCount"></span>
           <div class="hint" style="flex-basis:100%;margin-top:4px">
             💡 Column ke heading par click karo → <b>Ascending / Descending</b>
             sort badalta hai. Filter ke baad bhi <b>single (Change)</b> aur
             <b>bulk (Apply to selected)</b> dono kaam karte hain.
+            <br>🚫 <b>Hide delivered + cancelled</b> button ON karo → saare
+            DELIVERED aur CANCELLED orders turant chhup jayenge (sirf baaki
+            leads dikhenge). Button dobara dabao → wapas dikh jayenge.
+          </div>
+          <div style="flex-basis:100%;margin-top:6px;display:flex;gap:8px;
+               align-items:center;flex-wrap:wrap">
+            <button class="btn sm" id="repSelectAll"
+                    title="Saare filtered rows (saare pages) select karo -
+                           phir bulk status change karo">
+              ☑ Select all filtered rows</button>
+            <span class="hint" id="repSelAllMsg"></span>
           </div>
         </div>
         <div class="card tight">
