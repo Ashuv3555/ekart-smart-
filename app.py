@@ -33,7 +33,7 @@ from flask import (Flask, Response, jsonify, redirect, render_template, request,
                    send_file, session, url_for)
 
 from core import (advance, adminsec, allbagids, appupdate, auth, backup,
-                   bagfollow,
+                   bagfollow, bagscreator,
                    bulkassign, bulkbags, bulkdraft, bulkimport, bulkpull,
                    callbacks, capacity, contact, contact_bulk, crashes,
                    dailysummary, delivery, dpareas, exporter, export_job,
@@ -2786,6 +2786,43 @@ def api_bulk_bags_clear():
     return jsonify(bulkbags.clear())
 
 
+# ── BAGS_CREATOR (Google Sheet tab "bags_creator" -> bag IDs + check) ────
+@app.route("/api/bags-creator", methods=["GET"])
+def api_bags_creator():
+    """bags_creator tab ka LIVE status.
+
+    Sheet tab : "bags_creator"  (A=HUB NAMES, B..CX=BAG IDS)
+    Range     : B2:CX1000  (B2 me bag ID hai -> C2..CX2 bhi same check;
+                            har row ka column B bhi same tarah check hota hai)
+
+    Response : sheet_total (kitni bag ID hai), checked (kitni check ho gayi),
+               checking (kitni ho rahi hai), found / missing, hub-wise list.
+    """
+    return jsonify({"ok": True, "creator": bagscreator.status()})
+
+
+@app.route("/api/bags-creator/start", methods=["POST"])
+def api_bags_creator_start():
+    """Sheet se bag IDs lekar bulk search start.
+
+    Body: {"with_shipments": true, "with_detail": false}
+    """
+    p = request.get_json(silent=True) or {}
+    r = bagscreator.start(
+        with_shipments=str(p.get("with_shipments", True)).lower() not in
+        ("0", "false", "no"),
+        with_detail=bool(p.get("with_detail")))
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+@app.route("/api/bags-creator/refresh", methods=["POST"])
+def api_bags_creator_refresh():
+    """Sheet tab dobara padho (counts refresh) - background me."""
+    started = bagscreator.refresh_background()
+    return jsonify({"ok": True, "started": started,
+                    "note": "sheet read background me chal raha hai"})
+
+
 # ── BAG FOLLOW-UP (bag ke shipments -> All Shipments) ────────────────────
 @app.route("/api/bag-follow", methods=["GET"])
 def api_bag_follow():
@@ -3512,6 +3549,13 @@ def api_dp_orders():
     except Exception:
         _sm = {}
     confirmed_n = 0
+    # ⚠️ (10-Dec round-12) har ORDER ka APNA bridge number + PIN hota hai
+    #    (bridge.json me per-shipment record). DP ka "own" bridge ek
+    #    representative number hai - asli bridge har tracking ID ka alag.
+    try:
+        _bridges = ingest.read_bridge(store.DATA_DIR) or {}
+    except Exception:
+        _bridges = {}
     for sid in ids:
         if store.is_excluded(sid):
             continue
@@ -3541,6 +3585,13 @@ def api_dp_orders():
                 "lead_status": _lstat,
                 "confirmed_by": _lrec.get("name") or "",
                 "confirmed_at": _lrec.get("at") or "",
+                "bridge": str((_bridges.get(sid) or {}).get("bridge") or ""),
+                "bridge_pin": str((_bridges.get(sid) or {}).get("pin") or ""),
+                "bridge_display": str(
+                    ((_bridges.get(sid) or {}).get("bridge") or "") and
+                    ("%s,%s" % ((_bridges.get(sid) or {}).get("bridge") or "",
+                                (_bridges.get(sid) or {}).get("pin") or ""))),
+                "bridge_date": str((_bridges.get(sid) or {}).get("date") or ""),
                 "missing": True,
             })
             continue
@@ -3559,6 +3610,13 @@ def api_dp_orders():
             "lead_status": _lstat,
             "confirmed_by": _lrec.get("name") or "",
             "confirmed_at": _lrec.get("at") or "",
+            "bridge": str((_bridges.get(sid) or {}).get("bridge") or ""),
+            "bridge_pin": str((_bridges.get(sid) or {}).get("pin") or ""),
+            "bridge_display": str(
+                ((_bridges.get(sid) or {}).get("bridge") or "") and
+                ("%s,%s" % ((_bridges.get(sid) or {}).get("bridge") or "",
+                            (_bridges.get(sid) or {}).get("pin") or ""))),
+            "bridge_date": str((_bridges.get(sid) or {}).get("date") or ""),
             "missing": False,
         })
     # ⚠️ (10-Dec) DP APP se EXACT same count (159 jaisa). App ka logic:
@@ -3579,13 +3637,21 @@ def api_dp_orders():
                 ops.STATUS_DELIVERED, ops.STATUS_CANCELLED):
             continue
         app_count += 1
+    # ── FILTER FACETS (dropdown ke liye - filters se PEHLE) ──────────────
+    _f_pins = sorted(set(str(r.get("pincode") or "") for r in rows
+                         if r.get("pincode")))
+    _f_hubs = sorted(set(str(r.get("hub") or "") for r in rows
+                         if r.get("hub")))
+    _f_sts = sorted(set(str(r.get("status_group") or r.get("status") or "")
+                        for r in rows if (r.get("status_group")
+                                          or r.get("status"))))
     # search (tracking ID / item / pincode / hub)
     _q = str(request.args.get("q") or "").strip().lower()
     if _q:
         def _hit(r):
             return _q in " ".join(str(r.get(k) or "") for k in (
                 "shipment_id", "item", "hub", "pincode", "tc",
-                "status", "lead_status")).lower()
+                "status", "lead_status", "bridge")).lower()
         rows = [r for r in rows if _hit(r)]
     # sirf app-wale (active) orders
     if str(request.args.get("active") or "").lower() in ("1", "true", "yes"):
@@ -3593,7 +3659,78 @@ def api_dp_orders():
                 if not r.get("missing")
                 and str(r.get("lead_status") or "").lower()
                 not in ("delivered", "cancelled")]
-    rows.sort(key=lambda r: str(r.get("shipment_id")))
+    # ── EXTRA FILTERS (round-12) ────────────────────────────────────────
+    _f_status = str(request.args.get("status") or "").strip().lower()
+    if _f_status:
+        if _f_status == "active":
+            rows = [r for r in rows
+                    if not r.get("missing")
+                    and str(r.get("lead_status") or "").lower()
+                    not in ("delivered", "cancelled")]
+        elif _f_status == "delivered":
+            rows = [r for r in rows
+                    if str(r.get("status") or "").lower()
+                    in ("delivered", "delivery_update")
+                    or str(r.get("lead_status") or "").lower() == "delivered"]
+        elif _f_status == "cancelled":
+            rows = [r for r in rows
+                    if str(r.get("lead_status") or "").lower() == "cancelled"]
+        elif _f_status == "confirmed":
+            rows = [r for r in rows
+                    if str(r.get("lead_status") or "").lower() == "confirmed"]
+        elif _f_status == "no_bridge":
+            rows = [r for r in rows if not r.get("bridge")]
+        else:
+            rows = [r for r in rows
+                    if _f_status in " ".join(str(r.get(k) or "") for k in (
+                        "status", "status_group", "lead_status")).lower()]
+    _f_pin = str(request.args.get("pincode") or "").strip()
+    if _f_pin:
+        rows = [r for r in rows if str(r.get("pincode") or "") == _f_pin]
+    _f_hub = str(request.args.get("hub") or "").strip().lower()
+    if _f_hub:
+        rows = [r for r in rows
+                if str(r.get("hub") or "").lower() == _f_hub]
+    _f_bridge = str(request.args.get("bridge") or "").strip().lower()
+    if _f_bridge in ("1", "yes", "true", "with"):
+        rows = [r for r in rows if r.get("bridge")]
+    elif _f_bridge in ("0", "no", "false", "without"):
+        rows = [r for r in rows if not r.get("bridge")]
+    _f_from = str(request.args.get("date_from") or "").strip()[:10]
+    _f_to = str(request.args.get("date_to") or "").strip()[:10]
+    if _f_from:
+        rows = [r for r in rows if str(r.get("at") or "")[:10] >= _f_from]
+    if _f_to:
+        rows = [r for r in rows if str(r.get("at") or "")[:10] <= _f_to]
+    # ── SORT (asc / desc) ────────────────────────────────────────────────
+    _sort = str(request.args.get("sort") or "shipment_id").strip().lower()
+    _dir = str(request.args.get("dir") or "asc").strip().lower()
+    _rev = _dir in ("desc", "descending", "down", "-1", "0")
+
+    def _skey(r):
+        k = _sort
+        if k == "cod":
+            try:
+                return float(r.get("cod") or 0)
+            except Exception:
+                return 0.0
+        if k == "status":
+            return str(r.get("status_group") or r.get("status") or "").lower()
+        if k == "bridge":
+            return str(r.get("bridge") or "")
+        if k in ("item", "hub", "pincode", "at", "shipment_id"):
+            return str(r.get(k) or "")
+        return str(r.get("shipment_id") or "")
+
+    if _sort == "bridge":
+        # bridge wale orders PEHLE (asc/desc dono me) - khaali bridge last
+        _wb = [r for r in rows if r.get("bridge")]
+        _wo = [r for r in rows if not r.get("bridge")]
+        _wb.sort(key=_skey, reverse=_rev)
+        rows = _wb + _wo
+    else:
+        rows.sort(key=_skey, reverse=_rev)
+    _shown = len(rows)
     pg = _paginate(rows, default_per=100, max_per=1000)
     brec = advance.bridge_record("dp", dp)
     m = mem.get(dp) or {}
@@ -3610,6 +3747,7 @@ def api_dp_orders():
     pg["stats"] = {
         "assigned": len(rows),
         "assigned_total": len(ids),
+        "shown": _shown,
         "app_count": app_count,
         "cod": round(sum(float(r.get("cod") or 0) for r in rows), 2),
         "delivered": sum(1 for r in rows
@@ -3617,6 +3755,21 @@ def api_dp_orders():
                          in ("delivered", "delivery_update")),
         "missing": missing,
         "confirmed": confirmed_n,
+        "with_bridge": sum(1 for r in rows if r.get("bridge")),
+    }
+    pg["filters"] = {
+        "pincodes": _f_pins,
+        "hubs": _f_hubs,
+        "statuses": _f_sts,
+        "q": _q,
+        "status": _f_status,
+        "pincode": _f_pin,
+        "hub": _f_hub,
+        "bridge": _f_bridge,
+        "date_from": _f_from,
+        "date_to": _f_to,
+        "sort": _sort,
+        "dir": "desc" if _rev else "asc",
     }
     return jsonify(pg)
 

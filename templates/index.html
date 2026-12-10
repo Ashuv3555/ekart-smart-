@@ -462,6 +462,31 @@
           <div id="dashDpMsg" class="msg"></div>
         </div>
 
+        <!-- ─── BAGS_CREATOR (Google Sheet tab "bags_creator") ─── -->
+        <div class="card" style="padding:14px 16px;margin-bottom:14px">
+          <div class="card-head"><h2>bags_creator — Google Sheet bag IDs</h2>
+            <span class="hint" style="display:flex;gap:7px">
+              <button class="btn sm primary" id="bcStartBtn">Start checking</button>
+              <button class="btn sm ghost" id="bcRefreshBtn">↻ Sheet refresh</button>
+            </span>
+          </div>
+          <p class="hint" style="margin:0 0 11px">
+            Sheet tab <b>bags_creator</b> → range <b>B2:CX1000</b> (har row ka
+            column <b>B</b> + <b>C..CX</b> wale bag IDs — B2 me bag ID hai to
+            C2..CX2 bhi same tarah check hote hain). Yahan LIVE dikhta hai:
+            <b>kitni bag ID hai</b>, <b>kitni check ho rahi hai</b>,
+            <b>kitni check ho gayi hai</b> — aur hub-wise breakdown.
+          </p>
+          <div class="kpi-row" id="bcKpis"></div>
+          <div class="table-wrap"><table class="tbl hover" id="bcHubTbl">
+            <thead><tr><th>Hub</th><th class="num">Bag IDs</th>
+              <th class="num">Checked</th><th class="num">Found</th>
+              <th class="num">Missing</th><th class="num">Pending</th>
+              </tr></thead>
+            <tbody></tbody></table></div>
+          <div id="bcMsg" class="msg"></div>
+        </div>
+
         <!-- ─── REFRESH ALL STATUSES (one click) ─── -->
         <div class="card" style="padding:16px 18px;margin-bottom:14px">
           <div class="card-head"><h2>Refresh all shipment statuses</h2>
@@ -2331,7 +2356,7 @@
 <!-- ══ DELIVERY BOY ORDERS MODAL (name click → his orders) ══ -->
 <div class="modal hidden" id="dpOrdersModal">
   <div class="modal-bg" data-close></div>
-  <div class="modal-box">
+  <div class="modal-box wide">
     <div class="modal-head">
       <div><h2 id="dpOrdersTitle">Delivery boy orders</h2>
         <div class="sub" id="dpOrdersSub"></div></div>

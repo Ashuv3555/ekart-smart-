@@ -1,0 +1,304 @@
+"""BAGS_CREATOR - Google Sheet tab "bags_creator" se bag IDs + bulk check.
+
+USER INSTRUCTION (10-Dec, verbatim):
+  "OR GOOGLE SHEET MAI SE BAGS IDS LE KAR SEARCH LAGANI HAI. AB TAB NAME
+   'bags_creator'. BAG IDS RANGE 'B2 TO CX1000'. PR DHYAN RAHE B2 MAI BAG ID
+   HAI KOI TO HI C2 TO CX2 TAK CHECK KRNA HAI - SAME B COLUMN PR APPLY KARNA
+   HAI. OR 'bags_creator' TAB KO CHECK KRNE KE LIYE DASHBOARD PR BUTTON ADD
+   KAR DENA JISME LIVE DIKHTA RAHE KITNI BAG ID HAI OR KITNI CHECK HO RAHI
+   HAI KITNI CHECK HO GAI HAI"
+
+TAB STRUCTURE (live read 10-Dec, 36 rows x 102 cols):
+  row 1 : A1="HUB NAMES" | B1="BAG IDS"        <- headers
+  row 2+: A=<hub name> | B..CX = bag IDs       <- 101 IDs per row
+  range B2:CX1000  ->  35 rows x 101 = 3535 bag IDs (live count)
+
+RULE (user ka):
+  * B2 me ek bag ID hai -> C2..CX2 bhi SAME tarah check karne hain.
+  * Har row ka column B (pehla ID) bhi same tarah check hota hai.
+  => poore range B2:CX1000 ka HAR non-empty cell ek bag ID hai.
+     (Header row 1 skip - usme "BAG IDS" likha hai.)
+
+FLOW:
+  1) sheet read - BACKGROUND thread + cached (har request par sheet NAHI,
+     round-9 ka "one-time reference" rule yaha bhi nahi toota - bas counts
+     live re-read hote hain, 2 min TTL ke saath)
+  2) bulkbags.start(ids) - queue chalta hai (restart-safe, VPN off ho to
+     pause ho jaata hai aur wapas aate hi chalta rehta hai)
+  3) dashboard button par LIVE counts: total / checking / checked
+"""
+import json
+import os
+import re
+import threading
+import time
+
+try:
+    from core import paths, leads, bulkbags
+    from core import isttime
+except ImportError:                     # direct module import
+    from . import paths, leads, bulkbags  # type: ignore
+    from . import isttime  # type: ignore
+
+PRIVATE_DIR = paths.PRIVATE_DIR
+STATE_FILE = os.path.join(PRIVATE_DIR, "bags_creator_state.json")
+
+TAB = "bags_creator"
+RANGE = "B2:CX1000"
+MAX_ROWS = 1000          # row 2..1000
+COL_FROM = 1             # index 1 = column B
+COL_TO = 102             # index 101 = column CX (exclusive end = 102)
+READ_TTL = 120           # 2 min - sheet read kitni der tak fresh maano
+
+# bag ID shape: EDELDBR-2180105 / EDRKDEL-363749
+ID_RE = re.compile(r"^[A-Za-z0-9]{2,}[-_][A-Za-z0-9\-]{3,}$")
+PREFIX_RE = re.compile(r"^([A-Za-z0-9]+)[-_]")
+
+_lock = threading.RLock()
+_bg = {"running": False, "at": 0.0, "error": ""}
+
+
+def _stamp():
+    return isttime.stamp()
+
+
+def _read(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def _write(path, data):
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = "%s.%d.%d.tmp" % (path, os.getpid(), threading.get_ident())
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, path)
+        return True
+    except Exception:
+        return False
+
+
+def state():
+    return _read(STATE_FILE, {})
+
+
+def save_state(data):
+    with _lock:
+        data["_ts"] = time.time()
+        data["updated"] = _stamp()
+        return _write(STATE_FILE, data)
+
+
+def _hub_key(hub, ids):
+    """Hub ka naam - column A se, warna bag ID ka prefix (EDELDBR etc.)."""
+    if hub:
+        return hub
+    for bid in (ids or []):
+        m = PREFIX_RE.match(str(bid or ""))
+        if m:
+            return m.group(1)
+    return "(no hub)"
+
+
+# ── SHEET READ ─────────────────────────────────────────────────────────────
+def read_sheet(timeout=25):
+    """Range B2:CX1000 padho -> {"ok", "rows":[{hub, ids}]}."""
+    if not leads.sheet_available():
+        return {"ok": False, "error": "Sheet credentials missing"}
+    try:
+        if leads.sheet_down():
+            return {"ok": False,
+                    "error": "Google Sheet read degraded/down (thoda der "
+                             "baad try karein)"}
+    except Exception:
+        pass
+    try:
+        sh = leads._sheet(timeout=timeout)
+        ws = sh.worksheet(TAB)
+    except Exception as e:
+        return {"ok": False,
+                "error": "%s: %s" % (type(e).__name__, str(e)[:160])}
+    try:
+        vals = ws.get_all_values()
+    except Exception as e:
+        return {"ok": False,
+                "error": "%s: %s" % (type(e).__name__, str(e)[:160])}
+    # ⚠️ successful read = sheet OK hai (circuit breaker reset)
+    try:
+        leads._note_sheet_ok()
+    except Exception:
+        pass
+    rows = []
+    for ri, row in enumerate(vals):
+        if ri == 0:
+            continue                      # header row (HUB NAMES / BAG IDS)
+        if ri >= MAX_ROWS:
+            break
+        hub = (row[0] or "").strip() if row else ""
+        ids = []
+        for ci in range(COL_FROM, COL_TO):
+            v = (row[ci] or "").strip() if ci < len(row) else ""
+            if not v or not ID_RE.match(v):
+                continue
+            ids.append(v)
+        if ids:
+            rows.append({"hub": hub, "ids": ids})
+    return {"ok": True, "rows": rows}
+
+
+def _refresh_now(timeout=25):
+    """Sheet read + state me save (blocking)."""
+    res = read_sheet(timeout=timeout)
+    st = state()
+    if not res.get("ok"):
+        st["sheet_error"] = res.get("error") or "sheet read failed"
+        st["sheet_error_at"] = _stamp()
+        save_state(st)
+        return {"ok": False, "error": st["sheet_error"]}
+    rows = res.get("rows") or []
+    ids = []
+    hubs = {}
+    seen = set()
+    for r in rows:
+        rids = r.get("ids") or []
+        hub = _hub_key(r.get("hub"), rids)
+        h = hubs.setdefault(hub, {"hub": hub, "name": r.get("hub") or "",
+                                  "ids": [], "total": 0})
+        for bid in rids:
+            if bid in seen:
+                continue
+            seen.add(bid)
+            ids.append(bid)
+            h["ids"].append(bid)
+            h["total"] += 1
+    st["sheet_read_at"] = _stamp()
+    st["sheet_total"] = len(ids)
+    st["sheet_rows"] = len(rows)
+    st["sheet_error"] = ""
+    st["sheet_error_at"] = ""
+    st["ids"] = ids
+    st["hubs"] = sorted(hubs.values(), key=lambda x: str(x["hub"]))
+    save_state(st)
+    return {"ok": True, "total": len(ids), "rows": len(rows),
+            "hubs": len(hubs), "sheet_read_at": st["sheet_read_at"]}
+
+
+def refresh_background(timeout=25):
+    """Sheet read BACKGROUND me (dashboard turant load ho, sheet baad me)."""
+    with _lock:
+        if _bg["running"]:
+            return False
+        _bg["running"] = True
+        _bg["at"] = time.time()
+        _bg["error"] = ""
+
+    def work():
+        try:
+            _refresh_now(timeout=timeout)
+        except Exception as e:
+            _bg["error"] = "%s: %s" % (type(e).__name__, str(e)[:160])
+        finally:
+            with _lock:
+                _bg["running"] = False
+
+    threading.Thread(target=work, daemon=True).start()
+    return True
+
+
+# ── STATUS (dashboard ke live counts) ─────────────────────────────────────
+def _checked_sets():
+    found = set()
+    missing = set()
+    try:
+        found = set(x for x in bulkbags._read_lines(bulkbags.FOUND_FILE) if x)
+        missing = set(x for x in bulkbags._read_lines(bulkbags.MISSING_FILE)
+                      if x)
+    except Exception:
+        pass
+    return found, missing
+
+
+def status(refresh=True):
+    """Dashboard ke liye live counts."""
+    st = state()
+    age = time.time() - float(st.get("_ts") or 0)
+    if refresh and (not st.get("sheet_read_at") or age > READ_TTL):
+        refresh_background()
+    try:
+        bs = bulkbags.status()
+    except Exception as e:
+        bs = {"error": str(e)[:120]}
+    found, missing = _checked_sets()
+    checked = found | missing
+    hubs = []
+    for h in (st.get("hubs") or []):
+        ids = h.get("ids") or []
+        tot = int(h.get("total") or len(ids))
+        ck = sum(1 for x in ids if x in checked)
+        fb = sum(1 for x in ids if x in found)
+        ms = sum(1 for x in ids if x in missing)
+        hubs.append({"hub": h.get("hub") or "", "name": h.get("name") or "",
+                     "total": tot, "checked": ck, "found": fb,
+                     "missing": ms, "pending": max(0, tot - ck)})
+    total = int(st.get("sheet_total") or 0)
+    job_total = int(bs.get("total") or 0)
+    done = int(bs.get("done") or 0)
+    return {
+        "ok": True,
+        "tab": TAB,
+        "range": RANGE,
+        "sheet_total": total,
+        "sheet_rows": int(st.get("sheet_rows") or 0),
+        "hub_count": len(hubs),
+        "hubs": hubs,
+        "sheet_read_at": st.get("sheet_read_at") or "",
+        "sheet_error": st.get("sheet_error") or "",
+        "sheet_error_at": st.get("sheet_error_at") or "",
+        "reading": bool(_bg["running"]),
+        "job_total": job_total,
+        "checked": done,
+        "checking": max(0, job_total - done),
+        "found": int(bs.get("found") or 0),
+        "missing": int(bs.get("missing") or 0),
+        "errors": int(bs.get("errors") or 0),
+        "ship_total": int(bs.get("ship_total") or 0),
+        "ship_done": int(bs.get("ship_done") or 0),
+        "ship_found": int(bs.get("ship_found") or 0),
+        "running": bool(bs.get("running")),
+        "status": bs.get("status") or "idle",
+        "phase": bs.get("phase") or "",
+        "queued": bool(bs.get("next_total")),
+        "started_at": st.get("started_at") or "",
+    }
+
+
+# ── START (sheet se IDs lekar bulk search) ────────────────────────────────
+def start(with_shipments=True, with_detail=False, timeout=25):
+    """Sheet se bag IDs padho + bulk search start (background queue)."""
+    res = _refresh_now(timeout=timeout)
+    if not res.get("ok"):
+        return {"ok": False, "error": res.get("error") or "sheet read failed"}
+    st = state()
+    ids = st.get("ids") or []
+    if not ids:
+        return {"ok": False,
+                "error": "bags_creator tab me koi bag ID nahi mila "
+                         "(range %s check karo)" % RANGE}
+    try:
+        r = bulkbags.start(ids, with_shipments=bool(with_shipments),
+                            with_detail=bool(with_detail))
+    except Exception as e:
+        return {"ok": False,
+                "error": "%s: %s" % (type(e).__name__, str(e)[:160])}
+    if not r.get("ok"):
+        return r
+    st["started_at"] = _stamp()
+    st["start_total"] = len(ids)
+    save_state(st)
+    return {"ok": True, "started": True, "total": len(ids),
+            "already": bool(r.get("already")), "queued": bool(r.get("queued")),
+            "bags": r.get("bags")}

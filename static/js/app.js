@@ -190,6 +190,7 @@ async function boot() {
     loadStatusFilter();
     await Promise.all([loadWatch(), loadShipments()]);
     try { loadDashDp(); } catch (e) { /* optional */ }
+    try { loadBagsCreator(); } catch (e) { /* optional */ }
     checkVpn();
   } catch (e) {
     toast('Load fail: ' + e.message, 'bad');
@@ -2044,10 +2045,45 @@ function renderLblDpTable() {
 }
 
 /* Delivery boy ke saare assigned orders -> popup (checkbox multi-select) */
-const DPO = { mobile: '', q: '', active: false, rows: [], sel: new Set() };
+const DPO = {
+  mobile: '', q: '', active: false, status: '', pincode: '', hub: '',
+  bridge: '', date_from: '', date_to: '', sort: 'shipment_id', dir: 'asc',
+  rows: [], sel: new Set(), facets: null,
+};
+
+const DPO_SORTS = [
+  ['shipment_id', 'Tracking ID'], ['cod', 'COD'], ['status', 'Status'],
+  ['pincode', 'Pincode'], ['hub', 'Hub'], ['item', 'Item'],
+  ['at', 'Assigned date'], ['bridge', 'Bridge'],
+];
+
+function dpoSortIcon(key) {
+  if (DPO.sort !== key) return '';
+  return DPO.dir === 'asc' ? ' \u25B2' : ' \u25BC';
+}
+
+function dpoQuery() {
+  const p = new URLSearchParams();
+  p.set('dp', DPO.mobile);
+  p.set('per_page', '1000');
+  if (DPO.q) p.set('q', DPO.q);
+  if (DPO.active) p.set('active', '1');
+  if (DPO.status) p.set('status', DPO.status);
+  if (DPO.pincode) p.set('pincode', DPO.pincode);
+  if (DPO.hub) p.set('hub', DPO.hub);
+  if (DPO.bridge) p.set('bridge', DPO.bridge);
+  if (DPO.date_from) p.set('date_from', DPO.date_from);
+  if (DPO.date_to) p.set('date_to', DPO.date_to);
+  p.set('sort', DPO.sort);
+  p.set('dir', DPO.dir);
+  return p.toString();
+}
 
 async function openDpOrders(mobile) {
-  DPO.mobile = mobile; DPO.q = ''; DPO.active = false; DPO.sel.clear();
+  DPO.mobile = mobile; DPO.q = ''; DPO.active = false; DPO.status = '';
+  DPO.pincode = ''; DPO.hub = ''; DPO.bridge = ''; DPO.date_from = '';
+  DPO.date_to = ''; DPO.sort = 'shipment_id'; DPO.dir = 'asc';
+  DPO.sel.clear();
   const m = $('#dpOrdersModal');
   if (!m) return;
   m.classList.remove('hidden');
@@ -2064,54 +2100,97 @@ function dpOrdSelIds() {
 async function loadDpOrders() {
   const body = $('#dpOrdersBody');
   if (!body || !DPO.mobile) return;
-  const p = new URLSearchParams();
-  p.set('dp', DPO.mobile);
-  p.set('per_page', '1000');
-  if (DPO.q) p.set('q', DPO.q);
-  if (DPO.active) p.set('active', '1');
   try {
-    const r = await api('/api/dp/orders?' + p.toString());
-    const dp = r.dp || {}, st = r.stats || {};
-    $('#dpOrdersTitle').textContent = dp.name || DPO.mobile;
-    $('#dpOrdersSub').textContent =
-      `${Number(st.assigned_total || r.total || 0).toLocaleString('en-IN')} assigned · ` +
-      `${Number(st.app_count || 0).toLocaleString('en-IN')} app me active · ` +
-      `COD ₹${Number(st.cod || 0).toLocaleString('en-IN')}` +
-      (st.missing ? ` · ${Number(st.missing).toLocaleString('en-IN')} ka data nahi aaya` : '') +
-      (dp.bridge_display ? ` · bridge ${dp.bridge_display}` :
-        ' · bridge nahi hai (raat 12 baje wala naya banana padega)');
+    const r = await api('/api/dp/orders?' + dpoQuery());
+    const dp = r.dp || {}, st = r.stats || {}, fl = r.filters || {};
+    DPO.facets = fl;
     const rows = r.rows || [];
     DPO.rows = rows;
     const vis = new Set(rows.map(o => o.shipment_id));
     DPO.sel = new Set(Array.from(DPO.sel).filter(x => vis.has(x)));
+    $('#dpOrdersTitle').textContent = dp.name || DPO.mobile;
+    $('#dpOrdersSub').textContent =
+      `${Number(st.assigned_total || 0).toLocaleString('en-IN')} assigned · ` +
+      `${Number(st.app_count || 0).toLocaleString('en-IN')} app me active · ` +
+      `${Number(st.shown || rows.length).toLocaleString('en-IN')} dikha rahe · ` +
+      `COD ₹${Number(st.cod || 0).toLocaleString('en-IN')}` +
+      (st.missing ? ` · ${Number(st.missing).toLocaleString('en-IN')} ka data nahi aaya` : '') +
+      (dp.bridge_display ? ` · DP bridge ${dp.bridge_display}` :
+        ' · bridge nahi hai (raat 12 baje wala naya banana padega)');
+    const opt = (list, cur, label) => `<option value="">${label}</option>` +
+      (list || []).map(x => `<option value="${esc(x)}"
+        ${cur && String(cur).toLowerCase() === String(x).toLowerCase()
+          ? 'selected' : ''}>${esc(x)}</option>`).join('');
     body.innerHTML = `
-      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;
-           margin-bottom:10px">
+      <div class="dp-toolbar">
         <input id="dpOrdSearch" class="sel" style="max-width:220px"
                type="search" placeholder="Search tracking ID / item / pincode…"
                value="${esc(DPO.q)}">
         <label class="chk" title="Sirf wo orders jo delivery boy ke app me active hain">
           <input type="checkbox" id="dpOrdActive"
             ${DPO.active ? 'checked' : ''}> Sirf app wale</label>
+        <select id="dpOrdSort" class="sel" style="max-width:155px">
+          ${DPO_SORTS.map(x => `<option value="${esc(x[0])}"
+            ${DPO.sort === x[0] ? 'selected' : ''}>Sort: ${esc(x[1])}</option>`).join('')}
+        </select>
+        <button class="btn sm ghost" id="dpOrdDir"
+          title="Ascending / Descending toggle">${DPO.dir === 'asc'
+            ? '↑ Ascending' : '↓ Descending'}</button>
+        <select id="dpOrdStatus" class="sel" style="max-width:165px">
+          <option value="">All status</option>
+          <option value="active" ${DPO.status === 'active' ? 'selected' : ''}>Active (app wale)</option>
+          <option value="delivered" ${DPO.status === 'delivered' ? 'selected' : ''}>Delivered</option>
+          <option value="cancelled" ${DPO.status === 'cancelled' ? 'selected' : ''}>Cancelled</option>
+          <option value="confirmed" ${DPO.status === 'confirmed' ? 'selected' : ''}>Confirmed</option>
+          ${opt(fl.statuses, DPO.status, '')}
+        </select>
+        <select id="dpOrdPin" class="sel" style="max-width:140px">
+          ${opt(fl.pincodes, DPO.pincode, 'All pincodes')}
+        </select>
+        <select id="dpOrdHub" class="sel" style="max-width:165px">
+          ${opt(fl.hubs, DPO.hub, 'All hubs')}
+        </select>
+        <select id="dpOrdBridgeF" class="sel" style="max-width:150px">
+          <option value="">Bridge: all</option>
+          <option value="1" ${DPO.bridge === '1' ? 'selected' : ''}>With bridge</option>
+          <option value="0" ${DPO.bridge === '0' ? 'selected' : ''}>Without bridge</option>
+        </select>
+        <input id="dpOrdFrom" class="sel" style="max-width:140px" type="date"
+               value="${esc(DPO.date_from)}" title="Assigned date - from">
+        <input id="dpOrdTo" class="sel" style="max-width:140px" type="date"
+               value="${esc(DPO.date_to)}" title="Assigned date - to">
+        <button class="btn sm ghost" id="dpOrdClearF">Clear filters</button>
+      </div>
+      <div class="dp-actions">
+        <span class="hint" id="dpOrdSelInfo"></span>
+        <button class="btn sm primary" id="dpOrdPrintSel"
+          title="Checkbox se selected orders ke labels print karo">Print selected labels</button>
+        <button class="btn sm ghost" id="dpOrdZipSel">ZIP (selected)</button>
+        <button class="btn sm ghost" id="dpOrdRemoveSel">Remove call (selected)</button>
+        <button class="btn sm ghost" id="dpOrdUnassignSel">Unassign (selected)</button>
+        <button class="btn sm ghost" id="dpOrdSelClear">Clear selection</button>
         <button class="btn sm primary" id="dpOrdBridge"
           title="Is delivery boy ke saare assigned orders ke bridge numbers banao">
           Create bridge numbers</button>
-        <button class="btn sm ghost" id="dpOrdPrintSel"
-          title="Checkbox se selected orders ke labels print karo">
-          Print selected labels</button>
         <button class="btn sm ghost" id="dpOrdPdf">Download labels PDF</button>
         <button class="btn sm ghost" id="dpOrdZip">ZIP (this delivery boy)</button>
         <button class="btn sm ghost" id="dpOrdConfirmed">Only telecaller-confirmed</button>
-        <span class="hint" id="dpOrdSelInfo"></span>
       </div>
       <div class="table-wrap tall"><table class="tbl hover">
-        <thead><tr><th style="width:32px"><input type="checkbox" id="dpOrdSelAll"></th>
-          <th>Tracking ID</th><th>Item</th><th>Hub</th>
-          <th>Delivery Pincode</th>
-          <th class="num">COD</th><th>Status</th><th>TC</th><th></th></tr></thead>
+        <thead><tr>
+          <th class="sel" style="width:32px"><input type="checkbox" id="dpOrdSelAll"></th>
+          <th class="sortable" data-sort="shipment_id">Tracking ID${dpoSortIcon('shipment_id')}</th>
+          <th class="sortable" data-sort="item">Item${dpoSortIcon('item')}</th>
+          <th class="sortable" data-sort="hub">Hub${dpoSortIcon('hub')}</th>
+          <th class="sortable" data-sort="pincode">Pincode${dpoSortIcon('pincode')}</th>
+          <th class="num sortable" data-sort="cod">COD${dpoSortIcon('cod')}</th>
+          <th class="sortable" data-sort="status">Status${dpoSortIcon('status')}</th>
+          <th class="sortable" data-sort="bridge">Bridge${dpoSortIcon('bridge')}</th>
+          <th>TC</th><th></th></tr></thead>
         <tbody>${rows.map(o => `<tr data-sid="${esc(o.shipment_id)}"
           ${o.missing ? 'style="opacity:.55"' : ''}>
-          <td><input type="checkbox" class="dpChk" data-sid="${esc(o.shipment_id)}"
+          <td class="sel"><input type="checkbox" class="dpChk"
+            data-sid="${esc(o.shipment_id)}"
             ${DPO.sel.has(o.shipment_id) ? 'checked' : ''}></td>
           <td class="mono">${esc(o.shipment_id)}</td>
           <td class="wrap">${o.missing
@@ -2122,6 +2201,8 @@ async function loadDpOrders() {
           <td class="num">${o.cod ? Number(o.cod).toLocaleString('en-IN') : '—'}</td>
           <td>${o.missing ? '<span class="dim">—</span>'
             : groupChip(o.status_group || '')}</td>
+          <td>${o.bridge ? `<span class="mono">${esc(o.bridge_display || o.bridge)}</span>`
+            : '<span class="dim">—</span>'}</td>
           <td>${o.lead_status === 'confirmed'
             ? `<span class="chip ok" title="${esc(o.confirmed_by || '')}">✓ confirmed</span>`
             : (o.lead_status ? `<span class="chip">${esc(o.lead_status)}</span>`
@@ -2132,7 +2213,7 @@ async function loadDpOrders() {
             <button class="btn sm ghost" data-dpUnassign="${esc(o.shipment_id)}"
               title="Delivery boy ki list se hatao">Unassign</button>
           </td>
-        </tr>`).join('') || '<tr><td colspan="9" class="dim pad">No orders</td></tr>'}
+        </tr>`).join('') || '<tr><td colspan="10" class="dim pad">No orders (filter hatao)</td></tr>'}
         </tbody></table></div>
       <div id="dpOrdMsg" class="msg"></div>`;
     const si = $('#dpOrdSelInfo');
@@ -2152,6 +2233,41 @@ async function loadDpOrders() {
     }
     const act = $('#dpOrdActive');
     if (act) act.onchange = () => { DPO.active = act.checked; loadDpOrders(); };
+    const srt = $('#dpOrdSort');
+    if (srt) srt.onchange = () => { DPO.sort = srt.value; loadDpOrders(); };
+    const dir = $('#dpOrdDir');
+    if (dir) dir.onclick = () => {
+      DPO.dir = DPO.dir === 'asc' ? 'desc' : 'asc';
+      loadDpOrders();
+    };
+    const bind = (id, key, cast) => {
+      const el = $(id);
+      if (!el) return;
+      const go = () => {
+        DPO[key] = cast ? cast(el.value) : el.value;
+        loadDpOrders();
+      };
+      if (el.tagName === 'SELECT') el.onchange = go;
+      else el.onchange = go;
+    };
+    bind('#dpOrdStatus', 'status');
+    bind('#dpOrdPin', 'pincode');
+    bind('#dpOrdHub', 'hub');
+    bind('#dpOrdBridgeF', 'bridge');
+    bind('#dpOrdFrom', 'date_from');
+    bind('#dpOrdTo', 'date_to');
+    const cf = $('#dpOrdClearF');
+    if (cf) cf.onclick = () => {
+      DPO.q = ''; DPO.active = false; DPO.status = ''; DPO.pincode = '';
+      DPO.hub = ''; DPO.bridge = ''; DPO.date_from = ''; DPO.date_to = '';
+      loadDpOrders();
+    };
+    $$('#dpOrdersBody th.sortable').forEach(th => th.onclick = () => {
+      const k = th.dataset.sort;
+      if (DPO.sort === k) DPO.dir = DPO.dir === 'asc' ? 'desc' : 'asc';
+      else { DPO.sort = k; DPO.dir = 'asc'; }
+      loadDpOrders();
+    });
     const all = $('#dpOrdSelAll');
     if (all) all.onchange = () => {
       if (all.checked) rows.forEach(o => DPO.sel.add(o.shipment_id));
@@ -2180,9 +2296,10 @@ async function loadDpOrders() {
     });
     const br = $('#dpOrdBridge');
     if (br) br.onclick = () => bridgeOneDp(DPO.mobile);
+    const selIds = () => Array.from(DPO.sel);
     const ps = $('#dpOrdPrintSel');
     if (ps) ps.onclick = () => {
-      const ids = dpOrdSelIds();
+      const ids = selIds();
       if (!ids.length) {
         toast('Pehle orders select karo (checkbox)', 'bad');
         return;
@@ -2190,6 +2307,26 @@ async function loadDpOrders() {
       downloadLabels('/api/labels/pdf?ids=' +
         ids.map(encodeURIComponent).join(','),
         (DPO.mobile || 'labels') + '_selected', $('#dpOrdMsg'));
+    };
+    const zs = $('#dpOrdZipSel');
+    if (zs) zs.onclick = () => {
+      const ids = selIds();
+      if (!ids.length) {
+        toast('Pehle orders select karo (checkbox)', 'bad');
+        return;
+      }
+      downloadLabels('/api/labels/zip?ids=' +
+        ids.map(encodeURIComponent).join(','),
+        (DPO.mobile || 'labels') + '_selected', $('#dpOrdMsg'));
+    };
+    const rc = $('#dpOrdRemoveSel');
+    if (rc) rc.onclick = () => dpRemoveSelected(false);
+    const us = $('#dpOrdUnassignSel');
+    if (us) us.onclick = () => dpRemoveSelected(true);
+    const sc = $('#dpOrdSelClear');
+    if (sc) sc.onclick = () => {
+      DPO.sel.clear();
+      loadDpOrders();
     };
     const pdf = $('#dpOrdPdf'), zip = $('#dpOrdZip');
     const conf = $('#dpOrdConfirmed');
@@ -2204,6 +2341,32 @@ async function loadDpOrders() {
     body.innerHTML = `<div class="pad"><div class="msg bad show">
       ${esc(e.message)}</div></div>`;
   }
+}
+
+/* Selected orders par bulk remove-call / unassign */
+async function dpRemoveSelected(unassign) {
+  const ids = Array.from(DPO.sel);
+  if (!ids.length) {
+    toast('Pehle orders select karo (checkbox)', 'bad');
+    return;
+  }
+  const what = unassign ? 'delivery boy ki list se hatao' :
+    'call history delete karo';
+  if (!confirm(`${ids.length} order(s) — ${what}?`)) return;
+  let done = 0;
+  for (const sid of ids) {
+    try {
+      const r = await api('/api/dp/remove-call', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tracking_id: sid, clear_calls: true,
+                               clear_assignment: !!unassign })
+      });
+      if (r.ok) done += 1;
+    } catch (e) { /* continue */ }
+  }
+  toast(`${done}/${ids.length} order par kaam hua`, 'ok');
+  DPO.sel.clear();
+  await loadDpOrders();
 }
 
 /* "Remove call" / "Unassign" - delivery boy ki list se */
@@ -2290,6 +2453,66 @@ async function brRunAllDps(scope) {
   } catch (e) {
     if (box) { box.className = 'msg bad show'; box.textContent = e.message; }
     else toast(e.message, 'bad');
+  }
+}
+
+/* ══ BAGS_CREATOR (Google Sheet tab "bags_creator") ═════════════════════ */
+let BC_TIMER = null;
+
+function bcPoll(on) {
+  if (BC_TIMER) { clearInterval(BC_TIMER); BC_TIMER = null; }
+  if (on) BC_TIMER = setInterval(loadBagsCreator, 10000);
+}
+
+async function loadBagsCreator() {
+  const tb = $('#bcHubTbl tbody');
+  if (!tb) return;
+  try {
+    const r = await api('/api/bags-creator');
+    const c = r.creator || {};
+    const kp = [
+      ['Bag IDs (sheet)', c.sheet_total || 0, c.range || '', 'info'],
+      ['Checked', c.checked || 0, 'check ho gayi', 'ok'],
+      ['Checking', c.checking || 0, 'abhi ho rahi hai', 'warn'],
+      ['Found (TMS)', c.found || 0, 'record mila', 'ok'],
+      ['Missing', c.missing || 0, 'TMS me nahi mila', 'bad'],
+      ['Shipments', c.ship_found || 0, 'shipments mila', 'purple'],
+    ];
+    if ($('#bcKpis')) $('#bcKpis').innerHTML = kp.map(x => `
+      <div class="kpi ${x[3]}">
+        <div class="kpi-label">${esc(x[0])}</div>
+        <div class="kpi-val">${esc(x[1])}</div>
+        <div class="kpi-sub">${esc(x[2])}</div>
+      </div>`).join('');
+    const hubs = c.hubs || [];
+    tb.innerHTML = hubs.map(h => `<tr>
+      <td><b>${esc(h.name || h.hub)}</b>${h.name && h.hub && h.name !== h.hub
+        ? ` <span class="dim">(${esc(h.hub)})</span>` : ''}</td>
+      <td class="num">${Number(h.total || 0).toLocaleString('en-IN')}</td>
+      <td class="num">${Number(h.checked || 0).toLocaleString('en-IN')}</td>
+      <td class="num">${Number(h.found || 0).toLocaleString('en-IN')}</td>
+      <td class="num">${Number(h.missing || 0).toLocaleString('en-IN')}</td>
+      <td class="num">${Number(h.pending || 0).toLocaleString('en-IN')}</td>
+    </tr>`).join('') ||
+      '<tr><td colspan="6" class="dim pad">Sheet read pending…</td></tr>';
+    const msg = $('#bcMsg');
+    if (msg) {
+      if (c.sheet_error) {
+        msg.className = 'msg bad show';
+        msg.textContent = 'Sheet read fail: ' + c.sheet_error;
+      } else if (c.reading) {
+        msg.className = 'msg show';
+        msg.textContent = 'Sheet se bag IDs padh rahe hain…';
+      } else {
+        msg.className = 'msg show';
+        msg.textContent = `Sheet read: ${c.sheet_read_at || '—'} · ` +
+          `${Number(c.sheet_total || 0).toLocaleString('en-IN')} bag ID(s) · ` +
+          `${c.hub_count || 0} hub` +
+          (c.running ? ' · check chal raha hai' : '');
+      }
+    }
+  } catch (e) {
+    tb.innerHTML = `<tr><td colspan="6" class="dim pad">${esc(e.message)}</td></tr>`;
   }
 }
 
@@ -7361,7 +7584,8 @@ function showView(v) {
   if (v === 'bulk') loadBulkSection();
   if (v === 'leads') loadLeads();
   if (v === 'labels') loadLabels();
-  if (v === 'dashboard') loadDashDp();
+  if (v === 'dashboard') { loadDashDp(); loadBagsCreator(); bcPoll(true); }
+  else bcPoll(false);
   if (v === 'team') loadTeamSection();
   if (v === 'routes') { loadRoutes(); loadCreateUsers(); }
   if (v === 'advance') loadAdvance();
@@ -8189,6 +8413,34 @@ function init() {
   if (dashAllBridge) dashAllBridge.onclick = () => brRunAllDps('assigned');
   const dashDpRefresh = $('#dashDpRefresh');
   if (dashDpRefresh) dashDpRefresh.onclick = () => loadDashDp();
+  const bcStart = $('#bcStartBtn');
+  if (bcStart) bcStart.onclick = async () => {
+    const msg = $('#bcMsg');
+    if (msg) {
+      msg.className = 'msg show';
+      msg.textContent = 'Sheet se bag IDs padh kar search start ho raha hai…';
+    }
+    try {
+      const r = await api('/api/bags-creator/start', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ with_shipments: true })
+      });
+      if (!r.ok) throw new Error(r.error || 'fail');
+      toast(`Started — ${Number(r.total || 0).toLocaleString('en-IN')} bag ID(s) check hone shuru`, 'ok');
+      loadBagsCreator();
+    } catch (e) {
+      if (msg) { msg.className = 'msg bad show'; msg.textContent = e.message; }
+      else toast(e.message, 'bad');
+    }
+  };
+  const bcRefresh = $('#bcRefreshBtn');
+  if (bcRefresh) bcRefresh.onclick = async () => {
+    try {
+      await api('/api/bags-creator/refresh', { method: 'POST' });
+      toast('Sheet refresh chal raha hai…', 'ok');
+    } catch (e) { toast('Refresh fail: ' + e.message, 'bad'); }
+    setTimeout(loadBagsCreator, 3000);
+  };
   const lblCheck = $('#lblCheckBtn');
   if (lblCheck) lblCheck.onclick = async () => {
     const msg = $('#lblMsg');
