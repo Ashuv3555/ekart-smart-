@@ -5261,8 +5261,8 @@ async function loadReports(tab) {
       const whoKeys = ['name', 'who', 'marked_by_name', 'cancelled_by_name',
                        'confirmed_by_name', 'tc_name', 'dp_name'];
       const names = [...new Set(rows.flatMap(x => whoKeys
-        .map(k => x[k]).filter(Boolean).map(v => String(v))))
-        .sort()];
+        .map(k => x[k]).filter(Boolean).map(v => String(v))))]
+        .sort();
       whoSel.innerHTML = '<option value="">— sabhi —</option>' +
         names.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
       whoSel.value = cur || '';
