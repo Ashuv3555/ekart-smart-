@@ -4215,6 +4215,8 @@ def api_delivered():
     rows = {}
 
     def _base(sid):
+        if store.is_excluded(sid):
+            return None, [], {}
         s = store.get_full(sid) or {}
         lst = cm.get(sid) or []
         last = lst[-1] if lst else {}
@@ -4227,6 +4229,8 @@ def api_delivered():
         by = str(d.get("by") or "").strip()
         who = mem.get(by) or {}
         s, lst, last = _base(sid)
+        if s is None:
+            continue
         rows[sid] = {
             "tracking_id": sid,
             "item": s.get("item_names"),
@@ -4256,6 +4260,8 @@ def api_delivered():
         who = mem.get(by) or {}
         role = str(who.get("role") or "").lower()
         s, lst, last = _base(sid)
+        if s is None:
+            continue
         if role == "dp":
             src = "Delivery boy"
         elif role == "tc":
