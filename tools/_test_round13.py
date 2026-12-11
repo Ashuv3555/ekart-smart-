@@ -9,7 +9,7 @@
 5) SHIPMENTS list - ITEM NAME column (backend row field + sort).
 6) _lead_row bridge priority - per-ORDER bridge pehle (sirf EK
    number+PIN dikhe).
-7) UI markers (OUR AREAS view, call log card, item column).
+7) UI markers (OUR AREAS view REMOVED, call log card, item column).
 
 Offline: temp data dir, fake sheet (no network), koi real sheet write nahi.
 """
@@ -339,14 +339,16 @@ html = io.open(os.path.join(APP, "templates", "index.html"),
                encoding="utf-8").read()
 js = io.open(os.path.join(APP, "static", "js", "app.js"),
              encoding="utf-8").read()
-ok("nav OUR AREAS", 'data-view="ourareas"' in html)
-ok("OUR AREAS view", 'id="view-ourareas"' in html)
-ok("OUR AREAS pincodes field", 'id="oaPins"' in html)
-ok("OUR AREAS keywords field", 'id="oaKw"' in html)
-ok("OUR AREAS apply button", 'id="oaApplyAllBtn"' in html)
+# ⚠️ OUR AREAS admin UI REMOVED hai (12-Dec) - backend API bacha hai,
+#    sirf nav / view / form / JS wiring hataya gaya hai.
+ok("nav OUR AREAS removed", 'data-view="ourareas"' not in html)
+ok("OUR AREAS view removed", 'id="view-ourareas"' not in html)
+ok("OUR AREAS pincodes field removed", 'id="oaPins"' not in html)
+ok("OUR AREAS keywords field removed", 'id="oaKw"' not in html)
+ok("OUR AREAS apply button removed", 'id="oaApplyAllBtn"' not in html)
 ok("call log card", 'id="clTbl"' in html)
 ok("call log API call", "/api/calls/recent" in js)
-ok("our areas API call", "/api/our-areas" in js)
+ok("our areas API call removed from UI", "/api/our-areas" not in js)
 ok("ship item_names column", "['item_names', 'Item name'" in js)
 ok("item phrase box", 'id="ilPhrase"' in html)
 ok("same name count render", "same_name_count" in js)

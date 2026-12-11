@@ -36,12 +36,13 @@ from core import (advance, adminsec, allbagids, appupdate, auth, backup,
                    bagfollow, bagscreator,
                    bulkassign, bulkbags, bulkdraft, bulkimport, bulkpull,
                    callbacks, capacity, contact, contact_bulk, crashes,
-                   dailysummary, delivery, dpareas, exporter, export_job, ourareas,
+                   dailysummary, delivery, dpareas, dpcount, exporter, export_job, ourareas,
                    ingest, jobs, leads, ops, pincodes, purge,
                    queues, refreshstatus, relay, retryq, settings,
                    sheets_mirror, sq, store,
                    tms)
 from core import actlog
+from core import bridgevalid
 from core import products as products_mod
 from core import itemfilter
 from core import isttime
@@ -567,18 +568,10 @@ def api_shipment(sid):
     d = store.detail(sid)
     out = {"shipment": s}
     br = ingest.read_bridge(store.DATA_DIR).get(sid)
-    # ⚠️ (08-Dec) Bridge DAY-SCOPED hai (IST midnight ke baad expire).
-    #    Purana bridge dikhana galat hai - delivery boy expired number
-    #    dial kar lega. Sirf AAJ ka bridge dikhao.
+    # ``read_bridge`` already returns the strict current-IST-day view.
     if br:
-        try:
-            from core import advance as _adv8d
-            _bd = str(br.get("date") or "")
-            if _bd != _adv8d._today():
-                br = None
-        except Exception:
-            pass
-    if not br:
+        br = bridgevalid.active(br)
+    if not br or not br.get("bridge"):
         # hub-wise delivery partner ka bridge number (instant, no TMS call)
         hb = ops.bridge_for_hub(s.get("delivery_hub") or "")
         if hb:
@@ -889,6 +882,18 @@ def api_smart_search():
         stats = {}
         note = None
         hidden_ids = 0
+        # ⚠️ EXCLUSION FIRST - manual shipment search me bhi excluded
+        #    tracking IDs TMS bulk-search queue me nahi jaate (sirf
+        #    response se chhupana nahi - request hi nahi banti).
+        if mode in ("shipment_single", "shipment_bulk"):
+            _vis, _hidden = store.split_visible_ids(ids)
+            hidden_ids += len(_hidden)
+            ids = _vis
+            if not ids:
+                return jsonify({"ok": False, "mode": mode,
+                                "hidden": hidden_ids,
+                                "error": "All tracking IDs are excluded by the "
+                                         "current exclusion rules"}), 400
         if mode == "bag_single":
             recs = {}
             out_rows = []
@@ -908,8 +913,8 @@ def api_smart_search():
                     if r and not r.get("_error"):
                         recs[bid] = r
                         sids = r.get("shipment_ids") or []
-                        vis = store.filter_ids(sids)
-                        hidden_ids += len(sids) - len(vis)
+                        vis, hidden_sids = store.split_visible_ids(sids)
+                        hidden_ids += len(hidden_sids)
                         out_rows.append({
                             "bag_tracking_id": r.get("bag_tracking_id") or bid,
                             "bag_status": r.get("bag_status"),
@@ -989,8 +994,8 @@ def api_smart_search():
                                  "shipment_ids": [], "error": "not found"})
                     continue
                 sids = b.get("shipment_ids") or []
-                vis = store.filter_ids(sids)
-                hidden_ids += len(sids) - len(vis)
+                vis, hidden_sids = store.split_visible_ids(sids)
+                hidden_ids += len(hidden_sids)
                 rows.append({
                     "bag_tracking_id": bid,
                     "bag_status": b.get("bag_status"),
@@ -1077,8 +1082,11 @@ def api_smart_search():
             for d in details:
                 b = br.get(d.get("shipment_id"))
                 if b:
-                    d["bridge"] = b.get("bridge")
-                    d["pin"] = b.get("pin")
+                    _bv = bridgevalid.active(b)
+                    d["bridge"] = _bv.get("bridge") or ""
+                    d["pin"] = _bv.get("pin") or ""
+                    d["bridge_date"] = _bv.get("date") or ""
+                    d["bridge_expired"] = bool(_bv.get("expired"))
         else:   # shipment_bulk
             ids = ids[:3000]
             recs = tms.multi_track(ids, deadline=deadline,
@@ -1108,8 +1116,11 @@ def api_smart_search():
                 for d in details:
                     b = br.get(d.get("shipment_id"))
                     if b:
-                        d["bridge"] = b.get("bridge")
-                        d["pin"] = b.get("pin")
+                        _bv = bridgevalid.active(b)
+                        d["bridge"] = _bv.get("bridge") or ""
+                        d["pin"] = _bv.get("pin") or ""
+                        d["bridge_date"] = _bv.get("date") or ""
+                        d["bridge_expired"] = bool(_bv.get("expired"))
                 if stats.get("bridge_skipped"):
                     note = ("Bridge numbers fetched for %d of %d undelivered "
                             "shipments (time limit). Search the rest in a "
@@ -1315,7 +1326,17 @@ def api_bridge(sid):
     b = tms.bridge_one(sid, phone=phone, owner="web-bridge-one")
     if b.get("bridge"):
         ingest.merge_bridge({sid: b}, store.DATA_DIR)
-    return jsonify({"ok": bool(b.get("bridge")), "shipment_id": sid, **b})
+    # Strict current-IST-day view (fail closed) - response me stale/future
+    # bridge kabhi expose nahi hona chahiye.
+    view = bridgevalid.active(b)
+    return jsonify({"ok": bool(view.get("bridge")), "shipment_id": sid,
+                    "bridge": view.get("bridge") or "",
+                    "pin": view.get("pin") or "",
+                    "display": view.get("display") or "",
+                    "source": view.get("source") or "",
+                    "date": view.get("date") or "",
+                    "expired": bool(view.get("expired")),
+                    "valid": bool(view.get("valid"))})
 
 
 
@@ -2308,6 +2329,10 @@ def api_job(job_id):
     rec = jobs.get(job_id)
     if not rec:
         return jsonify({"ok": False, "error": "job not found"}), 404
+    # ⚠️ Bridge numbers DAY-SCOPED hain - job result me stored bridge/PIN
+    #    raat 12 baje ke baad bhi dikh sakta tha. Read-time validation
+    #    authoritative hai -> stale values yahin blank ho jaate hain.
+    rec = bridgevalid.scrub_payload(rec)
     return jsonify({"ok": True, "job": rec})
 
 @app.route("/api/jobs")
@@ -3088,22 +3113,56 @@ def api_master_stock():
 
 @app.route("/api/master/stock/search", methods=["GET"])
 def api_master_stock_search():
-    """Keyword ke against LIVE order counts (save se pehle dekhna)."""
+    """Keyword(s) ke against LIVE order counts (save se pehle dekhna).
+
+    Ek ya multiple keyword de sakte hain:
+      ?keyword=diabetic+patch
+      ?keyword=diabetic+patch&keyword=blood+glucose
+    Multiple keywords me matching order unique count hota hai.
+    """
     from core import stock
-    kw = (request.args.get("keyword") or request.args.get("kw") or "").strip()
-    if not kw:
+    raw = []
+    raw.extend(request.args.getlist("keyword"))
+    raw.extend(request.args.getlist("kw"))
+    raw.extend(request.args.getlist("keywords"))
+    kws = stock.normalize_keywords(raw)
+    if not kws:
         return jsonify({"ok": False, "error": "keyword daalo"}), 400
-    d = stock.demand_for_keyword(kw)
-    return jsonify({"ok": True, "keyword": kw, "demand": d,
+    d = stock.demand_for_keywords(kws)
+    return jsonify({"ok": True, "keyword": d.get("keyword") or "",
+                    "keywords": d.get("keywords") or [], "demand": d,
                     "orders": d.get("orders") or []})
 
 
 @app.route("/api/master/stock/save", methods=["POST"])
 def api_master_stock_save():
-    """Stock row create / update (item name + keyword + qty + price)."""
+    """Stock row create / update (item name + keywords + qty + price)."""
     from core import stock
     p = request.get_json(silent=True) or {}
     r = stock.save_row(p)
+    if not r.get("ok"):
+        return jsonify(r), 400
+    return jsonify(r)
+
+
+@app.route("/api/master/stock/keyword/add", methods=["POST"])
+def api_master_stock_keyword_add():
+    """Existing stock row me ek ya multiple keyword add."""
+    from core import stock
+    p = request.get_json(silent=True) or {}
+    r = stock.add_keyword(p.get("id"), p.get("keyword")
+                          or p.get("keywords"))
+    if not r.get("ok"):
+        return jsonify(r), 400
+    return jsonify(r)
+
+
+@app.route("/api/master/stock/keyword/delete", methods=["POST"])
+def api_master_stock_keyword_delete():
+    """Existing stock row se ek keyword remove (last keyword protected)."""
+    from core import stock
+    p = request.get_json(silent=True) or {}
+    r = stock.remove_keyword(p.get("id"), p.get("keyword"))
     if not r.get("ok"):
         return jsonify(r), 400
     return jsonify(r)
@@ -3455,16 +3514,8 @@ def _lead_row(sid, s=None, a=None, mem=None, status_map=None, calls_map=None,
     det = store.detail(sid) or {}
     hub = s.get("delivery_hub") or det.get("hub_display_name") or ""
     br = (bridge_map or {}).get(sid) or {}
-    # ⚠️ (08-Dec) shipment-level bridge bhi DAY-SCOPED hai - purane din
-    #    ka record expired hai, use mat dikhao.
-    if br.get("bridge"):
-        try:
-            from core import advance as _adv8d
-            _bd = str(br.get("date") or "")
-            if _bd != _adv8d._today():
-                br = {}
-        except Exception:
-            pass
+    # Strict current-IST-day view (fail closed for stale/future records).
+    br = bridgevalid.active(br)
     if not br.get("bridge"):
         br = ops.bridge_for_hub(hub)
     dp = a.get("dp") or ""
@@ -3548,10 +3599,14 @@ def api_hubs():
     counts = store.hub_counts()
     rows = []
     for h, rec in hm.items():
+        hb = ops.bridge_for_hub(h)
         rows.append({
             "hub": h, "dp": rec.get("dp") or "",
             "dp_name": rec.get("dp_name") or (mem.get(rec.get("dp")) or {}).get("name", ""),
-            "bridge": rec.get("bridge") or "", "pin": rec.get("pin") or "",
+            "bridge": hb.get("bridge") or "", "pin": hb.get("pin") or "",
+            "bridge_display": hb.get("display") or "",
+            "bridge_expired": not bool(hb.get("bridge")),
+            "bridge_date": hb.get("date") or rec.get("date") or "",
             "active": rec.get("active", True), "at": rec.get("at") or "",
             "shipments": counts.get(h, 0),
         })
@@ -3797,12 +3852,11 @@ def api_dp_orders():
     dp = (request.args.get("dp") or "").strip()
     if not dp:
         # summary - har DP ka count + bridge + pin
-        counts = {}
-        for sid, rec in a.items():
-            d = str((rec or {}).get("dp") or "")
-            if not d:
-                continue
-            counts[d] = counts.get(d, 0) + 1
+        # ⚠️ COUNT CONTRACT (core/dpcount.py): "assigned" = wahi number jo
+        #    delivery boy ke APP me dikhta hai (present + not excluded +
+        #    non-terminal). Raw ledger count "assigned_raw" me alag rehta
+        #    hai - web aur app ka number hamesha same rehna chahiye.
+        counts = dpcount.raw_counts(a)
         # Har DP ke REAL label count (delivered exclude + missing data
         # chhupane ke baad) - ek hi pass me, taaki UI "9 label(s)" na
         # dikhaye jab sirf 0 labels ban sakte hain.
@@ -3821,29 +3875,13 @@ def api_dp_orders():
         # ⚠️ (10-Dec) "Active in app" count - DP APP jaisa (delivered /
         #    cancelled hatate hain + missing rows nahi dikhte). Isi se user
         #    ko web aur app ka count SAME dikhega.
-        _sm = ops.status_map() or {}
-        active_by_dp = {}
-        try:
-            for _s in store.all_shipments():
-                _sid = _s.get("shipment_id")
-                _d = str((a.get(_sid) or {}).get("dp") or "")
-                if not _d:
-                    continue
-                _stt = str((_sm.get(_sid) or {}).get("status") or "")
-                if _stt in ops.TERMINAL_STATUSES:
-                    continue
-                if store.is_shipment_excluded(_sid):
-                    continue
-                active_by_dp[_d] = active_by_dp.get(_d, 0) + 1
-        except Exception:
-            active_by_dp = {}
+        active_by_dp = dpcount.active_counts(a)
         # ⚠️ Team + areas ke saare DPs bhi dikhao (0 assigned ke saath) -
         #    list kabhi khali nahi lagegi, admin ko pura roster dikhega.
         areas = _dp.area_map()
         all_mob = set(counts) | set(mem) | set(areas)
         rows = []
         for mob in all_mob:
-            n = counts.get(mob, 0)
             rec = advance.bridge_record("dp", mob)
             m = mem.get(mob) or {}
             ar = areas.get(mob) or {}
@@ -3853,7 +3891,9 @@ def api_dp_orders():
             rows.append({
                 "mobile": mob,
                 "name": m.get("name") or ar.get("name") or mob,
-                "assigned": n,
+                # Canonical count (== app). Raw ledger count alag field me.
+                "assigned": active_by_dp.get(mob, 0),
+                "assigned_raw": counts.get(mob, 0),
                 "active_count": active_by_dp.get(mob, 0),
                 "labels": lbl_counts.get(mob, 0),
                 "role": role,
@@ -3870,6 +3910,8 @@ def api_dp_orders():
         rows.sort(key=lambda r: (-r["assigned"], str(r["name"]).lower()))
         return jsonify({"ok": True, "rows": rows,
                         "total": sum(r["assigned"] for r in rows),
+                        "assigned_total_raw": sum(r.get("assigned_raw") or 0
+                                                  for r in rows),
                         "active_total": sum(r.get("active_count") or 0
                                             for r in rows),
                         "labels": sum(r["labels"] for r in rows),
@@ -3895,6 +3937,17 @@ def api_dp_orders():
         _bridges = ingest.read_bridge(store.DATA_DIR) or {}
     except Exception:
         _bridges = {}
+
+    def _ship_bridge_fields(sid):
+        view = bridgevalid.active((_bridges or {}).get(sid) or {})
+        return {
+            "bridge": view.get("bridge") or "",
+            "bridge_pin": view.get("pin") or "",
+            "bridge_display": view.get("display") or "",
+            "bridge_date": view.get("date") or "",
+            "bridge_expired": bool(view.get("expired")),
+        }
+
     for sid in ids:
         # This is the admin's assignment/history view, not the mobile app
         # queue. Keep terminal deliveries visible here; the app_count and
@@ -3927,13 +3980,7 @@ def api_dp_orders():
                 "lead_status": _lstat,
                 "confirmed_by": _lrec.get("name") or "",
                 "confirmed_at": _lrec.get("at") or "",
-                "bridge": str((_bridges.get(sid) or {}).get("bridge") or ""),
-                "bridge_pin": str((_bridges.get(sid) or {}).get("pin") or ""),
-                "bridge_display": str(
-                    ((_bridges.get(sid) or {}).get("bridge") or "") and
-                    ("%s,%s" % ((_bridges.get(sid) or {}).get("bridge") or "",
-                                (_bridges.get(sid) or {}).get("pin") or ""))),
-                "bridge_date": str((_bridges.get(sid) or {}).get("date") or ""),
+                **_ship_bridge_fields(sid),
                 "missing": True,
             })
             continue
@@ -3952,33 +3999,13 @@ def api_dp_orders():
             "lead_status": _lstat,
             "confirmed_by": _lrec.get("name") or "",
             "confirmed_at": _lrec.get("at") or "",
-            "bridge": str((_bridges.get(sid) or {}).get("bridge") or ""),
-            "bridge_pin": str((_bridges.get(sid) or {}).get("pin") or ""),
-            "bridge_display": str(
-                ((_bridges.get(sid) or {}).get("bridge") or "") and
-                ("%s,%s" % ((_bridges.get(sid) or {}).get("bridge") or "",
-                            (_bridges.get(sid) or {}).get("pin") or ""))),
-            "bridge_date": str((_bridges.get(sid) or {}).get("date") or ""),
+            **_ship_bridge_fields(sid),
             "missing": False,
         })
-    # ⚠️ (10-Dec) DP APP se EXACT same count (159 jaisa). App ka logic:
-    #    sirf `store.all_shipments()` me mojood assigned orders, jo
-    #    lead-status delivered/cancelled nahi hain aur excluded nahi hain.
-    app_count = 0
-    try:
-        _all_sids = set(str(s.get("shipment_id") or "")
-                         for s in store.all_shipments())
-    except Exception:
-        _all_sids = set()
-    for sid in ids:
-        if store.is_shipment_excluded(sid):
-            continue
-        if sid not in _all_sids:
-            continue
-        if str((_sm.get(sid) or {}).get("status") or "").lower() in (
-                ops.TERMINAL_STATUSES):
-            continue
-        app_count += 1
+    # ⚠️ (10-Dec) DP APP se EXACT same count (159 jaisa). App ka logic
+    #    ab core/dpcount.py me hai (single contract): assigned + store me
+    #    present + not excluded + non-terminal.
+    app_count = dpcount.active_count(dp, assignments=a, status_map=_sm)
     # ── FILTER FACETS (dropdown ke liye - filters se PEHLE) ──────────────
     _f_pins = sorted(set(str(r.get("pincode") or "") for r in rows
                          if r.get("pincode")))
@@ -4089,6 +4116,8 @@ def api_dp_orders():
     pg["stats"] = {
         "assigned": len(rows),
         "assigned_total": len(ids),
+        # Canonical (== app) count - web/app parity ka single source.
+        "assigned_active": app_count,
         "shown": _shown,
         "app_count": app_count,
         "cod": round(sum(float(r.get("cod") or 0) for r in rows), 2),
@@ -4561,6 +4590,65 @@ def api_lead_status():
                     "rows": out, "advance": hook})
 
 
+@app.route("/api/lead-status/revert", methods=["POST"])
+def api_lead_status_revert():
+    """ADMIN UNDO - team / DP / Ashu ke status changes wapas revert karo.
+
+    Body: {"ids": ["id1", ...], "note": "", "force": false}
+
+    * Durable history (lead_status.json) se last change ka pre-state
+      restore hota hai - undo ka apna audit entry bhi bachta hai.
+    * Excluded shipment par revert nahi hota.
+    * Delivered (POD) ya terminal lead par revert nahi hota (force se
+      admin override kar sakta hai).
+    """
+    p = request.get_json(silent=True) or {}
+    ids = _split_ids(p.get("ids") or p.get("tracking_id"))
+    if not ids:
+        return jsonify({"ok": False,
+                        "error": "Enter at least one tracking ID"}), 400
+    admin_id = session.get("admin_id") or "admin"
+    by = p.get("by") or admin_id
+    force = bool(p.get("force"))
+    rows = []
+    reverted = []
+    skipped = []
+    groups = {}
+    for sid in ids:
+        r = ops.revert_status(sid, by=by, note=p.get("note") or "",
+                              admin=True, force=force)
+        if not r.get("ok"):
+            skipped.append({"tracking_id": sid,
+                            "error": r.get("error") or "revert nahi hua"})
+            continue
+        restored = str(r.get("restored") or "")
+        rows.append({"tracking_id": sid,
+                     "previous": r.get("previous") or "",
+                     "restored": restored,
+                     "error": ""})
+        reverted.append(sid)
+        groups.setdefault(restored, []).append(sid)
+    # assignment hook - restored status ke hisaab se queue/assignment fix
+    hook = {}
+    for st, sids in groups.items():
+        try:
+            hook[st or "blank"] = advance.on_status_changed(
+                sids, st or "blank", by="admin", actor_role="admin")
+        except Exception as e:
+            hook[st or "blank"] = {"ok": False,
+                                   "error": "%s: %s" % (type(e).__name__, e)}
+    return jsonify({
+        "ok": not skipped,
+        "reverted": len(reverted),
+        "skipped": len(skipped),
+        "skipped_ids": skipped,
+        "rows": rows,
+        "advance": hook,
+        "message": ("%d lead ka status revert ho gaya (purana status wapas)."
+                    % len(reverted)),
+    })
+
+
 @app.route("/api/team-changes", methods=["GET"])
 def api_team_changes():
     """Team ke changes ki list - kaun (TC/DP/admin) kab kya badla.
@@ -4639,10 +4727,14 @@ def api_routes():
     counts = store.hub_counts()
     hubs = []
     for h, rec in hm.items():
+        hb = ops.bridge_for_hub(h)
         hubs.append({
             "hub": h, "dp": rec.get("dp") or "",
             "dp_name": rec.get("dp_name") or (mem.get(rec.get("dp")) or {}).get("name", ""),
-            "bridge": rec.get("bridge") or "", "pin": rec.get("pin") or "",
+            "bridge": hb.get("bridge") or "", "pin": hb.get("pin") or "",
+            "bridge_display": hb.get("display") or "",
+            "bridge_expired": not bool(hb.get("bridge")),
+            "bridge_date": hb.get("date") or rec.get("date") or "",
             "active": rec.get("active", True), "at": rec.get("at") or "",
             "shipments": counts.get(h, 0),
         })
@@ -5605,15 +5697,12 @@ def api_app_leads():
             # ⚠️ (10-Dec) APP = STRICTLY ASSIGNED orders. Pehle app
             #    AREA-WIDE list dikhati thi (570 rows) jabki dashboard
             #    me sirf 12 assigned the -> "200 vs 12" mismatch.
-            for s in store.all_shipments():
-                sid = s.get("shipment_id")
-                if sid not in my_assigned:
-                    continue
-                stt = (sm.get(sid) or {}).get("status") or ""
-                if stt in ops.TERMINAL_STATUSES:
-                    continue
-                if store.is_shipment_excluded(sid):
-                    continue
+            # ⚠️ COUNT CONTRACT: core/dpcount.py - wahi set jo web
+            #    dashboard/popup use karta hai (present + not excluded +
+            #    non-terminal). Isi se web aur app ka number SAME hai.
+            _active_ids = dpcount.active_ids(mob, assignments=a, status_map=sm)
+            for sid in _active_ids:
+                s = store.get(sid) or {}
                 rows.append(_lead_row(sid, s, a.get(sid), mem, sm, cm, bm))
             # delivery boy ke area ke pincodes ke order me parcels
             pin_order = {p: i for i, p in enumerate(sorted(my_pins))}
@@ -5811,8 +5900,12 @@ def api_app_hubs():
     mine = []
     for h, rec in hm.items():
         if rec.get("dp") == u.get("mobile"):
-            mine.append({"hub": h, "bridge": rec.get("bridge") or "",
-                         "pin": rec.get("pin") or "",
+            hb = ops.bridge_for_hub(h)
+            mine.append({"hub": h, "bridge": hb.get("bridge") or "",
+                         "pin": hb.get("pin") or "",
+                         "bridge_display": hb.get("display") or "",
+                         "bridge_expired": not bool(hb.get("bridge")),
+                         "bridge_date": hb.get("date") or "",
                          "dp": rec.get("dp") or "",
                          "dp_name": rec.get("dp_name") or u.get("name")})
     return jsonify({"ok": True, "total": len(mine), "hubs": mine})
@@ -6454,6 +6547,12 @@ def api_refresh():
         ids = [x for x in str(raw).replace(",", "\n").replace(" ", "\n")
                .split("\n") if x.strip()]
     ids = [i.strip() for i in ids if i.strip()]
+    # Shipment bulk-search queues must not contain excluded IDs.
+    if mode != "bags":
+        ids, hidden_ids = store.split_visible_ids(ids)
+        if hidden_ids and not ids:
+            return jsonify({"ok": False,
+                            "error": "All tracking IDs are excluded"}), 400
 
     if mode == "bags":
         ids = ids[:3000]
@@ -6785,10 +6884,11 @@ def _export_rows_for(kind, ids):
         rows = []
         for h, rec in (ops.hubs_map() or {}).items():
             if h in idset:
+                hb = ops.bridge_for_hub(h)
                 rows.append({"hub": h, "delivery_partner": rec.get("dp") or "",
                              "name": rec.get("dp_name") or "",
-                             "bridge": rec.get("bridge") or "",
-                             "pincode": rec.get("pin") or "",
+                             "bridge": hb.get("bridge") or "",
+                             "pincode": hb.get("pin") or "",
                              "active": rec.get("active", True)})
         return rows, None
     if kind == "calls":

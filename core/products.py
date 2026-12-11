@@ -569,8 +569,11 @@ def availability(item_text, items=None, idx=None):
             _row = _mv["row"]
             return {
                 "available": _mv.get("available"),
-                "products": [{"keyword": _row.get("keyword"),
-                              "key": _row.get("keyword"),
+                "products": [{"keyword": (_mv.get("matched_keyword")
+                                         or _row.get("keyword")),
+                              "key": (_mv.get("matched_keyword")
+                                      or _row.get("keyword")),
+                              "keywords": _row.get("keywords") or [],
                               "category": "manual stock",
                               "available": _mv.get("available"),
                               "qty": _mv.get("qty"),

@@ -60,10 +60,6 @@
       </button>
 
       <div class="nav-group">Team & Routing</div>
-      <button class="nav-item" data-view="ourareas">
-        <span class="nav-ico">◎</span> OUR AREAS
-        <span class="nav-badge" id="badgeOurAreas">0</span>
-      </button>
       <button class="nav-item" data-view="team">
         <span class="nav-ico">☺</span> Team Members
         <span class="nav-badge" id="badgeTeam">0</span>
@@ -469,7 +465,7 @@
           </p>
           <div class="table-wrap"><table class="tbl hover" id="dashDpTbl">
             <thead><tr><th>Delivery Boy</th><th>Mobile</th>
-              <th class="num">Assigned</th><th class="num">In app</th>
+              <th class="num">Assigned</th><th class="num">All assigned</th>
               <th>Bridge + PIN</th><th></th></tr></thead>
             <tbody></tbody></table></div>
           <div id="dashDpMsg" class="msg"></div>
@@ -1026,7 +1022,7 @@
           </p>
           <div class="table-wrap"><table class="tbl hover" id="lblDpTbl">
             <thead><tr><th>Delivery Boy</th><th>Mobile</th>
-              <th class="num">Assigned orders</th><th class="num">In app</th>
+              <th class="num">Assigned orders</th><th class="num">All assigned</th>
               <th>Bridge + PIN</th><th>Labels</th><th></th></tr></thead>
             <tbody></tbody></table></div>
         </div>
@@ -1284,70 +1280,6 @@
       </section>
 
       <!-- ─── DELIVERY ROUTES (areas · pincodes · hubs) ─── -->
-      <!-- ─── OUR AREAS (telecaller calling areas) ─── -->
-      <section class="view hidden" id="view-ourareas">
-        <div class="page-head">
-          <h1>OUR AREAS — Telecaller ke liye pincodes</h1>
-          <p id="oaSub">Yahan aap area banate ho aur usme <b>pincodes</b> add
-            karte ho (aur optional <b>item keywords</b>). Jaise hi aap
-            <b>Apply</b> dabate ho — jis order ka pincode area me hai
-            AUR item name me wo keywords hain, wo order <b>automatically
-            telecallers ko assign</b> ho jaata hai (sabko EQUAL leads).
-            Telecaller jab lead <b>Confirmed</b> karta hai, order
-            <b>delivery boy ko assign</b> ho jaata hai (automatic).<br>
-            <b>Apply</b> par sirf TELECALLER ko assign hota hai - delivery
-            boy assignment <b>Confirm</b> ke baad hota hai.</p>
-        </div>
-        <div class="kpi-row" id="oaKpis"></div>
-
-        <div class="card" style="padding:14px 16px;margin-bottom:14px">
-          <div class="card-head"><h2>1 · Naya area / edit</h2>
-            <span class="hint">pincodes comma ya space se likh sakte ho</span>
-          </div>
-          <div style="display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap">
-            <label class="fld"><span>Area name</span>
-              <input id="oaName" class="sel" style="max-width:220px"
-                     placeholder="Dwarka, South Delhi…"></label>
-            <label class="fld"><span>Pincodes</span>
-              <textarea id="oaPins" class="sel" rows="3" style="max-width:420px"
-                placeholder="110059, 110045&#10;110046, 110058"></textarea></label>
-            <label class="fld"><span>Item keywords (optional)</span>
-              <input id="oaKw" class="sel" style="max-width:260px"
-                     placeholder="Diabetic Patches"></label>
-            <label style="display:flex;align-items:center;gap:6px;font-size:13px;
-                   color:var(--fg2)">
-              <input type="checkbox" id="oaActive" checked style="width:auto">
-              Active</label>
-            <button class="btn primary" id="oaSaveBtn">Save area</button>
-            <button class="btn ghost" id="oaClearBtn">Clear form</button>
-            <button class="btn ghost" id="oaReloadBtn">Reload</button>
-          </div>
-          <div id="oaMsg" class="msg"></div>
-        </div>
-
-        <div class="card" style="padding:14px 16px">
-          <div class="card-head"><h2>2 · Areas</h2>
-            <span class="hint">Apply = orders telecallers ko (equal)</span></div>
-          <div class="table-wrap"><table class="tbl hover" id="oaTbl">
-            <thead><tr><th>Area</th><th class="num">Pincodes</th>
-              <th>Item keywords</th><th class="num">Matching orders</th>
-              <th class="num">Telecallers</th><th>Active</th><th></th></tr></thead>
-            <tbody></tbody></table></div>
-          <div style="display:flex;gap:9px;margin-top:11px;align-items:center;
-               flex-wrap:wrap">
-            <button class="btn primary" id="oaApplyAllBtn">
-              Apply ALL areas to telecallers</button>
-            <button class="btn ghost sm" id="oaDryBtn">
-              Preview (kita assign hoga)</button>
-            <span class="hint" id="oaApplyInfo"></span>
-          </div>
-          <p class="hint" style="margin:9px 0 0">
-            Telecaller ke bridge numbers bhi background me bante hain (apply
-            ke baad). Bridge raat 12 baje (IST) expire hote hain.
-          </p>
-        </div>
-      </section>
-
       <section class="view hidden" id="view-routes">
         <div class="page-head">
           <h1>Delivery Routes — Areas, Pincodes & Hubs</h1>
@@ -1464,7 +1396,6 @@
           <div id="brMsgBox" class="msg"></div>
         </div>
       </section>
-
       <!-- ─── AUTOMATIC ADVANCE FILTER ─── -->
       <section class="view hidden" id="view-advance">
         <div class="page-head">
@@ -1636,6 +1567,10 @@
             <option value="blank">⟲ NEW / Blank — dobara calling karo</option>
           </select>
           <button class="btn sm" id="repStatusApply">Apply to selected (bulk)</button>
+          <button class="btn sm ghost" id="repStatusUndo"
+                  title="Selected lead(s) ka LAST status change revert karo
+                         (purana status wapas - audit history bachegi)">
+            ⟲ Undo last change (selected)</button>
           <span class="hint" id="repStatusMsg"></span>
           <div class="hint" style="flex-basis:100%;margin-top:4px">
             ⚠️ Ye <b>HAMARA</b> lead status hai (TC / delivery boy ka update +
@@ -1644,6 +1579,9 @@
             se update hota hai) aur isse kabhi touch nahi hota.
             <br>⟲ <b>NEW / Blank</b> = lead ka status hata do — wahi lead
             <b>dobara call</b> ho sakti hai (jo lead deliver nahi hui hai).
+            <br>⟲ <b>Undo last change</b> = team / DP / Ashu ke last status
+            change ko <b>purane status par wapas</b> le aata hai (history +
+            audit bache rehte hain).
           </div>
         </div>
         <!-- ─── ADVANCED FILTER + SORT ─── -->
@@ -1810,13 +1748,13 @@
       <!-- ─── STOCK (round-14) ─── -->
       <section class="view hidden" id="view-stock">
         <div class="page-head">
-          <h1>STOCK — item name, keyword, quantity & price</h1>
-          <p id="stSub">Har item ka <b>poora keyword / phrase</b> likho (jaise
-            <code>diabetic</code> ya <code>detox foot patches</code>) — word
-            POORA aana chahiye (aadha ya aakhri letter nahi). Har keyword ka
-            <b>live order count</b> (total / pending / dispatched) aur
-            <b>remaining stock</b> neeche dikhta hai — stock gate aur
-            assignment bhi isi se linked hai.</p>
+          <h1>STOCK — products, multiple keywords, quantity & price</h1>
+          <p id="stSub">Har product me <b>one ya multiple poore keywords /
+            phrases</b> add kar sakte ho (jaise <code>diabetic patches</code>,
+            <code>blood glucose patch</code>). Order tab match hoga jab usme
+            koi bhi keyword poora aaye. Baad me koi keyword remove ya add
+            karke <b>Save stock</b> daba sakte ho. Live order count aur
+            remaining stock isi keyword list se linked hai.</p>
         </div>
         <div class="kpi-row" id="stKpis"></div>
 
@@ -1828,8 +1766,17 @@
             <label class="fld"><span>Item name</span>
               <input id="stItemName" class="inp"
                      placeholder="Diabetic Patches Lower Blood Glucose"></label>
-            <label class="fld"><span>Exact keyword / phrase</span>
-              <input id="stKeyword" class="inp" placeholder="diabetic patches"></label>
+            <div class="fld st-kw-field">
+              <span>Product keywords / phrases</span>
+              <div class="st-kw-add">
+                <input id="stKeyword" class="inp"
+                       placeholder="keyword / phrase likho, phir Add dabao">
+                <button class="btn ghost" id="stAddKeywordBtn" type="button">Add keyword</button>
+              </div>
+              <div id="stKeywordList" class="st-keywords"></div>
+              <small class="dim">Har keyword poora word/phrase hona chahiye.
+                Multiple keywords comma se bhi ek saath add ho sakte hain.</small>
+            </div>
             <label class="fld"><span>Quantity (stock)</span>
               <input id="stQty" class="inp" type="number" min="0" step="1"
                      placeholder="500"></label>
@@ -1852,7 +1799,7 @@
           <div class="card-head"><h2>Stock list</h2>
             <span class="hint" id="stListHint">—</span></div>
           <div class="table-wrap tall"><table class="tbl" id="stTbl">
-            <thead><tr><th>Item name</th><th>Keyword</th>
+            <thead><tr><th>Item name</th><th>Keywords</th>
               <th class="num">Qty</th><th class="num">Price</th>
               <th class="num">Value</th><th class="num">Orders</th>
               <th class="num">Pending</th><th class="num">Dispatched</th>

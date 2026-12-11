@@ -33,10 +33,11 @@ import time
 from datetime import datetime, timedelta, timezone
 
 try:
-    from core import dpareas, ingest, jobs, leads, ops, paths, store, tms
+    from core import bridgevalid, dpareas, ingest, jobs, leads, ops, paths, store, tms
     from core import isttime
 except ImportError:                     # direct module import
     from . import dpareas, ingest, jobs, leads, ops, paths, store, tms  # type: ignore
+    from . import bridgevalid  # type: ignore
     from . import isttime  # type: ignore
 
 PRIVATE_DIR = paths.PRIVATE_DIR
@@ -344,7 +345,9 @@ def read_bags_file(run_id):
 #   number kabhi dial nahi hoga).
 #
 #   Day boundary IST hai (server UTC hai - 18:30 UTC = 00:00 IST).
-BRIDGE_VALID_DAYS = int(os.environ.get("EKART_BRIDGE_VALID_DAYS", "0"))
+#   Validity is intentionally NOT configurable: stale/future records and
+#   ``EKART_BRIDGE_VALID_DAYS`` extensions must never remain usable.
+BRIDGE_VALID_DAYS = 0
 BRIDGE_TZ = timezone(timedelta(hours=5, minutes=30))   # IST (no tzdata needed)
 
 
@@ -353,8 +356,8 @@ def _ist_now():
 
 
 def _today():
-    """Aaj ki date - IST (server UTC hai)."""
-    return _ist_now().strftime("%Y-%m-%d")
+    """Aaj ki date - IST (canonical source)."""
+    return bridgevalid.today()
 
 
 def bridge_sides():
@@ -362,20 +365,8 @@ def bridge_sides():
 
 
 def _bridge_expired(rec):
-    """Bridge record expired hai? (day-scoped, IST midnight ke baad)"""
-    if not rec:
-        return True
-    d = str(rec.get("date") or "")
-    if not d:
-        # purana record (date field nahi) - treat as expired (safe)
-        return True
-    try:
-        made = datetime.strptime(d, "%Y-%m-%d").date()
-        today = _ist_now().date()
-    except Exception:
-        return True
-    # 0 = sirf us din valid (raat 12 baje expire). 1 = agle din tak valid.
-    return (today - made).days > BRIDGE_VALID_DAYS
+    """True unless the record belongs exactly to the current IST day."""
+    return bool(bridgevalid.active(rec).get("expired"))
 
 
 def set_bridge(side, mobile, rec):
@@ -430,16 +421,22 @@ def set_bridges(side, mobile, records):
 
 
 def bridge_record(side, mobile):
-    """Full bridge record (expired flag ke saath)."""
+    """Full bridge record (expired flag ke saath).
+
+    Expired records expose blank bridge/PIN/display values.  The raw value is
+    never returned to an API/UI caller.
+    """
     mob = _norm_mobile(mobile)
     rec = (bridge_sides().get(side) or {}).get(mob) or {}
-    expired = _bridge_expired(rec)
+    view = bridgevalid.active(rec)
     out = dict(rec)
     out["mobile"] = mob
-    out["expired"] = expired
+    out["expired"] = bool(view.get("expired"))
+    out["valid"] = bool(view.get("valid"))
     out["date"] = rec.get("date") or ""
-    out["display"] = "" if expired else bridge_display_str(
-        rec.get("bridge") or "", rec.get("pin") or "")
+    out["bridge"] = view.get("bridge") or ""
+    out["pin"] = view.get("pin") or ""
+    out["display"] = view.get("display") or ""
     return out
 
 
@@ -469,17 +466,18 @@ def bridge_table():
     out = {"tc": [], "dp": [], "expired": 0}
     for side in SIDES:
         for mob, rec in (d.get(side) or {}).items():
-            expired = _bridge_expired(rec)
+            view = bridgevalid.active(rec)
+            expired = bool(view.get("expired"))
             if expired:
                 out["expired"] = out.get("expired", 0) + 1
             out[side].append({
                 "mobile": mob,
                 "name": (mem.get(mob) or {}).get("name", mob),
-                "bridge": rec.get("bridge") or "",
-                "pin": rec.get("pin") or "",
-                "display": ("" if expired else bridge_display_str(
-                    rec.get("bridge") or "", rec.get("pin") or "")),
+                "bridge": view.get("bridge") or "",
+                "pin": view.get("pin") or "",
+                "display": view.get("display") or "",
                 "expired": expired,
+                "valid": bool(view.get("valid")),
                 "date": rec.get("date") or "",
                 "source": rec.get("source") or "",
                 "at": rec.get("at") or "",
@@ -1500,7 +1498,6 @@ def working_rows(run_id, pincode=None, q=None, limit=500, offset=0):
     pins = working_pincodes(cfg)
     a = leads.assignments()
     mem = {m["mobile"]: m for m in leads.team()}
-    bside = bridge_sides()
     sm = ops.status_map()
     store.load()
 
@@ -1546,8 +1543,8 @@ def working_rows(run_id, pincode=None, q=None, limit=500, offset=0):
             "dp_name": (mem.get(dp) or {}).get("name", dp),
             "tc": tc,
             "tc_name": (mem.get(tc) or {}).get("name", tc),
-            "bridge_tc": (bside.get("tc") or {}).get(tc, {}).get("bridge", ""),
-            "bridge_dp": (bside.get("dp") or {}).get(dp, {}).get("bridge", ""),
+            "bridge_tc": bridge_for("tc", tc),
+            "bridge_dp": bridge_for("dp", dp),
             "lead_status": (sm.get(sid) or {}).get("status") or "",
         })
     total = len(rows)
@@ -1705,6 +1702,19 @@ def _pipeline(run_id, bags, cfg, progress):
                 work["hidden"] = hidden
                 work["updated"] = _stamp()
                 save_work(run_id, work)
+            elif kept:
+                # ⚠️ RESUME-SAFE: rules abhi badle hue ho sakte hain -
+                #    saved "kept" list me ab excluded IDs ho sakte hain.
+                #    Unhe chunk banane se PEHLE hata do (exclusion
+                #    queue build hone se pehle hi apply hoti hai).
+                _keep2, _hid2 = filter_tracking_ids(kept, cfg)
+                if len(_keep2) != len(kept):
+                    hidden += max(0, len(kept) - len(_keep2))
+                    kept = _keep2
+                    work["kept"] = kept
+                    work["hidden"] = hidden
+                    work["updated"] = _stamp()
+                    save_work(run_id, work)
             _log(run_id, "prefix filter: %d kept, %d hidden" % (len(kept), hidden))
             update_run(run_id, excluded=hidden, phase="bulk-search",
                        step="Bulk search")

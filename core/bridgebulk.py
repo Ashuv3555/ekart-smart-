@@ -255,5 +255,6 @@ def run_bridge_bulk(mobile, scope="assigned", hub="", limit=300,
             "bridge_expired": bool(brec.get("expired")),
             "bridge_date": brec.get("date") or "",
             "sample": [{"shipment_id": k, "bridge": v.get("bridge"),
-                        "pin": v.get("pin") or ""}
+                        "pin": v.get("pin") or "",
+                        "date": v.get("date") or ""}
                        for k, v in list(good.items())[:10]]}

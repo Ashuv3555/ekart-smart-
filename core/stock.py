@@ -10,7 +10,9 @@ Ye module user ka APNA stock table manage karta hai (sheet snapshot se alag):
       "rows": [
         {"id": "STK0001",
          "item_name": "Diabetic Patches Lower Blood Glucose",
-         "keyword": "diabetic patches",
+         "keyword": "diabetic patches",       # legacy / primary keyword
+         "keywords": ["diabetic patches",      # multiple matching keywords
+                      "blood glucose patches"],
          "quantity": 1000,       # kitna stock hai (available pieces)
          "price": 249.0,         # per piece price
          "note": "",
@@ -19,13 +21,19 @@ Ye module user ka APNA stock table manage karta hai (sheet snapshot se alag):
       ]
     }
 
-KEYWORD = POORA WORD / PHRASE (core/phrasematch.py):
+KEYWORDS = POORE WORD / PHRASES (core/phrasematch.py):
   "diabetic"           -> "Diabetic Patches ..." MATCH, "Prediabetic" NO
   "detox foot patches" -> "Detox Foot Patches (Pack of 2)" MATCH
+
+Ek product ke multiple keywords ho sakte hain. Order tab match hota hai
+jab usme koi bhi keyword poora aaye. Admin keyword list ko baad me edit
+karke add/remove kar sakta hai. Purana single `keyword` field bhi supported
+rehta hai; `keywords` list uska backward-compatible extension hai.
 
 DEMAND (live orders):
   Har keyword ke against live order counts nikalte hain -
   total / pending / dispatched / delivered / cancelled.
+  Multiple keywords me ek hi order ek hi baar count hota hai.
   `remaining = quantity - (orders jo abhi stock consume karenge)`.
 
 STOCK GATE LINK:
@@ -34,6 +42,7 @@ STOCK GATE LINK:
 """
 import json
 import os
+import re
 import threading
 import time
 
@@ -127,15 +136,77 @@ def _new_id():
     return "STK%04d" % (int(time.time() * 1000) % 100000)
 
 
+def _clean_keyword(value):
+    """Keyword text - spaces clean, original spelling preserved."""
+    return re.sub(r"\s+", " ", str(value or "").strip())
+
+
+def _keyword_key(value):
+    """Case/punctuation-insensitive comparison key."""
+    return phrasematch.normalize(value)
+
+
+def _split_keyword_values(value):
+    """One text cell se multiple keyword values (comma / pipe / newline)."""
+    if value is None:
+        return []
+    raw = list(value) if isinstance(value, (list, tuple, set)) else [value]
+    out = []
+    for item in raw:
+        if isinstance(item, (list, tuple, set)):
+            out.extend(_split_keyword_values(item))
+            continue
+        for part in re.split(r"[,;|\n\t]+", str(item)):
+            text = _clean_keyword(part)
+            if text:
+                out.append(text)
+    return out
+
+
+def normalize_keywords(*values):
+    """Public keyword normalizer - order preserve, duplicate remove."""
+    out = []
+    seen = set()
+    for value in values:
+        for kw in _split_keyword_values(value):
+            key = _keyword_key(kw)
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            out.append(kw)
+    return out
+
+
+def _keywords_from_row(row):
+    """Stored row se keyword list (legacy `keyword` supported)."""
+    row = row or {}
+    listed = row.get("keywords")
+    if isinstance(listed, (list, tuple)):
+        kws = normalize_keywords(listed)
+        if kws:
+            return kws
+    return normalize_keywords(row.get("keyword"))
+
+
+def _enrich_row(row):
+    """Public row me normalized `keywords` + legacy primary `keyword`."""
+    out = dict(row or {})
+    kws = _keywords_from_row(out)
+    out["keywords"] = kws
+    if kws:
+        out["keyword"] = kws[0]
+    return out
+
+
 def rows(active_only=False):
-    """Stock rows (list)."""
+    """Stock rows (list); legacy rows bhi `keywords` list ke saath."""
     out = []
     for r in (load().get("rows") or []):
         if not isinstance(r, dict):
             continue
         if active_only and r.get("active") is False:
             continue
-        out.append(r)
+        out.append(_enrich_row(r))
     return out
 
 
@@ -151,7 +222,9 @@ def _clean_num(v, default=0):
 def save_row(data):
     """Create / update ek stock row.
 
-    data = {"id": optional, "item_name": str, "keyword": str,
+    data = {"id": optional, "item_name": str,
+            "keywords": [str, ...],       # multiple matching keywords
+            "keyword": str,               # legacy / primary keyword
             "quantity": num, "price": num, "note": str, "active": bool}
 
     DEDUCTION MODEL (round-14):
@@ -161,16 +234,12 @@ def save_row(data):
       karte hain. Isse purane (purane din ke) deliveries naye stock ko
       ghaata nahi.
       User stock badhna chahta hai to quantity badha do (delta add hoga).
+
+      Keyword set change (add/remove/edit) par naya baseline banta hai.
+      Isse naye keyword ke purane deliveries nayi stock ghaate nahi, jabki
+      abhi pending order ki demand stock se turant compare hoti hai.
     """
     data = data or {}
-    item_name = str(data.get("item_name") or "").strip()
-    keyword = str(data.get("keyword") or "").strip()
-    if not item_name and not keyword:
-        return {"ok": False, "error": "Item name ya keyword daalo"}
-    if not keyword:
-        keyword = item_name
-    qty = _clean_num(data.get("quantity"), 0)
-    price = _clean_num(data.get("price"), 0)
     with _lock:
         d = load()
         rs = list(d.get("rows") or [])
@@ -183,26 +252,129 @@ def save_row(data):
                     rec = x
                     rs.pop(i)
                     break
+
+        item_name = str(data.get("item_name") if "item_name" in data
+                        else ((rec or {}).get("item_name") or "")).strip()
+        old_kws = _keywords_from_row(rec or {})
+        has_kw_input = ("keywords" in data or "keyword" in data)
+        if has_kw_input:
+            # `keyword` primary/legacy field hai; list uske baad aati hai.
+            new_kws = normalize_keywords(data.get("keyword"),
+                                         data.get("keywords"))
+        else:
+            new_kws = list(old_kws)
+        if not new_kws and item_name:
+            new_kws = [item_name]
+        if not item_name and not new_kws:
+            return {"ok": False, "error": "Item name ya keyword daalo"}
+
+        qty = _clean_num(data.get("quantity") if "quantity" in data
+                         else ((rec or {}).get("quantity")), 0)
+        price = _clean_num(data.get("price") if "price" in data
+                           else ((rec or {}).get("price")), 0)
+        note = str(data.get("note") if "note" in data
+                   else ((rec or {}).get("note") or "")).strip()
+        active = bool(data.get("active") if "active" in data
+                      else ((rec or {}).get("active", True)))
+
         if rec is None:
             rec = {"id": _new_id(), "at": now}
             # naya row -> baseline snapshot (purane deliveries deduct na karein)
-            base = _baseline(keyword)
-            rec.update(base)
-        elif str(rec.get("keyword") or "") != keyword:
-            # keyword badla -> naya baseline
-            rec.update(_baseline(keyword))
+            rec.update(_baseline(new_kws))
+        else:
+            old_set = set(_keyword_key(k) for k in old_kws)
+            new_set = set(_keyword_key(k) for k in new_kws)
+            if old_set != new_set:
+                # keyword set badla -> naya baseline
+                rec.update(_baseline(new_kws))
+
         rec.update({
             "item_name": item_name,
-            "keyword": keyword,
+            "keyword": new_kws[0] if new_kws else "",
+            "keywords": list(new_kws),
             "quantity": qty,
             "price": price,
-            "note": str(data.get("note") or "").strip(),
-            "active": bool(data.get("active", True)),
+            "note": note,
+            "active": active,
             "updated_at": now,
         })
         rs.append(rec)
         save({"rows": rs})
-        return {"ok": True, "row": rec}
+        return {"ok": True, "row": _enrich_row(rec)}
+
+
+def add_keyword(rid, keyword):
+    """Existing stock row me keyword add (admin future edit support)."""
+    rid = str(rid or "").strip()
+    additions = normalize_keywords(keyword)
+    if not rid or not additions:
+        return {"ok": False, "error": "stock row id aur keyword chahiye"}
+    with _lock:
+        d = load()
+        rs = list(d.get("rows") or [])
+        target = None
+        for i, x in enumerate(rs):
+            if str(x.get("id") or "") == rid:
+                target = x
+                rs.pop(i)
+                break
+        if target is None:
+            return {"ok": False, "error": "stock row nahi mila"}
+        current = _keywords_from_row(target)
+        seen = set(_keyword_key(k) for k in current)
+        added = []
+        for kw in additions:
+            key = _keyword_key(kw)
+            if key in seen:
+                continue
+            seen.add(key)
+            current.append(kw)
+            added.append(kw)
+        if not added:
+            return {"ok": True, "row": _enrich_row(target),
+                    "added": [], "already_present": True}
+        target["keywords"] = current
+        target["keyword"] = current[0]
+        target.update(_baseline(current))
+        target["updated_at"] = _stamp()
+        rs.append(target)
+        save({"rows": rs})
+        return {"ok": True, "row": _enrich_row(target), "added": added}
+
+
+def remove_keyword(rid, keyword):
+    """Existing stock row se ek keyword remove (last keyword nahi hata sakta)."""
+    rid = str(rid or "").strip()
+    wanted = normalize_keywords(keyword)
+    if not rid or not wanted:
+        return {"ok": False, "error": "stock row id aur keyword chahiye"}
+    target_key = _keyword_key(wanted[0])
+    with _lock:
+        d = load()
+        rs = list(d.get("rows") or [])
+        target = None
+        for i, x in enumerate(rs):
+            if str(x.get("id") or "") == rid:
+                target = x
+                rs.pop(i)
+                break
+        if target is None:
+            return {"ok": False, "error": "stock row nahi mila"}
+        current = _keywords_from_row(target)
+        keep = [kw for kw in current if _keyword_key(kw) != target_key]
+        if len(keep) == len(current):
+            return {"ok": False, "error": "ye keyword row me nahi hai"}
+        if not keep:
+            return {"ok": False,
+                    "error": "kam se kam ek keyword stock row me rehna chahiye"}
+        target["keywords"] = keep
+        target["keyword"] = keep[0]
+        target.update(_baseline(keep))
+        target["updated_at"] = _stamp()
+        rs.append(target)
+        save({"rows": rs})
+        return {"ok": True, "row": _enrich_row(target),
+                "removed": wanted[0]}
 
 
 def delete_row(rid):
@@ -272,59 +444,102 @@ def _demand_map():
     return out
 
 
-def demand_for_keyword(keyword, only_active=True):
-    """Ek keyword ke against live order counts.
+def demand_for_keywords(keywords, only_active=True):
+    """Multiple keywords ke against live order counts (order-wise unique).
 
     Returns:
-      {"keyword", "total", "pending", "dispatched", "delivered",
-       "cancelled", "cod", "orders": [{sid, name, status, price}]}
+      {"keyword", "keywords", "total", "pending", "dispatched", "delivered",
+       "cancelled", "cod", "orders": [{sid, name, status, price,
+       matched_keywords}], "per_keyword": {kw: counts}}
+
+    Ek order multiple keywords se match ho to bhi aggregate count me ek hi
+    baar aata hai. `per_keyword` debugging/UI ke liye individual breakdown
+    deta hai.
     """
-    kw = str(keyword or "").strip()
-    out = {"keyword": kw, "total": 0, "pending": 0, "dispatched": 0,
-           "delivered": 0, "cancelled": 0, "cod": 0.0, "orders": []}
-    if not kw:
+    kws = normalize_keywords(keywords)
+    out = {"keyword": kws[0] if kws else "", "keywords": list(kws),
+           "total": 0, "pending": 0, "dispatched": 0,
+           "delivered": 0, "cancelled": 0, "cod": 0.0, "orders": [],
+           "per_keyword": {}}
+    if not kws:
         return out
+    per = {}
+    for kw in kws:
+        per[kw] = {"keyword": kw, "total": 0, "pending": 0,
+                   "dispatched": 0, "delivered": 0, "cancelled": 0,
+                   "cod": 0.0, "orders": []}
     dm = _demand_map()
     for sid, rec in dm.items():
         nm = rec.get("name") or ""
         if not nm:
             continue
-        if not phrasematch.hit(nm, kw):
+        matched = [kw for kw in kws if phrasematch.hit(nm, kw)]
+        if not matched:
             continue
         st = (rec.get("status") or "").lower()
         sg = (rec.get("status_group") or "").lower()
         blob = (st + " " + sg)
         price = rec.get("price") or 0
-        out["total"] += 1
-        out["cod"] += price
         if "cancel" in blob or "rto" in blob or "return" in blob:
-            out["cancelled"] += 1
+            group = "cancelled"
         elif "deliver" in blob and "undeliver" not in blob:
-            out["delivered"] += 1
+            group = "delivered"
         elif any(x in blob for x in ("in transit", "transit", "manifest",
                                      "shipped", "dispatch", "out for",
                                      "delivery attempt", "expected",
                                      "pickup", "pick up")):
-            out["dispatched"] += 1
+            group = "dispatched"
         else:
-            out["pending"] += 1
+            group = "pending"
+
+        # Aggregate: matching order one hi order hai, multiple keyword
+        # hone par bhi double-count nahi hona chahiye.
+        out["total"] += 1
+        out[group] += 1
+        out["cod"] += price
         out["orders"].append({"shipment_id": sid, "name": nm,
                               "status": rec.get("status") or "",
-                              "price": price})
+                              "price": price,
+                              "matched_keywords": list(matched)})
+
+        # Per-keyword breakdown (is view me order ek keyword ke under hi
+        # count hota hai).
+        for kw in matched:
+            p = per[kw]
+            p["total"] += 1
+            p[group] += 1
+            p["cod"] += price
+            p["orders"].append({"shipment_id": sid, "name": nm,
+                                "status": rec.get("status") or "",
+                                "price": price})
     out["cod"] = round(out["cod"], 2)
     out["orders"].sort(key=lambda x: x.get("shipment_id") or "")
     if len(out["orders"]) > 300:
         out["orders"] = out["orders"][:300]
+    for p in per.values():
+        p["cod"] = round(p["cod"], 2)
+        p["orders"].sort(key=lambda x: x.get("shipment_id") or "")
+        if len(p["orders"]) > 300:
+            p["orders"] = p["orders"][:300]
+    out["per_keyword"] = per
     return out
 
 
-def _baseline(keyword):
-    """Naya stock row banne ke waqt live order counts ka snapshot."""
-    d = demand_for_keyword(keyword)
+def demand_for_keyword(keyword, only_active=True):
+    """Ek keyword ke against live order counts (legacy helper)."""
+    out = demand_for_keywords([keyword], only_active=only_active)
+    out["keyword"] = _clean_keyword(keyword)
+    return out
+
+
+def _baseline(keywords):
+    """Naya stock row / keyword-set change ka live order snapshot."""
+    d = demand_for_keywords(keywords)
     return {
         "base_pending": int(d.get("pending") or 0),
         "base_dispatched": int(d.get("dispatched") or 0),
         "base_delivered": int(d.get("delivered") or 0),
+        "base_keywords": list(d.get("keywords") or []),
         "base_at": _stamp(),
     }
 
@@ -360,13 +575,16 @@ def summary():
     """Har stock row ke saath live demand + remaining."""
     out = []
     for r in rows():
-        kw = str(r.get("keyword") or "")
-        d = demand_for_keyword(kw)
+        kws = _keywords_from_row(r)
+        d = demand_for_keywords(kws)
         qty = _clean_num(r.get("quantity"), 0)
         price = _clean_num(r.get("price"), 0)
         m = _compute(r, d)
         rec = dict(r)
         rec.update({
+            "keywords": list(kws),
+            "keyword": kws[0] if kws else "",
+            "keyword_count": len(kws),
             "quantity": qty,
             "price": price,
             "stock_value": round(qty * price, 2),
@@ -402,17 +620,23 @@ def stock_value():
 def match_stock(item_text):
     """Item name se matching manual stock row.
 
-    Returns row ya {}. MANUAL stock sheet snapshot se authoritative hai.
+    Row ke koi bhi keyword match ho sakta hai. Returns row ya {}.
+    MANUAL stock sheet snapshot se authoritative hai.
     """
     best = {}
+    best_len = -1
     for r in rows(active_only=True):
-        kw = str(r.get("keyword") or "").strip()
-        if not kw:
+        matched = [kw for kw in _keywords_from_row(r)
+                   if phrasematch.hit(item_text or "", kw)]
+        if not matched:
             continue
-        if phrasematch.hit(item_text or "", kw):
-            # lamba keyword = better match
-            if len(kw) > len(str(best.get("keyword") or "")):
-                best = r
+        # lamba matching keyword = better match
+        kw = max(matched, key=len)
+        if len(kw) > best_len:
+            best = dict(r)
+            best["matched_keyword"] = kw
+            best["matched_keywords"] = matched
+            best_len = len(kw)
     return best
 
 
@@ -429,8 +653,8 @@ def availability(item_text):
     if not row:
         return {"available": None, "qty": None,
                 "label": "not in manual stock", "row": {}}
-    kw = str(row.get("keyword") or "")
-    d = demand_for_keyword(kw)
+    kws = _keywords_from_row(row)
+    d = demand_for_keywords(kws)
     m = _compute(row, d)
     remaining = m["remaining"]
     ok = remaining > 0 and m["shortfall"] <= 0
@@ -449,5 +673,7 @@ def availability(item_text):
         "shortfall": m["shortfall"],
         "label": label,
         "row": row,
+        "matched_keyword": row.get("matched_keyword") or "",
+        "matched_keywords": list(row.get("matched_keywords") or []),
         "demand": d,
     }

@@ -660,11 +660,55 @@ def exclude_hidden(rows, key="shipment_id"):
 
 
 def filter_ids(ids):
-    """Plain ID list se excluded tracking IDs hata do."""
+    """Plain ID list se ID-prefix exclusions hata do (legacy helper)."""
     prefixes, pos4 = exclusion_rules()
     if not prefixes and not pos4:
         return list(ids)
     return [i for i in ids if not _match_id(i, prefixes, pos4)]
+
+
+def filter_visible_ids(ids):
+    """Remove every excluded shipment from an ID list.
+
+    This is the full policy (tracking-ID prefix / 4th-character rules plus
+    status and RTO rules).  Bag-derived queues must use this helper before
+    they ask TMS for shipment details.  Order and spelling are preserved;
+    duplicates are removed case-insensitively.
+    """
+    out = []
+    seen = set()
+    for raw in (ids or []):
+        sid = str(raw or "").strip()
+        if not sid:
+            continue
+        key = sid.upper()
+        if key in seen:
+            continue
+        seen.add(key)
+        if is_shipment_excluded(sid):
+            continue
+        out.append(sid)
+    return out
+
+
+def split_visible_ids(ids):
+    """(visible_ids, excluded_ids) using the full exclusion policy."""
+    visible = []
+    hidden = []
+    seen = set()
+    for raw in (ids or []):
+        sid = str(raw or "").strip()
+        if not sid:
+            continue
+        key = sid.upper()
+        if key in seen:
+            continue
+        seen.add(key)
+        if is_shipment_excluded(sid):
+            hidden.append(sid)
+        else:
+            visible.append(sid)
+    return visible, hidden
 
 
 def all_shipments():
@@ -1224,18 +1268,21 @@ def query_items(q=None, status=None, group=None, hub=None, stype=None,
         #    (rows 2 page pe ya kisi page se missing).
         order_sql = "%s %s, item_key ASC" % (col, direction)
     total = sq.item_count(wsql, args)
+    shipment_total = sq.item_shipment_count(wsql, args)
     if int(per_page or 0) == 0:
         # ⚠️ (09-Dec) `limit=0` pehle "no LIMIT" tha (poora table RAM
         #    me) - ab `limit=None` = unlimited (SQLite LIMIT -1).
         rows, _ = sq.query_items(wsql, args, order_sql, limit=None)
-        return {"total": total, "page": 1, "per_page": total,
+        return {"total": total, "shipment_total": shipment_total,
+                "page": 1, "per_page": total,
                 "pages": 1, "rows": rows}
     per_page = max(1, min(int(per_page or 50), 500))
     page = max(1, int(page or 1))
     start = (page - 1) * per_page
     rows, _ = sq.query_items(wsql, args, order_sql, limit=per_page,
                              offset=start)
-    return {"total": total, "page": page, "per_page": per_page,
+    return {"total": total, "shipment_total": shipment_total,
+            "page": page, "per_page": per_page,
             "pages": (total + per_page - 1) // per_page, "rows": rows}
 
 
@@ -1274,6 +1321,12 @@ def overview():
         return hit
     w, p = _exclusion_sql("shipments")
     total = sq.shipment_count(w, p)
+    # Dashboard "Items" counter shipment-wise hai. Ek shipment me multiple
+    # line items ho sakte hain; unhe sum karne se Items > Shipments ka
+    # duplicate mismatch dikhta tha (live: 1,148 shipments / 1,213 lines).
+    iw, ip = _items_listing_sql()
+    item_rows = sq.item_count(iw, ip)
+    item_shipments = sq.item_shipment_count(iw, ip)
     m = dict(load()["meta"])
     groups = sq.group_counts(w, p)
     stc = sq.status_counts(w, p)
@@ -1338,7 +1391,8 @@ def overview():
         "missing": miss,
         "cod_total": round(cod, 2),
         "unique_bags": unique_bags,
-        "items": len(items()),
+        "items": item_shipments,
+        "item_rows": item_rows,
         "promise_late": late,
         "groups": sorted(groups.items(), key=lambda kv: -kv[1]),
         "hubs": sorted(hubs, key=lambda kv: -kv[1])[:40],

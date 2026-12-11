@@ -28,10 +28,11 @@ import threading
 import time
 
 try:
-    from core import paths
+    from core import bridgevalid, paths
     from core import isttime
 except ImportError:                     # direct module import
     from . import paths  # type: ignore
+    from . import bridgevalid  # type: ignore
     from . import isttime  # type: ignore
 
 PRIVATE_DIR = paths.PRIVATE_DIR
@@ -479,6 +480,95 @@ def status_map():
     return _read(STATUS_FILE, {}).get("status") or {}
 
 
+# ── DURABLE STATUS HISTORY (per shipment) ────────────────────────────────
+# The current status map is intentionally small, but an admin must be able
+# to undo the last TC/DP/Ashu correction without losing the audit trail.
+# History lives beside the current map in lead_status.json and is kept per
+# shipment (bounded, so a very busy lead cannot grow the file forever).
+HISTORY_MAX_PER_SHIPMENT = 200
+HISTORY_MAX_SHIPMENTS = 20000
+
+
+def _history_map(data):
+    hist = data.get("history")
+    if not isinstance(hist, dict):
+        hist = {}
+        data["history"] = hist
+    return hist
+
+
+def _history_append(data, sid, event):
+    """Append one immutable status-change event to the durable history."""
+    hist = _history_map(data)
+    lst = hist.get(sid)
+    if not isinstance(lst, list):
+        lst = []
+    e = dict(event or {})
+    e.setdefault("at", _stamp())
+    e.setdefault("tracking_id", sid)
+    e["seq"] = len(lst) + 1
+    lst.append(e)
+    if len(lst) > HISTORY_MAX_PER_SHIPMENT:
+        del lst[:-HISTORY_MAX_PER_SHIPMENT]
+    hist[sid] = lst
+    # Bound the number of shipment histories as a second line of defence.
+    if len(hist) > HISTORY_MAX_SHIPMENTS:
+        ranked = sorted(hist.items(),
+                        key=lambda kv: str((kv[1] or [{}])[-1].get("at") or ""))
+        for _sid, _events in ranked[:len(hist) - HISTORY_MAX_SHIPMENTS]:
+            hist.pop(_sid, None)
+
+
+def status_history(tracking_id, limit=100):
+    """Durable status events for one shipment (newest first)."""
+    sid = str(tracking_id or "").strip()
+    if not sid:
+        return []
+    data = _read(STATUS_FILE, {})
+    hist = data.get("history") or {}
+    rows = list(hist.get(sid) or [])
+    try:
+        n = max(1, min(int(limit or 100), 500))
+    except Exception:
+        n = 100
+    return list(reversed(rows[-n:]))
+
+
+def _actor_role(mobile, admin=False, name=""):
+    """Actor role for the durable audit trail."""
+    if admin:
+        return "admin"
+    mob = str(mobile or "").strip()
+    try:
+        from core import leads
+        for member in (leads.team() or []):
+            if str(member.get("mobile") or "") == mob:
+                return str(member.get("role") or "team")
+    except Exception:
+        pass
+    return "team"
+
+
+def _status_event(action, sid, old, new_status, outcome, by, name, note,
+                  role="", at=""):
+    """Normalized status history event."""
+    return {
+        "at": at or _stamp(),
+        "action": str(action or "set"),
+        "tracking_id": sid,
+        "from_status": str((old or {}).get("status") or ""),
+        "to_status": str(new_status or ""),
+        "from_outcome": str((old or {}).get("outcome") or ""),
+        "to_outcome": str(outcome or ""),
+        "by": str(by or ""),
+        "actor": str(by or ""),
+        "name": str(name or ""),
+        "actor_name": str(name or ""),
+        "actor_role": str(role or "team"),
+        "note": str(note or ""),
+    }
+
+
 def get_status(tracking_id):
     return status_map().get(str(tracking_id or "").strip()) or {}
 
@@ -502,26 +592,31 @@ def set_status(tracking_id, status=STATUS_CALLED, outcome="", by="",
     #  raw value rakhte hain).
     who = _s(by) if admin else norm_mobile(by)
     out_val = _s(outcome)
-    old = {}
-    if admin:
-        old = get_status(sid)
-        # admin ne outcome nahi diya -> naye status ke saath consistent
-        # rakhte hain (purana outcome record me + audit me bachega).
-        if not out_val:
-            out_val = st
+    actor_role = _actor_role(who, admin=admin, name=name)
     rec = {"status": st, "outcome": out_val,
            "by": who, "name": _s(name),
+           "actor_role": actor_role,
            "note": _s(note), "at": _stamp()}
-    if admin:
-        rec["prev_status"] = old.get("status") or ""
-        rec["prev_outcome"] = old.get("outcome") or ""
-        rec["edited_at"] = rec["at"]
-        rec["edited_by"] = who
+    old = {}
     with _lock:
         data = _read(STATUS_FILE, {})
         m = data.get("status") or {}
+        old = m.get(sid) or {}
+        # admin ne outcome nahi diya -> naye status ke saath consistent
+        # rakhte hain (purana outcome record me + audit me bachega).
+        if admin and not out_val:
+            out_val = st
+            rec["outcome"] = out_val
+        if admin:
+            rec["prev_status"] = old.get("status") or ""
+            rec["prev_outcome"] = old.get("outcome") or ""
+            rec["edited_at"] = rec["at"]
+            rec["edited_by"] = who
         m[sid] = rec
         data["status"] = m
+        _history_append(data, sid, _status_event(
+            "status_edit" if admin else "status_change", sid, old, st,
+            out_val, who, name, note, role=actor_role, at=rec["at"]))
         data["count"] = len(m)
         data["updated"] = _stamp()
         _write(STATUS_FILE, data)
@@ -560,6 +655,7 @@ def set_status_bulk(ids, status=STATUS_CALLED, outcome="", by="", name="",
     out_val = _s(outcome)
     if admin and not out_val:
         out_val = st
+    actor_role = _actor_role(who, admin=admin, name=name)
     now = _stamp()
     rows = []
     audits = []
@@ -569,13 +665,17 @@ def set_status_bulk(ids, status=STATUS_CALLED, outcome="", by="", name="",
         for sid in sid_list:
             old = m.get(sid) or {}
             rec = {"status": st, "outcome": out_val, "by": who,
-                   "name": _s(name), "note": _s(note), "at": now}
+                   "name": _s(name), "actor_role": actor_role,
+                   "note": _s(note), "at": now}
             if admin:
                 rec["prev_status"] = old.get("status") or ""
                 rec["prev_outcome"] = old.get("outcome") or ""
                 rec["edited_at"] = now
                 rec["edited_by"] = who
             m[sid] = rec
+            _history_append(data, sid, _status_event(
+                "status_edit" if admin else "status_change", sid, old, st,
+                out_val, who, name, note, role=actor_role, at=now))
             rows.append({"tracking_id": sid, "status": st,
                          "previous": old.get("status") or "",
                          "outcome": out_val})
@@ -640,6 +740,10 @@ def clear_status_bulk(ids, by="", note="", admin=True, force=False):
                              "error": msg})
                 continue
             existed = m.pop(sid, None) is not None
+            _history_append(data, sid, _status_event(
+                "status_clear", sid, old, "", "", by, "", note,
+                role="admin" if admin else _actor_role(by, admin=False),
+                at=now))
             rows.append({"tracking_id": sid, "status": "",
                          "previous": old.get("status") or "",
                          "cleared": existed, "error": ""})
@@ -698,6 +802,9 @@ def clear_status(tracking_id, by="", note="", admin=False, force=False):
         data = _read(STATUS_FILE, {})
         m = data.get("status") or {}
         existed = m.pop(sid, None) is not None
+        _history_append(data, sid, _status_event(
+            "status_clear", sid, old, "", "", by, "", note,
+            role="admin" if admin else _actor_role(by, admin=False)))
         data["status"] = m
         data["count"] = len(m)
         data["updated"] = _stamp()
@@ -717,6 +824,115 @@ def clear_status(tracking_id, by="", note="", admin=False, force=False):
             "previous": (old or {}).get("status") or "",
             "message": "Lead ka status blank ho gaya - dobara calling ho "
                        "sakti hai."}
+
+
+def revert_status(tracking_id, by="", note="", admin=True, force=False,
+                  name=""):
+    """ADMIN UNDO - last status change ko wapas revert karo.
+
+    Source of truth = durable per-shipment history (``lead_status.json``).
+    Last state-changing event ka ``from_status`` / ``from_outcome`` naya
+    current status ban jata hai.  Isse:
+
+      * TC / DP / Ashu ke change undo ho sakte hain,
+      * undo khud bhi history me record hota hai (audit retain hota hai),
+      * repeated undo = toggle (undo <-> redo).
+
+    SAFEGUARDS:
+      * excluded shipment -> revert nahi (hidden shipment hai),
+      * delivered (POD) shipment -> revert nahi (force se override),
+      * terminal lead status -> sirf ``force`` se (admin jaan-boojh kar).
+    """
+    sid = str(tracking_id or "").strip()
+    if not sid:
+        return {"ok": False, "error": "tracking id is required"}
+    who = _s(by) if admin else norm_mobile(by)
+    actor_role = "admin" if admin else _actor_role(who, admin=admin)
+    # ── exclusion guard (fail closed) ────────────────────────────────────
+    try:
+        from core import store as _store
+        if _store.is_shipment_excluded(sid):
+            return {"ok": False,
+                    "error": "ye shipment exclusion list me hai - iska status "
+                             "revert nahi hota"}
+    except Exception:
+        pass
+    # ── delivered (POD) guard ────────────────────────────────────────────
+    if not force:
+        try:
+            from core import delivery as _delivery
+            if str((_delivery.get(sid) or {}).get("status") or "") == \
+                    _delivery.STATUS_DELIVERED:
+                return {"ok": False,
+                        "error": "ye lead DELIVER ho chuki hai - revert nahi "
+                                 "hota (force se kar sakte ho)"}
+        except Exception:
+            pass
+    with _lock:
+        data = _read(STATUS_FILE, {})
+        m = data.get("status") or {}
+        cur = m.get(sid) or {}
+        cur_status = str(cur.get("status") or "")
+        cur_outcome = str(cur.get("outcome") or "")
+        hist = list((data.get("history") or {}).get(sid) or [])
+        # last state-changing event (undo / redo dono isi rule se chale)
+        last = None
+        for e in reversed(hist):
+            if not isinstance(e, dict):
+                continue
+            if str(e.get("action") or "") in ("status_change", "status_edit",
+                                              "status_clear", "status_revert"):
+                last = e
+                break
+        if not last:
+            return {"ok": False,
+                    "error": "is lead par koi undo-able change nahi mila"}
+        target = str(last.get("from_status") or "")
+        target_outcome = str(last.get("from_outcome") or "")
+        # ── terminal guard ──────────────────────────────────────────────
+        if (not force and cur_status in TERMINAL_STATUSES
+                and target not in TERMINAL_STATUSES):
+            return {"ok": False,
+                    "error": "ye lead terminal status me hai - revert nahi hota "
+                             "(force se kar sakte ho)"}
+        now = _stamp()
+        rec = {}
+        if target:
+            rec = {"status": target, "outcome": target_outcome,
+                   "by": who, "name": _s(name), "actor_role": actor_role,
+                   "note": _s(note), "at": now,
+                   "prev_status": cur_status, "prev_outcome": cur_outcome,
+                   "edited_at": now, "edited_by": who}
+            m[sid] = rec
+        else:
+            # restore = "no status" (lead dobara fresh queue me)
+            m.pop(sid, None)
+            rec = {"status": "", "outcome": ""}
+        ev = _status_event("status_revert", sid, cur, target, target_outcome,
+                           who, name, note, role=actor_role, at=now)
+        ev["reverted_seq"] = last.get("seq")
+        ev["reverted_action"] = last.get("action") or ""
+        ev["reverted_by"] = last.get("actor") or last.get("by") or ""
+        ev["reverted_at"] = last.get("at") or ""
+        _history_append(data, sid, ev)
+        data["status"] = m
+        data["count"] = len(m)
+        data["updated"] = now
+        _write(STATUS_FILE, data)
+    if admin:
+        _audit_append({
+            "at": now, "kind": "status_revert", "tracking_id": sid,
+            "by": who, "name": _s(name),
+            "from_status": cur_status, "to_status": target,
+            "from_outcome": cur_outcome, "to_outcome": target_outcome,
+            "outcome": target_outcome, "note": _s(note),
+            "reverted_at": last.get("at") or "",
+            "reverted_by": last.get("actor") or last.get("by") or "",
+        })
+    return {"ok": True, "reverted": True, "previous": cur_status,
+            "restored": target, "status": rec,
+            "message": ("lead ka status wapas %s par set ho gaya"
+                        % (target or "blank"))}
 
 
 def status_counts():
@@ -770,6 +986,10 @@ def set_hub(hub, dp="", dp_name="", bridge="", pin="", by="", active=True):
         rec["dp_name"] = (dp_name or rec.get("dp_name") or "").strip()
         rec["bridge"] = (bridge or "").strip()
         rec["pin"] = (pin or "").strip()
+        # Hub bridges follow the same strict current-IST-day rule as
+        # shipment and side bridges.  Legacy undated rows fail closed.
+        rec["bridge_date"] = bridgevalid.today()
+        rec["date"] = rec["bridge_date"]
         rec["by"] = (by or "").strip()
         rec["active"] = bool(active)
         rec["at"] = _stamp()
@@ -795,12 +1015,17 @@ def remove_hub(hub):
 
 
 def bridge_for_hub(hub):
-    """Hub ka bridge number (+pin) - koi TMS call nahi, instant."""
+    """Hub ka current-day bridge number (+pin) - koi TMS call nahi."""
     rec = get_hub(hub)
-    if rec.get("active", True) and rec.get("bridge"):
-        return {"bridge": rec.get("bridge"), "pin": rec.get("pin") or "",
-                "source": "hub", "hub": rec.get("hub")}
-    return {}
+    if not rec.get("active", True):
+        return {}
+    view = bridgevalid.active(rec)
+    if not view.get("valid"):
+        return {}
+    return {"bridge": view.get("bridge") or "", "pin": view.get("pin") or "",
+            "display": view.get("display") or "", "source": "hub",
+            "date": view.get("date") or "", "expired": False,
+            "hub": rec.get("hub")}
 
 
 def hub_partner_for_hub(hub):

@@ -20,10 +20,11 @@ import time
 from collections import Counter
 
 try:
-    from core import bagdata, paths, sq
+    from core import bagdata, bridgevalid, paths, sq
     from core import isttime
 except ImportError:                     # direct module import
     from . import bagdata, paths, sq  # type: ignore
+    from . import bridgevalid  # type: ignore
     from . import isttime  # type: ignore
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -649,10 +650,10 @@ def merge_bridge(bridge_map, data_dir):
                   "kiye (purane data bacha rahega)", flush=True)
             return 0
         old = (_cur or {}).get("bridge") or {}
-        _date = _bridge_date_ist()
+        # Strict day scope: the write time is authoritative.  Never preserve
+        # a caller supplied stale/future date.
         for _sid, _rec in bridge_map.items():
-            _r = dict(_rec or {})
-            _r.setdefault("date", _date)
+            _r = bridgevalid.stamp(_rec)
             old[_sid] = _r
         _write_json(p, {"updated": isttime.stamp(),
                         "count": len(old), "bridge": old}, indent=1)
@@ -660,15 +661,16 @@ def merge_bridge(bridge_map, data_dir):
 
 
 def _bridge_date_ist():
-    """Aaj ki date - IST (day-scoped bridge expiry ke liye)."""
-    try:
-        from datetime import datetime, timezone, timedelta
-        return datetime.now(timezone(timedelta(hours=5, minutes=30))
-                            ).strftime("%Y-%m-%d")
-    except Exception:
-        return time.strftime("%Y-%m-%d")
+    """Aaj ki date - IST (canonical helper, no UTC fallback)."""
+    return bridgevalid.today()
 
 
-def read_bridge(data_dir):
+def read_bridge(data_dir=None):
+    """Currently valid shipment bridges (strict current-IST-day view).
+
+    Read-time filtering is authoritative: stale, undated and future-dated
+    records never leave this function, regardless of caller-side checks.
+    """
     p = os.path.join(paths.PRIVATE_DIR, "bridge.json")
-    return (_read(p, {}) or {}).get("bridge") or {}
+    raw = (_read(p, {}) or {}).get("bridge") or {}
+    return bridgevalid.active_map(raw)

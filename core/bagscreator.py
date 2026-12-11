@@ -146,24 +146,53 @@ def shipped_bag_ids(force=False):
         # Shipment ID -> linked bag IDs. Original + upper-case key dono
         # rakhte hain taaki mixed-case bag metadata bhi match ho sake.
         sid_to_bags = {}
+        bag_links = {}
         for b in (bags or []):
             if not isinstance(b, dict):
                 continue
             bid = str(b.get("bag_tracking_id") or b.get("bag_id") or "").strip()
             if not bid:
                 continue
+            links = []
             for raw_sid in bagdata.shipment_ids(b):
                 sid = str(raw_sid or "").strip()
                 if not sid:
                     continue
+                links.append(sid)
                 sid_to_bags.setdefault(sid, []).append(bid.upper())
                 sid_to_bags.setdefault(sid.upper(), []).append(bid.upper())
+            if links:
+                bag_links[bid.upper()] = links
 
         # Sirf SQLite shipments table me maujood rows count honge.
         present = set(sq.shipment_ids_in_ci(sid_to_bags.keys()))
-        for sid in present:
-            out.update(sid_to_bags.get(sid) or [])
-            out.update(sid_to_bags.get(str(sid).upper()) or [])
+        present_upper = {str(sid or "").strip().upper() for sid in present}
+
+        # Auto-skip is allowed only when EVERY non-excluded linked tracking
+        # ID is present.  If one linked shipment is still missing, the bag
+        # must remain in the search queue so that remaining IDs are fetched.
+        for bid, links in bag_links.items():
+            visible = []
+            excluded = 0
+            for sid in links:
+                try:
+                    hidden = store.is_shipment_excluded(sid)
+                except Exception:
+                    hidden = True
+                if hidden:
+                    excluded += 1
+                else:
+                    visible.append(sid)
+            if links and excluded == len(links):
+                # Every linked ID is excluded; there is nothing safe to
+                # queue for this bag, so skipping it is safe.
+                out.add(bid)
+                continue
+            if not visible:
+                continue
+            if all(str(sid or "").strip().upper() in present_upper
+                   for sid in visible):
+                out.add(bid)
     except Exception:
         # Verification failure => safe fail-open: kisi bag ko skip mat karo.
         out = set()

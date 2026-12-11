@@ -763,7 +763,14 @@ def _phase_multi(st, bags, progress):
                 for b in recs.values():
                     sids.extend(bagdata.shipment_ids(b))
                 if sids:
-                    _append_lines(SHIPMENTS_FILE, sorted(set(sids)))
+                    # Exclusions are removed before the shipment phase can
+                    # build a TMS bulk-search queue.
+                    visible = store.filter_visible_ids(sids)
+                    hidden = len(sids) - len(visible)
+                    if hidden:
+                        st["shipment_excluded"] = (st.get("shipment_excluded") or 0) + hidden
+                    if visible:
+                        _append_lines(SHIPMENTS_FILE, sorted(set(visible)))
             if miss:
                 known_missing.update(miss)
                 _append_lines(MISSING_FILE, sorted(miss))
@@ -1066,7 +1073,7 @@ def _shipment_ids_of(bag_ids):
             if sid not in seen:
                 seen.add(sid)
                 out.append(sid)
-    return out
+    return store.filter_visible_ids(out)
 
 
 def _phase_shipments(st, progress):
@@ -1087,6 +1094,12 @@ def _phase_shipments(st, progress):
             seen.add(i)
             uniq.append(i)
     ids = uniq
+    # Full exclusion policy BEFORE queue construction.  Excluded IDs are
+    # removed from both the normal candidate list and the ledger-absent
+    # retry list below.
+    before_exclusion = len(ids)
+    ids = store.filter_visible_ids(ids)
+    st["ship_excluded"] = max(0, before_exclusion - len(ids))
     # ⚠️ 06-Dec: pehle se check ho chuke shipments SKIP (daily run me
     #    har din purani list dobara TMS pe jaati thi - 315K calls/day
     #    ka pure waste). Ab ledger se sirf wo IDs skip hote hain jinke
@@ -1105,7 +1118,8 @@ def _phase_shipments(st, progress):
             stored_done = set()
             stored_norm = set()
         ledger_absent = {sid for sid in ship_done
-                         if str(sid).strip().upper() not in stored_norm}
+                         if str(sid).strip().upper() not in stored_norm
+                         and not store.is_shipment_excluded(sid)}
 
     # Purane ledger ke missing IDs bhi current list me nahi ho sakte -
     # unhe explicitly candidate list me wapas add karo.
@@ -1121,6 +1135,16 @@ def _phase_shipments(st, progress):
     st["ship_refetch_absent"] = len(ledger_absent)
     st["ship_total"] = len(ids)
     queue = st.get("ship_queue") or []
+    # Resume-safe: a queue persisted before an exclusion rule changed may
+    # still contain now-hidden IDs.  Scrub it before any chunk is executed.
+    for _c in queue:
+        _ids = list(_c.get("ids") or [])
+        _keep = store.filter_visible_ids(_ids)
+        if len(_keep) != len(_ids):
+            _c["ids"] = _keep
+            _c["state"] = "pending" if _keep else "done"
+            _c["found"] = 0
+            _c["missing"] = 0
     if not queue:
         # ⚠️ Explicit IDs rakhna zaroori hai (range nahi) - app restart
         #    ke baad `ids` list badal sakti hai (ship_done ledger bharne
@@ -1323,6 +1347,17 @@ def _phase_detail(st, progress):
        (worker 32 threads me parallel execute karta hai).
     """
     ids = _read_lines(SHIPMENTS_FILE)
+    if not ids:
+        st["phase"] = "done"
+        _write_state(st)
+        return
+    # ⚠️ EXCLUSION FIRST - detail (PII) queue bhi excluded IDs nahi
+    #    mangni chahiye. SHIPMENTS_FILE purane run ka ho sakta hai.
+    _vis = store.filter_visible_ids(ids)
+    if len(_vis) != len(ids):
+        st["detail_excluded"] = (st.get("detail_excluded") or 0) + \
+            (len(ids) - len(_vis))
+        ids = _vis
     if not ids:
         st["phase"] = "done"
         _write_state(st)

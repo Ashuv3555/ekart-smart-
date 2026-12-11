@@ -424,8 +424,13 @@ ok("TC queue keeps not-delivered lead for same-ID retry",
    "WAITND" in returned, returned)
 
 # Excluded shipments must not be returned to either app queue.
-saved_excl = store.is_shipment_excluded
-store.is_shipment_excluded = lambda sid: str(sid).upper() == "QUEUEEXCL"
+# ⚠️ Ab REAL exclusion rule use hota hai (settings prefix) - canonical
+#    count contract (core/dpcount.py) SQLite visibility set se padhta hai.
+from core import settings as _settings_mod  # noqa: E402
+
+_saved_prefixes = list(_settings_mod.exclude_prefixes())
+_settings_mod.set_exclude_prefixes("QUEUEEXCL")
+store.clear_cache()
 try:
     r = client.get("/api/app/leads?fresh=1&limit=100",
                    headers={"Authorization": "Bearer " + tc_token})
@@ -444,7 +449,8 @@ try:
     ok("DP queue excludes terminal lead", "TERMDEL" not in returned,
        returned)
 finally:
-    store.is_shipment_excluded = saved_excl
+    _settings_mod.set_exclude_prefixes(",".join(_saved_prefixes))
+    store.clear_cache()
 
 ops.set_status("TCQUEUE", ops.STATUS_BUSY, by=TC1)
 r = client.post("/api/app/submit",
@@ -512,7 +518,10 @@ ok("Bags Creator cache invalidates after new shipment row arrives",
 
 # ── Bulk Bags: ledger cannot suppress missing shipment-row refetch ─────────
 section("Bulk Bags missing-row ledger refetch")
-merge_shipments({"SHIPSTORED": shipment("SHIPSTORED")})
+# ⚠️ Tracking IDs "SHIP..." nahi rakhte - default 4th-char exclusion rule
+#    ('P' = prepaid) unhe hide kar deta hai, aur Bulk Bags ab exclusion-first
+#    queue banata hai.
+merge_shipments({"STOREDID": shipment("STOREDID")})
 saved_paths = {
     "state": bulkbags.STATE_FILE,
     "shipments": bulkbags.SHIPMENTS_FILE,
@@ -530,9 +539,9 @@ ship_file = os.path.join(PRIVATE, "bulk_shipments_test.txt")
 done_file = os.path.join(PRIVATE, "bulk_done_test.txt")
 found_file = os.path.join(PRIVATE, "bulk_found_test.txt")
 with io.open(ship_file, "w", encoding="utf-8") as f:
-    f.write("SHIPSTORED\n")
+    f.write("STOREDID\n")
 with io.open(done_file, "w", encoding="utf-8") as f:
-    f.write("SHIPSTORED\nSHIPABSENT\n")
+    f.write("STOREDID\nABSENTID\n")
 bulkbags.STATE_FILE = bulk_state
 bulkbags.SHIPMENTS_FILE = ship_file
 bulkbags.SHIPMENTS_DONE_FILE = done_file
@@ -563,31 +572,31 @@ try:
     bulkbags._cancel.clear()
     bulkbags._phase_shipments({"phase": "follow"}, None)
     ok("Bulk Bags refetches ledger ID with no shipment row",
-       "SHIPABSENT" in fetched_ids, fetched_ids)
+       "ABSENTID" in fetched_ids, fetched_ids)
     ok("Bulk Bags does not refetch ledger ID whose row exists",
-       "SHIPSTORED" not in fetched_ids, fetched_ids)
+       "STOREDID" not in fetched_ids, fetched_ids)
     ok("Bulk Bags fetched shipment reaches merge_shipments",
-       "SHIPABSENT" in merged_records, merged_records)
+       "ABSENTID" in merged_records, merged_records)
     ok("Bulk Bags merged missing row into shipment store",
-       "SHIPABSENT" in set(sq.shipment_ids_in(["SHIPABSENT"])),
-       sq.shipment_ids_in(["SHIPABSENT"]))
+       "ABSENTID" in set(sq.shipment_ids_in(["ABSENTID"])),
+       sq.shipment_ids_in(["ABSENTID"]))
 
     # Resume case: a stale ledger ID is already inside a DONE chunk.  It
     # must be appended as pending work because no shipment row exists.
     fetched_ids.clear()
     merged_records.clear()
     with io.open(done_file, "w", encoding="utf-8") as f:
-        f.write("SHIPSTORED\nSHIPRESUME\n")
+        f.write("STOREDID\nRESUMEID\n")
     resume_state = {
         "phase": "follow",
-        "ship_queue": [{"ids": ["SHIPRESUME"], "step": 0, "tries": 0,
+        "ship_queue": [{"ids": ["RESUMEID"], "step": 0, "tries": 0,
                         "state": "done", "found": 0, "missing": 0}],
     }
     bulkbags._phase_shipments(resume_state, None)
     ok("Bulk Bags resume stale DONE chunk ko pending retry me bhejta hai",
-       "SHIPRESUME" in fetched_ids, fetched_ids)
+       "RESUMEID" in fetched_ids, fetched_ids)
     ok("Bulk Bags resume fetched row merge karta hai",
-       "SHIPRESUME" in merged_records, merged_records)
+       "RESUMEID" in merged_records, merged_records)
 finally:
     bulkbags._run_chunks = saved_run_chunks
     bulkbags.ingest.merge_shipments = saved_merge

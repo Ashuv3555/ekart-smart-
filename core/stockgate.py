@@ -106,8 +106,11 @@ def check_item(item_text, items=None, idx=None):
                         "available": True,
                         "qty": _mv.get("qty"),
                         "remaining": _mv.get("remaining"),
-                        "products": [{"keyword": _mv["row"].get("keyword"),
-                                      "key": _mv["row"].get("keyword"),
+                        "products": [{"keyword": (_mv.get("matched_keyword")
+                                                 or _mv["row"].get("keyword")),
+                                      "key": (_mv.get("matched_keyword")
+                                              or _mv["row"].get("keyword")),
+                                      "keywords": _mv["row"].get("keywords") or [],
                                       "category": "manual stock",
                                       "available": True,
                                       "qty": _mv.get("qty"),
@@ -117,8 +120,11 @@ def check_item(item_text, items=None, idx=None):
                     "available": False,
                     "qty": _mv.get("qty"),
                     "remaining": _mv.get("remaining"),
-                    "products": [{"keyword": _mv["row"].get("keyword"),
-                                  "key": _mv["row"].get("keyword"),
+                    "products": [{"keyword": (_mv.get("matched_keyword")
+                                             or _mv["row"].get("keyword")),
+                                  "key": (_mv.get("matched_keyword")
+                                          or _mv["row"].get("keyword")),
+                                  "keywords": _mv["row"].get("keywords") or [],
                                   "category": "manual stock",
                                   "available": False,
                                   "qty": _mv.get("qty"),

@@ -7,7 +7,7 @@
    - manual STOCK: item name + exact keyword + qty + price + live counts
    ══════════════════════════════════════════════════════════════════════ */
 const MD = {range: '30d', data: null};
-const ST = {editing: '', rows: []};
+const ST = {editing: '', rows: [], keywords: []};
 
 function mdMoney(v) { return '₹' + Number(v || 0).toLocaleString('en-IN'); }
 function mdNum(v) { return Number(v || 0).toLocaleString('en-IN'); }
@@ -197,14 +197,86 @@ async function saveMdSalary() {
 }
 
 /* ── STOCK ────────────────────────────────────────────────────────────── */
+function stKeywordKey(value) {
+  return String(value || '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function stRenderKeywords() {
+  const box = $('#stKeywordList');
+  if (!box) return;
+  const kws = ST.keywords || [];
+  box.innerHTML = kws.length ? kws.map((kw, i) =>
+    `<span class="st-kw-chip"><code>${esc(kw)}</code>` +
+    `<button type="button" class="st-kw-x" data-st-kw-del="${i}" ` +
+    `title="Keyword remove karein" aria-label="Remove keyword">×</button>` +
+    `</span>`).join('')
+    : '<span class="dim">Abhi koi keyword nahi — upar keyword likh kar Add dabao.</span>';
+  box.querySelectorAll('[data-st-kw-del]').forEach(btn => {
+    btn.onclick = () => stRemoveKeyword(Number(btn.dataset.stKwDel));
+  });
+}
+
+function stAddKeyword() {
+  const input = $('#stKeyword');
+  const msg = $('#stMsg');
+  if (!input) return false;
+  const raw = String(input.value || '').trim().replace(/\s+/g, ' ');
+  if (!raw) {
+    if (msg) { msg.className = 'msg warn show'; msg.textContent = 'Keyword likho'; }
+    return false;
+  }
+  // Comma / pipe se bhi multiple keywords ek saath add ho sakte hain.
+  const additions = raw.split(/[,;|\n]+/).map(x => x.trim()).filter(Boolean);
+  const seen = new Set((ST.keywords || []).map(stKeywordKey));
+  let added = 0;
+  additions.forEach(kw => {
+    const key = stKeywordKey(kw);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    ST.keywords.push(kw);
+    added++;
+  });
+  input.value = '';
+  stRenderKeywords();
+  if (msg) {
+    msg.className = added ? 'msg ok show' : 'msg warn show';
+    msg.textContent = added
+      ? `${added} keyword add ho gaya — Save stock dabao`
+      : 'Ye keyword pehle se list me hai';
+  }
+  return added > 0;
+}
+
+function stRemoveKeyword(index) {
+  const kws = ST.keywords || [];
+  if (index < 0 || index >= kws.length) return;
+  const removed = kws[index];
+  ST.keywords.splice(index, 1);
+  stRenderKeywords();
+  const msg = $('#stMsg');
+  if (msg) {
+    msg.className = 'msg show';
+    msg.textContent = `"${removed}" hata diya — Save stock dabao`;
+  }
+}
+
+function stCollectKeywords() {
+  const input = $('#stKeyword');
+  const typed = String((input && input.value) || '').trim();
+  if (typed) stAddKeyword();
+  return (ST.keywords || []).slice();
+}
+
 function stClearForm() {
   ST.editing = '';
+  ST.keywords = [];
   const f = $('#stFormHint');
   if (f) f.textContent = 'naya item add karne ke liye form bharo';
   ['stItemName', 'stKeyword', 'stQty', 'stPrice', 'stNote'].forEach(id => {
     const el = $('#' + id);
     if (el) el.value = '';
   });
+  stRenderKeywords();
   const dm = $('#stDemand');
   if (dm) dm.innerHTML = '';
   const msg = $('#stMsg');
@@ -215,14 +287,18 @@ function stEditRow(id) {
   const row = (ST.rows || []).find(r => r.id === id);
   if (!row) return;
   ST.editing = id;
+  ST.keywords = Array.isArray(row.keywords) && row.keywords.length
+    ? row.keywords.slice()
+    : (row.keyword ? [row.keyword] : []);
   const f = $('#stFormHint');
   if (f) f.textContent = 'editing: ' + (row.item_name || row.keyword || id);
   const set = (id2, v) => { const el = $('#' + id2); if (el) el.value = v; };
   set('stItemName', row.item_name || '');
-  set('stKeyword', row.keyword || '');
+  set('stKeyword', '');
   set('stQty', row.quantity != null ? row.quantity : '');
   set('stPrice', row.price != null ? row.price : '');
   set('stNote', row.note || '');
+  stRenderKeywords();
   window.scrollTo({top: 0, behavior: 'smooth'});
 }
 
@@ -243,17 +319,24 @@ async function stDeleteRow(id) {
 
 async function stSave() {
   const msg = $('#stMsg');
+  const keywords = stCollectKeywords();
   const body = {
     id: ST.editing || undefined,
     item_name: ($('#stItemName') || {}).value || '',
-    keyword: ($('#stKeyword') || {}).value || '',
+    keywords: keywords,
+    keyword: keywords[0] || '',       // legacy clients ke liye primary keyword
     quantity: ($('#stQty') || {}).value || 0,
     price: ($('#stPrice') || {}).value || 0,
     note: ($('#stNote') || {}).value || '',
   };
-  if (!body.item_name.trim() && !body.keyword.trim()) {
+  if (!body.item_name.trim() && !keywords.length) {
     if (msg) { msg.className = 'msg bad show';
       msg.textContent = 'Item name ya keyword daalo'; }
+    return;
+  }
+  if (!keywords.length) {
+    if (msg) { msg.className = 'msg bad show';
+      msg.textContent = 'Kam se kam ek keyword daalo'; }
     return;
   }
   try {
@@ -263,7 +346,7 @@ async function stSave() {
     });
     if (!r.ok) throw new Error(r.error || 'save fail');
     if (msg) { msg.className = 'msg ok show';
-      msg.textContent = 'Stock saved ✓ — live orders neeche list me hain'; }
+      msg.textContent = `Stock saved ✓ — ${keywords.length} keyword(s) linked`; }
     stClearForm();
     loadStock();
   } catch (e) {
@@ -273,21 +356,31 @@ async function stSave() {
 
 async function stDemand() {
   const dm = $('#stDemand');
-  const kw = (($('#stKeyword') || {}).value || '').trim() ||
-    (($('#stItemName') || {}).value || '').trim();
-  if (!kw) {
+  let kws = (ST.keywords || []).slice();
+  const typed = (($('#stKeyword') || {}).value || '').trim();
+  if (typed) {
+    typed.split(/[,;|\n]+/).map(x => x.trim()).filter(Boolean).forEach(kw => {
+      if (!kws.some(x => stKeywordKey(x) === stKeywordKey(kw))) kws.push(kw);
+    });
+  }
+  if (!kws.length) {
+    const itemName = (($('#stItemName') || {}).value || '').trim();
+    if (itemName) kws = [itemName];
+  }
+  if (!kws.length) {
     if (dm) dm.innerHTML = '<span class="dim">Pehle keyword daalo.</span>';
     return;
   }
   if (dm) dm.innerHTML = '<span class="dim">Checking live orders…</span>';
   try {
-    const r = await api('/api/master/stock/search?keyword=' +
-      encodeURIComponent(kw));
+    const query = kws.map(kw => 'keyword=' + encodeURIComponent(kw)).join('&');
+    const r = await api('/api/master/stock/search?' + query);
     const d = r.demand || {};
     const orders = r.orders || [];
     if (dm) {
       dm.innerHTML =
         `<div class="sd-kpis">` +
+        `<span>Keywords <b>${mdNum(kws.length)}</b></span>` +
         `<span>Total orders <b>${mdNum(d.total)}</b></span>` +
         `<span>Pending <b>${mdNum(d.pending)}</b></span>` +
         `<span>Dispatched <b>${mdNum(d.dispatched)}</b></span>` +
@@ -302,7 +395,7 @@ async function stDemand() {
               `<li><span class="mono">${esc(o.shipment_id)}</span> — ` +
               `${esc(o.name || '')} <span class="dim">(${esc(o.status || '')})` +
               `</span></li>`).join('') + `</ul>`
-          : '<div class="dim">Is keyword se koi order nahi mila.</div>');
+          : '<div class="dim">In keywords se koi order nahi mila.</div>');
     }
   } catch (e) {
     if (dm) dm.innerHTML = `<span style="color:var(--bad)">${esc(e.message)}</span>`;
@@ -325,7 +418,7 @@ async function loadStock() {
   const totalQty = rows.reduce((a, x) => a + Number(x.quantity || 0), 0);
   const low = rows.filter(x => x.low_stock).length;
   kpis.innerHTML = [
-    mdKpi('Stock items', mdNum(rows.length), 'keyword master rows', 'info'),
+    mdKpi('Stock items', mdNum(rows.length), 'products · multi-keyword', 'info'),
     mdKpi('Total quantity', mdNum(totalQty), 'pieces on hand', 'ok'),
     mdKpi('Stock value', mdMoney(r.value), 'quantity × price', 'purple'),
     mdKpi('Low / out of stock', mdNum(low), 'remaining <= 0', low ? 'bad' : 'ok'),
@@ -346,7 +439,10 @@ async function loadStock() {
       <td><b>${esc(x.item_name || '—')}</b>
         ${x.low_stock ? '<span class="chip bad">low stock</span>' : ''}
         ${x.note ? `<div class="dim" style="font-size:11px">${esc(x.note)}</div>` : ''}</td>
-      <td><code>${esc(x.keyword || '')}</code></td>
+      <td><div class="st-kw-list">${(x.keywords && x.keywords.length
+            ? x.keywords : [x.keyword || '']).filter(Boolean).map(kw =>
+            `<code class="st-kw-tag" title="${esc(kw)}">${esc(kw)}</code>`).join('')
+            || '<span class="dim">—</span>'}</div></td>
       <td class="num">${mdNum(x.quantity)}</td>
       <td class="num">${mdMoney(x.price)}</td>
       <td class="num">${mdMoney(x.stock_value)}</td>

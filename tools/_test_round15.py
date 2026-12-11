@@ -62,11 +62,15 @@ section("1) bagscreator - shipped bag IDs AUTO SKIP")
 # fake bag dataset: 1 bag jiski shipment aa chuki hai, 1 jiski nahi
 _fake_bags = {
     "bags": [
-        {"bag_tracking_id": "EDELDBR-2180105", "shipment_ids": ["SHP001", "SHP002"]},
+        # POORA bag - linked SAARI shipments aa chuki hain -> auto skip.
+        {"bag_tracking_id": "EDELDBR-2180105", "shipment_ids": ["SHP001"]},
         # Metadata-only bag: shipment_ids hone par bhi actual shipments row
         # nahi hai, isliye ise skip NAHI karna chahiye.
         {"bag_tracking_id": "EDELDBR-2180106", "shipment_ids": ["SHP_META_ONLY"]},
         {"bag_tracking_id": "EDRKDEL-363749", "shipment_ids": ["SHP003"]},
+        # PARTIAL bag - ek linked shipment missing -> skip NAHI (baaki
+        # IDs abhi bhi fetch karne hain).
+        {"bag_tracking_id": "EDELDBR-2180107", "shipment_ids": ["SHP001", "SHP002"]},
     ],
     "index": {"SHP001": ["EDELDBR-2180105"]},
 }
@@ -92,6 +96,12 @@ ok("_split_shipped: shipped -> skip", skip == ["EDELDBR-2180105"], skip)
 ok("_split_shipped: baaki -> todo", todo == ["EDELDBR-2180106"], todo)
 skip2, todo2 = bagscreator._split_shipped(["edel dbr-2180105".replace(" ", ""), "EDELDBR-2180106"])
 ok("_split_shipped: case-insensitive", skip2 == ["edel dbr-2180105".replace(" ", "")], skip2)
+# PARTIAL bag (ek linked shipment missing) -> skip NAHI hona chahiye
+ok("shipped_bag_ids: partial bag skip nahi hota",
+   "EDELDBR-2180107" not in shipped, sorted(shipped))
+skip3, todo3 = bagscreator._split_shipped(["EDELDBR-2180107"])
+ok("_split_shipped: partial bag todo me", skip3 == [] and
+   todo3 == ["EDELDBR-2180107"], (skip3, todo3))
 
 # ── start(): sirf todo IDs bulkbags ko jate hain ────────────────────────
 _bc_state = {
@@ -264,7 +274,8 @@ _bad = [k for k in _rec if k in ("shipment_status", "tms_status", "tms",
 ok("lead_status record me TMS field nahi", not _bad, _bad)
 ok("lead_status record me sirf hamare fields",
    set(_rec.keys()) <= {"status", "outcome", "by", "name", "note", "at",
-                        "prev_status", "prev_outcome", "edited_at", "edited_by"},
+                        "prev_status", "prev_outcome", "edited_at", "edited_by",
+                        "actor_role"},
    sorted(_rec.keys()))
 
 _delivery_file = os.path.join(os.environ["EKART_PRIVATE_DIR"], "delivery.json")

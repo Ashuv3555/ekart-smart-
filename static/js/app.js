@@ -195,7 +195,6 @@ async function boot() {
     try { loadDashDp(); } catch (e) { /* optional */ }
     try { loadBagsCreator(); } catch (e) { /* optional */ }
     try { loadCallLog(); } catch (e) { /* optional */ }
-    try { loadOurAreasBadge(); } catch (e) { /* optional */ }
     checkVpn();
   } catch (e) {
     toast('Load fail: ' + e.message, 'bad');
@@ -488,7 +487,7 @@ function renderKpis(o) {
       o.promise_late ? 'bad' : 'ok'],
     ['Bulk Bags', o.bulk_bags || 0,
       (o.bulk_bag_links || 0) + ' shipment links', 'purple'],
-    ['Items', o.items, 'line items', ''],
+    ['Items', o.items, 'shipments with item data', ''],
     ['Data Age', o.meta_generated ? o.meta_generated.slice(0, 10) : '—',
       'bulk search snapshot', ''],
   ];
@@ -1411,7 +1410,9 @@ async function loadItems() {
     const r = await api('/api/items?' + lsParams('items'));
     const rows = r.rows || r.items || [];
     $('#itemSub').textContent =
-      `${Number(r.total || 0).toLocaleString('en-IN')} items`;
+      `${Number(r.shipment_total || 0).toLocaleString('en-IN')} shipments · ` +
+      `${Number(r.total || 0).toLocaleString('en-IN')} item lines ` +
+      `(multiple products in one shipment are kept separately)`;
     tb.innerHTML = rows.map(i => `<tr>
       <td class="sel"><input type="checkbox" class="ls-row" data-lskey="items"
         data-sid="${esc(i.shipment_id)}"></td>
@@ -2026,8 +2027,8 @@ function renderLblDpTable() {
        class="dp-name-link" title="Click to see all assigned orders">
        <b>${esc(d.name)}</b></a></td>
     <td class="mono dim">${esc(d.mobile)}</td>
-    <td class="num">${Number(d.assigned || 0).toLocaleString('en-IN')}</td>
-    <td class="num" title="Delivery boy ke app me active orders">${Number(d.active_count || 0).toLocaleString('en-IN')}</td>
+    <td class="num" title="Delivery boy ke app me active orders (web = app)">${Number(d.assigned || 0).toLocaleString('en-IN')}</td>
+    <td class="num dim" title="Total assignment ledger (delivered / cancelled / hidden bhi)">${Number(d.assigned_raw != null ? d.assigned_raw : (d.active_count || 0)).toLocaleString('en-IN')}</td>
     <td>${bridgeCell(d)}</td>
     <td><span class="hint">${Number(d.labels != null ? d.labels
         : (d.assigned || 0)).toLocaleString('en-IN')} label(s)</span></td>
@@ -2125,8 +2126,8 @@ async function loadDpOrders() {
     DPO.sel = new Set(Array.from(DPO.sel).filter(x => vis.has(x)));
     $('#dpOrdersTitle').textContent = dp.name || DPO.mobile;
     $('#dpOrdersSub').textContent =
-      `${Number(st.assigned_total || 0).toLocaleString('en-IN')} assigned · ` +
-      `${Number(st.app_count || 0).toLocaleString('en-IN')} app me active · ` +
+      `${Number(st.assigned_active != null ? st.assigned_active : (st.app_count || 0)).toLocaleString('en-IN')} assigned (app me active) · ` +
+      `${Number(st.assigned_total || 0).toLocaleString('en-IN')} total assigned · ` +
       `${Number(st.shown || rows.length).toLocaleString('en-IN')} dikha rahe · ` +
       `COD ₹${Number(st.cod || 0).toLocaleString('en-IN')}` +
       (st.missing ? ` · ${Number(st.missing).toLocaleString('en-IN')} ka data nahi aaya` : '') +
@@ -2543,175 +2544,6 @@ async function loadBagsCreator() {
   }
 }
 
-/* ══ OUR AREAS (telecaller pincode areas + item keywords) ═══════════════ */
-const OA = { areas: [], sel: null };
-
-/** Halka badge update (matching scan nahi - sirf count). */
-async function loadOurAreasBadge() {
-  try {
-    const r = await api('/api/our-areas?match=0');
-    const a = r.areas || {};
-    const b = $('#badgeOurAreas');
-    if (b) b.textContent = a.count || 0;
-  } catch (e) { /* optional */ }
-}
-
-async function loadOurAreas() {
-  const tb = $('#oaTbl tbody');
-  if (!tb) return;
-  try {
-    const r = await api('/api/our-areas');
-    const a = r.areas || {};
-    OA.areas = a.areas || [];
-    const kp = [
-      ['Areas', a.count || 0, `${a.active_count || 0} active`, 'info'],
-      ['Pincodes', a.pincode_count || 0, 'calling ke liye', 'purple'],
-      ['Item keywords', (a.keywords || []).length, 'jo bhi likha', 'warn'],
-      ['Matching orders', a.matched_orders || 0, 'pincode + item match', 'ok'],
-      ['Telecallers', (a.telecallers || []).length, 'active (equal leads)', 'ok'],
-    ];
-    if ($('#oaKpis')) $('#oaKpis').innerHTML = kp.map(x => `
-      <div class="kpi ${x[3]}">
-        <div class="kpi-label">${esc(x[0])}</div>
-        <div class="kpi-val">${esc(x[1])}</div>
-        <div class="kpi-sub">${esc(x[2])}</div>
-      </div>`).join('');
-    const byArea = a.matched_by_area || {};
-    tb.innerHTML = OA.areas.map(x => `<tr data-name="${esc(x.name)}">
-      <td><b>${esc(x.name)}</b>
-        <div class="dim" style="font-size:11px">${esc((x.pincodes || []).slice(0, 6).join(', '))}${(x.pincodes || []).length > 6 ? ' …' : ''}</div></td>
-      <td class="num">${x.pincode_count || 0}</td>
-      <td>${(x.keywords || []).length
-        ? (x.keywords || []).map(k => `<span class="chip">${esc(k)}</span>`).join(' ')
-        : '<span class="dim">—</span>'}</td>
-      <td class="num">${Number(byArea[x.name] || 0).toLocaleString('en-IN')}</td>
-      <td class="num">${(a.telecallers || []).length}</td>
-      <td><input type="checkbox" class="oaAct" data-name="${esc(x.name)}"
-          ${x.active ? 'checked' : ''}></td>
-      <td style="white-space:nowrap">
-        <button class="btn sm ghost" data-oaEdit="${esc(x.name)}">Edit</button>
-        <button class="btn sm primary" data-oaApply="${esc(x.name)}">Apply</button>
-        <button class="btn sm ghost" data-oaDel="${esc(x.name)}">Delete</button>
-      </td>
-    </tr>`).join('') ||
-      '<tr><td colspan="7" class="dim pad">Koi area nahi — upar se banao</td></tr>';
-    const sub = $('#oaSub');
-    if (sub) {
-      sub.innerHTML = `Yahan aap area banate ho aur usme <b>pincodes</b> add
-        karte ho (aur optional <b>item keywords</b>). Jaise hi aap
-        <b>Apply</b> dabate ho — jis order ka pincode area me hai AUR item
-        name me wo keywords hain, wo order <b>automatically telecallers ko
-        assign</b> ho jaata hai (sabko EQUAL leads). Telecaller jab lead
-        <b>Confirmed</b> karta hai, order <b>delivery boy ko assign</b> ho
-        jaata hai (automatic).<br><b>${Number(a.matched_orders || 0).toLocaleString('en-IN')}</b>
-        order abhi match ho rahe hain · ${(a.telecallers || []).map(t =>
-          `${esc(t.name)} (${Number(t.active_leads || 0)})`).join(', ') || 'telecaller nahi'}`;
-    }
-    $$('#oaTbl button[data-oaEdit]').forEach(b => b.onclick = () => oaEdit(b.dataset.oaEdit));
-    $$('#oaTbl button[data-oaApply]').forEach(b => b.onclick = () => oaApply([b.dataset.oaApply]));
-    $$('#oaTbl button[data-oaDel]').forEach(b => b.onclick = () => oaDelete(b.dataset.oaDel));
-    $$('#oaTbl input.oaAct').forEach(c => c.onchange = async () => {
-      try {
-        await api('/api/our-areas/save', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name: c.dataset.name, active: c.checked })
-        });
-        toast('Area active/inactive ho gaya', 'ok');
-        loadOurAreas();
-      } catch (e) { toast('Fail: ' + e.message, 'bad'); }
-    });
-    const b = $('#badgeOurAreas');
-    if (b) b.textContent = a.count || 0;
-  } catch (e) {
-    tb.innerHTML = `<tr><td colspan="7" class="dim pad">${esc(e.message)}</td></tr>`;
-  }
-}
-
-function oaEdit(name) {
-  const a = OA.areas.find(x => x.name === name);
-  if (!a) return;
-  OA.sel = name;
-  $('#oaName').value = a.name;
-  $('#oaPins').value = (a.pincodes || []).join(', ');
-  $('#oaKw').value = (a.keywords || []).join(', ');
-  $('#oaActive').checked = !!a.active;
-  $('#oaMsg').className = 'msg show';
-  $('#oaMsg').textContent = `Editing "${a.name}" — Save dabao`;
-}
-
-async function oaSave() {
-  const name = ($('#oaName').value || '').trim();
-  if (!name) { toast('Area ka naam likho', 'bad'); return; }
-  const pins = ($('#oaPins').value || '').trim();
-  const kw = ($('#oaKw').value || '').trim();
-  try {
-    const r = await api('/api/our-areas/save', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name, pincodes: pins, keywords: kw,
-        active: $('#oaActive').checked })
-    });
-    if (!r.ok) throw new Error(r.error || 'fail');
-    toast(`Area "${name}" save ho gaya · ${r.area.pincode_count} pincode(s)`, 'ok');
-    $('#oaMsg').className = 'msg ok show';
-    $('#oaMsg').textContent = `Saved "${name}" · ${r.area.pincode_count} pincodes · ${r.area.keyword_count} keyword(s)`;
-    oaClearForm();
-    loadOurAreas();
-  } catch (e) {
-    $('#oaMsg').className = 'msg bad show';
-    $('#oaMsg').textContent = e.message;
-  }
-}
-
-function oaClearForm() {
-  OA.sel = null;
-  ['#oaName', '#oaPins', '#oaKw'].forEach(id => { const e = $(id); if (e) e.value = ''; });
-  const a = $('#oaActive'); if (a) a.checked = true;
-}
-
-async function oaDelete(name) {
-  if (!confirm(`Area "${name}" delete karein?`)) return;
-  try {
-    const r = await api('/api/our-areas/delete', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name })
-    });
-    if (!r.ok) throw new Error(r.error || 'fail');
-    toast('Area delete ho gaya', 'ok');
-    loadOurAreas();
-  } catch (e) { toast('Fail: ' + e.message, 'bad'); }
-}
-
-async function oaApply(names, dry) {
-  const msg = $('#oaMsg');
-  if (msg) {
-    msg.className = 'msg show';
-    msg.textContent = dry ? 'Preview chal raha hai…' : 'Telecallers ko assign kar raha hai…';
-  }
-  try {
-    const r = await api('/api/our-areas/apply', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ areas: names || null, dry_run: !!dry,
-        // DP assignment TC ke "Confirmed" par hota hai (user rule)
-        assign_dp: false, bridges: !dry })
-    });
-    if (!r.ok) throw new Error(r.error || 'fail');
-    const per = (r.per_telecaller || []).map(t =>
-      `${t.name}: ${t.assigned}`).join(' · ') || '—';
-    const txt = dry
-      ? `Preview: ${r.matched} order match · assign hoga: ${per}`
-      : `${r.assigned} order telecallers ko assign (of ${r.matched} match) · ${per}` +
-        (r.bridges_queued ? ' · bridge numbers background me' : '');
-    if (msg) { msg.className = 'msg ok show'; msg.textContent = txt; }
-    toast(txt, 'ok');
-    const inf = $('#oaApplyInfo');
-    if (inf) inf.textContent = txt;
-    loadOurAreas();
-  } catch (e) {
-    if (msg) { msg.className = 'msg bad show'; msg.textContent = e.message; }
-    else toast('Fail: ' + e.message, 'bad');
-  }
-}
-
 /* ══ CALL LOG (live) ═══════════════════════════════════════════════════ */
 let CL_TIMER = null;
 
@@ -2756,8 +2588,8 @@ async function loadDashDp() {
       <td><a href="#" data-dashdp="${esc(d.mobile)}" class="dp-name-link"
          title="Click to see all assigned orders"><b>${esc(d.name)}</b></a></td>
       <td class="mono dim">${esc(d.mobile)}</td>
-      <td class="num">${Number(d.assigned || 0).toLocaleString('en-IN')}</td>
-      <td class="num" title="Delivery boy ke app me active orders">${Number(d.active_count || 0).toLocaleString('en-IN')}</td>
+      <td class="num" title="Delivery boy ke app me active orders (web = app)">${Number(d.assigned || 0).toLocaleString('en-IN')}</td>
+      <td class="num dim" title="Total assignment ledger (delivered / cancelled / hidden bhi)">${Number(d.assigned_raw != null ? d.assigned_raw : (d.active_count || 0)).toLocaleString('en-IN')}</td>
       <td>${bridgeCell(d)}</td>
       <td style="white-space:nowrap">
         <button class="btn sm ghost" data-dashview="${esc(d.mobile)}">View orders</button>
@@ -4965,6 +4797,7 @@ const REP_TABS = {
   // ── TEAM CHANGES (TC + DP ke updates + admin ke edits) ────────────────
   changes: {
     url: '/api/team-changes',
+    action: true,
     cols: [
       ['at', 'When', ''],
       ['who', 'Who', ''],
@@ -5159,6 +4992,43 @@ async function repSetStatus(ids, note) {
   }
 }
 
+async function repRevertStatus(ids) {
+  const list = (ids || []).filter(x => x);
+  if (!list.length) { toast('Pehle lead(s) choose karo', 'bad'); return false; }
+  const ask = `${list.length} lead(s) ka LAST status change revert karein?\n\n` +
+    `Purana status wapas set hoga (undo ki apni history bhi bachegi).\n` +
+    `(Delivered / terminal lead par force chahiye.)`;
+  if (!confirm(ask)) return false;
+  const msg = $('#repStatusMsg');
+  if (msg) { msg.className = 'hint'; msg.textContent = 'Reverting…'; }
+  try {
+    const r = await api('/api/lead-status/revert', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ids: list,
+        note: 'Admin undo - last status change revert kiya',
+      }),
+    });
+    const n = Number(r.reverted || 0);
+    const sk = Number(r.skipped || 0);
+    const firstErr = (r.skipped_ids || []).filter(x => x && x.error)[0];
+    if (!n && sk) throw new Error(firstErr ? firstErr.error : (r.error || 'fail'));
+    if (msg) {
+      msg.className = 'hint';
+      msg.textContent = `⟲ ${n.toLocaleString('en-IN')} lead revert hua` +
+        (sk ? ` · ${sk} skip${firstErr ? ' (' + firstErr.error + ')' : ''}` : '');
+    }
+    toast(`⟲ ${n.toLocaleString('en-IN')} lead ka status revert hua` +
+      (sk ? ` · ${sk} skip` : ''), 'ok');
+    loadReports();
+    return true;
+  } catch (e) {
+    if (msg) { msg.className = 'hint'; msg.textContent = 'Fail: ' + e.message; }
+    else toast('Fail: ' + e.message, 'bad');
+    return false;
+  }
+}
+
 async function loadReports(tab) {
   const _newTab = tab || REP_TAB;
   if (_newTab !== REP_TAB) {
@@ -5247,7 +5117,10 @@ async function loadReports(tab) {
         }
         return `<td class="${cls}">${esc(out == null || out === '' ? '—' : out)}</td>`;
       }).join('')}${(withAction && row.tracking_id)
-        ? `<td><button class="btn sm ghost" data-rep-set="${esc(row.tracking_id)}"
+        ? `<td>${(REP_TAB === 'changes' && /status/.test(row.kind || ''))
+            ? `<button class="btn sm ghost" data-rep-undo="${esc(row.tracking_id)}"
+                 title="Is lead ka last status change revert karo">Undo</button>` : ''}
+             <button class="btn sm ghost" data-rep-set="${esc(row.tracking_id)}"
              title="Is lead ka status change karo">Change</button></td>` : ''}</tr>`).join('') ||
       '<tr><td colspan="10" class="dim pad">No data</td></tr>';
     lsSetIds('reports', rows.map(x => x.tracking_id).filter(Boolean));
@@ -5286,6 +5159,10 @@ async function loadReports(tab) {
     $$('#repTbl tbody button[data-rep-set]').forEach(b => b.onclick = ev => {
       ev.stopPropagation();
       repSetStatus([b.dataset.repSet]);
+    });
+    $$('#repTbl tbody button[data-rep-undo]').forEach(b => b.onclick = ev => {
+      ev.stopPropagation();
+      repRevertStatus([b.dataset.repUndo]);
     });
     const ex = $('#repExport');
     if (ex) ex.href = cfg.url;
@@ -8091,7 +7968,6 @@ function showView(v) {
   if (v === 'labels') loadLabels();
   if (v === 'dashboard') { loadDashDp(); loadBagsCreator(); bcPoll(true); clPoll(true); }
   else { bcPoll(false); clPoll(false); }
-  if (v === 'ourareas') loadOurAreas();
   if (v === 'team') loadTeamSection();
   if (v === 'routes') { loadRoutes(); loadCreateUsers(); }
   if (v === 'advance') loadAdvance();
@@ -8977,16 +8853,6 @@ function init() {
       else toast(e.message, 'bad');
     }
   };
-  const oaSave = $('#oaSaveBtn');
-  if (oaSave) oaSave.onclick = oaSave;
-  const oaClear = $('#oaClearBtn');
-  if (oaClear) oaClear.onclick = oaClearForm;
-  const oaReload = $('#oaReloadBtn');
-  if (oaReload) oaReload.onclick = loadOurAreas;
-  const oaApplyAll = $('#oaApplyAllBtn');
-  if (oaApplyAll) oaApplyAll.onclick = () => oaApply(null, false);
-  const oaDry = $('#oaDryBtn');
-  if (oaDry) oaDry.onclick = () => oaApply(null, true);
   const clRefresh = $('#clRefreshBtn');
   if (clRefresh) clRefresh.onclick = loadCallLog;
   const bcRefresh = $('#bcRefreshBtn');
@@ -9285,6 +9151,13 @@ async function stockGateCleanup() {
   };
   const repSelAll = $('#repSelectAll');
   if (repSelAll) repSelAll.onclick = () => repSelectAllFiltered();
+  // ── ADMIN: status UNDO - last change revert (selected rows) ──────────
+  const repUndo = $('#repStatusUndo');
+  if (repUndo) repUndo.onclick = async () => {
+    const sel = repSelectedIds();
+    if (!sel.length) { toast('Pehle rows select karo (checkbox)', 'bad'); return; }
+    await repRevertStatus(sel);
+  };
   const aaSave = $('#aaSave');
   if (aaSave) aaSave.onclick = async () => {
     const msg = $('#aaMsg');
@@ -9483,8 +9356,14 @@ async function stockGateCleanup() {
   if (stClearBtn) stClearBtn.onclick = stClearForm;
   const stDemandBtn = $('#stDemandBtn');
   if (stDemandBtn) stDemandBtn.onclick = stDemand;
+  const stAddKwBtn = $('#stAddKeywordBtn');
+  if (stAddKwBtn) stAddKwBtn.onclick = () => stAddKeyword();
   const stKw = $('#stKeyword');
-  if (stKw) stKw.onkeydown = e => { if (e.key === 'Enter') stDemand(); };
+  if (stKw) stKw.onkeydown = e => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    stAddKeyword();
+  };
 }
 
 document.addEventListener('DOMContentLoaded', () => {

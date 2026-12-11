@@ -1506,6 +1506,24 @@ try:
     _saved_pinmap = _dpa2.pincode_map
     _saved_order = _dpa2.dp_order
     _saved_asg8 = leads.assignments
+    # ⚠️ Canonical count contract (core/dpcount.py) SQLite se padhta hai -
+    #    isliye REAL rows DB me daalne padte hain (mock sirf assignments
+    #    cover karta hai).
+    try:
+        from core import ingest as _ing_dp
+        _ing_dp.merge_shipments({
+            "AA0000000001": {"shipment_id": "AA0000000001",
+                             "status": "OUT_FOR_DELIVERY",
+                             "delivery_pincode": "110001",
+                             "delivery_hub": "HUB X"},
+            "AA0000000002": {"shipment_id": "AA0000000002",
+                             "status": "OUT_FOR_DELIVERY",
+                             "delivery_pincode": "999999",
+                             "delivery_hub": "HUB Y"},
+        }, store.DATA_DIR)
+        store.clear_cache()
+    except Exception as _e_dp:
+        print("    (dp lead seed skip: %s)" % _e_dp)
     try:
         _ops.current_user = lambda: {"mobile": "1111111111", "name": "DP One",
                                      "role": "dp", "active": True}
@@ -6491,8 +6509,12 @@ try:
     if (_rec46b.get("expired") is True
             and _adv46.bridge_for("dp", _mob46) == ""
             and _adv46.bridge_display("dp", _mob46) == ""
-            and _rec46b.get("bridge") == "08069617777"):
-        ok("expired bridge -> read-back empty (raw audit value bacha)")
+            # ⚠️ STRICT policy - stale/undated bridge ki RAW value bhi
+            #    response me expose nahi hoti (fail closed).
+            and _rec46b.get("bridge") == ""
+            and _rec46b.get("pin") == ""
+            and _rec46b.get("valid") is False):
+        ok("expired bridge -> read-back empty (raw value bhi expose nahi)")
     else:
         bad("expired bridge -> %s" % _rec46b)
     _n46 = _adv46.purge_expired_bridges()

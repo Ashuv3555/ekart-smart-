@@ -94,7 +94,9 @@ def bag_shipment_ids(bag_ids=None):
             if sid not in seen:
                 seen.add(sid)
                 out.append(sid)
-    return out
+    # Full exclusion policy is applied BEFORE any TMS bulk-search queue is
+    # created.  Prefix/status/RTO excluded IDs never reach the relay.
+    return store.filter_visible_ids(out)
 
 
 def missing_ids(bag_ids=None, refresh=False):
@@ -292,6 +294,17 @@ def _run(progress):
 def _phase_multi(st, progress):
     """Phase 1 - bulk multi-track (status / item / COD / hub)."""
     pending = st.get("pending") or []
+    # ⚠️ RESUME-SAFE: state file purane run se aayi ho to usme excluded
+    #    IDs ho sakte hain. Queue banne se PEHLE full exclusion policy
+    #    apply karo (excluded ID TMS tak nahi jaana chahiye).
+    _vis = store.filter_visible_ids(pending)
+    if len(_vis) != len(pending):
+        st["excluded_removed"] = (st.get("excluded_removed") or 0) + \
+            (len(pending) - len(_vis))
+        pending = _vis
+        st["pending"] = pending
+        st["updated"] = _stamp()
+        _write_state(st)
     if not pending:
         st["phase"] = "detail"
         _write_state(st)
@@ -345,6 +358,15 @@ def _phase_multi(st, progress):
 def _phase_detail(st, progress):
     """Phase 2 - per-ID customer detail (PII)."""
     pending = st.get("detail_pending") or []
+    # Resume-safe scrub (same rule as _phase_multi).
+    _vis = store.filter_visible_ids(pending)
+    if len(_vis) != len(pending):
+        st["excluded_removed"] = (st.get("excluded_removed") or 0) + \
+            (len(pending) - len(_vis))
+        pending = _vis
+        st["detail_pending"] = pending
+        st["updated"] = _stamp()
+        _write_state(st)
     if not pending:
         return
     st["phase"] = "detail"

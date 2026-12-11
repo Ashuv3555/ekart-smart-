@@ -281,7 +281,7 @@ for marker, name in (
         ('id="dashAllBridgeBtn"', "dashboard ALL-bridge button"),
         ('id="lblAllBridgeBtn"', "labels ALL-bridge button"),
         ('Delivery boys & their assigned orders', "dashboard card title"),
-        ('class="num">In app</th>', "labels 'In app' column")):
+        ('class="num">All assigned</th>', "labels 'All assigned' column")):
     ok("HTML: %s" % name, marker in html, marker[:40])
 
 for marker, name in (

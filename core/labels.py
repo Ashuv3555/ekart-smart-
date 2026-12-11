@@ -32,9 +32,10 @@ import zipfile
 from datetime import datetime
 
 try:
-    from core import advance, barcode, leads, ops, paths, sq, store
+    from core import advance, barcode, bridgevalid, leads, ops, paths, sq, store
 except ImportError:                     # direct module import
     from . import advance, barcode, leads, ops, paths, sq, store  # type: ignore
+    from . import bridgevalid  # type: ignore
 
 
 # ── PAGE (4 inch = 288 pt) ────────────────────────────────────────────────
@@ -210,16 +211,9 @@ def label_rows(dp=None, ids=None, limit=0, hub=None, status=None,
         rec_a = a.get(sid) or {}
         dp_mob = str(rec_a.get("dp") or "")
         br = (bridges or {}).get(sid) or {}
-        # ⚠️ (08-Dec) Bridge DAY-SCOPED hai (IST midnight ke baad expire).
-        #    Label par expired bridge number print karna galat hai.
-        if br.get("bridge"):
-            try:
-                from core import advance as _adv8d
-                _bd = str(br.get("date") or "")
-                if _bd != _adv8d._today():
-                    br = {}
-            except Exception:
-                pass
+        # Strict current-IST-day view.  This helper fails closed and never
+        # exposes an expired bridge number or PIN on a printed label.
+        br = bridgevalid.active(br)
         rows.append({
             "shipment_id": sid,
             "name": d.get("customer_name") or "",

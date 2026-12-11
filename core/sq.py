@@ -1277,6 +1277,23 @@ def item_count(where="", params=()):
         return 0
 
 
+def item_shipment_count(where="", params=()):
+    """Visible shipments jinke paas kam se kam ek item row hai.
+
+    Ek shipment me multiple line items ho sakte hain. Dashboard ka
+    shipment-wise "Items" counter unhe double-count NAHI karta; isliye
+    COUNT(DISTINCT shipment_id) use hota hai.
+    """
+    conn = connect(DB_FILE)
+    sql = "SELECT COUNT(DISTINCT shipment_id) FROM items"
+    if where:
+        sql += " WHERE " + where
+    try:
+        return int(conn.execute(sql, params).fetchone()[0])
+    except Exception:
+        return 0
+
+
 def detail_count():
     conn = connect(PII_FILE)
     try:

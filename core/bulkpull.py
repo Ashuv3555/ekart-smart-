@@ -101,7 +101,9 @@ def bag_ids():
         if sid not in seen:
             seen.add(sid)
             out.append(sid)
-    return out
+    # Bag-derived IDs must pass the full exclusion policy before any TMS
+    # bulk/detail queue is built.
+    return store.filter_visible_ids(out)
 
 
 def missing_ids():
@@ -302,6 +304,14 @@ def _run(progress):
 def _phase_multi(st, progress):
     """Phase 1 - bulk multi-track (status / items / COD / hub)."""
     pending = st.get("multi_pending") or []
+    # Resume-safe scrub: rules may have changed since this checkpoint was
+    # written.  Excluded IDs must not be sent to TMS.
+    visible_pending = store.filter_visible_ids(pending)
+    if len(visible_pending) != len(pending):
+        st["excluded_removed"] = (st.get("excluded_removed") or 0) + \
+            (len(pending) - len(visible_pending))
+    pending = visible_pending
+    st["multi_pending"] = pending
     if not pending:
         st["phase"] = "detail"
         _write_state(st)
@@ -345,6 +355,8 @@ def _phase_multi(st, progress):
 def _phase_detail(st, progress):
     """Phase 2 - per-ID customer detail (PII)."""
     pending = st.get("detail_pending") or []
+    pending = store.filter_visible_ids(pending)
+    st["detail_pending"] = pending
     if not pending:
         return
     st["phase"] = "detail"
