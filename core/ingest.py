@@ -20,10 +20,10 @@ import time
 from collections import Counter
 
 try:
-    from core import paths, sq
+    from core import bagdata, paths, sq
     from core import isttime
 except ImportError:                     # direct module import
-    from . import paths, sq  # type: ignore
+    from . import bagdata, paths, sq  # type: ignore
     from . import isttime  # type: ignore
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -528,39 +528,81 @@ def merge_bags(records, data_dir):
         if old is None:
             raise IOError("could not read %s - refusing to overwrite it" % bp)
         rows = list(old.get("bags") or [])
-        idx = {r.get("bag_tracking_id"): i for i, r in enumerate(rows)}
+        idx = {}
+        for i, r in enumerate(rows):
+            bid = str(r.get("bag_tracking_id") or r.get("bag_id") or
+                      "").strip()
+            if bid:
+                idx[bid] = i
+                idx[bid.upper()] = i
         added = 0
         updated = 0
         new_ids = []
-        for bid in sorted(records):
-            b = records[bid]
-            sids = b.get("shipment_ids") or []
-            row = {
-                "bag_tracking_id": bid,
-                "bag_status": b.get("bag_status"),
-                "shipment_count": len(sids),
-                "consignment_id": b.get("consignment_id"),
-                "source_hub_name": b.get("source_hub_name"),
-                "destination_hub_name": b.get("destination_hub_name"),
-                "current_hub_name": b.get("current_hub_name"),
-                "bag_receive_time": b.get("bag_receive_time"),
-                "shipment_ids": sids,
-            }
-            if bid in idx:
-                rows[idx[bid]] = row
+        for raw_bid in sorted(records):
+            b = records[raw_bid] or {}
+            bid = str(raw_bid or b.get("bag_tracking_id") or
+                      b.get("bag_id") or "").strip()
+            if not bid:
+                continue
+            incoming = bagdata.normalize_bag_record(b, bid)
+            incoming_sids = bagdata.shipment_ids(incoming)
+            row_i = idx.get(bid, idx.get(bid.upper()))
+            if row_i is not None:
+                # Never destroy a previously known bag -> shipment mapping.
+                # A later/partial TMS response can omit the list or use a
+                # different key; the old links remain useful and safe.
+                row = dict(rows[row_i] or {})
+                old_sids = bagdata.shipment_ids(row)
+                sids = []
+                seen = set()
+                for sid in old_sids + incoming_sids:
+                    key = str(sid).strip().upper()
+                    if not key or key in seen:
+                        continue
+                    seen.add(key)
+                    sids.append(sid)
+                for key in ("bag_status", "consignment_id",
+                            "source_hub_name", "destination_hub_name",
+                            "current_hub_name", "bag_receive_time"):
+                    value = incoming.get(key)
+                    if value not in (None, ""):
+                        row[key] = value
+                row["bag_tracking_id"] = bid
+                row["shipment_ids"] = sids
+                row["shipment_count"] = len(sids)
+                rows[row_i] = row
                 updated += 1
             else:
+                row = {
+                    "bag_tracking_id": bid,
+                    "bag_status": incoming.get("bag_status"),
+                    "shipment_count": len(incoming_sids),
+                    "consignment_id": incoming.get("consignment_id"),
+                    "source_hub_name": incoming.get("source_hub_name"),
+                    "destination_hub_name": incoming.get("destination_hub_name"),
+                    "current_hub_name": incoming.get("current_hub_name"),
+                    "bag_receive_time": incoming.get("bag_receive_time"),
+                    "shipment_ids": incoming_sids,
+                }
                 idx[bid] = len(rows)
+                idx[bid.upper()] = len(rows)
                 rows.append(row)
                 added += 1
                 new_ids.append(bid)
         index = {}
         for r in rows:
-            for s in (r.get("shipment_ids") or []):
-                index.setdefault(s, []).append(r.get("bag_tracking_id"))
+            bid = r.get("bag_tracking_id")
+            for s in bagdata.shipment_ids(r):
+                for key in (s, str(s).strip().upper()):
+                    linked = index.setdefault(key, [])
+                    if bid not in linked:
+                        linked.append(bid)
+        unique_count = len({str(s).strip().upper()
+                            for r in rows
+                            for s in bagdata.shipment_ids(r)})
         _write_compact(bp, {"generated": isttime.stamp(),
                              "count": len(rows),
-                             "unique_shipments": len(index),
+                             "unique_shipments": unique_count,
                              "bags": _sanitize_public(rows), "index": index})
     # ── AUTO-PUSH: nayi bag IDs Google Sheet (ALL_BAG_IDS) me bhejo ─────
     # ⚠️ (08-Dec) user: "jab bhi new ID aayegi bag ID vo Google Sheet me
@@ -573,7 +615,7 @@ def merge_bags(records, data_dir):
         except Exception:
             pass
     return {"bags": len(rows), "new": added, "updated": updated,
-            "shipments": len(index)}
+            "shipments": unique_count}
 
 
 def merge_bridge(bridge_map, data_dir):

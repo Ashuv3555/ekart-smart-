@@ -307,8 +307,8 @@ for route in ("/api/master/dashboard", "/api/master/salary",
     ok("route %s registered" % route, route in src)
 
 asrc = open(os.path.join(BASE, "core", "advance.py"), encoding="utf-8").read()
-i_pin = asrc.find('dp = pm.get(pin) or ""')
-i_hub = asrc.find('dp = hm.get(hub) or ""')
+i_pin = asrc.find('pin_dp = str(pm.get(pin) or "").strip()')
+i_hub = asrc.find('hub_dp = str(hm.get(hub) or "").strip()')
 ok("advance: pincode map PEHLE use hota hai",
    i_pin > 0 and i_hub > 0 and i_pin < i_hub, (i_pin, i_hub))
 

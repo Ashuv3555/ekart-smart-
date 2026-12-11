@@ -560,7 +560,7 @@ def filter_tracking_ids(ids, cfg=None):
         sid = str(sid or "").strip()
         if not sid:
             continue
-        if store.is_excluded(sid) or _module_excluded(sid, prefixes):
+        if store.is_shipment_excluded(sid) or _module_excluded(sid, prefixes):
             hidden += 1
             continue
         kept.append(sid)
@@ -796,22 +796,80 @@ def _hub_for(sid):
 
 
 def _dp_list():
-    """Delivery boy mobiles - route order me (area order pehle)."""
+    """Active delivery-boy mobiles - route order me (area order pehle).
+
+    Inactive team members / inactive areas ko assignment roster me nahi
+    aana chahiye.  ``dpareas.dp_order()`` admin UI ke liye stale/inactive
+    entries bhi rakhta hai, isliye assignment ke liye roster yahin filter
+    hota hai.
+
+    Area-only DPs backward compatibility ke liye eligible rehte hain, lekin
+    agar us mobile ka team member inactive hai (ya role DP nahi hai) to
+    active area entry use hone se usko roster me wapas nahi aa sakta.
+    """
     out = []
     seen = set()
-    for mob in dp_route_order():
-        if mob not in seen:
+
+    team_by_mobile = {}
+    try:
+        stats = leads.team_stats() or {}
+        members = stats.get("members") or []
+        for member in members:
+            mob = _norm_mobile(member.get("mobile"))
+            if mob:
+                team_by_mobile[mob] = member
+        # Compatibility with older callers/tests that expose only ``dps``.
+        if not members:
+            for member in stats.get("dps") or []:
+                mob = _norm_mobile(member.get("mobile"))
+                if mob:
+                    team_by_mobile[mob] = {
+                        "mobile": mob, "role": "dp", "active": True}
+    except Exception:
+        team_by_mobile = {}
+
+    area_by_mobile = {}
+    try:
+        for area in dpareas.areas() or []:
+            mob = _norm_mobile(area.get("mobile"))
+            if mob:
+                area_by_mobile[mob] = area
+    except Exception:
+        area_by_mobile = {}
+
+    def _eligible(mob):
+        if not mob:
+            return False
+        member = team_by_mobile.get(mob)
+        if member is not None:
+            if member.get("active", True) is False:
+                return False
+            if str(member.get("role") or "").lower() not in ("dp", "both"):
+                return False
+        area = area_by_mobile.get(mob)
+        if area is not None and area.get("active", True) is False:
+            return False
+        return True
+
+    route = dp_route_order()
+    for raw in route:
+        mob = _norm_mobile(raw)
+        if not mob or mob in seen or not _eligible(mob):
+            continue
+        seen.add(mob)
+        out.append(mob)
+
+    # Active team DPs jo route order me nahi hain unhe bhi include karo.
+    for mob in sorted(team_by_mobile):
+        if mob not in seen and _eligible(mob):
             seen.add(mob)
             out.append(mob)
-    try:
-        for m in leads.team_stats().get("dps") or []:
-            mob = _norm_mobile(m.get("mobile"))
-            if mob and mob not in seen:
-                seen.add(mob)
-                out.append(mob)
-    except Exception:
-        pass
     return out
+
+
+def active_dp_order():
+    """Public active DP roster - assignment and capacity fallback order."""
+    return _dp_list()
 
 
 def _tc_list():
@@ -830,13 +888,15 @@ def _tc_list():
 
 
 def assign_rows(rows, by="advance", tc=None, dp_by_pincode=True,
-                pin_map=None, dps=None, keep_tc=False, stock_gate=True):
+                pin_map=None, dps=None, keep_tc=False, stock_gate=True,
+                enforce_capacity=True, roster_guard=True):
     """Pincode-wise DP assignment + EQUAL call distribution (ek file write).
 
-    rows: [{shipment_id, pincode, dp?}]
+    rows: [{shipment_id, pincode, dp?, tc?}]
     row["dp"] (agar diya hai) -> wahi delivery boy use hota hai (hub-wise
                      assignment isi tarah kaam karta hai - server khud DP
                      chunta hai, round-robin nahi).
+    row["tc"] -> us lead ka existing / acting telecaller preserve karta hai.
     keep_tc=True  -> jis lead par telecaller pehle se hai usko wahi
                      telecaller milega (calls chal rahi hain to disturb
                      nahi hoti); sirf nayi leads ko sabse kam load wale
@@ -844,6 +904,8 @@ def assign_rows(rows, by="advance", tc=None, dp_by_pincode=True,
     stock_gate=True -> sirf IN-STOCK orders ko delivery boy milega
                      (core/stockgate.py). Out-of-stock order ka DP
                      skip hota hai, telecaller assignment chalti rehti hai.
+    enforce_capacity=False -> capacity ke hisaab se DP shift mat karo
+                     (BUSY / same-lead retry me acting DP preserve hota hai).
     Returns {assigned, dp_used, pincode_hits, missing_pincode, tc_split}
     """
     if pin_map is None:
@@ -851,6 +913,20 @@ def assign_rows(rows, by="advance", tc=None, dp_by_pincode=True,
     if dps is None:
         dps = _dp_list()
     tcs = _tc_list()
+
+    # Shipment exclusion = assignment BAND (prefix / pos4 / status / RTO).
+    # Yeh guard low-level assignment path me hai taaki koi caller bhi
+    # excluded shipment ko accidentally assign na kar sake.  Exclusion
+    # lookup failure bhi fail-closed hai: unknown != allowed.
+    safe_rows = []
+    for _r in (rows or []):
+        try:
+            if not store.is_shipment_excluded(
+                    str(_r.get("shipment_id") or "").strip()):
+                safe_rows.append(_r)
+        except Exception:
+            continue
+    rows = safe_rows
 
     # ── STOCK GATE (06-Dec) ────────────────────────────────────────────────
     # Out-of-stock order ko delivery boy NAHI milega. Telecaller (calls)
@@ -922,8 +998,9 @@ def assign_rows(rows, by="advance", tc=None, dp_by_pincode=True,
             # ⚠️ (10-Dec) ROSTER GUARD: hub-map / pincode-map ka DP
             #    number sirf tabhi use hota hai jab wo ADMIN KE ROSTER
             #    me hai. Nahi to stale number (purane sheet ke DP) par
-            #    parcel chala jata tha.
-            if dp and dps and dp not in dps:
+            #    parcel chala jata tha. Same-lead retry me acting DP ko
+            #    preserve karne ke liye guard band kiya ja sakta hai.
+            if roster_guard and dp and (not dps or dp not in dps):
                 dp = ""
             if dp:
                 # server ne khud DP chuna hai (hub-wise / pincode-wise) - use it
@@ -931,7 +1008,7 @@ def assign_rows(rows, by="advance", tc=None, dp_by_pincode=True,
             else:
                 if dp_by_pincode and pin and pin in pin_map:
                     _pd = str(pin_map[pin] or "").strip()
-                    if _pd and (not dps or _pd in dps):
+                    if _pd and (not roster_guard or _pd in dps):
                         dp = _pd
                         hits += 1
                 if not dp and dps:
@@ -939,7 +1016,11 @@ def assign_rows(rows, by="advance", tc=None, dp_by_pincode=True,
                     dp_i += 1
                     miss += 1
             rec = a.get(sid) or {}
-            t = tc
+            # row-level TC preferred value (same lead / acting TC) pehle.
+            row_tc = str(row.get("tc") or "").strip()
+            t = row_tc or str(tc or "").strip()
+            if not row_tc and t and tcs and t not in tcs:
+                t = ""
             if not t and tcs:
                 if keep_tc and rec.get("tc") in tcs:
                     # purana telecaller chal raha hai - use mat badlo
@@ -987,13 +1068,15 @@ def assign_rows(rows, by="advance", tc=None, dp_by_pincode=True,
         leads.save_assignments(a)          # ek hi write
     # ── DP CAPACITY LIMIT ────────────────────────────────────────────────
     # Jis DP par aaj ki limit cross ho gayi, uska parcel agle DP ko shift
-    # ho jaata hai (route order me).
+    # ho jaata hai (route order me). Same-lead BUSY retry me acting DP
+    # switch nahi hona chahiye, isliye us path me enforcement band hota hai.
     cap = {}
-    try:
-        from core import capacity
-        cap = capacity.enforce(rows, by=by)
-    except Exception:
-        cap = {}
+    if enforce_capacity:
+        try:
+            from core import capacity
+            cap = capacity.enforce(rows, by=by)
+        except Exception:
+            cap = {}
     # ── AUDIT: auto assignment bhi log me (B3) ──────────────────────────
     # Har delivery boy ke liye ek event (kitne IDs us par gaye).
     try:
@@ -1016,7 +1099,9 @@ def assign_rows(rows, by="advance", tc=None, dp_by_pincode=True,
         "tc_split": tc_split, "dp_split": dp_split}
 
 
-def auto_assign_dp(ids, by="advance-auto", hub_first=False):
+def auto_assign_dp(ids, by="advance-auto", hub_first=False, force=False,
+                   preferred_dp="", preferred_tc="",
+                   preferred_tc_by_sid=None):
     """Delivery-boy assignment for the given tracking IDs.
 
     Order (pehle wala pehle):
@@ -1024,17 +1109,14 @@ def auto_assign_dp(ids, by="advance-auto", hub_first=False):
       2. HUB-wise     - Routes & Areas card 3 me jis hub ka DP set hai
       3. Route order me round-robin (last fallback)
 
-    ⚠️ (10-Dec round-14) USER RULE: "order confirm hote hi order PINCODE
-       WISE delivery boy ko chala jayega - automatic". Isliye confirm
-       path (hub_first=True) me bhi PEHLE pincode map chalta hai, hub map
-       sirf fallback hai. Pichle versions me hub pehle tha.
+    ``hub_first=True`` -> confirm hone wale order me purana DP override
+    hota hai (naya pincode/hub DP lagta hai).
+    ``force=True`` -> reopened ``lead`` flow: existing DP bhi override
+    hota hai aur pincode/hub map na mile to route-order round-robin hota
+    hai (purana DP retain nahi hota).
 
-    hub_first=True  -> confirm hone wale order me purana DP override hota
-                       hai (naya pincode/hub DP lagta hai). Warna purana
-                       DP rehne deta hai.
-
-    Already assigned rows skip hote hain (jab DP set hai to chhod do) -
-    sirf hub_first mode me override hota hai.
+    Already assigned rows normal mode me skip hote hain. Stock gate aur DP
+    capacity dono established ``assign_rows()`` flow se apply hote hain.
     """
     store.load()
     a = leads.assignments()
@@ -1044,6 +1126,10 @@ def auto_assign_dp(ids, by="advance-auto", hub_first=False):
     if not dps:
         return {"ok": False, "assigned": 0,
                 "error": "no delivery boy in the team list"}
+    tcs = _tc_list()
+    pref_dp = _norm_mobile(preferred_dp)
+    pref_tc = _norm_mobile(preferred_tc)
+    tc_by_sid = preferred_tc_by_sid or {}
     rows = []
     dp_i = 0
     hub_hits = 0
@@ -1058,29 +1144,59 @@ def auto_assign_dp(ids, by="advance-auto", hub_first=False):
         sid = str(sid or "").strip()
         if not sid:
             continue
+        # ⚠️ Shipment exclusion = retry/assignment BAND. Excluded ID ko
+        #    delivery boy ya telecaller ke queue me wapas nahi jaana chahiye.
+        #    Lookup failure bhi assignment rokega (fail closed).
+        try:
+            if store.is_shipment_excluded(sid):
+                continue
+        except Exception:
+            continue
         rec = a.get(sid) or {}
         pin = _pin_for(sid)
         hub = _hub_for(sid)
+        existing_dp = _norm_mobile(rec.get("dp") or "")
+
         # ⚠️ (10-Dec round-14) PINCODE-WISE PEHLE - user rule: confirm
         #    hote hi order us pincode ke delivery boy ko jaayega.
         #    HUB map sirf fallback hai (jab pincode map me DP na ho).
-        dp = pm.get(pin) or ""
+        # Resolve each rule in strict priority order. An inactive/stale DP
+        # from the pincode map must not prevent the valid hub fallback.
+        dp = ""
+        if pref_dp in dps:
+            dp = pref_dp
         if not dp:
-            dp = hm.get(hub) or ""
-            if dp:
+            pin_dp = str(pm.get(pin) or "").strip()
+            if pin_dp in dps:
+                dp = pin_dp
+        if not dp:
+            hub_dp = str(hm.get(hub) or "").strip()
+            if hub_dp in dps:
+                dp = hub_dp
                 hub_hits += 1
+
+        # Normal mode me already assigned DP ko hamesha preserve karo -
+        # chahe map mile ya na mile (pehle yahan round-robin se overwrite
+        # ho sakta tha).  ``hub_first`` confirm mode me map milne par
+        # override karta hai; map na mile to existing DP retain hota hai.
+        # ``force`` (reopened lead) dono cases me rule-based assignment
+        # karta hai.
+        if existing_dp and not force:
+            if not hub_first:
+                continue
+            if not dp:
+                continue
         if not dp:
-            if hub_first:
-                # koi map nahi mila - purana DP (agar hai) rehne do
-                if rec.get("dp"):
-                    continue
+            # Last fallback: route-order round-robin.
             dp = dps[dp_i % len(dps)]
             dp_i += 1
-        elif not hub_first and rec.get("dp"):
-            # normal mode: already assigned hai to chhod do
-            continue
+        row_tc = _norm_mobile(tc_by_sid.get(sid) or "")
+        if not row_tc:
+            row_tc = pref_tc if pref_tc in tcs else ""
+        if not row_tc:
+            row_tc = _norm_mobile(rec.get("tc") or "")
         rows.append({"shipment_id": sid, "pincode": pin, "hub": hub, "dp": dp,
-                     "item": _im.get(sid) or ""})
+                     "tc": row_tc, "item": _im.get(sid) or ""})
     if not rows:
         return {"ok": True, "assigned": 0, "skipped": len(ids or [])}
     # keep_tc=True -> chal rahi call ka telecaller nahi badalta (DP change
@@ -1090,7 +1206,151 @@ def auto_assign_dp(ids, by="advance-auto", hub_first=False):
             "pincode_hits": out["pincode_hits"], "hub_hits": hub_hits,
             "stock_blocked": out.get("stock_blocked") or 0,
             "stock_blocked_by": out.get("stock_blocked_by") or {},
+            "capacity": out.get("capacity") or {},
             "dp_split": out.get("dp_split") or {}}
+
+
+# ── OPEN / RETRY LEAD ASSIGNMENT ─────────────────────────────────────────
+def assign_lead(ids, by="lead-retry", force_dp=False, preferred_dp="",
+                preferred_tc="", preferred_dp_by_sid=None,
+                preferred_tc_by_sid=None):
+    """Lead ko wapas open/retry karo aur missing assignment bhar do.
+
+    User rule (11-Dec):
+      * status wapas ``lead`` / ``pending`` hua -> lead AS PER RULE dubara
+        assign ho (pincode -> hub -> route order),
+      * delivery boy ne ``busy`` mark kiya -> usi DP aur usi lead par retry,
+      * team cancel / deliver nahi karti -> same lead retry queue me rehta hai.
+
+    ``force_dp=True`` (reopened lead) established ``auto_assign_dp()`` path
+    use karta hai, jisme stock gate + capacity enforcement bhi hota hai.
+    Busy / not-delivered retry me current / acting DP aur TC preserve hote
+    hain; capacity unhe doosre DP par shift nahi karti.
+
+    Excluded shipments yahan assign nahi hoti - exclusion ke baad retry band.
+    """
+    store.load()
+    wanted = []
+    seen = set()
+    for raw in (ids or []):
+        sid = str(raw or "").strip()
+        if not sid or sid in seen:
+            continue
+        seen.add(sid)
+        wanted.append(sid)
+    if not wanted:
+        return {"ok": True, "assigned": 0, "excluded": 0,
+                "requested": 0, "force_dp": bool(force_dp)}
+
+    eligible = []
+    excluded = 0
+    for sid in wanted:
+        try:
+            hidden = bool(store.is_shipment_excluded(sid))
+        except Exception:
+            # Unknown exclusion result = do not assign.
+            hidden = True
+        if hidden:
+            excluded += 1
+            continue
+        eligible.append(sid)
+    if not eligible:
+        return {"ok": True, "assigned": 0, "excluded": excluded,
+                "requested": len(wanted), "force_dp": bool(force_dp)}
+
+    pref_dp = _norm_mobile(preferred_dp)
+    pref_tc = _norm_mobile(preferred_tc)
+    dp_by_sid = preferred_dp_by_sid or {}
+    tc_by_sid = preferred_tc_by_sid or {}
+
+    if force_dp:
+        # Reopened LEAD: pincode -> hub -> route-order RR. Existing DP
+        # override hota hai, aur stock/capacity rules same path se lagte hain.
+        out = auto_assign_dp(
+            eligible, by=by or "lead-retry", hub_first=True, force=True,
+            preferred_tc=pref_tc, preferred_tc_by_sid=tc_by_sid)
+        out.update({"excluded": excluded, "requested": len(wanted),
+                    "force_dp": True, "preserved": False})
+        return out
+
+    # Same-lead retry (BUSY / not-delivered / blank): current assignment ko
+    # preserve karo.  Stock/capacity doosre DP par shift kar sakte hain,
+    # isliye preserve path me unhe bypass kiya gaya hai.  Jinke paas DP
+    # assignment hi nahi hai, unhe normal pincode -> hub -> round-robin path
+    # se fill karo (stock gate + capacity bhi).
+    preserve_rows = []
+    missing_ids = []
+    with leads.assignment_lock():
+        a = leads.assignments()
+        for sid in eligible:
+            rec = a.get(sid) or {}
+            dp = _norm_mobile(dp_by_sid.get(sid) or "") or \
+                _norm_mobile(rec.get("dp") or "")
+            # The acting assignment (snapshot) wins.  Actor mobile is only
+            # a fallback when no assignment existed yet; it must never
+            # switch an existing lead to a different DP/TC.
+            if pref_dp and not dp:
+                dp = pref_dp
+            tc = _norm_mobile(tc_by_sid.get(sid) or "") or \
+                _norm_mobile(rec.get("tc") or "")
+            if pref_tc and not tc:
+                tc = pref_tc
+            if dp:
+                preserve_rows.append({
+                    "shipment_id": sid,
+                    "pincode": _pin_for(sid),
+                    "hub": _hub_for(sid),
+                    "dp": dp,
+                    "tc": tc,
+                    "item": "",
+                })
+            else:
+                missing_ids.append(sid)
+
+    out = {"assigned": 0, "dp_used": 0, "pincode_hits": 0,
+           "missing_pincode": 0, "tc_split": {}, "dp_split": {},
+           "stock_blocked": 0, "stock_blocked_by": {},
+           "capacity": {}}
+    if preserve_rows:
+        kept = assign_rows(
+            preserve_rows, by=by or "lead-retry", dp_by_pincode=False,
+            dps=[], keep_tc=True, stock_gate=False, enforce_capacity=False,
+            roster_guard=False)
+        out.update(kept)
+        out["preserved_count"] = len(preserve_rows)
+    if missing_ids:
+        filled = auto_assign_dp(
+            missing_ids, by=by or "lead-retry", hub_first=True, force=False,
+            preferred_tc=pref_tc, preferred_tc_by_sid=tc_by_sid)
+        out["assigned"] = int(out.get("assigned") or 0) + \
+            int(filled.get("assigned") or 0)
+        out["dp_used"] = int(out.get("dp_used") or 0) + \
+            int(filled.get("dp_used") or 0)
+        out["pincode_hits"] = int(out.get("pincode_hits") or 0) + \
+            int(filled.get("pincode_hits") or 0)
+        out["missing_pincode"] = int(out.get("missing_pincode") or 0) + \
+            int(filled.get("missing_pincode") or 0)
+        out["missing_filled"] = len(missing_ids)
+        out["stock_blocked"] = int(out.get("stock_blocked") or 0) + \
+            int(filled.get("stock_blocked") or 0)
+        out["capacity"] = filled.get("capacity") or {}
+        for key in ("tc_split", "dp_split"):
+            merged = dict(out.get(key) or {})
+            for k, v in (filled.get(key) or {}).items():
+                merged[k] = merged.get(k, 0) + v
+            out[key] = merged
+    out.setdefault("preserved_count", 0)
+    out.update({"excluded": excluded, "requested": len(wanted),
+                "force_dp": False,
+                "preserved": bool(out.get("preserved_count"))})
+    try:
+        leads.log_assignment(
+            "assign", eligible, by=by or "lead-retry",
+            note="same lead retry - delivery boy / telecaller preserved",
+            source="lead_retry", count=len(eligible))
+    except Exception:
+        pass
+    return out
 
 
 # ── RE-APPLY (routes change ke baad, bina TMS run ke) ─────────────────────
@@ -1248,7 +1508,7 @@ def working_rows(run_id, pincode=None, q=None, limit=500, offset=0):
     recs = asset.get("records") or {}
     pinmap = _asset_pins(asset)
     for sid in ids:
-        if store.is_excluded(sid):
+        if store.is_shipment_excluded(sid):
             continue
         row = store.get(sid) or {}
         det = {}
@@ -1319,7 +1579,7 @@ def pincode_summary(run_id):
     recs = asset.get("records") or {}
     pinmap = _asset_pins(asset)
     for sid in ids:
-        if store.is_excluded(sid):
+        if store.is_shipment_excluded(sid):
             continue
         pin = pinmap.get(sid) or _pin_for(sid, recs.get(sid) or {})
         if cfg.get("use_pincode_filter") and pins and pin not in pins:
@@ -1785,21 +2045,45 @@ def _settings_phone():
 
 # ── DELIVERY HOOK (auto DP assign + bridges) ────────────────────────────
 DELIVERED_STATES = ("delivered", "confirmed", "succeeded", "delivery_confirmed")
+# Lead ke wapas open/retry hone wale statuses. In par assignment + retry
+# queue dono refresh hote hain.
+RETRY_ASSIGN_STATES = ("lead", "pending", "busy", "not_delivered", "blank")
 
 
-def on_status_changed(ids, status, by="system"):
-    """Status change ke baad: hub-wise DP assign + both-side bridges.
+def on_status_changed(ids, status, by="system", actor_role=""):
+    """Status change ke baad assignment + both-side bridges.
 
-    Background thread me chalta hai - user ka request turant return hota hai.
+    * ``confirmed`` -> telecaller ne call confirm ki: order pincode/hub rule
+      ke delivery boy ko jaata hai.
+    * ``lead`` / ``pending`` -> lead wapas open: rules ke hisaab se DP + TC
+      dobara assign, aur wahi lead retry queue me aa jaata hai.
+    * ``busy`` / ``not_delivered`` -> current DP + current TC preserve; same
+      lead retry hota hai.
+    * ``blank`` -> status clear hua: current assignment preserve + missing
+      assignment bhar do.
+    * ``delivered`` -> DP ne deliver mark kiya.
 
-    "confirmed"  -> telecaller ne call confirm ki: order HUB ke delivery boy
-                    ko jaata hai (hub-wise assignment).
-    "delivered"  -> DP ne deliver mark kiya.
+    Assignment local hai aur TURANT hota hai, isliye app response ke baad
+    lead already sahi queue me hota hai. Sirf bridge generation background
+    me rehta hai.
     """
     st = str(status or "").strip().lower()
     ids = [str(i).strip() for i in (ids or []) if str(i).strip()]
     if not ids:
         return {"ok": True, "skipped": "no tracking IDs"}
+    role = str(actor_role or "").strip().lower()
+    # Assignment snapshot BEFORE pincode revalidation. pinwatch area mismatch
+    # par DP hata sakta hai; BUSY / retry me acting DP ko isi snapshot se
+    # restore karna hai.
+    try:
+        before = leads.assignments() or {}
+    except Exception:
+        before = {}
+    dp_before = {sid: str((before.get(sid) or {}).get("dp") or "")
+                 for sid in ids}
+    tc_before = {sid: str((before.get(sid) or {}).get("tc") or "")
+                 for sid in ids}
+
     # ⚠️ (10-Dec) PINCODE CHANGE CHECK - HAR status change par (cancel /
     #    update par pincode badal sakta hai). Agar naya pincode delivery
     #    boy ke area me nahi hai -> order us DP se HAT jata hai
@@ -1811,13 +2095,31 @@ def on_status_changed(ids, status, by="system"):
     except Exception as e:
         pin_chk = {"ok": False,
                    "error": "%s: %s" % (type(e).__name__, str(e)[:160])}
-    if st not in DELIVERED_STATES:
-        return {"ok": True, "skipped": "not a delivered status",
+
+    pref_dp = by if role in ("dp", "both") else ""
+    pref_tc = by if role in ("tc", "both") else ""
+
+    if st in RETRY_ASSIGN_STATES:
+        assignment = assign_lead(
+            ids, by=by or "lead-retry",
+            force_dp=(st in ("lead", "pending")),
+            preferred_dp=pref_dp, preferred_tc=pref_tc,
+            preferred_dp_by_sid=dp_before,
+            preferred_tc_by_sid=tc_before)
+        return {"ok": True, "queued": 0, "status": st,
+                "retry": True, "assignment": assignment,
+                "pincode_check": pin_chk}
+
+    # ``confirmed`` is the only delivery-flow state that may create or
+    # change a delivery-boy assignment.  A parcel already marked
+    # delivered must never be (re)assigned after the fact.
+    if st != "confirmed":
+        return {"ok": True, "skipped": "not an assignment status",
                 "pincode_check": pin_chk}
 
     def work():
         try:
-            ar = auto_assign_dp(ids, by=by, hub_first=(st == "confirmed"))
+            ar = auto_assign_dp(ids, by=by, hub_first=True)
             cfg = config()
             if not (cfg.get("bridge_tc") or cfg.get("bridge_dp")):
                 return
@@ -1834,7 +2136,8 @@ def on_status_changed(ids, status, by="system"):
             print("[ADVANCE] delivery hook failed: %s" % e, flush=True)
 
     threading.Thread(target=work, daemon=True).start()
-    return {"ok": True, "queued": len(ids), "status": st}
+    return {"ok": True, "queued": len(ids), "status": st,
+            "pincode_check": pin_chk}
 
 
 # ── SUMMARY (admin view) ─────────────────────────────────────────────────

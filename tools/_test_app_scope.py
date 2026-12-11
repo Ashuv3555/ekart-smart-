@@ -70,13 +70,20 @@ client = flask_app.test_client()
 # ── setup: 2 app users + 1 assignment ───────────────────────────────────
 TC_A = "5000000011"
 TC_B = "5000000012"
+DP_A = "5000000013"
+BOTH = "5000000014"
 ops.create_app_user("TC A", TC_A, "pass1234", role="tc")
 ops.create_app_user("TC B", TC_B, "pass1234", role="tc")
+ops.create_app_user("DP A", DP_A, "pass1234", role="dp")
+ops.create_app_user("Both A", BOTH, "pass1234", role="both")
 tok_a = ops.issue_token(TC_A)
 tok_b = ops.issue_token(TC_B)
+tok_dp = ops.issue_token(DP_A)
+tok_both = ops.issue_token(BOTH)
 
 leads.save_assignments({})
-leads.assign(["SID_OWN"], tc=TC_A, by="test", source="manual")
+leads.assign(["SID_OWN"], dp=DP_A, tc=TC_A, by="test", source="manual")
+leads.assign(["SID_BOTH"], dp=BOTH, tc=BOTH, by="test", source="manual")
 
 print("\n=== 1) apna lead -> allowed ===")
 r = client.post("/api/app/submit",
@@ -104,7 +111,7 @@ ok("other lead ka call log NAHI bana", "SID_OTHER" not in cm, list(cm.keys()))
 print("\n=== 3) /api/app/status bhi guarded hai ===")
 r = client.post("/api/app/status",
                 json={"tracking_id": "SID_OTHER2", "status": "delivered"},
-                headers={"Authorization": "Bearer " + tok_a})
+                headers={"Authorization": "Bearer " + tok_dp})
 ok("other lead status -> 403", r.status_code == 403,
    "%s %s" % (r.status_code, (r.get_json() or {}).get("error")))
 sm = ops.status_map()
@@ -145,12 +152,44 @@ r = client.post("/api/app/submit",
                 headers={"Authorization": "Bearer " + tok_a})
 ok("submit garbage tracking_id -> no 500", r.status_code < 500, r.status_code)
 
-print("\n=== 8) POD / COD endpoints bhi guarded ===")
+print("\n=== 8) route-specific roles enforced hain ===")
+r = client.post("/api/app/status",
+                json={"tracking_id": "SID_OWN", "status": "busy"},
+                headers={"Authorization": "Bearer " + tok_a})
+ok("TC account app/status use nahi kar sakta -> 403",
+   r.status_code == 403, "%s %s" % (r.status_code, r.get_json()))
+r = client.post("/api/app/delivery",
+                json={"tracking_id": "SID_OWN", "status": "failed"},
+                headers={"Authorization": "Bearer " + tok_a})
+ok("TC account app/delivery use nahi kar sakta -> 403",
+   r.status_code == 403, "%s %s" % (r.status_code, r.get_json()))
+r = client.post("/api/app/submit",
+                json={"tracking_id": "SID_OWN", "outcome": "called"},
+                headers={"Authorization": "Bearer " + tok_dp})
+ok("DP account app/submit use nahi kar sakta -> 403",
+   r.status_code == 403, "%s %s" % (r.status_code, r.get_json()))
+r = client.post("/api/app/submit",
+                json={"tracking_id": "SID_BOTH", "outcome": "called"},
+                headers={"Authorization": "Bearer " + tok_both})
+ok("both account app/submit use kar sakta -> 200",
+   r.status_code == 200, "%s %s" % (r.status_code, r.get_json()))
+r = client.post("/api/app/status",
+                json={"tracking_id": "SID_BOTH", "status": "busy"},
+                headers={"Authorization": "Bearer " + tok_both})
+ok("both account app/status use kar sakta -> 200",
+   r.status_code == 200, "%s %s" % (r.status_code, r.get_json()))
+r = client.post("/api/app/delivery",
+                json={"tracking_id": "SID_BOTH", "status": "failed"},
+                headers={"Authorization": "Bearer " + tok_both})
+ok("both account app/delivery use kar sakta -> 200",
+   r.status_code == 200, "%s %s" % (r.status_code, r.get_json()))
+
+print("\n=== 9) POD / COD endpoints bhi guarded ===")
 # doosre ka parcel -> POD record nahi ban sakta
 r = client.post("/api/app/delivery",
                 json={"tracking_id": "SID_OTHER", "status": "delivered",
                       "cod_amount": 9999},
-                headers={"Authorization": "Bearer " + tok_a})
+                headers={"Authorization": "Bearer " + tok_dp})
 ok("app/delivery on other parcel -> 403", r.status_code == 403,
    "%s %s" % (r.status_code, (r.get_json() or {}).get("error")))
 from core import delivery as _dl  # noqa: E402
@@ -160,7 +199,7 @@ ok("other parcel ki COD/POD record NAHI bani",
 
 # COD padhna bhi blocked
 r = client.get("/api/app/delivery/SID_OTHER",
-               headers={"Authorization": "Bearer " + tok_a})
+               headers={"Authorization": "Bearer " + tok_dp})
 ok("app/delivery/<sid> (COD leak) -> 403", r.status_code == 403,
    "%s %s" % (r.status_code, (r.get_json() or {}).get("error")))
 
@@ -181,11 +220,11 @@ r = client.get("/api/delivery/pod/SID_OWN/SID_OWN_pod_1_dp.jpg")
 ok("admin POD route reachable (404 file missing, not 401)", r.status_code == 404,
    r.status_code)
 
-print("\n=== 9) apna parcel -> POD allowed ===")
+print("\n=== 10) apna parcel -> POD allowed ===")
 r = client.post("/api/app/delivery",
                 json={"tracking_id": "SID_OWN", "status": "failed",
                       "reason": "customer not available"},
-                headers={"Authorization": "Bearer " + tok_a})
+                headers={"Authorization": "Bearer " + tok_dp})
 ok("app/delivery on own parcel -> 200", r.status_code == 200,
    "%s %s" % (r.status_code, (r.get_json() or {}).get("error")))
 b = r.get_json() or {}

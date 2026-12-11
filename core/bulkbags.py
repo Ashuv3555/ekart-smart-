@@ -40,10 +40,10 @@ import time
 from functools import partial
 
 try:
-    from core import ingest, jobs, paths, store, tms
+    from core import bagdata, ingest, jobs, paths, sq, store, tms
     from core import isttime
 except ImportError:                     # direct module import
-    from . import ingest, jobs, paths, store, tms  # type: ignore
+    from . import bagdata, ingest, jobs, paths, sq, store, tms  # type: ignore
     from . import isttime  # type: ignore
 
 PRIVATE_DIR = paths.PRIVATE_DIR
@@ -57,6 +57,11 @@ SHIPMENTS_FILE = os.path.join(PRIVATE_DIR, "bulk_bags_shipments.txt")
 #    shipments dobara TMS pe bhejta (315K extra calls/day!). Is file se
 #    already-checked IDs skip hote hain.
 SHIPMENTS_DONE_FILE = os.path.join(PRIVATE_DIR, "bulk_bags_ship_done.txt")
+# Confirmed-missing SHIPMENT IDs live separately from missing BAG IDs.
+# Bag and shipment identifiers are different domains; one must never be
+# used to suppress a lookup in the other.
+SHIPMENTS_MISSING_FILE = os.path.join(
+    PRIVATE_DIR, "bulk_bags_shipments_missing.txt")
 # "Next" list - jab ek search chal rahi ho aur admin nayi list deta hai,
 # to wo list yahan rakh di jati hai aur current search khatam hone par
 # apne aap chalu ho jati hai (results usi set me add hote hain).
@@ -400,6 +405,7 @@ def status():
     st.setdefault("ship_total", 0)
     st.setdefault("ship_done", 0)
     st.setdefault("ship_found", 0)
+    st.setdefault("ship_missing", 0)
     st.setdefault("cursor", 0)
     st.setdefault("with_shipments", True)
     st.setdefault("with_detail", False)
@@ -510,7 +516,8 @@ def _start(bag_ids=None, with_shipments=True, with_detail=False,
         "errors": 0, "calls": 0, "split": 0,
         "with_shipments": bool(with_shipments),
         "with_detail": bool(with_detail),
-        "ship_total": 0, "ship_done": 0,
+        "ship_total": 0, "ship_done": 0, "ship_found": 0,
+        "ship_missing": 0,
         "detail_done": 0, "detail_pending": 0,
         "queue": _build_queue(len(bags), BAG_CHUNK),
         "ship_queue": [],
@@ -754,7 +761,7 @@ def _phase_multi(st, bags, progress):
                 # bag ke shipment IDs bhi collect karo (follow phase ke liye)
                 sids = []
                 for b in recs.values():
-                    sids.extend(b.get("shipment_ids") or [])
+                    sids.extend(bagdata.shipment_ids(b))
                 if sids:
                     _append_lines(SHIPMENTS_FILE, sorted(set(sids)))
             if miss:
@@ -1049,9 +1056,10 @@ def _shipment_ids_of(bag_ids):
         bid = str(b.get("bag_tracking_id") or b.get("bag_id") or "").upper()
         if want and bid not in want:
             continue
-        for sid in (b.get("shipment_ids") or []):
-            if sid and sid not in seen:
-                seen.add(sid)
+        for sid in bagdata.shipment_ids(b):
+            key = str(sid).strip().upper()
+            if key and key not in seen:
+                seen.add(key)
                 out.append(sid)
     if not want:
         for sid in (index or {}):
@@ -1081,15 +1089,36 @@ def _phase_shipments(st, progress):
     ids = uniq
     # ⚠️ 06-Dec: pehle se check ho chuke shipments SKIP (daily run me
     #    har din purani list dobara TMS pe jaati thi - 315K calls/day
-    #    ka pure waste). Ab sirf naye shipments check hote hain.
+    #    ka pure waste). Ab ledger se sirf wo IDs skip hote hain jinke
+    #    ACTUAL shipment rows SQLite store me hain. Ledger me ID hone par
+    #    bhi row missing ho to use dobara fetch karna hai.
     ship_done = set(_read_lines(SHIPMENTS_DONE_FILE))
     done_new = set()
+    stored_done = set()
+    stored_norm = set()
+    ledger_absent = set()
     if ship_done:
-        before = len(ids)
-        ids = [i for i in ids if i not in ship_done]
-        st["ship_skipped_done"] = before - len(ids)
-        if before != len(ids):
-            _write_state(st)
+        try:
+            stored_done = set(sq.shipment_ids_in_ci(ship_done))
+            stored_norm = {str(x).strip().upper() for x in stored_done}
+        except Exception:
+            stored_done = set()
+            stored_norm = set()
+        ledger_absent = {sid for sid in ship_done
+                         if str(sid).strip().upper() not in stored_norm}
+
+    # Purane ledger ke missing IDs bhi current list me nahi ho sakte -
+    # unhe explicitly candidate list me wapas add karo.
+    for sid in sorted(ledger_absent):
+        if sid not in seen:
+            seen.add(sid)
+            ids.append(sid)
+
+    before = len(ids)
+    ids = [i for i in ids
+           if str(i).strip().upper() not in stored_norm]
+    st["ship_skipped_done"] = before - len(ids)
+    st["ship_refetch_absent"] = len(ledger_absent)
     st["ship_total"] = len(ids)
     queue = st.get("ship_queue") or []
     if not queue:
@@ -1103,11 +1132,27 @@ def _phase_shipments(st, progress):
                           "missing": 0})
         st["ship_queue"] = queue
         _write_state(st)
-    known_missing = set(_read_lines(os.path.join(PRIVATE_DIR,
-                                                  "bulk_bags_missing.txt")))
-    pending_merge = {}
-    merged = 0
-    _merge_at = [0.0]          # last merge time (throttle)
+    elif ledger_absent:
+        # Resume-safe: stale ledger ID purane DONE chunk me pada ho to
+        # pending retry chunk append karo. Pending chunk me already hai
+        # to duplicate nahi banega.
+        pending_ids = set()
+        for c in queue:
+            if (c.get("state") or "pending") == "pending":
+                pending_ids.update(c.get("ids") or [])
+        retry_ids = [i for i in sorted(ledger_absent)
+                     if i not in pending_ids]
+        for i in range(0, len(retry_ids), SHIP_CHUNK):
+            queue.append({"ids": retry_ids[i:i + SHIP_CHUNK], "step": 0,
+                          "tries": 0, "state": "pending", "found": 0,
+                          "missing": 0})
+        st["ship_queue"] = queue
+        _write_state(st)
+    # Do NOT use ``bulk_bags_missing.txt`` here: it contains missing BAG IDs,
+    # not missing shipment IDs. Shipment IDs confirmed missing in an older
+    # run are still re-fetched when no actual shipment row exists, per the
+    # ledger rule.
+    known_missing = set()
     while True:
         if _cancel.is_set():
             return
@@ -1119,23 +1164,64 @@ def _phase_shipments(st, progress):
         batch = pend[:QUEUE_PARALLEL]
 
         def _apply(c, recs, miss, part, stats):
-            """Ek shipment chunk apply - turant live progress update."""
-            nonlocal merged, pending_merge
-            c["found"] = len(recs)
+            """Apply one shipment chunk durably.
+
+            A chunk is marked done only AFTER its shipment records have
+            been committed to SQLite. If the merge fails, the chunk stays
+            pending and is fetched again; the done ledger is never advanced
+            ahead of the actual shipment rows.
+            """
+            recs = recs or {}
+            miss = set(miss or set())
+
+            merge_error = None
             if recs:
-                pending_merge.update(recs)
+                try:
+                    ingest.merge_shipments(recs, store.DATA_DIR)
+                    try:
+                        store.clear_cache()
+                    except Exception:
+                        pass
+                except Exception as e:
+                    merge_error = e
+
+            st["calls"] = (st.get("calls") or 0) + int(stats.get("calls") or 0)
+            st["split"] = (st.get("split") or 0) + int(stats.get("split") or 0)
+
+            if merge_error is not None:
+                c["state"] = "pending"
+                c["tries"] = c.get("tries", 0) + 1
+                st["ship_merge_error"] = ("%s: %s" %
+                                          (type(merge_error).__name__,
+                                           str(merge_error)[:160]))
+                st["status"] = "paused"
+                st["phase"] = "paused"
+                st["error"] = ("shipment data could not be saved - the "
+                               "search is paused and this chunk will be "
+                               "retried after the data store recovers")
+                st["ship_queue"] = queue
+                st["updated"] = _stamp()
+                _write_state(st)
+                print("[BULKBAGS] shipment merge failed - chunk stays "
+                      "pending: %s" % st["ship_merge_error"], flush=True)
+                return
+
+            c["found"] = len(recs)
+            c["missing"] = len(miss)
+            if recs:
                 st["ship_found"] = (st.get("ship_found") or 0) + len(recs)
-            # ⚠️ 06-Dec: chunk COMPLETE ho gaya -> sirf RESOLVED shipment
-            #    IDs "done" (found + confirmed-missing). PARTIAL leftover
-            #    dobara check hoga -> usko done mat mark karo.
-            try:
-                cids = set(recs.keys()) | set(miss or [])
-                if cids:
-                    done_new.update(cids)
-            except Exception:
-                pass
+            if miss:
+                st["ship_missing"] = (st.get("ship_missing") or 0) + len(miss)
+                _append_lines(SHIPMENTS_MISSING_FILE, sorted(miss))
+
+            # Only resolved IDs enter the done ledger. PARTIAL leftovers
+            # remain pending work and must not be recorded as resolved.
+            cids = set(recs.keys()) | miss
+            if cids:
+                done_new.update(cids)
+
             if part:
-                # partial data - chhote chunk me dobara check
+                # Partial data - retry the leftovers in smaller chunks.
                 step = int(c.get("step") or 0)
                 nxt = step + 1
                 if nxt < len(SHIP_SIZES):
@@ -1151,26 +1237,14 @@ def _phase_shipments(st, progress):
                     c["tries"] = c.get("tries", 0) + 1
             else:
                 c["state"] = "done"
-            st["calls"] = (st.get("calls") or 0) + int(stats.get("calls") or 0)
-            st["split"] = (st.get("split") or 0) + int(stats.get("split") or 0)
-            merged += 1
-            # ── LIVE PROGRESS (har chunk ke turant baad) ───────────────
+
             st["ship_queue"] = queue
-            st["ship_done"] = min(int(st.get("ship_total") or 0),
-                                  int(st.get("ship_found") or 0))
+            st["ship_done"] = min(
+                int(st.get("ship_total") or 0),
+                int(st.get("ship_found") or 0) +
+                int(st.get("ship_missing") or 0))
             st["updated"] = _stamp()
             _write_state(st)
-            # All Shipments me turant dikhao (throttled)
-            now_t = time.time()
-            if pending_merge and (now_t - _merge_at[0] >= 20):
-                _merge_at[0] = now_t
-                try:
-                    ingest.merge_shipments(pending_merge, store.DATA_DIR)
-                    pending_merge = {}
-                    merged = 0
-                    store.clear_cache()
-                except Exception:
-                    pass
             if progress:
                 progress(st["ship_done"], st.get("ship_total") or 0,
                          "shipments")
@@ -1179,6 +1253,9 @@ def _phase_shipments(st, progress):
             batch, ids, partial(tms.multi_track, owner=LANE,
                                 stop_check=_cancel.is_set),
             SHIP_SIZES, known_missing, on_chunk=_apply)
+        if st.get("status") == "paused":
+            _write_state(st)
+            return
         if transient and not results:
             st["err_rounds"] = int(st.get("err_rounds") or 0) + 1
             if st["err_rounds"] > MAX_TRIES:
@@ -1196,22 +1273,13 @@ def _phase_shipments(st, progress):
             st["err_rounds"] = 0
         # (chunk results already apply ho chuke hain - on_chunk me)
         st["ship_queue"] = queue
-        st["ship_done"] = min(int(st.get("ship_total") or 0),
-                              int(st.get("ship_found") or 0))
+        st["ship_done"] = min(
+            int(st.get("ship_total") or 0),
+            int(st.get("ship_found") or 0) +
+            int(st.get("ship_missing") or 0))
         if not st.get("admin_stopped"):
             st["error"] = ""
         _write_state(st)
-        if pending_merge and (merged >= MERGE_EVERY or len(pend) <= QUEUE_PARALLEL):
-            try:
-                ingest.merge_shipments(pending_merge, store.DATA_DIR)
-            except Exception:
-                pass
-            pending_merge = {}
-            merged = 0
-            try:
-                store.clear_cache()
-            except Exception:
-                pass
         if progress:
             progress(st["ship_done"], st.get("ship_total") or 0, "shipments")
         print("[BULKBAGS] shipments %s/%s"
@@ -1232,11 +1300,6 @@ def _phase_shipments(st, progress):
                            % (fatal.error or fatal.code))
             _write_state(st)
             return
-    if pending_merge:
-        try:
-            ingest.merge_shipments(pending_merge, store.DATA_DIR)
-        except Exception:
-            pass
     # ── done-ledger FINAL flush ──────────────────────────────────────────
     if done_new:
         try:

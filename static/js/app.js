@@ -4983,7 +4983,8 @@ let REP_TAB = 'calls';
    se aata hai aur isse kabhi touch nahi hota.
    ───────────────────────────────────────────────────────────────────── */
 const REP_STATUS_LABEL = {
-  pending: 'Pending', called: 'Called', confirmed: 'Confirmed',
+  lead: 'Lead (retry + reassign)', pending: 'Pending', called: 'Called',
+  busy: 'Busy (same lead retry)', confirmed: 'Confirmed',
   delivered: 'Delivered', not_delivered: 'Not Delivered',
   cancelled: 'Cancelled', rto: 'RTO',
   blank: 'NEW / Blank (dobara calling)',

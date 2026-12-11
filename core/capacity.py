@@ -120,10 +120,15 @@ def limit_for(mobile):
 
 
 def load_today(mobile=None, day=None):
-    """Aaj kitne parcel us DP ke paas hain."""
+    """Aaj kitne ACTIVE parcel us DP ke paas hain.
+
+    Terminal app statuses (delivered / cancelled / RTO) aur shipment
+    exclusion rules capacity consume nahi karte.  Warna ek pura din ka
+    delivered load, reopened LEAD ko doosre DP par shift kar deta tha.
+    """
     day = day or isttime.today()
     try:
-        from core import leads, ops
+        from core import leads, ops, store
         a = leads.assignments()
         sm = ops.status_map()
     except Exception:
@@ -134,6 +139,14 @@ def load_today(mobile=None, day=None):
         if not dp:
             continue
         st = (sm.get(sid) or {})
+        if str(st.get("status") or "") in ops.TERMINAL_STATUSES:
+            continue
+        try:
+            if store.is_shipment_excluded(sid):
+                continue
+        except Exception:
+            # Unknown exclusion result: do not consume capacity.
+            continue
         at = str(st.get("at") or rec.get("at") or "")
         if day and at and not at.startswith(day):
             continue
@@ -169,8 +182,13 @@ def enforce(rows, by="capacity"):
     """
     try:
         from core import advance, leads
-        order = advance.dp_route_order()
+        # Only active team members / active areas may receive a NEW parcel.
+        # The raw route order also contains inactive UI entries, so it must
+        # not be used as the capacity fallback roster.
+        order = advance.active_dp_order()
     except Exception:
+        # Roster lookup failure is fail-closed: moving a parcel to an
+        # unverified DP is worse than leaving it in place.
         order = []
     load = load_today()
     moved = 0

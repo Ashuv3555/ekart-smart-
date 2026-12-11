@@ -66,6 +66,7 @@ CREATE TABLE IF NOT EXISTS shipments (
   q TEXT DEFAULT '',
   row_json TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS ix_ship_id_nocase ON shipments(shipment_id COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS ix_ship_status ON shipments(status);
 CREATE INDEX IF NOT EXISTS ix_ship_group ON shipments(status_group);
 CREATE INDEX IF NOT EXISTS ix_ship_hub ON shipments(delivery_hub);
@@ -1533,6 +1534,43 @@ def shipment_ids_in(ids):
     return out
 
 
+def shipment_ids_in_ci(ids):
+    """Case-insensitive variant of :func:`shipment_ids_in`.
+
+    The normal path stays indexed/exact.  Only IDs not found there get a
+    small ``UPPER(...)`` fallback, so a mixed-case tracking ID cannot make
+    an existing shipment row look absent in Bags Creator / Bulk Bags.
+    """
+    raw = [str(i).strip() for i in (ids or []) if str(i or "").strip()]
+    if not raw:
+        return []
+    exact = shipment_ids_in(raw)
+    found = {str(x).strip().upper() for x in exact}
+    missing = [x for x in raw if x.upper() not in found]
+    if not missing:
+        return exact
+    out = list(exact)
+    seen = {str(x).strip().upper() for x in out}
+    conn = connect(DB_FILE)
+    for i in range(0, len(missing), 400):
+        part = missing[i:i + 400]
+        qs = ",".join("?" for _ in part)
+        try:
+            # A NOCASE index is kept on shipment_id, so this remains
+            # index-backed even for a large ledger (no UPPER() full scan).
+            for r in conn.execute(
+                    "SELECT shipment_id FROM shipments WHERE shipment_id "
+                    "COLLATE NOCASE IN (%s)" % qs, part):
+                actual = r[0]
+                key = str(actual).strip().upper()
+                if key not in seen:
+                    out.append(actual)
+                    seen.add(key)
+        except Exception:
+            continue
+    return out
+
+
 def detail_ids():
     """PII detail ke shipment IDs."""
     conn = connect(PII_FILE)
@@ -1546,8 +1584,12 @@ def detail_ids():
 def get_shipment(sid):
     conn = connect(DB_FILE)
     try:
-        r = conn.execute("SELECT row_json FROM shipments WHERE shipment_id=?",
-                         (str(sid),)).fetchone()
+        # Tracking IDs are case-insensitive in practice.  The NOCASE index
+        # keeps this lookup index-backed while avoiding a false "missing"
+        # result when the request spelling differs from the stored row.
+        r = conn.execute(
+                "SELECT row_json FROM shipments WHERE shipment_id=? "
+                "COLLATE NOCASE", (str(sid),)).fetchone()
     except Exception:
         return None
     if not r:

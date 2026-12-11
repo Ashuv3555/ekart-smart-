@@ -4486,9 +4486,10 @@ finally:
     _shutil2.rmtree(_t40, ignore_errors=True)
 
 
-section("41. TELECALLER SINGLE-LEAD QUEUE (ek lead ek baar + next lead)")
-# Telecaller app me ek time par SIRF ek lead dikhta hai. Status change ke
-# baad agla lead apne aap aata hai aur wahi lead dobara nahi dikhta.
+section("41. TELECALLER SINGLE-LEAD QUEUE (retry same lead + next lead)")
+# Telecaller app me ek time par SIRF ek lead dikhta hai. Normal terminal/
+# non-retry status ke baad agla lead aata hai. Retry outcomes (not_delivered /
+# busy / lead) par wahi tracking ID dobara eligible rehta hai.
 from core import ops as _ops41, leads as _leads41, callbacks as _cb41
 from core import advance as _adv41
 
@@ -4524,23 +4525,22 @@ try:
                         "outcome": "not_delivered", "feedback": "test"})
     _b41 = _r41.get_json() or {}
     _next41 = (_b41.get("next") or {}).get("tracking_id")
-    if (_r41.status_code == 200 and _next41
-            and _next41 != "BB0000000001"):
-        ok("POST /api/app/submit -> status change ke baad NEXT lead aaya "
-           "(%s)" % _next41)
+    if (_r41.status_code == 200 and _next41 == "BB0000000001"):
+        ok("POST /api/app/submit -> retryable outcome par SAME lead aaya")
     else:
-        bad("POST /api/app/submit -> next lead galat: %s" % _b41)
+        bad("POST /api/app/submit -> retry lead galat: %s" % _b41)
 
-    # ab lead par status set hai -> fresh queue se hat jaani chahiye
-    _smap41 = {"BB0000000001": {"status": "called", "at": "now"}}
+    # Retryable status ke baad wahi tracking ID calling queue me eligible
+    # rehni chahiye. Terminal status hi use permanently hata sakta hai.
+    _smap41 = {"BB0000000001": {"status": "not_delivered", "at": "now"}}
     _r41 = c.get("/api/app/leads?limit=50&fresh=1")
     _b41 = _r41.get_json() or {}
     _fresh41 = [x.get("tracking_id") for x in (_b41.get("rows") or [])]
-    if ("BB0000000001" not in _fresh41 and len(_fresh41) == 2
-            and _b41.get("fresh") == 2):
-        ok("status change ke baad wahi lead dobara nahi dikhti")
+    if ("BB0000000001" in _fresh41 and len(_fresh41) == 3
+            and _b41.get("fresh") == 3):
+        ok("retryable status ke baad wahi lead calling queue me bani hui hai")
     else:
-        bad("fresh queue me purani lead bachi: %s" % _fresh41)
+        bad("fresh queue me retry lead missing: %s" % _fresh41)
 
     # poora list (history) me lead abhi bhi hai
     _r41 = c.get("/api/app/leads?limit=50")
@@ -4562,6 +4562,17 @@ try:
         ok("callback due lead sabse pehle dikhti hai (dobara call ke liye)")
     else:
         bad("callback due lead pehle nahi dikhi: %s" % _fresh41)
+
+    # Terminal status retry queue ko permanently band kar deta hai.
+    _smap41 = {"BB0000000001": {"status": "delivered", "at": "now"}}
+    _r41 = c.get("/api/app/leads?limit=50&fresh=1")
+    _b41 = _r41.get_json() or {}
+    _fresh41 = [x.get("tracking_id") for x in (_b41.get("rows") or [])]
+    if ("BB0000000001" not in _fresh41 and len(_fresh41) == 2
+            and _b41.get("fresh") == 2):
+        ok("terminal status ke baad wahi lead calling queue se hat gayi")
+    else:
+        bad("fresh queue me terminal lead bachi: %s" % _fresh41)
 except Exception as _e41:
     bad("single lead queue test crash: %s: %s" % (type(_e41).__name__, _e41))
 finally:

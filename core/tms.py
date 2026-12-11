@@ -24,10 +24,10 @@ import time
 from core import relay as relay_client
 
 try:
-    from core import paths
+    from core import bagdata, paths
     from core import isttime
 except ImportError:                     # direct module import
-    from . import paths  # type: ignore
+    from . import bagdata, paths  # type: ignore
     from . import isttime  # type: ignore
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -2035,12 +2035,8 @@ def _bag_get_one(bag_id, deadline=None, timeout=60, owner=""):
         res = res[0]
     if not isinstance(res, dict) or not res:
         return {}, 404
-    res = dict(res)
-    sids = res.get("shipments") or res.get("shipment_ids") or []
-    res.setdefault("bag_tracking_id", bid)
-    res.setdefault("shipment_ids", sids)
+    res = bagdata.normalize_bag_record(res, bid)
     res.setdefault("bag_status", res.get("status"))
-    res.setdefault("shipment_count", len(sids))
     return res, 200
 
 
@@ -2084,6 +2080,11 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
         return {}
     chunk = int(chunk or BAG_MAX_CHUNK)
     out = {}
+    # TMS occasionally changes letter case in the response. Keep the
+    # requested spelling as the queue key so a valid bag is not mistaken
+    # for a missing ID.
+    requested_by_upper = {str(i).strip().upper(): str(i).strip()
+                          for i in ids if str(i or "").strip()}
     # `missing` set ko IN-PLACE update hota hai - caller ko pata chal jata
     # hai ki kaunse IDs TMS me nahi mile (set wapas milta hai).
     miss = set() if missing is None else missing
@@ -2129,10 +2130,15 @@ def bag_multi_track(bag_ids, chunk=None, timeout=420, progress=None,
         n = 0
         for grp in (d.get("results") or []):
             for b in (grp.get("data") or []):
-                bid = b.get("bag_tracking_id")
-                if bid:
-                    out[bid] = b
-                    n += 1
+                if not isinstance(b, dict):
+                    continue
+                raw_bid = str(b.get("bag_tracking_id") or
+                              b.get("bag_id") or "").strip()
+                if not raw_bid:
+                    continue
+                bid = requested_by_upper.get(raw_bid.upper(), raw_bid)
+                out[bid] = bagdata.normalize_bag_record(b, bid)
+                n += 1
         return n
 
     def solve_response(ch, depth, may_split_empty, r):

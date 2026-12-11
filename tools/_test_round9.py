@@ -288,12 +288,14 @@ ok("stale DP number assignment me nahi",
 from core import advance  # noqa: E402
 leads.save_assignments({})
 _out = advance.assign_rows(
-    [{"shipment_id": "GUARD_SHIP_1", "pincode": "110078",
+    # Fourth character must not match the default R/P exclusion rules;
+    # this test is about the roster guard, not shipment exclusion.
+    [{"shipment_id": "GUAD_SHIP_1", "pincode": "110078",
       "dp": STALE_DP_MOB, "item": "Widget B"}],
     by="test", dps=[DP_MOB], pin_map={"110078": DP_MOB}, tc=DP_MOB)
 _a2 = leads.assignments()
 ok("stale hub-DP ignore hua (roster wala DP mila)",
-   (_a2.get("GUARD_SHIP_1") or {}).get("dp") == DP_MOB, _a2)
+   (_a2.get("GUAD_SHIP_1") or {}).get("dp") == DP_MOB, _a2)
 
 print("\n=== 3c) import-sheet: SAARE pincodes save hone chahiye ===")
 # (BUG: pehle har pincode par save_area(pincodes=[pin]) -> sirf LAST

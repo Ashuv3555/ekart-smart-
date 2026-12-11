@@ -45,22 +45,59 @@ _lock = threading.RLock()
 
 # ── lead / delivery statuses ─────────────────────────────────────────────
 STATUS_PENDING = "pending"
+# "lead" = lead ko wapas open/retry kiya gaya. Lead open hone par DP + TC
+# assignment rules dobara chalti hain aur wahi lead retry queue me rehta hai.
+STATUS_LEAD = "lead"
 STATUS_CALLED = "called"
 STATUS_CONFIRMED = "confirmed"
 STATUS_DELIVERED = "delivered"
 STATUS_NOT_DELIVERED = "not_delivered"
+# "busy" = delivery boy ne customer par busy mark kiya. Order close nahi hota;
+# wahi DP aur wahi TC lead par retry kar sakte hain.
+STATUS_BUSY = "busy"
 STATUS_CANCELLED = "cancelled"
 STATUS_RTO = "rto"
 
-ALL_STATUSES = (STATUS_PENDING, STATUS_CALLED, STATUS_CONFIRMED,
-                 STATUS_DELIVERED, STATUS_NOT_DELIVERED, STATUS_CANCELLED,
-                 STATUS_RTO)
+ALL_STATUSES = (STATUS_PENDING, STATUS_LEAD, STATUS_CALLED, STATUS_CONFIRMED,
+                 STATUS_DELIVERED, STATUS_NOT_DELIVERED, STATUS_BUSY,
+                 STATUS_CANCELLED, STATUS_RTO)
+
+# Terminal status ke baad lead retry queue se permanent hat jata hai.
+# RTO bhi terminal hai (cancelled ke barabar).
+TERMINAL_STATUSES = (STATUS_DELIVERED, STATUS_CANCELLED, STATUS_RTO)
+
+
+def is_terminal(status):
+    """True agar status lead retry queue ko permanently band kar deta hai."""
+    return str(status or "").strip().lower() in TERMINAL_STATUSES
+
+
+def terminal_conflict(current_status, next_status):
+    """Terminal lead ko non-terminal status se badalne se rokta hai.
+
+    Admin ke explicit audited edit ko is core helper se nahi rokte; woh
+    ``admin`` path par alag se handle hota hai.  App updates ke liye
+    conflict message/flag yahan se consistently milta hai.
+    """
+    cur = str(current_status or "").strip().lower()
+    nxt = str(next_status or "").strip().lower()
+    return bool(cur in TERMINAL_STATUSES and nxt and nxt != cur)
+
+# Non-terminal lead statuses. In par wahi tracking ID delivery / calling
+# retry me eligible rehta hai; sirf exclusion ya terminal status use hata
+# deti hai.
+RETRY_STATUSES = (STATUS_PENDING, STATUS_LEAD, STATUS_CALLED,
+                   STATUS_CONFIRMED, STATUS_NOT_DELIVERED, STATUS_BUSY)
 
 # telecaller feedback ke options (app + web dono)
 # "confirmed" = customer ne call confirm kar liya -> order delivery boy ko
 # jaata hai (hub-wise).
-OUTCOMES = ("delivered", "confirmed", "not_delivered", "cancelled", "rto",
-             "callback", "wrong_number", "not_interested")
+# "called" bhi supported outcome hai: generic contact record / legacy clients
+# isko bhejte hain. Isko allowed rakhna zaroori hai, warna valid legacy
+# request ko unsupported samajh kar 400 ho jayega.
+OUTCOMES = ("called", "delivered", "confirmed", "not_delivered", "busy",
+             "cancelled", "rto", "callback", "wrong_number",
+             "not_interested", "lead")
 
 ROLES = ("tc", "dp", "both")
 
@@ -588,14 +625,19 @@ def clear_status_bulk(ids, by="", note="", admin=True, force=False):
         for sid in sid_list:
             old = m.get(sid) or {}
             d = delivered.get(sid) or {}
-            if not force and (d.get("status") or "") == delivered_st:
+            app_terminal = str(old.get("status") or "").lower() in TERMINAL_STATUSES
+            delivered_done = (d.get("status") or "") == delivered_st
+            if not force and (app_terminal or delivered_done):
                 skipped.append(sid)
+                msg = ("ye lead terminal status me hai - status blank nahi "
+                       "kar sakte (force se kar sakte ho)")
+                if delivered_done:
+                    msg = ("ye lead DELIVER ho chuki hai - status blank nahi "
+                           "kar sakte (force se kar sakte ho)")
                 rows.append({"tracking_id": sid, "status": "error",
                              "previous": old.get("status") or "",
                              "cleared": False,
-                             "error": "ye lead DELIVER ho chuki hai - status "
-                                      "blank nahi kar sakte (force se kar "
-                                      "sakte ho)"})
+                             "error": msg})
                 continue
             existed = m.pop(sid, None) is not None
             rows.append({"tracking_id": sid, "status": "",
@@ -639,6 +681,10 @@ def clear_status(tracking_id, by="", note="", admin=False, force=False):
         return {"ok": False, "error": "tracking id is required"}
     old = get_status(sid)
     if not force:
+        if is_terminal((old or {}).get("status") or ""):
+            return {"ok": False,
+                    "error": "ye lead terminal status me hai - status blank "
+                             "nahi kar sakte (force se kar sakte ho)"}
         try:
             from core import delivery
             d = delivery.get(sid) or {}

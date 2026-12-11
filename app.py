@@ -3830,9 +3830,9 @@ def api_dp_orders():
                 if not _d:
                     continue
                 _stt = str((_sm.get(_sid) or {}).get("status") or "")
-                if _stt in (ops.STATUS_DELIVERED, ops.STATUS_CANCELLED):
+                if _stt in ops.TERMINAL_STATUSES:
                     continue
-                if store.is_excluded(_sid):
+                if store.is_shipment_excluded(_sid):
                     continue
                 active_by_dp[_d] = active_by_dp.get(_d, 0) + 1
         except Exception:
@@ -3896,6 +3896,9 @@ def api_dp_orders():
     except Exception:
         _bridges = {}
     for sid in ids:
+        # This is the admin's assignment/history view, not the mobile app
+        # queue. Keep terminal deliveries visible here; the app_count and
+        # active_count below use the comprehensive shipment exclusion.
         if store.is_excluded(sid):
             continue
         rec_a = a.get(sid) or {}
@@ -3968,12 +3971,12 @@ def api_dp_orders():
     except Exception:
         _all_sids = set()
     for sid in ids:
-        if store.is_excluded(sid):
+        if store.is_shipment_excluded(sid):
             continue
         if sid not in _all_sids:
             continue
         if str((_sm.get(sid) or {}).get("status") or "").lower() in (
-                ops.STATUS_DELIVERED, ops.STATUS_CANCELLED):
+                ops.TERMINAL_STATUSES):
             continue
         app_count += 1
     # ── FILTER FACETS (dropdown ke liye - filters se PEHLE) ──────────────
@@ -3997,7 +4000,7 @@ def api_dp_orders():
         rows = [r for r in rows
                 if not r.get("missing")
                 and str(r.get("lead_status") or "").lower()
-                not in ("delivered", "cancelled")]
+                not in ops.TERMINAL_STATUSES]
     # ── EXTRA FILTERS (round-12) ────────────────────────────────────────
     _f_status = str(request.args.get("status") or "").strip().lower()
     if _f_status:
@@ -4005,7 +4008,7 @@ def api_dp_orders():
             rows = [r for r in rows
                     if not r.get("missing")
                     and str(r.get("lead_status") or "").lower()
-                    not in ("delivered", "cancelled")]
+                    not in ops.TERMINAL_STATUSES]
         elif _f_status == "delivered":
             rows = [r for r in rows
                     if str(r.get("status") or "").lower()
@@ -4514,7 +4517,7 @@ def api_lead_status():
     ids = _split_ids(p.get("ids"))
     if not ids:
         return jsonify({"ok": False, "error": "Enter at least one tracking ID"}), 400
-    st = (p.get("status") or ops.STATUS_CALLED).lower()
+    st = str(p.get("status") or ops.STATUS_CALLED).strip().lower()
     admin_id = session.get("admin_id") or "admin"
     by = p.get("by") or admin_id
     force = bool(p.get("force"))
@@ -4526,22 +4529,34 @@ def api_lead_status():
                                   admin=True, force=force)
         out = r.get("rows") or []
         _bad = [o for o in out if o.get("error")]
+        # Only successfully cleared leads may enter the assignment hook.
+        # A skipped terminal lead must not be (re)assigned as a side effect
+        # of a bulk blank request.
+        cleared_ids = [str(o.get("tracking_id") or "").strip()
+                       for o in out if not o.get("error")]
+        cleared_ids = [sid for sid in cleared_ids if sid]
+        hook = advance.on_status_changed(cleared_ids, "blank", by="admin",
+                                         actor_role="admin")
         return jsonify({
             "ok": not _bad,
             "updated": len(out) - len(_bad),
             "skipped": len(_bad),
             "status": "blank",
             "rows": out,
+            "advance": hook,
             "message": ("%d lead ka status blank ho gaya - dobara calling ho "
                         "sakti hai." % (len(out) - len(_bad))),
         })
+    if st not in ops.ALL_STATUSES:
+        return jsonify({"ok": False,
+                        "error": "unsupported lead status: %s" % st}), 400
     # bulk status set (file 1 baar read/write - speed)
     r = ops.set_status_bulk(ids, st, outcome=p.get("outcome") or "",
                              by=by, name=p.get("name") or "",
                              note=p.get("note") or "", admin=True)
     out = r.get("rows") or []
     # delivered hua to pincode-wise DP assignment + bridge numbers
-    hook = advance.on_status_changed(ids, st, by="admin")
+    hook = advance.on_status_changed(ids, st, by="admin", actor_role="admin")
     return jsonify({"ok": True, "updated": len(out), "status": st,
                     "rows": out, "advance": hook})
 
@@ -4984,6 +4999,46 @@ def _safe_next(nxt):
     return n
 
 
+def _app_role_error(user, allowed_roles):
+    """Route-specific role check for app endpoints.
+
+    ``/api/app/submit`` is a telecaller action, while status/delivery are
+    delivery-boy actions.  A user with role ``both`` may use both; a
+    single-role account must not be able to write the other side's
+    assignment (e.g. a TC becoming a DP by submitting ``busy``).
+    """
+    role = str((user or {}).get("role") or "").strip().lower()
+    if role in (allowed_roles or ()):
+        return None
+    return jsonify({"ok": False,
+                    "error": "this account is not allowed to use this action"}), 403
+
+
+def _app_terminal_error(sid, next_status):
+    """Terminal lead ko app se non-terminal status me badalne se rok do."""
+    try:
+        current = (ops.get_status(sid) or {}).get("status") or ""
+    except Exception:
+        current = ""
+    current = str(current or "").strip().lower()
+    # The POD/delivery store is a second authoritative terminal source for
+    # OLD deliveries that predate the ops status map.  An explicit current
+    # ops status, however, wins: an admin may deliberately reopen a
+    # delivered/cancelled/RTO lead by setting ``lead`` / ``busy`` / etc.
+    if not current:
+        try:
+            from core import delivery
+            dstat = str((delivery.get(sid) or {}).get("status") or "").lower()
+            if dstat == delivery.STATUS_DELIVERED:
+                current = delivery.STATUS_DELIVERED
+        except Exception:
+            pass
+    if ops.terminal_conflict(current, next_status):
+        return jsonify({"ok": False,
+                        "error": "this lead is already in a terminal status"}), 409
+    return None
+
+
 def _app_can_act(user, sid):
     """Is user ko ye tracking ID handle karne ka haq hai?
 
@@ -5013,6 +5068,13 @@ def _app_can_act(user, sid):
     except Exception:
         a = {}
     rec = a.get(sid) or {}
+    # Excluded shipments app queue me wapas nahi aa sakte.  In par status
+    # update / retry bhi allow nahi hoga.
+    try:
+        if store.is_shipment_excluded(sid):
+            return False, "this shipment is excluded from active queues"
+    except Exception:
+        return False, "shipment exclusion could not be verified"
     if role in ("tc", "both") and str(rec.get("tc") or "") == mob:
         return True, ""
     if role in ("dp", "both"):
@@ -5414,18 +5476,19 @@ def api_app_update_remove():
 
 
 def _tc_lead_is_fresh(row, sm):
-    """Lead pehle se call / status ho chuki hai?
+    """Lead calling queue me wapas aa sakti hai?
 
-    Telecaller ke flow me har lead SIRF EK baar dikhni chahiye. Jaise hi
-    status change hota hai, lead queue se hat jaati hai aur agla lead
-    aata hai. Sirf callback-due leads dobara dikhti hain (customer ne
-    bola hai ki dobara call karo).
+    Normal rule: status set hone ke baad lead ek hi baar dikhti hai.
+    Retry rule (11-Dec): ``lead`` / ``busy`` / ``not_delivered`` par Wahi
+    lead dobara call queue me aati hai jab tak team use cancel / deliver
+    nahi karti ya shipment exclusion apply nahi hoti. Callback-due lead
+    hamesha retryable hai.
     """
     if row.get("callback_due"):
         return True
     sid = row.get("tracking_id") or ""
     stt = (sm.get(sid) or {}).get("status") or ""
-    return (not stt) or stt == ops.STATUS_PENDING
+    return (not stt) or stt in ops.RETRY_STATUSES
 
 
 def _tc_lead_rows(mobile, status_map=None, calls_map=None, fresh_only=False):
@@ -5451,10 +5514,10 @@ def _tc_lead_rows(mobile, status_map=None, calls_map=None, fresh_only=False):
     for sid, rec in a.items():
         if rec.get("tc") != mobile:
             continue
-        if store.is_excluded(sid):
+        if store.is_shipment_excluded(sid):
             continue
         stt = (sm.get(sid) or {}).get("status") or ""
-        if stt in (ops.STATUS_DELIVERED, ops.STATUS_CANCELLED):
+        if stt in ops.TERMINAL_STATUSES:
             continue
         row = _lead_row(sid, None, rec, mem, sm, cm, bm)
         cb = due_cb.get(sid)
@@ -5465,11 +5528,17 @@ def _tc_lead_rows(mobile, status_map=None, calls_map=None, fresh_only=False):
             row["callback_note"] = cb.get("note") or ""
         rows.append(row)
     route = {m: i for i, m in enumerate(dpareas.dp_order())}
-    rows.sort(key=lambda r: (0 if r.get("callback_due") else 1,
-                             r["calls"],
-                             route.get(r.get("dp") or "", 9999),
-                             str(r.get("pincode") or ""),
-                             str(r["tracking_id"])))
+    rows.sort(key=lambda r: (
+        0 if r.get("callback_due") else 1,
+        # A lead explicitly waiting for a retry (BUSY / not-delivered /
+        # reopened LEAD) should be visible before untouched fresh leads.
+        0 if str(r.get("lead_status") or "").lower() in (
+            ops.STATUS_BUSY, ops.STATUS_NOT_DELIVERED,
+            ops.STATUS_LEAD) else 1,
+        r["calls"],
+        route.get(r.get("dp") or "", 9999),
+        str(r.get("pincode") or ""),
+        str(r["tracking_id"])))
     total_all = len(rows)
     if fresh_only:
         rows = [r for r in rows if _tc_lead_is_fresh(r, sm)]
@@ -5524,9 +5593,9 @@ def api_app_leads():
                         and sid not in my_assigned:
                     continue
                 stt = (sm.get(sid) or {}).get("status") or ""
-                if stt in (ops.STATUS_DELIVERED, ops.STATUS_CANCELLED):
+                if stt in ops.TERMINAL_STATUSES:
                     continue
-                if store.is_excluded(sid):
+                if store.is_shipment_excluded(sid):
                     continue
                 area_total += 1
         except Exception:
@@ -5541,9 +5610,9 @@ def api_app_leads():
                 if sid not in my_assigned:
                     continue
                 stt = (sm.get(sid) or {}).get("status") or ""
-                if stt in (ops.STATUS_DELIVERED, ops.STATUS_CANCELLED):
+                if stt in ops.TERMINAL_STATUSES:
                     continue
-                if store.is_excluded(sid):
+                if store.is_shipment_excluded(sid):
                     continue
                 rows.append(_lead_row(sid, s, a.get(sid), mem, sm, cm, bm))
             # delivery boy ke area ke pincodes ke order me parcels
@@ -5589,6 +5658,12 @@ def api_app_submit():
     u, err = _app_guard()
     if err:
         return err
+    role_err = _app_role_error(u, ("tc", "both"))
+    if role_err:
+        return role_err
+    # Route ownership is checked below.  Actor role is derived from the
+    # authenticated account, not hard-coded, so a TC account can never
+    # overwrite a delivery-boy assignment merely by calling this route.
     p = request.get_json(silent=True) or {}
     sid = _txt(p.get("tracking_id") or p.get("shipment_id"))
     if not sid:
@@ -5599,14 +5674,21 @@ def api_app_submit():
         return jsonify({"ok": False, "error": why}), 403
     outcome = _txt(p.get("outcome")).lower()
     if outcome and outcome not in ops.OUTCOMES:
-        outcome = ""
+        return jsonify({"ok": False,
+                        "error": "unsupported outcome: %s" % outcome}), 400
     if not outcome:
         outcome = ops.STATUS_CALLED
-    status = {"delivered": ops.STATUS_DELIVERED,
+    status = {"called": ops.STATUS_CALLED,
+              "delivered": ops.STATUS_DELIVERED,
               "confirmed": ops.STATUS_CONFIRMED,
               "not_delivered": ops.STATUS_NOT_DELIVERED,
+              "busy": ops.STATUS_BUSY,
+              "lead": ops.STATUS_LEAD,
               "cancelled": ops.STATUS_CANCELLED,
               "rto": ops.STATUS_RTO}.get(outcome, ops.STATUS_CALLED)
+    terminal_err = _app_terminal_error(sid, status)
+    if terminal_err:
+        return terminal_err
     ops.log_call(sid, by=u.get("mobile"), name=u.get("name") or "",
                  feedback=_txt(p.get("feedback")),
                  customer_mobile=_txt(p.get("customer_mobile")),
@@ -5619,7 +5701,10 @@ def api_app_submit():
 
     # delivered hua to pincode-wise DP assignment + bridge numbers
     # ⚠️ (10-Dec) pincode change check bhi har status change par chalta hai
-    hook = advance.on_status_changed([sid], status, by=u.get("mobile") or "tc")
+    actor_role = ("tc" if str(u.get("role") or "").lower() in ("tc", "both")
+                  else "")
+    hook = advance.on_status_changed([sid], status, by=u.get("mobile") or "tc",
+                                     actor_role=actor_role)
 
     # next lead auto-load (sirf fresh lead - jis par status nahi badla)
     a = leads.assignments()
@@ -5630,11 +5715,21 @@ def api_app_submit():
     nxt = None
     _rows, _total, _ncb = _tc_lead_rows(u.get("mobile"), sm, cm,
                                         fresh_only=True)
-    for _r in _rows:
-        if _r.get("tracking_id") == sid:
-            continue
-        nxt = _r
-        break
+    # Retry outcomes re-open the SAME tracking ID.  The app should keep
+    # working on that lead (BUSY / not-delivered), rather than silently
+    # moving to an unrelated fresh lead.
+    if status in (ops.STATUS_BUSY, ops.STATUS_NOT_DELIVERED,
+                  ops.STATUS_LEAD):
+        for _r in _rows:
+            if _r.get("tracking_id") == sid:
+                nxt = _r
+                break
+    if nxt is None:
+        for _r in _rows:
+            if _r.get("tracking_id") == sid:
+                continue
+            nxt = _r
+            break
     return jsonify({"ok": True, "tracking_id": sid, "status": status,
                     "outcome": outcome, "next": nxt,
                     "remaining": len(_rows),
@@ -5647,6 +5742,12 @@ def api_app_status():
     u, err = _app_guard()
     if err:
         return err
+    role_err = _app_role_error(u, ("dp", "both"))
+    if role_err:
+        return role_err
+    # Route ownership is checked below.  Actor role is derived from the
+    # authenticated account, not hard-coded, so a TC account can never
+    # overwrite a delivery-boy assignment merely by calling this route.
     p = request.get_json(silent=True) or {}
     sid = _txt(p.get("tracking_id") or p.get("shipment_id"))
     if not sid:
@@ -5656,25 +5757,48 @@ def api_app_status():
     if not allowed:
         return jsonify({"ok": False, "error": why}), 403
     st = _txt(p.get("status") or ops.STATUS_DELIVERED).lower()
-    if st not in ALL_STATUS_ALLOWED:
-        st = ops.STATUS_DELIVERED
-    ops.set_status(sid, st, outcome=_txt(p.get("outcome")) or st,
+    if st not in APP_STATUS_ALLOWED:
+        return jsonify({"ok": False,
+                        "error": "unsupported status: %s" % st}), 400
+    raw_outcome = _txt(p.get("outcome")).lower()
+    if raw_outcome and raw_outcome not in ops.OUTCOMES:
+        return jsonify({"ok": False,
+                        "error": "unsupported outcome: %s" % raw_outcome}), 400
+    # Outcome is optional.  For statuses that are not a feedback outcome
+    # (pending/called), keep it empty rather than coercing an unsupported
+    # value into the record.
+    outcome = raw_outcome or (st if st in ops.OUTCOMES else "")
+    terminal_err = _app_terminal_error(sid, st)
+    if terminal_err:
+        return terminal_err
+    ops.set_status(sid, st, outcome=outcome,
                    by=u.get("mobile"), name=u.get("name") or "",
                    note=_txt(p.get("note")))
     if p.get("feedback"):
         ops.log_call(sid, by=u.get("mobile"), name=u.get("name") or "",
-                     feedback=_txt(p.get("feedback")), outcome=st)
+                     feedback=_txt(p.get("feedback")), outcome=outcome)
     ops.touch(u.get("mobile"), state="working", current_lead=sid)
     # delivered hua to pincode-wise DP assignment + bridge numbers
-    hook = advance.on_status_changed([sid], st, by=u.get("mobile") or "dp")
+    actor_role = ("dp" if str(u.get("role") or "").lower() in ("dp", "both")
+                  else "")
+    hook = advance.on_status_changed([sid], st, by=u.get("mobile") or "dp",
+                                     actor_role=actor_role)
     return jsonify({"ok": True, "tracking_id": sid, "status": st,
                     "advance": hook})
 
 
-ALL_STATUS_ALLOWED = (ops.STATUS_DELIVERED, ops.STATUS_NOT_DELIVERED,
-                       ops.STATUS_CANCELLED, ops.STATUS_RTO,
-                       ops.STATUS_CALLED, ops.STATUS_PENDING,
-                       ops.STATUS_CONFIRMED)
+# Statuses that the mobile status endpoint accepts.  This is an explicit
+# allow-list rather than every internal ops status, so a typo cannot be
+# silently coerced to ``delivered``.
+APP_STATUS_ALLOWED = (
+    ops.STATUS_DELIVERED, ops.STATUS_NOT_DELIVERED,
+    ops.STATUS_CANCELLED, ops.STATUS_RTO, ops.STATUS_BUSY,
+    ops.STATUS_CONFIRMED, ops.STATUS_LEAD, ops.STATUS_PENDING,
+    ops.STATUS_CALLED,
+)
+
+# Backward-compatible name used by older imports/tests.
+ALL_STATUS_ALLOWED = APP_STATUS_ALLOWED
 
 
 @app.route("/api/app/hubs")
@@ -5801,6 +5925,8 @@ def api_assignments():
     mem = {m["mobile"]: m for m in leads.team()}
     rows = []
     for sid, rec in a.items():
+        # Admin assignment/history view. Keep terminal status exclusions
+        # visible here; mobile queues apply the comprehensive rule.
         if store.is_excluded(sid):
             continue
         s = store.get_full(sid) or {}
@@ -5841,6 +5967,7 @@ def api_leads():
     store.load()
     a = leads.assignments()
     mem = {m["mobile"]: m for m in leads.team()}
+    sm = ops.status_map() or {}
     rows = []
     for s in store.all_shipments():
         sid = s.get("shipment_id")
@@ -5855,6 +5982,7 @@ def api_leads():
             "cod": s.get("total_price"),
             "status": s.get("status"),
             "status_group": s.get("status_group"),
+            "lead_status": (sm.get(sid) or {}).get("status") or "",
             "bag_id": s.get("bag_id"),
             "dp": dp, "dp_name": (mem.get(dp) or {}).get("name", dp),
             "tc": tc, "tc_name": (mem.get(tc) or {}).get("name", tc),
@@ -5864,6 +5992,10 @@ def api_leads():
     rows = _filter_rows(rows, ("shipment_id", "item", "hub", "pincode",
                                "bag_id", "dp", "dp_name", "tc", "tc_name",
                                "status", "status_group"))
+    # Terminal app statuses never belong to the active leads board.
+    rows = [r for r in rows
+            if str(r.get("lead_status") or "").lower()
+            not in ops.TERMINAL_STATUSES]
     # ── (11-Dec) "Hide delivered + cancelled" button ─────────────────────
     rows = _report_filters(rows, who_fields=(), outcome_fields=(),
                            at_fields=())
@@ -5886,6 +6018,25 @@ def api_assign():
     ids = [str(i).strip() for i in ids if str(i).strip()]
     if not ids:
         return jsonify({"ok": False, "error": "Tracking IDs are required"}), 400
+    # Excluded shipments ko manual assignment se bhi block karo.  In par
+    # sirf assignment nahi, balki retry queue me wapas jaana bhi forbidden
+    # hai.
+    excluded_ids = []
+    allowed_ids = []
+    for _sid in ids:
+        try:
+            hidden = bool(store.is_shipment_excluded(_sid))
+        except Exception:
+            hidden = True
+        if hidden:
+            excluded_ids.append(_sid)
+        else:
+            allowed_ids.append(_sid)
+    ids = allowed_ids
+    if not ids:
+        return jsonify({"ok": False, "assigned": 0,
+                        "error": "Selected shipments are excluded",
+                        "excluded": excluded_ids}), 400
     dp = p.get("dp")
     tc = p.get("tc")
     if dp is None and tc is None:
@@ -5935,7 +6086,8 @@ def api_assign():
                     "stock_blocked": len(blocked),
                     "stock_blocked_by": blocked_by,
                     "stock_unassigned": stock_unassigned,
-                    "stock_blocked_sample": blocked[:10]})
+                    "stock_blocked_sample": blocked[:10],
+                    "excluded": excluded_ids})
 
 
 @app.route("/api/unassign", methods=["POST"])
@@ -6695,6 +6847,12 @@ def api_app_delivery():
     u, err = _app_guard()
     if err:
         return err
+    role_err = _app_role_error(u, ("dp", "both"))
+    if role_err:
+        return role_err
+    # Route ownership is checked below.  Actor role is derived from the
+    # authenticated account, not hard-coded, so a TC account can never
+    # overwrite a delivery-boy assignment merely by calling this route.
     p = request.get_json(silent=True) or {}
     sid = _txt(p.get("tracking_id") or p.get("shipment_id"))
     if not sid:
@@ -6705,6 +6863,14 @@ def api_app_delivery():
     if not allowed:
         return jsonify({"ok": False, "error": why}), 403
     st = _txt(p.get("status") or "delivered").lower()
+    if st not in ("delivered", "failed"):
+        return jsonify({"ok": False,
+                        "error": "unsupported delivery status: %s" % st}), 400
+    next_status = (ops.STATUS_NOT_DELIVERED if st == "failed"
+                   else ops.STATUS_DELIVERED)
+    terminal_err = _app_terminal_error(sid, next_status)
+    if terminal_err:
+        return terminal_err
     photos = p.get("photos") or []
     if isinstance(photos, str):
         photos = [photos]
@@ -6742,9 +6908,11 @@ def api_app_delivery():
         out["status"] = ops.STATUS_DELIVERED
     ops.touch(u.get("mobile"), state="working", current_lead=sid)
     try:
-        out["advance"] = advance.on_status_changed([sid], out.get("status") or
-                                                   ops.STATUS_DELIVERED,
-                                                   by=u.get("mobile") or "dp")
+        actor_role = ("dp" if str(u.get("role") or "").lower() in ("dp", "both")
+                      else "")
+        out["advance"] = advance.on_status_changed(
+            [sid], out.get("status") or ops.STATUS_DELIVERED,
+            by=u.get("mobile") or "dp", actor_role=actor_role)
     except Exception:
         out["advance"] = {}
     return jsonify(out)
@@ -6756,6 +6924,9 @@ def api_app_delivery_one(sid):
     u, err = _app_guard()
     if err:
         return err
+    role_err = _app_role_error(u, ("dp", "both"))
+    if role_err:
+        return role_err
     # ⚠️ (09-Dec) SECURITY: COD amount kisi bhi parcel ka nahi padh sakta.
     allowed, why = _app_can_act(u, sid)
     if not allowed:

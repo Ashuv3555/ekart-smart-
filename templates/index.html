@@ -1624,8 +1624,10 @@
           <b style="font-size:13px">Change lead status:</b>
           <select class="sel" id="repStatusSel" style="max-width:220px">
             <option value="">— status choose karo —</option>
+            <option value="lead">Lead — retry + reassign</option>
             <option value="pending">Pending</option>
             <option value="called">Called</option>
+            <option value="busy">Busy — same lead retry</option>
             <option value="confirmed">Confirmed</option>
             <option value="delivered">Delivered</option>
             <option value="not_delivered">Not Delivered</option>
@@ -1650,7 +1652,9 @@
           <b style="font-size:13px">Advanced filter:</b>
           <select class="sel" id="repFilterOutcome" style="max-width:190px">
             <option value="">— status / outcome —</option>
+            <option value="lead">Lead</option>
             <option value="called">Called</option>
+            <option value="busy">Busy</option>
             <option value="confirmed">Confirmed</option>
             <option value="delivered">Delivered</option>
             <option value="not_delivered">Not Delivered</option>

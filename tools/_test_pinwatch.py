@@ -193,8 +193,8 @@ ok("cancelled status par pincode_check aaya",
 ok("cancelled status par DP hat gaya",
    not (leads.assignments().get("PW_OUT_AREA") or {}).get("dp"),
    leads.assignments().get("PW_OUT_AREA"))
-ok("non-delivered status me 'skipped' bhi hai",
-   (hook or {}).get("skipped") == "not a delivered status", hook)
+ok("non-assignment status me 'skipped' bhi hai",
+   (hook or {}).get("skipped") == "not an assignment status", hook)
 
 # ═════════════════════════════════ 4) auto_assign - baseline store
 print("\n=== 4) auto_assign - pincode baseline ===")

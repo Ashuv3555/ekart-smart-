@@ -606,6 +606,50 @@ def is_excluded(shipment_id, prefixes=None, pos4=None):
     return _match_id(shipment_id, prefixes, pos4)
 
 
+def is_shipment_excluded(shipment_id):
+    """Full shipment exclusion check (ID + STATUS/RTO rules).
+
+    ``is_excluded()`` sirf tracking-ID prefix / 4th-character rules cover
+    karta hai. Assignment aur app queues ke liye STATUS/RTO exclusion bhi
+    matter karta hai, isliye un paths me ye helper use hota hai.
+
+    ⚠️ Status/RTO verdict side-table se nahi, CURRENT shipment row se
+       nikala jaata hai. Side table rebuild ke dauran stale ho sakti hai
+       (ya rules change hone par purani ho sakti hai) - assignment path me
+       stale verdict se hidden shipment assign ho jaati thi. Row-level
+       ``core.rules.shipment_visible()`` single source of truth hai.
+    """
+    sid = str(shipment_id or "").strip()
+    if not sid:
+        return True
+    if is_excluded(sid):
+        return True
+
+    # No status/RTO rule: ID rules decide the result.
+    if not (excluded_statuses() or exclude_rto()):
+        return False
+
+    # Read the authoritative shipment row.  A missing row is not an
+    # exclusion (IDs can be queued before their shipment has arrived),
+    # but a database/read failure must fail closed for assignment paths.
+    try:
+        conn = sq.connect(sq.DB_FILE)
+        row = conn.execute(
+            "SELECT row_json FROM shipments WHERE shipment_id=? COLLATE NOCASE",
+            (sid,)).fetchone()
+        if not row:
+            return False
+        rec = json.loads(row[0]) if isinstance(row[0], str) else (row[0] or {})
+        if not isinstance(rec, dict):
+            return True
+        rec.setdefault("shipment_id", sid)
+        return not rules.shipment_visible(rec)
+    except Exception:
+        # Fail closed: an unknown exclusion result must never allow an
+        # assignment to slip through.
+        return True
+
+
 def exclude_hidden(rows, key="shipment_id"):
     """Rows list se excluded tracking IDs hata do."""
     prefixes, pos4 = exclusion_rules()
@@ -984,6 +1028,10 @@ def clear_cache():
     """Data change ke baad cache khaali karo."""
     _cache["sig"] = None
     _cache["entries"] = {}
+    # bags.json merge_bags() se bahar se update ho sakta hai; stale bag
+    # metadata ko next load() tak retain mat karo.
+    _state["bags"] = []
+    _state["bag_index"] = {}
 
 
 _BREAKDOWN = {"value": None, "at": 0.0, "running": False, "error": ""}

@@ -34,10 +34,10 @@ import threading
 import time
 
 try:
-    from core import paths, leads, bulkbags
+    from core import bagdata, paths, leads, bulkbags, sq
     from core import isttime
 except ImportError:                     # direct module import
-    from . import paths, leads, bulkbags  # type: ignore
+    from . import bagdata, paths, leads, bulkbags, sq  # type: ignore
     from . import isttime  # type: ignore
 
 PRIVATE_DIR = paths.PRIVATE_DIR
@@ -108,37 +108,69 @@ def _hub_key(hub, ids):
 # USER RULE (10-Dec): "jo IDs se shipment aa gyi hai vo bag IDs auto skip
 # karni hai, pr jinse nahi aaya hai vo vapis check ho".
 #
-# Source: local bag dataset (bags.json / DB) - jis bag record me
-# shipment_ids hain, us bag ki shipments aa chuki hain -> dobara TMS pe
-# check karne ki zaroorat nahi. Jin bag IDs ka record hi nahi hai ya
-# shipment_ids empty hain, unhe hi dobara check kiya jata hai.
-_SHIP_CACHE = {"at": 0.0, "ids": set()}
+# Source: local bag dataset (bags.json / DB) + actual SQLite shipments rows.
+# Bag metadata me shipment_ids list hona PROOF nahi hai - skip tabhi hoga
+# jab linked shipment ID ka actual row `shipments` table me exist kare.
+_SHIP_CACHE = {"at": 0.0, "ids": set(), "sig": None, "bags_mtime": None}
 SHIP_TTL = 60.0
 
 
 def shipped_bag_ids(force=False):
-    """Bag IDs jinse shipments aa chuki hain (upper-case set)."""
+    """Bag IDs jinse ACTUAL shipment rows aa chuki hain (upper-case set)."""
     now = time.time()
-    if (not force and _SHIP_CACHE["ids"]
+    bags_path = os.path.join(paths.DATA_DIR, "bags.json")
+    try:
+        bags_mtime = os.path.getmtime(bags_path)
+    except Exception:
+        bags_mtime = None
+    try:
+        data_ver = sq.data_version()
+    except Exception:
+        data_ver = -1
+    sig = (data_ver, bags_mtime)
+    if (not force and _SHIP_CACHE.get("sig") == sig
             and (now - _SHIP_CACHE["at"]) < SHIP_TTL):
         return _SHIP_CACHE["ids"]
     out = set()
     try:
         from core import store
-        store.load()
+        # bags.json externally merge hota hai; in-process state stale ho
+        # sakta hai. File mtime change hui ho to metadata reload karo.
+        if bags_mtime is not None and \
+                _SHIP_CACHE.get("bags_mtime") not in (None, bags_mtime):
+            store.load(force=True)
+        else:
+            store.load()
         bags, _idx = store.bag_dataset()
+
+        # Shipment ID -> linked bag IDs. Original + upper-case key dono
+        # rakhte hain taaki mixed-case bag metadata bhi match ho sake.
+        sid_to_bags = {}
         for b in (bags or []):
             if not isinstance(b, dict):
                 continue
             bid = str(b.get("bag_tracking_id") or b.get("bag_id") or "").strip()
             if not bid:
                 continue
-            if b.get("shipment_ids"):
-                out.add(bid.upper())
+            for raw_sid in bagdata.shipment_ids(b):
+                sid = str(raw_sid or "").strip()
+                if not sid:
+                    continue
+                sid_to_bags.setdefault(sid, []).append(bid.upper())
+                sid_to_bags.setdefault(sid.upper(), []).append(bid.upper())
+
+        # Sirf SQLite shipments table me maujood rows count honge.
+        present = set(sq.shipment_ids_in_ci(sid_to_bags.keys()))
+        for sid in present:
+            out.update(sid_to_bags.get(sid) or [])
+            out.update(sid_to_bags.get(str(sid).upper()) or [])
     except Exception:
-        pass
+        # Verification failure => safe fail-open: kisi bag ko skip mat karo.
+        out = set()
     _SHIP_CACHE["ids"] = out
     _SHIP_CACHE["at"] = now
+    _SHIP_CACHE["sig"] = sig
+    _SHIP_CACHE["bags_mtime"] = bags_mtime
     return out
 
 
@@ -380,10 +412,10 @@ def start(with_shipments=True, with_detail=False, timeout=25):
 
     ⚠️ USER RULE (10-Dec): "jo IDs se shipment aa gyi hai vo bag IDs auto
     skip karni hai, pr jinse nahi aaya hai vo vapis check ho".
-    => Jo bag IDs ki shipments aa chuki hain (local bag dataset me
-       shipment_ids hain) unhe SKIP kar dete hain - dobara TMS pe nahi
-       bhejte. Sirf jinke liye shipments nahi aayi, unhi ko check karte
-       hain.
+    => Jo bag IDs ke linked shipments ke ACTUAL rows local shipment store
+       me hain, unhe SKIP kar dete hain. Sirf metadata me shipment_ids
+       hone par skip nahi hota - actual row na ho to bag dobara check hota
+       hai.
     """
     res = _refresh_now(timeout=timeout)
     if not res.get("ok"):

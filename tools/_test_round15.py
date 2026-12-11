@@ -63,7 +63,9 @@ section("1) bagscreator - shipped bag IDs AUTO SKIP")
 _fake_bags = {
     "bags": [
         {"bag_tracking_id": "EDELDBR-2180105", "shipment_ids": ["SHP001", "SHP002"]},
-        {"bag_tracking_id": "EDELDBR-2180106", "shipment_ids": []},
+        # Metadata-only bag: shipment_ids hone par bhi actual shipments row
+        # nahi hai, isliye ise skip NAHI karna chahiye.
+        {"bag_tracking_id": "EDELDBR-2180106", "shipment_ids": ["SHP_META_ONLY"]},
         {"bag_tracking_id": "EDRKDEL-363749", "shipment_ids": ["SHP003"]},
     ],
     "index": {"SHP001": ["EDELDBR-2180105"]},
@@ -72,7 +74,14 @@ with io.open(os.path.join(os.environ["EKART_DATA_DIR"], "bags.json"),
              "w", encoding="utf-8") as _f:
     json.dump(_fake_bags, _f)
 
-from core import bagscreator  # noqa: E402
+from core import bagscreator, ingest  # noqa: E402
+
+# Bags Creator ka skip decision ACTUAL shipment rows par based hai, sirf
+# bags.json metadata par nahi.
+ingest.merge_shipments({
+    "SHP001": {"shipment_id": "SHP001", "status": "In_Transit"},
+    "SHP003": {"shipment_id": "SHP003", "status": "In_Transit"},
+}, os.environ["EKART_DATA_DIR"])
 
 shipped = bagscreator.shipped_bag_ids(force=True)
 ok("shipped_bag_ids: sirf shipment wale bags", shipped == {"EDELDBR-2180105", "EDRKDEL-363749"},
@@ -611,10 +620,14 @@ ok("leads: outcome filter (khaali fields) sab rows rakhta hai",
 # ── TC fresh queue: blank lead dobara callable ───────────────────────────
 import app as _app_mod                 # noqa: E402
 ops.set_status("R15TCFRESH", status="not_delivered", by="1234567891")
-ok("TC queue: status ke saath lead fresh NAHI hai",
+ok("TC queue: retry status ke saath lead SAME-ID fresh hai",
+   _app_mod._tc_lead_is_fresh({"tracking_id": "R15TCFRESH"},
+                              ops.status_map()) is True)
+ops.set_status("R15TCFRESH", status="delivered", by="1234567891")
+ok("TC queue: terminal lead fresh NAHI hai",
    _app_mod._tc_lead_is_fresh({"tracking_id": "R15TCFRESH"},
                               ops.status_map()) is False)
-ops.clear_status("R15TCFRESH", by="admin1", admin=True)
+ops.clear_status("R15TCFRESH", by="admin1", admin=True, force=True)
 ok("TC queue: blank ke baad lead FRESH hai (dobara call ho sakti hai)",
    _app_mod._tc_lead_is_fresh({"tracking_id": "R15TCFRESH"},
                               ops.status_map()) is True)
