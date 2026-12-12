@@ -1675,4 +1675,16 @@ def resume_if_needed():
                 return {"ok": True, "skipped": True, "relay": "down"}
         except Exception:
             return {"ok": True, "skipped": True, "relay": "down"}
+        # ⚠️ (12-Dec round-27) VPN WORKER offline hai to NAYA job mat banao.
+        #    Pehle har 5-min cycle par `resume()` chalta tha -> naya
+        #    job_id + naya thread + 1375-ID ka recheck round RESTART
+        #    (job list spam, zyada load, aur worker wapas aane par
+        #    turant dobara poora round chalta). Ab worker check pehle.
+        try:
+            w = tms.worker_online()
+        except Exception:
+            w = {}
+        if not (w or {}).get("ok"):
+            print("[BULKBAGS] VPN worker offline - resume nahi kiya", flush=True)
+            return {"ok": True, "skipped": True, "worker": "offline"}
     return resume()

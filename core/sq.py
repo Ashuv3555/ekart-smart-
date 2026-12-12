@@ -1424,10 +1424,20 @@ def query_shipments(where="", params=(), order="shipment_id ASC",
         sql += " LIMIT -1"
     else:
         sql += " LIMIT ?"
-        params.append(max(0, int(limit)))
+        # ⚠️ (12-Dec round-27) DEFENSIVE: limit/offset kabhi bhi raw int
+        #    se parse na ho (non-numeric -> ValueError -> HTTP 500).
+        try:
+            _lim = max(0, int(limit))
+        except Exception:
+            _lim = 0
+        params.append(_lim)
     if offset:
         sql += " OFFSET ?"
-        params.append(max(0, int(offset)))
+        try:
+            _off = max(0, int(offset))
+        except Exception:
+            _off = 0
+        params.append(_off)
     try:
         cur = conn.execute(sql, params)
     except Exception:

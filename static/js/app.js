@@ -3870,19 +3870,6 @@ function wireAreaEvents() {
   });
 }
 
-async function loadAreas() {
-  try {
-    const r = await api('/api/routes');
-    ROUTE_AREAS = (r.areas && r.areas.areas) || [];
-    ROUTES_LAST = r;
-    renderAreas();
-    renderRouteDps(r);
-  } catch (e) {
-    const list = $('#rtAreaList');
-    if (list) list.innerHTML = `<li class="dim pad">${esc(e.message)}</li>`;
-  }
-}
-
 /* ── TEAM MEMBERS (delivery boys + telecallers) ─────────────────────────
    Apna section (Team Members). Har member ke liye:
      · app login banao (connected to the app)

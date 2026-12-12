@@ -539,7 +539,8 @@ def api_shipments():
         attempts=a.get("attempts"), days=a.get("days"),
         from_date=a.get("from"), to_date=a.get("to"),
         sort=a.get("sort", "shipment_id"), order=a.get("order", "asc"),
-        page=a.get("page", 1), per_page=a.get("per_page", 50),
+        page=_clamp_page(a.get("page")),
+        per_page=_clamp_per_page(a.get("per_page")),
         show_hidden=show_hidden)
     r["show_hidden"] = show_hidden
     r["exclusion"] = _exclusion_breakdown()
@@ -656,6 +657,26 @@ def _int(v, default=0):
         return int(v)
     except Exception:
         return default
+
+
+def _clamp_per_page(v, default=50, max_per=500):
+    """`per_page` query param - safe + bounded.
+
+    ⚠️ (12-Dec round-27) BUG FIX: pehle raw `per_page` store.query() me
+    jaata tha -> `per_page=abc` par ValueError -> HTTP 500 (har list
+    view pe). Aur `per_page=0` ka matlab tha "UNLIMITED" (poora table
+    dump - 1205 rows = 1.5 MB; bade dataset par 100 MB+ -> RAM/timeout
+    DoS). Ab: invalid ya <=0 -> default, >max -> max.
+    """
+    n = _int(v, default)
+    if n <= 0:
+        return default
+    return max(1, min(n, max_per))
+
+
+def _clamp_page(v, default=1):
+    """`page` query param - safe + >= 1."""
+    return max(1, _int(v, default))
 
 
 def _row_text(r, fields):
@@ -1542,7 +1563,7 @@ def api_orphan_shipments():
     """
     from core import sq as _sq
     try:
-        limit = int(request.args.get("limit") or 200)
+        limit = _int(request.args.get("limit"), 200)
     except Exception:
         limit = 200
     limit = max(1, min(limit, 5000))
@@ -1723,7 +1744,8 @@ def api_items():
         hub=a.getlist("hub"), stype=a.getlist("type"),
         order=a.get("sort"), order_id=a.get("order_id"),
         shipment_id=a.get("shipment_id"),
-        page=a.get("page", 1), per_page=a.get("per_page", 50))
+        page=_clamp_page(a.get("page")),
+        per_page=_clamp_per_page(a.get("per_page")))
     return jsonify(r)
 
 
@@ -2366,7 +2388,7 @@ def api_logs():
     ⚡ sab kuch RAM ka bounded buffer se (DB scan NAHI) - isliye ye
     crores of rows par bhi 100 ms se kam me jawab deta hai.
     """
-    lim = int(request.args.get("limit") or 80)
+    lim = _int(request.args.get("limit"), 80)
     lim = max(10, min(lim, 300))
     st = actlog.server_status()
     # running jobs (memory)
@@ -3037,7 +3059,7 @@ def api_our_areas_apply():
 def api_calls_recent():
     """Latest calls - dashboard ke live call-log card ke liye."""
     try:
-        limit = int(request.args.get("limit") or 40)
+        limit = _int(request.args.get("limit"), 40)
     except Exception:
         limit = 40
     limit = max(1, min(limit, 300))
@@ -3782,7 +3804,7 @@ def api_labels_rows():
         dps.insert(0, dp)
     ids = [x.strip() for x in (a.get("ids") or "").split(",") if x.strip()]
     try:
-        limit = int(a.get("limit") or 0)
+        limit = _int(a.get("limit"), 0)
     except Exception:
         limit = 0
     hub = (a.get("hub") or "").strip()
@@ -3842,7 +3864,7 @@ def api_labels_pdf():
         return jsonify({"ok": False,
                         "error": "Select a delivery boy first"}), 400
     try:
-        limit = int(a.get("limit") or 0)
+        limit = _int(a.get("limit"), 0)
     except Exception:
         limit = 0
     bridges = {}
@@ -3907,7 +3929,7 @@ def api_labels_zip():
         return jsonify({"ok": False,
                         "error": "Select at least one delivery boy"}), 400
     try:
-        limit = int(a.get("limit") or 0)
+        limit = _int(a.get("limit"), 0)
     except Exception:
         limit = 0
     bridges = {}
@@ -4794,16 +4816,16 @@ def api_team_changes():
     is list me nahi hai (wo alag hai).
     """
     try:
-        limit = int(request.args.get("limit") or 0)
+        limit = _int(request.args.get("limit"), 0)
     except Exception:
         limit = 0
     try:
-        per_page = int(request.args.get("per_page") or 50)
+        per_page = _int(request.args.get("per_page"), 50)
     except Exception:
         per_page = 50
     per_page = max(10, min(per_page, 500))
     try:
-        page = int(request.args.get("page") or 1)
+        page = _int(request.args.get("page"), 1)
     except Exception:
         page = 1
     page = max(1, page)
@@ -5044,12 +5066,12 @@ def api_advance_rows():
         return jsonify({"ok": False, "error": "no advance run yet",
                         "total": 0, "rows": []})
     try:
-        limit = int(request.args.get("limit", 500))
+        limit = _int(request.args.get("limit"), 500)
     except Exception:
         limit = 500
     limit = max(1, min(limit, 5000))
     try:
-        offset = int(request.args.get("offset", 0))
+        offset = _int(request.args.get("offset"), 0)
     except Exception:
         offset = 0
     out = advance.working_rows(run_id, pincode=request.args.get("pincode") or "",
@@ -5463,7 +5485,7 @@ def api_app_crashes():
     if err:
         return err
     try:
-        limit = int(request.args.get("limit", 50))
+        limit = _int(request.args.get("limit"), 50)
     except Exception:
         limit = 50
     app_name = (request.args.get("app") or "").strip()
@@ -5492,7 +5514,7 @@ def api_app_update():
     """
     app_key = (request.args.get("app") or "telecaller").strip().lower()
     try:
-        current = int(request.args.get("version_code") or 0)
+        current = _int(request.args.get("version_code"), 0)
     except Exception:
         current = 0
     return jsonify(appupdate.check(app_key, current))
@@ -5612,8 +5634,8 @@ def api_app_update_upload():
     if not upload_id or len(upload_id) > 64:
         upload_id = "%d_%s" % (int(time.time()), os.urandom(4).hex())
     try:
-        index = max(0, int(request.args.get("index") or 0))
-        total = max(1, int(request.args.get("total") or 1))
+        index = max(0, _int(request.args.get("index"), 0))
+        total = max(1, _int(request.args.get("total"), 1))
     except Exception:
         return jsonify({"ok": False, "error": "invalid chunk index"}), 400
     if index >= total:
@@ -5783,7 +5805,7 @@ def api_app_leads():
     role = u.get("role") or "tc"
     mob = u.get("mobile")
     try:
-        limit = int(request.args.get("limit", 1))
+        limit = _int(request.args.get("limit"), 1)
     except Exception:
         limit = 1
     # ⚠️ (09-Dec) cap 200 -> 1000: DP ke area me 580 parcels
@@ -6427,11 +6449,11 @@ def api_assignment_audit():
     """
     store.load()
     try:
-        days = int(request.args.get("days") or 7)
+        days = _int(request.args.get("days"), 7)
     except Exception:
         days = 7
     try:
-        limit = int(request.args.get("limit") or 100)
+        limit = _int(request.args.get("limit"), 100)
     except Exception:
         limit = 100
     aud = leads.assignment_audit(days=days)
@@ -6828,11 +6850,11 @@ def api_contact_missing():
        hain (Shipments view ke "Show excluded too" toggle jaisa).
     """
     try:
-        limit = int(request.args.get("limit", 100))
+        limit = _int(request.args.get("limit"), 100)
     except Exception:
         limit = 100
     try:
-        page = int(request.args.get("page", 1))
+        page = _int(request.args.get("page"), 1)
     except Exception:
         page = 1
     show_hidden = str(request.args.get("show_hidden", "")).lower() in (

@@ -930,15 +930,25 @@ def query(q=None, status=None, group=None, hub=None, tier=None,
         show_hidden=show_hidden)
 
     total = sq.shipment_count(wsql, args)
-    if int(per_page or 0) == 0:
+    # ⚠️ (12-Dec round-27) DEFENSIVE: per_page / page kabhi bhi raw int
+    #    se parse nahi hue (non-numeric value -> ValueError -> HTTP 500).
+    try:
+        _pp_raw = int(per_page or 0)
+    except Exception:
+        _pp_raw = 0
+    try:
+        _pg_raw = int(page or 1)
+    except Exception:
+        _pg_raw = 1
+    if _pp_raw == 0:
         # ⚠️ (09-Dec) `limit=0` pehle "no LIMIT" tha (poora table RAM
         #    me) - ab `limit=None` = unlimited (SQLite LIMIT -1).
         rows, _ = sq.query_shipments(wsql, args, order_sql, limit=None)
         fill_item_names(rows)
         return {"total": total, "page": 1, "per_page": total,
                 "pages": 1, "rows": rows}
-    per_page = max(1, min(int(per_page or 50), 500))
-    page = max(1, int(page or 1))
+    per_page = max(1, min(_pp_raw or 50, 500))
+    page = max(1, _pg_raw)
     start = (page - 1) * per_page
     rows, _ = sq.query_shipments(wsql, args, order_sql, limit=per_page,
                                  offset=start)

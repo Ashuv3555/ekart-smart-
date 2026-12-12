@@ -165,7 +165,12 @@ async function boot() {
   const role = ME.role || 'tc';
   if (role === 'dp' || role === 'both') { $('#dpPane').classList.remove('hidden'); }
   if (role === 'tc' || role === 'both') { $('#tcPane').classList.remove('hidden'); }
-  if (role === 'dp') { loadDP(); } else { loadLead(); }
+  // ⚠️ (12-Dec round-27) BUG FIX: pehle `if (role === 'dp') loadDP() else
+  //    loadLead()` tha - role "both" (telecaller + delivery boy) wale user
+  //    ka DP pane KHALI reh jaata tha (loadDP() kabhi call hi nahi hua -
+  //    table chhota, koi "Loading..." bhi nahi). Ab dono pane load hote hain.
+  if (role === 'dp' || role === 'both') { loadDP(); }
+  if (role === 'tc' || role === 'both') { loadLead(); }
   beat();
   setInterval(beat, 60000);
 }

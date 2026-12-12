@@ -406,10 +406,35 @@ ops.set_status("PODLEGACY", ops.STATUS_LEAD, by="admin")
 with flask_app.app_context():
     ok("explicit non-terminal ops status overrides an old POD terminal record",
        appmod._app_terminal_error("PODLEGACY", ops.STATUS_BUSY) is None)
-ops.clear_status("PODLEGACY", by="admin", admin=True, force=True)
+
+# ⚠️ (12-Dec round-27) STALE ASSERTION FIXED:
+#    round-25 me "force blank" ko EXPLICITLY "change to fresh" bana diya
+#    gaya tha (POD record bhi 'reopened' hota hai -> COD settlement se
+#    hat jata hai). Web UI ye user ko confirm-dialog me clearly warn
+#    karti hai ("FORCE ON: ... POD record reopened ho jayega"), to ye
+#    INTENDED behaviour hai. Is liye pehle ka assertion (force blank ke
+#    baad bhi terminal) ab galat hai.
+#    Naya contract:
+#      * force blank  -> change to fresh -> POD reopened, lead non-terminal
+#      * normal blank -> delivered lead BLOCKED, POD record INTACT
+_r = ops.clear_status("PODLEGACY", by="admin", admin=True, force=True)
+ok("force blank = change to fresh: POD reopened",
+   (delivery.get("PODLEGACY") or {}).get("status") == "reopened",
+   delivery.get("PODLEGACY"))
+with flask_app.app_context():
+    ok("after change-to-fresh the lead is NOT terminal anymore",
+       appmod._app_terminal_error("PODLEGACY", ops.STATUS_BUSY) is None)
+
+delivery.record_delivery("PODLEGACY2", by=DP1, cod_amount=0, photos_list=[])
+_r2 = ops.clear_status("PODLEGACY2", by="admin", admin=True)
+ok("normal blank on delivered lead is BLOCKED", bool((_r2 or {}).get("error")),
+   _r2)
+ok("normal blank: POD record intact (terminal)",
+   (delivery.get("PODLEGACY2") or {}).get("status") == delivery.STATUS_DELIVERED,
+   delivery.get("PODLEGACY2"))
 with flask_app.app_context():
     ok("POD-only delivery remains terminal without an explicit reopen",
-       appmod._app_terminal_error("PODLEGACY", ops.STATUS_BUSY) is not None)
+       appmod._app_terminal_error("PODLEGACY2", ops.STATUS_BUSY) is not None)
 
 r = client.get("/api/app/leads?fresh=1&limit=100",
                headers={"Authorization": "Bearer " + tc_token})

@@ -32,6 +32,14 @@ except Exception:                                   # pragma: no cover
 import urllib.parse
 import urllib.request
 
+try:                                   # IST stamp ke liye (server TZ = UTC!)
+    from core import isttime            # type: ignore
+except Exception:                      # pragma: no cover
+    try:
+        from . import isttime           # type: ignore
+    except Exception:
+        isttime = None
+
 # ⚠️ 06-Dec: PRIMARY badli - HOSTINGER (humanrightswing.in) ab primary hai.
 #    Reason: byethost hosting SUSPENDED hai + datacenter IP se byethost
 #    tak TCP pahunch hi nahi hata (app server se reachable nahi).
@@ -646,12 +654,34 @@ except Exception:
     _FAIL_LOG = None
 
 
+def _ist_stamp():
+    """IST wall-clock stamp (server TZ = UTC hai - time.strftime GALAT hai).
+
+    ⚠️ (12-Dec round-27) relay failure log user-visible hai (Relay Health
+    screen + relay_failures.jsonl) - is liye hamesha IST, kabhi UTC nahi.
+    """
+    if isttime is not None:
+        try:
+            return isttime.stamp()
+        except Exception:
+            pass
+    try:
+        from datetime import datetime, timedelta, timezone
+        return datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime(
+            "%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return ""
+
+
 def _log_failure(url, action, err, kind="error"):
     """Relay failure ko disk par likho (best effort, no crash)."""
     if not _FAIL_LOG:
         return
     try:
-        rec = {"at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        # ⚠️ (12-Dec round-27) Server TZ = UTC hai - `time.strftime()`
+        #    se 5:30 peeche ka time likha jaata tha. User-visible log
+        #    hamesha IST hona chahiye (core/isttime).
+        rec = {"at": _ist_stamp(),
                "ts": round(time.time(), 1),
                "host": _host(url), "url": str(url)[:120],
                "action": str(action or "")[:40],
