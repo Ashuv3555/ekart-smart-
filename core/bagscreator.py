@@ -349,6 +349,10 @@ def refresh_background(timeout=25):
 RECHECK_TICK = 20                    # supervisor tick (seconds)
 RECHECK_DELAY = [120, 300, 600, 900]   # round ke beech backoff (seconds)
 RECHECK_MAX_ROUNDS = 500
+# ⚠️ USER RULE (12-Dec): "koi round 10 minute se jada mat lagao"
+#    Ek round 10 min se zyada na chale - 10 min poora hone par job rok
+#    diya jata hai (data saved rehta hai) aur agla round shuru hota hai.
+RECHECK_ROUND_MAX_SEC = 600
 
 _SUP = {"thread": None, "running": False}
 
@@ -374,6 +378,16 @@ def remaining_ids(st=None):
     shipped = shipped_bag_ids()
     return [i for i in ids
             if str(i or "").strip().upper() not in shipped]
+
+
+def _round_left(st=None):
+    """Is round me kitne second bache (10-minute budget)."""
+    st = st if st is not None else state()
+    ep = float(st.get("recheck_round_epoch") or 0)
+    if not ep:
+        return 0
+    left = int(ep + RECHECK_ROUND_MAX_SEC - time.time())
+    return left if left > 0 else 0
 
 
 def start_recheck_loop(reason="manual"):
@@ -475,18 +489,58 @@ def _supervisor_tick(force=False, todo=None, active=None):
     except Exception:
         bs = {}
     jstatus = str(bs.get("status") or "")
+    now = time.time()
+    # ── 3a) ROUND BUDGET (user rule 12-Dec: "koi round 10 minute se jada
+    #    mat lagao") - 10 min poora hone par job rok do + naya round.
+    #    Jo data fetch ho chuka hai wo saved hai (found/missing files +
+    #    bags merged) - bas agle round me baaki IDs check honge.
+    r_epoch = float(st.get("recheck_round_epoch") or 0)
+    # ⚠️ queued round abhi chalu hua hai -> uska 10-min clock yahin se
+    #    shuru hota hai (queue me wait ka time count NAHI hona chahiye).
+    if (not r_epoch) and bs.get("recheck") and jstatus == "running":
+        st = state()
+        st["recheck_round_epoch"] = time.time()
+        save_state(st)
+        r_epoch = float(st.get("recheck_round_epoch") or 0)
+    if r_epoch and now >= r_epoch + RECHECK_ROUND_MAX_SEC:
+        if bs.get("recheck") and jstatus in ("running", "paused"):
+            try:
+                bulkbags.cancel()
+            except Exception as e:
+                print("[BAGS-CREATOR] round budget cancel failed: %s"
+                      % e, flush=True)
+            st = state()
+            st["recheck_round_timed_out"] = True
+            st["recheck_round_epoch"] = 0
+            st["recheck_next_at"] = 0
+            st["recheck_timed_out_rounds"] = (
+                int(st.get("recheck_timed_out_rounds") or 0) + 1)
+            st["recheck_message"] = (
+                "round %d ka %d-minute budget khatam - naya round start ho "
+                "raha hai" % (int(st.get("recheck_round") or 0),
+                              int(RECHECK_ROUND_MAX_SEC // 60)))
+            save_state(st)
+            print("[BAGS-CREATOR] auto-recheck round budget (%d min) khatam "
+                  "- job rok do, naya round chalega" % int(
+                      RECHECK_ROUND_MAX_SEC // 60), flush=True)
+            return {"ok": True, "skipped": "round budget"}
+        # doosra (non-recheck) job chal raha hai - humara round nahi hai
+        st = state()
+        st["recheck_round_epoch"] = 0
+        save_state(st)
     if jstatus in ("running", "paused"):
         stopped = bool(bs.get("admin_stopped"))
         jerr = str(bs.get("error") or "")
         cancelled = ("cancelled by admin" in jerr or
                      "stopped by the admin" in jerr)
+        timed_out = bool(st.get("recheck_round_timed_out"))
         # ye hamara job hai? (current list sheet IDs ka subset)
         try:
             cur = bulkbags._read_lines(bulkbags.IDS_FILE)
         except Exception:
             cur = []
         our = bool(cur) and bool(ids) and set(cur).issubset(set(ids))
-        if jstatus == "paused" and (stopped or cancelled):
+        if jstatus == "paused" and (stopped or cancelled) and not timed_out:
             # admin ne Stop dabaya tha (ya cancel hua). "Start checking"
             # click par job wapas chalna chahiye ( warna click kuch nahi
             # karta aur loop hamesha "busy" dikhta rahega).
@@ -546,8 +600,19 @@ def _supervisor_tick(force=False, todo=None, active=None):
     st["recheck_next_at"] = now + _recheck_delay(round_n)
     st["recheck_job_id"] = r.get("job_id") or ""
     st["recheck_queued"] = bool(r.get("queued"))
-    st["recheck_message"] = "round %d chal raha hai - %d bag ID dobara " \
-                            "check ho rahe hain" % (round_n, len(todo))
+    # ⚠️ (12-Dec) per-round 10-minute budget - is round ka deadline.
+    #    Budget poora hote hi job rok diya jayega + naya round start.
+    #    (Queued round ka clock tab se shuru hoga jab wo actually chale)
+    if r.get("queued"):
+        st["recheck_round_epoch"] = 0
+    else:
+        st["recheck_round_epoch"] = time.time()
+    st["recheck_round_max_sec"] = RECHECK_ROUND_MAX_SEC
+    st["recheck_round_timed_out"] = False
+    st["recheck_message"] = "round %d chal raha hai (%d min max) - %d bag " \
+                            "ID dobara check ho rahe hain" % (
+                                round_n, int(RECHECK_ROUND_MAX_SEC // 60),
+                                len(todo))
     save_state(st)
     print("[BAGS-CREATOR] auto-recheck round %d start - %d IDs (%s)"
           % (round_n, len(todo), r.get("queued") and "queued" or "running"),
@@ -668,6 +733,13 @@ def status(refresh=True):
         "recheck_started_at": st.get("recheck_started_at") or "",
         "recheck_last_started_at": st.get("recheck_last_started_at") or "",
         "recheck_done_at": st.get("recheck_done_at") or "",
+        # ⚠️ (12-Dec) per-round 10-minute budget
+        "recheck_round_max_sec": int(st.get("recheck_round_max_sec")
+                                     or RECHECK_ROUND_MAX_SEC),
+        "recheck_round_left_sec": _round_left(st),
+        "recheck_round_timed_out": bool(st.get("recheck_round_timed_out")),
+        "recheck_timed_out_rounds": int(st.get("recheck_timed_out_rounds")
+                                        or 0),
         "errors": int(bs.get("errors") or 0) if our_job else 0,
         "ship_total": int(bs.get("ship_total") or 0) if our_job else 0,
         "ship_done": int(bs.get("ship_done") or 0) if our_job else 0,

@@ -336,6 +336,78 @@ def main():
             bulkbags.resume = _s_resume
             bulkbags._read_lines = _s_read
             bagscreator.stop_recheck_loop(reason="test end 2")
+
+        # ══════════════════════════════════════════ 10) 10-MIN ROUND CAP
+        section("10) ROUND BUDGET - koi round 10 minute se jada nahi")
+        ok("budget 600 s (10 min)", bagscreator.RECHECK_ROUND_MAX_SEC == 600,
+           bagscreator.RECHECK_ROUND_MAX_SEC)
+        _s_status = bulkbags.status
+        _s_cancel = bulkbags.cancel
+        _s_read = bulkbags._read_lines
+        cancelled = {}
+
+        def _fake_status2():
+            return {"status": "running", "phase": "multi", "recheck": True,
+                    "admin_stopped": False, "error": "", "running": True}
+
+        def _fake_cancel():
+            cancelled["cancel"] = True
+            return {"ok": True}
+
+        try:
+            bulkbags.status = _fake_status2
+            bulkbags.cancel = _fake_cancel
+            bulkbags._read_lines = (
+                lambda p: list(SHEET_IDS)
+                if p == bulkbags.IDS_FILE else _s_read(p))
+            # 11 minute pehle ka round start
+            st = bagscreator.state()
+            st["recheck_active"] = True
+            st["ids"] = list(SHEET_IDS)
+            st["recheck_round"] = 3
+            st["recheck_round_epoch"] = time.time() - 660
+            bagscreator.save_state(st)
+            r = bagscreator._supervisor_tick(
+                force=True, todo=["EDELRC21-000009"], active=True)
+            ok("11-min purana round -> budget stop",
+               r.get("skipped") == "round budget", r)
+            ok("bulk job cancel() call hua", cancelled.get("cancel") is True,
+               cancelled)
+            st2 = bagscreator.state()
+            ok("state: timed_out flag set",
+               st2.get("recheck_round_timed_out") is True,
+               st2.get("recheck_round_timed_out"))
+            ok("state: epoch reset (naya round fresh clock)",
+               float(st2.get("recheck_round_epoch") or 0) == 0,
+               st2.get("recheck_round_epoch"))
+            ok("state: timed_out_rounds counter badha",
+               int(st2.get("recheck_timed_out_rounds") or 0) >= 1,
+               st2.get("recheck_timed_out_rounds"))
+            ok("state: message me budget mention",
+               "budget" in str(st2.get("recheck_message") or ""),
+               st2.get("recheck_message"))
+
+            # 5-minute purana round -> budget NAHI chahiye
+            cancelled.clear()
+            st = bagscreator.state()
+            st["recheck_round_epoch"] = time.time() - 300
+            st["recheck_round_timed_out"] = False
+            bagscreator.save_state(st)
+            r2 = bagscreator._supervisor_tick(
+                force=True, todo=["EDELRC21-000009"], active=True)
+            ok("5-min purana round -> cancel nahi hua",
+               cancelled.get("cancel") is None, (r2, cancelled))
+        finally:
+            bulkbags.status = _s_status
+            bulkbags.cancel = _s_cancel
+            bulkbags._read_lines = _s_read
+            bagscreator.stop_recheck_loop(reason="test end 3")
+
+        # status me budget fields
+        s2 = bagscreator.status()
+        for f in ("recheck_round_max_sec", "recheck_round_left_sec",
+                  "recheck_round_timed_out", "recheck_timed_out_rounds"):
+            ok("status me '%s' field hai" % f, f in s2, sorted(s2.keys()))
     finally:
         tms._api = saved["api"]
         tms._api_many = saved["api_many"]

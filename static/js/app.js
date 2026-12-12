@@ -2502,6 +2502,12 @@ async function loadBagsCreator() {
       ['Recheck round', c.recheck_round || 0,
         rcActive ? `auto-recheck ON · ${Number(c.remaining_no_data || 0).toLocaleString('en-IN')} ID ka data abhi nahi aaya`
                  : 'auto-recheck band', rcActive ? 'purple' : 'info'],
+      ['Round time left', c.recheck_round_left_sec
+          ? `${Math.floor((c.recheck_round_left_sec || 0) / 60)}:${String((c.recheck_round_left_sec || 0) % 60).padStart(2, '0')}`
+          : '—',
+        rcActive && c.recheck_round_left_sec
+          ? `har round max ${Math.round((c.recheck_round_max_sec || 600) / 60)} min · ${c.recheck_timed_out_rounds || 0} round time-out`
+          : 'har round max 10 min', rcActive && c.recheck_round_left_sec ? 'warn' : 'info'],
     ];
     if ($('#bcKpis')) $('#bcKpis').innerHTML = kp.map(x => `
       <div class="kpi ${x[3]}">
@@ -2533,9 +2539,12 @@ async function loadBagsCreator() {
         let run = '';
         if (c.recheck_active) {
           const rem = Number(c.remaining_no_data || 0).toLocaleString('en-IN');
+          const left = Number(c.recheck_round_left_sec || 0);
           run = ` · 🔁 auto-recheck ON (round ${c.recheck_round || 0}` +
             `, ${rem} ID ka data abhi nahi aaya — apne aap dobara check` +
-            ` honge)`;
+            ` honge` +
+            (left ? `, is round me ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')} bacha (max ${Math.round((c.recheck_round_max_sec || 600) / 60)} min/round)` : '') +
+            `)`;
           if (c.recheck_waiting_for_job)
             run += ` · doosra bulk job: ${c.recheck_job_status || 'busy'}`;
         } else if (c.running) run = ' · check chal raha hai';
