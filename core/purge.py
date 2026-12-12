@@ -717,7 +717,7 @@ def _purge_hidden_item_rows():
 #   * background thread me chalta hai (status: all_job_status())
 _ALL_JOB = {"state": "idle", "started": "", "finished": "", "deleted": {},
             "error": "", "kind": "", "running": False, "backup": "",
-            "stopped_jobs": []}
+            "stopped_jobs": [], "legacy_json_cleared": {}}
 
 
 def all_job_status():
