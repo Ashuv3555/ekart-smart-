@@ -843,6 +843,37 @@ def _purge_all_bags_run(backup=True):
     return out
 
 
+def _clear_legacy_json(name, key):
+    """Legacy `data/<name>.json` khaali karo (backup private me).
+
+    ⚠️ (12-Dec) Ye ZAROORI hai: `store._ensure_migrated()` -> 
+       `sq.migrate_from_json()` tabhi legacy JSON re-import karta hai
+       jab SQLite me 0 shipments ho. Wipe ke baad SQLite khaali hota
+       hai -> server RESTART par purana data wapas aa jaata tha!
+       Is liye legacy JSON ko hata kar private backup me rakh dete
+       hain aur original file ko empty doc bana dete hain.
+    """
+    src = os.path.join(DATA_DIR, name)
+    res = {"file": src, "backup": "", "cleared": False}
+    if not os.path.exists(src):
+        return res
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    try:
+        os.makedirs(PRIVATE_DIR, exist_ok=True)
+        bak = os.path.join(PRIVATE_DIR, "legacy_%s_%s.json" %
+                           (os.path.splitext(name)[0], ts))
+        shutil.copy2(src, bak)
+        res["backup"] = bak
+    except Exception:
+        pass
+    try:
+        _write_json(src, {key: [], "count": 0, "updated": _stamp()})
+        res["cleared"] = True
+    except Exception:
+        pass
+    return res
+
+
 def _purge_all_shipments_run(backup=True):
     """SAARE shipments delete (rows, items, PII, maps, bag links)."""
     out = {"ok": True, "deleted": {}, "backup": ""}
@@ -857,6 +888,10 @@ def _purge_all_shipments_run(backup=True):
                 out["backup"] = _write_backup("purged_shipments_all", ids)
         # 2) SQLite - shipments + items + side tables
         gone = sq.delete_all_shipments()
+        # 2b) legacy JSON - warna server restart par first-time migration
+        #     purane rows wapas import kar deta tha (RESURRECTION BUG).
+        legacy_ship = _clear_legacy_json("shipments.json", "shipments")
+        legacy_item = _clear_legacy_json("items.json", "items")
         # 3) PII (SQLite + private file)
         gone_detail = sq.delete_all_details()
         try:
@@ -911,6 +946,12 @@ def _purge_all_shipments_run(backup=True):
             "bag_links": gone_links,
             "bags": len(bags),
         }
+        out["legacy_json_cleared"] = {
+            "shipments": legacy_ship.get("cleared"),
+            "items": legacy_item.get("cleared"),
+            "shipments_backup": legacy_ship.get("backup"),
+            "items_backup": legacy_item.get("backup"),
+        }
         out["remaining_shipments"] = sq.shipment_count()
         out["remaining_bags"] = len(bags)
     try:
@@ -937,6 +978,8 @@ def _run_all_job(kind, backup=True):
                           "deleted": r.get("deleted") or {},
                           "backup": r.get("backup") or "",
                           "stopped_jobs": stopped,
+                          "legacy_json_cleared":
+                              r.get("legacy_json_cleared") or {},
                           "error": r.get("error") or ""})
     except Exception as e:
         _ALL_JOB.update({"state": "failed", "finished": _stamp(),
@@ -968,13 +1011,16 @@ def purge_all(kind="bags", confirm=False, backup=True, background=None):
         background = True
     _ALL_JOB.update({"state": "running", "started": _stamp(), "finished": "",
                       "deleted": {}, "error": "", "kind": kind,
-                      "backup": "", "stopped_jobs": [], "running": True})
+                      "backup": "", "stopped_jobs": [], "running": True,
+                      "legacy_json_cleared": {}})
     if not background:
         _run_all_job(kind, backup=backup)
         j = all_job_status()
         return {"ok": True, "kind": kind, "job": j,
                 "deleted": j.get("deleted") or {},
-                "backup": j.get("backup") or ""}
+                "backup": j.get("backup") or "",
+                "legacy_json_cleared": j.get("legacy_json_cleared") or {},
+                "stopped_jobs": j.get("stopped_jobs") or []}
     t = threading.Thread(target=_run_all_job, args=(kind,), kwargs={"backup": backup},
                          daemon=True, name="purge-all-%s" % kind)
     t.start()
