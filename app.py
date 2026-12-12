@@ -6768,6 +6768,10 @@ def api_status():
     import calendar
     devices = []
     counts = []
+    # ⚠️ (13-Dec round-28) ek hi worker DONO relays par register hota hai
+    #    (primary + standby) - to bina de-dupe har laptop 2 baar dikhta
+    #    tha. Host-wise de-dupe (freshest record rakho).
+    dev_index = {}
     for rel in hs.get("relays") or []:
         if not rel.get("ok"):
             continue
@@ -6779,9 +6783,22 @@ def api_status():
                 age = round((time.time() - calendar.timegm(t)) / 60, 1)
             except Exception:
                 pass
-            devices.append({"host": d.get("host"), "age_min": age,
-                            "version": d.get("version"), "vpn": d.get("vpn"),
-                            "relay": rel.get("role")})
+            rec = {"host": d.get("host"), "age_min": age,
+                   "version": d.get("version"), "vpn": d.get("vpn"),
+                   "relay": rel.get("role")}
+            key = str(d.get("host") or "").strip().upper()
+            old = dev_index.get(key)
+            if old is None:
+                dev_index[key] = rec
+                devices.append(rec)
+                continue
+            old_age = old.get("age_min")
+            if (age is not None and old_age is not None and age < old_age) or \
+                    (age is not None and old_age is None):
+                old.update(rec)
+            else:
+                # stale relay ka record rakho, par relay role merge karo
+                old.setdefault("also_relay", rel.get("role"))
         if rel.get("counts") and not counts:
             counts = rel.get("counts") or []
     return jsonify({"ok": bool(hs.get("ok")), "secret": True,
