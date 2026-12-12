@@ -115,13 +115,17 @@ if [ "$RESTART_NEEDED" -eq 0 ]; then
 fi
 
 # ── stale socket / dead process -> clean up ─────────────────────────────────
+# ⚠️ (12-Dec) SCOPE: sirf IS domain ke app ko maar do. Pehle pattern
+#    `*python*serve.py*` tha - wo SAME server ke doosre domain ke app
+#    (hr.scrapnox.in) ko bhi maar deta tha! Ab exact path match karo
+#    ($APP/serve.py) - doosre domain ka process chhua hi nahi jata.
 rm -f "$SOCK"
 for p in $(ls /proc 2>/dev/null | grep -E '^[0-9]+$'); do
   [ "$p" = "$$" ] && continue
   # process beech me mar sakta hai - isliye stderr band (log me noise nahi)
   cl=$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null) || continue
   case "$cl" in
-    *python*serve.py*) kill -9 "$p" 2>/dev/null ;;
+    *"$APP/serve.py"*) kill -9 "$p" 2>/dev/null ;;
   esac
 done
 
