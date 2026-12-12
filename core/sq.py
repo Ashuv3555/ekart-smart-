@@ -1243,6 +1243,62 @@ def delete_detail_ids(ids):
     return gone
 
 
+# ── DELETE ALL (one-click wipe - 12-Dec) ────────────────────────────────
+def delete_all_shipments():
+    """SAARE shipment rows + item rows delete (side tables bhi saaf).
+
+    ⚠️ Ye "delete all shipments" button ke liye hai - poori table ek
+       statement me khaali hoti hai (100K+ rows par bhi seconds me).
+       Side tables (vis/hid/hidstat) bhi saaf karni zaroori hai - warna
+       stale IDs reh jate hain aur "delete excluded data" galat set
+       delete karta hai (08-Dec ka data-loss bug isi wajah se tha).
+    """
+    conn = connect(DB_FILE)
+    gone = {"shipments": 0, "items": 0}
+    with _write_lock:
+        try:
+            cur = conn.execute("DELETE FROM shipments")
+            gone["shipments"] = cur.rowcount or 0
+            cur = conn.execute("DELETE FROM items")
+            gone["items"] = cur.rowcount or 0
+        except Exception as e:
+            print("[SQ] delete_all_shipments failed: %s" % e, flush=True)
+            return gone
+        for tbl in ("vis_ship", "hid_ship", "hidstat_ship"):
+            try:
+                conn.execute("DELETE FROM %s" % tbl)
+            except Exception as e:
+                print("[SQ] side delete failed (%s): %s" % (tbl, e),
+                      flush=True)
+        for tbl in ("vis_item", "hid_item", "hidstat_item"):
+            try:
+                conn.execute("DELETE FROM %s" % tbl)
+            except Exception as e:
+                print("[SQ] side delete failed (%s): %s" % (tbl, e),
+                      flush=True)
+        try:
+            bump_data_version(conn)
+            vis_watermark_set(data_version(conn), conn)
+        except Exception:
+            pass
+        conn.commit()
+    return gone
+
+
+def delete_all_details():
+    """SAARE customer-detail (PII) rows delete."""
+    conn = connect(PII_FILE)
+    gone = 0
+    with _write_lock:
+        try:
+            cur = conn.execute("DELETE FROM detail")
+            gone = cur.rowcount or 0
+            conn.commit()
+        except Exception as e:
+            print("[SQ] delete_all_details failed: %s" % e, flush=True)
+    return gone
+
+
 # ── reads ────────────────────────────────────────────────────────────────
 def _rows_from(conn, sql, params=()):
     out = []

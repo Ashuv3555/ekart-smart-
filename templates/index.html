@@ -2088,6 +2088,32 @@
           </div>
           <div id="exclDelBox" class="msg" style="display:none;margin-top:11px"></div>
         </div>
+
+        <!-- 5 · DELETE ALL bag IDs / ALL shipments (12-Dec) -->
+        <div class="card" style="padding:14px 16px;margin-bottom:14px">
+          <div class="card-head"><h2>5 &middot; Delete all data (one click)</h2>
+            <span class="hint" id="delAllHint">Permanent delete</span></div>
+          <p class="hint" style="margin:0 0 11px">
+            Ye do button <b>alag-alag</b> kaam karte hain &mdash; ek click me
+            poora data wipe ho jata hai:
+            <br>&bull; <b>Delete all bag IDs</b> &mdash; saare bag IDs (Bags
+            list) delete; <b>All Shipments</b> ka data safe rahega.
+            <br>&bull; <b>Delete all shipments</b> &mdash; saare shipments,
+            items, customer details, assignments, status, call log aur bridge
+            numbers delete; Bags records bache rahenge (unke shipment links
+            khaali ho jayenge).
+            <br><span class="dim">Note: Google Sheet ka ALL_BAG_IDS tab is
+            button se nahi chhuta (wo mirror hai &mdash; alag se repair /
+            rebuild karo).</span>
+          </p>
+          <div class="row-end" style="justify-content:flex-start;gap:10px;
+               flex-wrap:wrap;align-items:center">
+            <button class="btn danger" id="delAllBagsBtn">Delete all bag IDs</button>
+            <button class="btn danger" id="delAllShipmentsBtn">Delete all shipments</button>
+            <span class="hint" id="delAllStatus">Idle</span>
+          </div>
+          <div id="delAllBox" class="msg" style="display:none;margin-top:11px"></div>
+        </div>
       </section>
 
       <!-- ─── ADMIN & TOOLS (TOP 15) ─── -->

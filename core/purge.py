@@ -699,6 +699,290 @@ def _purge_hidden_item_rows():
         return 0
 
 
+# ── DELETE ALL (one-click: ALL bag IDs / ALL shipments) - 12-Dec ─────────
+# User rule: "Exclusions page par ek button chaiye - one click all bags
+# delete ho jaye, aur alag ek button se one click all shipments delete
+# ho jaye."
+#
+#   kind="bags"       -> SAARE bag IDs (bag master list + links) delete.
+#                        Shipment data (All Shipments) CHHUNA nahi jata.
+#   kind="shipments"  -> SAARE shipments delete (rows, items, PII,
+#                        assignments, lead status, call log, bridge
+#                        numbers). Bag records bachte hain par unke
+#                        shipment links khaali ho jate hain.
+#
+# Safety:
+#   * confirm field me "DELETE" exactly chahiye (UI confirm dialog bhi)
+#   * delete hue IDs ek PRIVATE backup file me likh diye jate hain
+#   * background thread me chalta hai (status: all_job_status())
+_ALL_JOB = {"state": "idle", "started": "", "finished": "", "deleted": {},
+            "error": "", "kind": "", "running": False, "backup": "",
+            "stopped_jobs": []}
+
+
+def all_job_status():
+    """Last "delete all" job ka status."""
+    return dict(_ALL_JOB)
+
+
+def _bag_stats():
+    """(bag_count, link_count) - bag master list se."""
+    try:
+        store.load()
+        st = store.load()
+        bags = st["bags"] or []
+        links = sum(len(b.get("shipment_ids") or []) for b in bags)
+        return len(bags), links
+    except Exception:
+        return 0, 0
+
+
+def preview_all(kind="bags"):
+    """Kitna delete hoga - sirf counts (kuch delete nahi hota)."""
+    kind = str(kind or "").strip().lower()
+    if kind in ("bags", "bag", "all-bags", "all_bags"):
+        kind = "bags"
+    elif kind in ("shipments", "shipment", "all-shipments", "all_shipments"):
+        kind = "shipments"
+    else:
+        return {"ok": False, "error": "Unknown kind (bags / shipments)"}
+    bags, links = _bag_stats()
+    out = {"ok": True, "kind": kind}
+    if kind == "bags":
+        out.update({"bags": bags, "bag_links": links,
+                    "shipments": sq.shipment_count(),
+                    "items": sq.item_count(),
+                    "note": "All Shipments data safe rahega - sirf bag IDs "
+                            "(Bags list + All Bag IDs sheet mirror ke "
+                            "web-side records) delete honge."})
+    else:
+        try:
+            detail = sq.detail_count()
+        except Exception:
+            detail = 0
+        out.update({"shipments": sq.shipment_count(),
+                    "items": sq.item_count(),
+                    "detail_pii": detail,
+                    "bags": bags, "bag_links": links,
+                    "note": "All Shipments + items + customer details + "
+                            "assignments + status + call log + bridge "
+                            "numbers delete honge. Bags records bache rahenge "
+                            "(shipment links khaali ho jayenge)."})
+    out["total_records"] = (out.get("shipments") or 0) + \
+        (out.get("items") or 0) + (out.get("detail_pii") or 0) + \
+        (out.get("bags") or 0) + (out.get("bag_links") or 0)
+    return out
+
+
+def _write_backup(name, ids):
+    """Deleted IDs ka private backup (wapas import karne ke liye)."""
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    path = os.path.join(PRIVATE_DIR, "%s_%s.txt" % (name, ts))
+    try:
+        os.makedirs(PRIVATE_DIR, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(str(x) for x in ids if x))
+        return path
+    except Exception:
+        return ""
+
+
+def _stop_data_jobs():
+    """Wipe se pehle background data-fetch jobs ROK do.
+
+    ⚠️ Agar bulk search chalu rahe to wo turant wapas data bhar deta hai
+    (shipments / bags) - wipe "kaam nahi kar raha" lagta hai. Is liye ye
+    jobs cancel karte hain (admin ko baad me Resume dabana padega).
+    """
+    stopped = []
+    for mod_name in ("bulkbags", "bulkimport", "bulkpull", "bagfollow",
+                     "contact_bulk", "refreshstatus"):
+        try:
+            mod = __import__("core.%s" % mod_name, fromlist=[mod_name])
+        except Exception:
+            try:
+                mod = __import__("core.%s" % mod_name, fromlist=[mod_name],
+                                 level=1)
+            except Exception:
+                continue
+        try:
+            st = mod.status() if hasattr(mod, "status") else {}
+            if isinstance(st, dict) and st.get("running"):
+                mod.cancel()
+                stopped.append(mod_name)
+        except Exception:
+            continue
+    return stopped
+
+
+def _purge_all_bags_run(backup=True):
+    """SAARE bag IDs delete (bag records + shipment links)."""
+    out = {"ok": True, "deleted": {}, "backup": ""}
+    with _lock:
+        bp = os.path.join(DATA_DIR, "bags.json")
+        doc = _read(bp, {}) or {}
+        bags = list(doc.get("bags") or [])
+        ids = [b.get("bag_tracking_id") for b in bags]
+        links = sum(len(b.get("shipment_ids") or []) for b in bags)
+        if backup and ids:
+            out["backup"] = _write_backup("purged_bags_all", ids)
+        doc = {"bags": [], "index": {}, "count": 0, "unique_shipments": 0,
+               "generated": _stamp()}
+        _write_json(bp, doc, compact=True)
+        out["deleted"] = {"bags": len(bags), "bag_links": links}
+        out["remaining_bags"] = 0
+        out["remaining_shipments"] = sq.shipment_count()
+    try:
+        store.reload()
+    except Exception:
+        pass
+    try:
+        store.clear_cache()
+    except Exception:
+        pass
+    return out
+
+
+def _purge_all_shipments_run(backup=True):
+    """SAARE shipments delete (rows, items, PII, maps, bag links)."""
+    out = {"ok": True, "deleted": {}, "backup": ""}
+    with _lock:
+        # 1) backup list
+        if backup:
+            try:
+                ids = sq.shipment_ids()
+            except Exception:
+                ids = []
+            if ids:
+                out["backup"] = _write_backup("purged_shipments_all", ids)
+        # 2) SQLite - shipments + items + side tables
+        gone = sq.delete_all_shipments()
+        # 3) PII (SQLite + private file)
+        gone_detail = sq.delete_all_details()
+        try:
+            gone_detail += _purge_map(
+                os.path.join(PRIVATE_DIR, "detail_pii.json"), "detail",
+                lambda sid: True)
+        except Exception:
+            pass
+        # 4) private maps - bridge / status / assignment / calls
+        gone_bridge = _purge_map(os.path.join(PRIVATE_DIR, "bridge.json"),
+                                 "bridge", lambda sid: True)
+        gone_status = _purge_map(os.path.join(PRIVATE_DIR, "lead_status.json"),
+                                 "status", lambda sid: True)
+        gone_assign = _purge_map(os.path.join(PRIVATE_DIR, "assignments.json"),
+                                 "assignments", lambda sid: True)
+        gone_calls, gone_call_rows = _purge_calls(
+            os.path.join(PRIVATE_DIR, "calls.json"), lambda sid: True)
+        # 5) bags - records bache rahenge, shipment links khaali
+        bp = os.path.join(DATA_DIR, "bags.json")
+        bag_doc = _read(bp, {}) or {}
+        bags = list(bag_doc.get("bags") or [])
+        gone_links = 0
+        for b in bags:
+            sids = list(b.get("shipment_ids") or [])
+            if sids:
+                gone_links += len(sids)
+                b["shipment_ids"] = []
+                b["shipment_count"] = 0
+        if bags:
+            bag_doc["bags"] = bags
+            bag_doc["index"] = {}
+            bag_doc["count"] = len(bags)
+            bag_doc["unique_shipments"] = 0
+            bag_doc["generated"] = _stamp()
+            _write_json(bp, bag_doc, compact=True)
+        # 6) meta + caches
+        try:
+            meta = sq.meta_stats()
+            meta.setdefault("source",
+                            "TMS multi-track (bulk search) via VPN relay tunnel")
+            _write_json(os.path.join(DATA_DIR, "meta.json"), meta)
+        except Exception:
+            pass
+        out["deleted"] = {
+            "shipments": gone.get("shipments", 0),
+            "items": gone.get("items", 0),
+            "detail_pii": gone_detail,
+            "bridge": gone_bridge,
+            "lead_status": gone_status,
+            "assignments": gone_assign,
+            "calls": gone_call_rows,
+            "bag_links": gone_links,
+            "bags": len(bags),
+        }
+        out["remaining_shipments"] = sq.shipment_count()
+        out["remaining_bags"] = len(bags)
+    try:
+        store.reload()
+    except Exception:
+        pass
+    try:
+        store.clear_cache()
+    except Exception:
+        pass
+    return out
+
+
+def _run_all_job(kind, backup=True):
+    stopped = _stop_data_jobs()
+    try:
+        if kind == "bags":
+            r = _purge_all_bags_run(backup=backup)
+        else:
+            r = _purge_all_shipments_run(backup=backup)
+        r["stopped_jobs"] = stopped
+        _ALL_JOB.update({"state": "done" if r.get("ok") else "failed",
+                          "finished": _stamp(),
+                          "deleted": r.get("deleted") or {},
+                          "backup": r.get("backup") or "",
+                          "stopped_jobs": stopped,
+                          "error": r.get("error") or ""})
+    except Exception as e:
+        _ALL_JOB.update({"state": "failed", "finished": _stamp(),
+                          "error": "%s: %s" % (type(e).__name__, e)})
+    finally:
+        _ALL_JOB["running"] = False
+
+
+def purge_all(kind="bags", confirm=False, backup=True, background=None):
+    """SAARE bag IDs ya SAARE shipments delete karo - confirm='DELETE'.
+
+    Body: {"kind": "bags" | "shipments", "confirm": "DELETE"}
+    """
+    kind = str(kind or "").strip().lower()
+    if kind in ("bags", "bag", "all-bags", "all_bags"):
+        kind = "bags"
+    elif kind in ("shipments", "shipment", "all-shipments", "all_shipments"):
+        kind = "shipments"
+    else:
+        return {"ok": False, "error": "Unknown kind (bags / shipments)"}
+    if str(confirm or "").strip().upper() != "DELETE":
+        return {"ok": False,
+                "error": "Type DELETE to confirm the delete of ALL %s"
+                         % ("bag IDs" if kind == "bags" else "shipments")}
+    if _ALL_JOB.get("running"):
+        return {"ok": False, "error": "A delete job is already running",
+                "job": all_job_status()}
+    if background is None:
+        background = True
+    _ALL_JOB.update({"state": "running", "started": _stamp(), "finished": "",
+                      "deleted": {}, "error": "", "kind": kind,
+                      "backup": "", "stopped_jobs": [], "running": True})
+    if not background:
+        _run_all_job(kind, backup=backup)
+        j = all_job_status()
+        return {"ok": True, "kind": kind, "job": j,
+                "deleted": j.get("deleted") or {},
+                "backup": j.get("backup") or ""}
+    t = threading.Thread(target=_run_all_job, args=(kind,), kwargs={"backup": backup},
+                         daemon=True, name="purge-all-%s" % kind)
+    t.start()
+    return {"ok": True, "started": True, "kind": kind,
+            "hint": "Delete chal raha hai - status /api/data/purge-all/status",
+            "job": all_job_status()}
+
+
 # ── EXACT ID DELETE (list se selected tracking IDs) ─────────────────────
 def _count_in(conn, table, col, want, chunk=400):
     """Kitne rows ka `col` `want` set me hai (chunked IN - index backed)."""

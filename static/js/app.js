@@ -6629,6 +6629,127 @@ async function pePoll() {
   }, 3000);
 }
 
+/* ══ DELETE ALL - all bag IDs / all shipments (one click - 12-Dec) ═══════ */
+let DELALL_TIMER = null;
+
+function delAllMsg(text, cls) {
+  const box = $('#delAllBox');
+  if (!box) return;
+  box.className = 'msg ' + (cls || 'show');
+  box.style.display = 'block';
+  box.textContent = text;
+}
+
+function delAllCounts(pv) {
+  const n = (x) => (Number(x || 0)).toLocaleString('en-IN');
+  if (pv.kind === 'bags') {
+    return n(pv.bags) + ' bag ID(s) (' + n(pv.bag_links) +
+      ' shipment link(s)) delete honge. All Shipments ka data safe rahega.';
+  }
+  return n(pv.shipments) + ' shipment(s), ' + n(pv.items) + ' item(s), ' +
+    n(pv.detail_pii) + ' customer detail(s) delete honge. Bags records bache rahenge.';
+}
+
+async function delAllPreview(kind) {
+  const hint = $('#delAllHint');
+  if (hint) hint.textContent = 'Counting…';
+  delAllMsg('Counting…', 'show');
+  try {
+    const r = await api('/api/data/purge-all-preview', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: kind }),
+    });
+    if (!r.ok) {
+      delAllMsg(r.error || 'fail', 'bad');
+      if (hint) hint.textContent = 'Fail';
+      return null;
+    }
+    const what = kind === 'bags' ? 'ALL BAG IDs' : 'ALL SHIPMENTS';
+    delAllMsg('Preview — ' + delAllCounts(r) +
+      ' Ye PERMANENT hai (undo nahi hoga).', 'warn show');
+    if (hint) hint.textContent = what + ' — ' +
+      (kind === 'bags' ? (r.bags || 0) : (r.shipments || 0)) + ' record(s)';
+    return r;
+  } catch (e) {
+    delAllMsg(e.message, 'bad');
+    if (hint) hint.textContent = 'Fail';
+    return null;
+  }
+}
+
+async function delAllRun(kind) {
+  const hint = $('#delAllHint');
+  const what = kind === 'bags' ? 'ALL BAG IDs' : 'ALL SHIPMENTS';
+  const pv = await delAllPreview(kind);
+  if (!pv) return;
+  if (!confirm(what + ' PERMANENTLY delete karein?\n\n' +
+    delAllCounts(pv) + '\n\nYe wapas nahi aayega.')) {
+    delAllMsg('Cancel ho gaya - kuch delete nahi hua.', 'show');
+    if (hint) hint.textContent = 'Cancelled';
+    return;
+  }
+  delAllMsg('Deleting ' + what + '…', 'show');
+  if (hint) hint.textContent = 'Deleting…';
+  try {
+    const r = await api('/api/data/purge-all', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: kind, confirm: 'DELETE' }),
+    });
+    if (!r.ok) {
+      delAllMsg(r.error || 'fail', 'bad');
+      if (hint) hint.textContent = 'Fail';
+      return;
+    }
+    if (r.started) {
+      delAllMsg('Delete chal raha hai (' + what + ')…', 'show');
+      delAllPoll(kind);
+      return;
+    }
+    const d = (r.job && r.job.deleted) || r.deleted || {};
+    delAllMsg('Delete complete — ' +
+      (d.bags || 0).toLocaleString('en-IN') + ' bag(s), ' +
+      (d.shipments || 0).toLocaleString('en-IN') + ' shipment(s), ' +
+      (d.items || 0).toLocaleString('en-IN') + ' item(s) delete ho gaye.',
+      'ok show');
+    if (hint) hint.textContent = 'Deleted';
+    boot();
+    showView(S.view);
+  } catch (e) {
+    delAllMsg(e.message, 'bad');
+    if (hint) hint.textContent = 'Fail';
+  }
+}
+
+function delAllPoll(kind) {
+  if (DELALL_TIMER) { clearInterval(DELALL_TIMER); DELALL_TIMER = null; }
+  const hint = $('#delAllHint');
+  DELALL_TIMER = setInterval(async () => {
+    try {
+      const r = await api('/api/data/purge-all/status');
+      const j = (r && r.job) || {};
+      if (j.state === 'running') {
+        delAllMsg('Deleting…', 'show');
+        return;
+      }
+      if (DELALL_TIMER) { clearInterval(DELALL_TIMER); DELALL_TIMER = null; }
+      if (j.state === 'done') {
+        const d = j.deleted || {};
+        delAllMsg('Delete complete — ' +
+          (d.bags || 0).toLocaleString('en-IN') + ' bag(s), ' +
+          (d.shipments || 0).toLocaleString('en-IN') + ' shipment(s), ' +
+          (d.items || 0).toLocaleString('en-IN') + ' item(s) delete ho gaye.',
+          'ok show');
+        if (hint) hint.textContent = 'Deleted';
+        boot();
+        showView(S.view);
+      } else {
+        delAllMsg(j.error || 'Delete fail', 'bad');
+        if (hint) hint.textContent = 'Fail';
+      }
+    } catch (e) { /* ignore */ }
+  }, 3000);
+}
+
 /* ══ ALL_BAG_IDS -> GOOGLE SHEET (manual push - 08-Dec) ═════════════════ */
 let ABI_TIMER = null;
 
@@ -8144,6 +8265,12 @@ function init() {
     openPurgeExcl();
     await pePreview();
   };
+
+  /* ── DELETE ALL (all bag IDs / all shipments - 12-Dec) ── */
+  const delAllBagsBtn = $('#delAllBagsBtn');
+  if (delAllBagsBtn) delAllBagsBtn.onclick = () => delAllRun('bags');
+  const delAllShipBtn = $('#delAllShipmentsBtn');
+  if (delAllShipBtn) delAllShipBtn.onclick = () => delAllRun('shipments');
 
   /* ── ALL_BAG_IDS -> SHEET (manual push - 08-Dec) ── */
   const abiBtn = $('#pushAllBagIds');

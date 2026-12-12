@@ -3323,6 +3323,53 @@ def api_data_delete_bags_preview():
     return jsonify(r) if r.get("ok") else (jsonify(r), 400)
 
 
+# ── DELETE ALL (one-click: all bag IDs / all shipments - 12-Dec) ────────
+@app.route("/api/data/purge-all-preview", methods=["GET", "POST"])
+def api_data_purge_all_preview():
+    """Kitna data delete hoga - sirf counts (kuch delete nahi hota).
+
+    Body/Query: {"kind": "bags" | "shipments"}
+    """
+    p = request.get_json(silent=True) or {}
+    kind = p.get("kind") or request.args.get("kind") or ""
+    try:
+        r = purge.preview_all(kind)
+    except Exception as e:
+        return jsonify({"ok": False,
+                        "error": "%s: %s" % (type(e).__name__, e)}), 500
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+@app.route("/api/data/purge-all", methods=["POST"])
+def api_data_purge_all():
+    """SAARE bag IDs ya SAARE shipments PERMANENTLY delete karo.
+
+    Body: {"kind": "bags" | "shipments", "confirm": "DELETE"}
+    Background thread me chalta hai - status:
+      GET /api/data/purge-all/status
+    """
+    p = request.get_json(silent=True) or {}
+    kind = p.get("kind") or ""
+    try:
+        r = purge.purge_all(kind, confirm=p.get("confirm") or "")
+    except Exception as e:
+        return jsonify({"ok": False,
+                        "error": "%s: %s" % (type(e).__name__, e)}), 500
+    if not r.get("ok"):
+        return jsonify(r), 400
+    return jsonify(r)
+
+
+@app.route("/api/data/purge-all/status", methods=["GET"])
+def api_data_purge_all_status():
+    """'Delete all' job ka status."""
+    try:
+        return jsonify({"ok": True, "job": purge.all_job_status()})
+    except Exception as e:
+        return jsonify({"ok": False,
+                        "error": "%s: %s" % (type(e).__name__, e)}), 500
+
+
 # ── LEADS (delivery boy + telecaller assignment) ────────────────────────
 @app.route("/api/team")
 def api_team():
