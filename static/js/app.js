@@ -5868,6 +5868,9 @@ function bbRender(st) {
       'added to All Shipments', 'purple'],
     ['Not in TMS', (st.missing || 0).toLocaleString('en-IN'),
       'bag IDs TMS me nahi mile (download button se list lo)', st.missing ? 'warn' : ''],
+    ['Unconfirmed', (st.unconfirmed || 0).toLocaleString('en-IN'),
+      'TMS ne confirm nahi kiya - list dobara search karne par retry hote hain',
+      st.unconfirmed ? 'warn' : ''],
     ['Re-check', (qs.recheck_ids || 0).toLocaleString('en-IN'),
       (qs.recheck || 0) + ' small chunk(s) - dobara check ho rahe hain',
       qs.recheck ? 'info' : ''],
@@ -5913,7 +5916,10 @@ async function bbPoll() {
       } else if (st.status === 'done') {
         msg.className = 'msg ok show';
         msg.textContent = 'Bulk bag search complete — ' +
-          (st.found || 0).toLocaleString('en-IN') + ' bag(s) checked.';
+          (st.found || 0).toLocaleString('en-IN') + ' bag(s) checked.' +
+          (st.unconfirmed ? ' ' + (st.unconfirmed || 0).toLocaleString('en-IN') +
+            ' bag ID(s) TMS ne confirm nahi kiye (Unconfirmed) - inhe list se ' +
+            'dobara search kar sakte ho.' : '');
         stopBbPoll();
       } else if (st.status === 'paused') {
         msg.className = 'msg warn show';

@@ -51,6 +51,11 @@ STATE_FILE = os.path.join(PRIVATE_DIR, "bulk_bags_state.json")
 IDS_FILE = os.path.join(PRIVATE_DIR, "bulk_bags_ids.txt")
 FOUND_FILE = os.path.join(PRIVATE_DIR, "bulk_bags_found.txt")
 MISSING_FILE = os.path.join(PRIVATE_DIR, "bulk_bags_missing.txt")
+# ⚠️ (12-Dec) "Unconfirmed" bag IDs - jinhe TMS ne confirm NAHI kiya
+#    (partial / no answer). Ye "missing" NAHI hain - missing ka matlab hai
+#    "TMS me exist nahi karta", unconfirmed ka matlab hai "abhi tak pata
+#    nahi chala". Alag file me rehte hain taaki admin unhe dekh sake.
+UNCONFIRMED_FILE = os.path.join(PRIVATE_DIR, "bulk_bags_unconfirmed.txt")
 SHIPMENTS_FILE = os.path.join(PRIVATE_DIR, "bulk_bags_shipments.txt")
 # ⚠️ 06-Dec: jin shipment IDs ka check COMPLETE ho chuka hai (found ya
 #    confirmed-missing) unka ledger. Bina iske DAILY run har din purane
@@ -131,6 +136,14 @@ SHIP_SIZES = tuple(int(x) for x in os.environ.get(
 QUEUE_PARALLEL = int(os.environ.get("EKART_BAGB_PARALLEL", "6"))
 # ek chunk kitni baar retry ho sakta hai
 MAX_TRIES = int(os.environ.get("EKART_BAGB_MAX_TRIES", "3"))
+# ⚠️ (12-Dec) Ek SINGLE-ID chunk ko kitni baar retry karna hai jab TMS
+#    use confirm hi nahi karta (partial). Is limit ke baad chunk
+#    "unconfirmed" ho jata hai.
+#    BUG: pehle limit hi nahi thi - unconfirmed chunk "pending" rehta tha
+#    aur PHIR SE check hota rahta (1000+ tries). Multi phase kabhi complete
+#    nahi hota tha -> shipments phase (All Shipments) kabhi start nahi hota
+#    tha aur VPN bandwidth continuously kharch hoti thi.
+MAX_CHUNK_TRIES = int(os.environ.get("EKART_BAGB_CHUNK_TRIES", "3"))
 # har kitne chunk ke baad bags.json me merge karo (poora file dobara
 # likhna padta hai - har chunk par nahi karna)
 MERGE_EVERY = int(os.environ.get("EKART_BAGB_MERGE_EVERY", "6"))
@@ -349,7 +362,7 @@ def _build_queue(total, chunk):
 
 def _queue_stats(q):
     d = {"total": len(q), "pending": 0, "done": 0, "failed": 0, "skipped": 0,
-         "recheck": 0, "recheck_ids": 0}
+         "recheck": 0, "recheck_ids": 0, "unconfirmed": 0}
     for c in q:
         s = c.get("state") or "pending"
         if s in d:
@@ -401,6 +414,10 @@ def status():
     st.setdefault("done", 0)
     st.setdefault("found", 0)
     st.setdefault("missing", 0)
+    # ⚠️ (12-Dec) "unconfirmed" - TMS ne confirm nahi kiya (missing NAHI)
+    st.setdefault("unconfirmed", 0)
+    st["unconfirmed_ids"] = len(_read_lines(UNCONFIRMED_FILE))
+    st["unconfirmed_file"] = UNCONFIRMED_FILE
     st.setdefault("errors", 0)
     st.setdefault("ship_total", 0)
     st.setdefault("ship_done", 0)
@@ -501,6 +518,7 @@ def _start(bag_ids=None, with_shipments=True, with_detail=False,
     if not continue_results:
         _write_lines(FOUND_FILE, [])
         _write_lines(MISSING_FILE, [])
+        _write_lines(UNCONFIRMED_FILE, [])
         _write_lines(SHIPMENTS_FILE, [])
     st = {
         "status": "running", "phase": "multi",
@@ -511,6 +529,7 @@ def _start(bag_ids=None, with_shipments=True, with_detail=False,
         #    (pehle ka found + is run ka found).
         "found": 0,
         "missing": 0,
+        "unconfirmed": 0,
         "found_total": len(_read_lines(FOUND_FILE)) if continue_results else 0,
         "missing_total": len(_read_lines(MISSING_FILE)) if continue_results else 0,
         "errors": 0, "calls": 0, "split": 0,
@@ -599,7 +618,7 @@ def clear():
     except Exception:
         pass
     for p in (STATE_FILE, IDS_FILE, FOUND_FILE, MISSING_FILE, SHIPMENTS_FILE,
-              NEXT_FILE, NEXT_META):
+              UNCONFIRMED_FILE, NEXT_FILE, NEXT_META):
         try:
             if os.path.exists(p):
                 os.remove(p)
@@ -727,6 +746,10 @@ def _phase_multi(st, bags, progress):
     pending_merge = {}
     merged = 0
     _merge_at = [0.0]          # last dashboard-merge time (throttle)
+    # ⚠️ (12-Dec) "unconfirmed" bag IDs - TMS ne inhe confirm nahi kiya.
+    #    Ye MISSING nahi hote (missing = TMS me exist nahi karta).
+    unconfirmed_ids = set(_read_lines(UNCONFIRMED_FILE))
+    st["unconfirmed"] = len(unconfirmed_ids)
 
     while True:
         if _cancel.is_set():
@@ -790,10 +813,27 @@ def _phase_multi(st, bags, progress):
                                       "missing": 0, "tries": 0})
                     c["state"] = "done"
                 else:
-                    # sab chhote chunks try ho gaye par confirm nahi hua -
-                    # chunk pending rahega (baad me retry)
-                    c["state"] = "pending"
+                    # Sab chhote chunks try ho gaye par TMS ne confirm nahi
+                    # kiya. ⚠️ (12-Dec) BUG FIX: ye chunk "pending" rehta tha
+                    # aur PHIR SE check hota rahta (1000+ tries) - multi phase
+                    # kabhi complete nahi hota tha, shipments phase start
+                    # nahi hota tha aur VPN bandwidth kharch hoti thi.
+                    # Ab limited retry ke baad chunk "unconfirmed" ho jata
+                    # hai - job aage badhta hai, IDs alag file me save hoti
+                    # hain (missing NAHI - confirm nahi hua).
                     c["tries"] = c.get("tries", 0) + 1
+                    if c["tries"] >= MAX_CHUNK_TRIES:
+                        c["state"] = "unconfirmed"
+                        _new_unc = sorted(set(part) - unconfirmed_ids)
+                        if _new_unc:
+                            unconfirmed_ids.update(_new_unc)
+                            _append_lines(UNCONFIRMED_FILE, _new_unc)
+                        st["unconfirmed"] = len(unconfirmed_ids)
+                        print("[BULKBAGS] %d ID(s) unconfirmed (TMS ne confirm "
+                              "nahi kiya) - inhe unconfirmed list me rakha"
+                              % len(part or []), flush=True)
+                    else:
+                        c["state"] = "pending"
             else:
                 c["state"] = "done"
             st["calls"] = (st.get("calls") or 0) + int(stats.get("calls") or 0)
@@ -803,7 +843,8 @@ def _phase_multi(st, bags, progress):
             st["queue"] = queue
             st["done"] = min(int(st.get("total") or 0),
                              int(st.get("found") or 0) +
-                             int(st.get("missing") or 0))
+                             int(st.get("missing") or 0) +
+                             int(st.get("unconfirmed") or 0))
             st["cursor"] = st["done"]
             st["updated"] = _stamp()
             _write_state(st)
@@ -849,9 +890,13 @@ def _phase_multi(st, bags, progress):
         #    dobara process nahi karte (double count hota).
         # queue ka hissa update
         st["queue"] = queue
-        # done = jinke liye result confirm ho gaya (found + not found)
+        # done = jinke liye result confirm ho gaya (found + not found +
+        # unconfirmed - unconfirmed ka matlab "check ho gaya par TMS ne
+        # confirm nahi kiya", wo bhi processed hi hai)
         st["done"] = min(int(st.get("total") or 0),
-                         int(st.get("found") or 0) + int(st.get("missing") or 0))
+                         int(st.get("found") or 0) +
+                         int(st.get("missing") or 0) +
+                         int(st.get("unconfirmed") or 0))
         st["cursor"] = st["done"]
         if not st.get("admin_stopped"):
             st["error"] = ""
