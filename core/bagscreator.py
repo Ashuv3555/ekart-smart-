@@ -381,12 +381,17 @@ def remaining_ids(st=None):
 
 
 def _round_left(st=None):
-    """Is round me kitne second bache (10-minute budget)."""
+    """Is round me kitne second bache (10-minute budget).
+
+    Sirf ACTIVE kaam count hota hai - job paused (VPN OFF) hai to clock
+    ruk jaata hai, warna fake round churn hoga.
+    """
     st = st if st is not None else state()
     ep = float(st.get("recheck_round_epoch") or 0)
-    if not ep:
-        return 0
-    left = int(ep + RECHECK_ROUND_MAX_SEC - time.time())
+    active = float(st.get("recheck_round_active_sec") or 0)
+    if ep:
+        active += max(0.0, time.time() - ep)
+    left = int(RECHECK_ROUND_MAX_SEC - active)
     return left if left > 0 else 0
 
 
@@ -495,39 +500,52 @@ def _supervisor_tick(force=False, todo=None, active=None):
     #    Jo data fetch ho chuka hai wo saved hai (found/missing files +
     #    bags merged) - bas agle round me baaki IDs check honge.
     r_epoch = float(st.get("recheck_round_epoch") or 0)
-    # ⚠️ queued round abhi chalu hua hai -> uska 10-min clock yahin se
-    #    shuru hota hai (queue me wait ka time count NAHI hona chahiye).
-    if (not r_epoch) and bs.get("recheck") and jstatus == "running":
-        st = state()
-        st["recheck_round_epoch"] = time.time()
-        save_state(st)
-        r_epoch = float(st.get("recheck_round_epoch") or 0)
-    if r_epoch and now >= r_epoch + RECHECK_ROUND_MAX_SEC:
-        if bs.get("recheck") and jstatus in ("running", "paused"):
-            try:
-                bulkbags.cancel()
-            except Exception as e:
-                print("[BAGS-CREATOR] round budget cancel failed: %s"
-                      % e, flush=True)
+    r_active = float(st.get("recheck_round_active_sec") or 0)
+    our_recheck = bool(bs.get("recheck"))
+    if our_recheck and jstatus == "running":
+        # job ACTIVE hai - budget clock chalu
+        # (queued round ka clock tab se chalta hai jab wo actually chale)
+        if not r_epoch:
             st = state()
-            st["recheck_round_timed_out"] = True
-            st["recheck_round_epoch"] = 0
-            st["recheck_next_at"] = 0
-            st["recheck_timed_out_rounds"] = (
-                int(st.get("recheck_timed_out_rounds") or 0) + 1)
-            st["recheck_message"] = (
-                "round %d ka %d-minute budget khatam - naya round start ho "
-                "raha hai" % (int(st.get("recheck_round") or 0),
-                              int(RECHECK_ROUND_MAX_SEC // 60)))
+            st["recheck_round_epoch"] = time.time()
             save_state(st)
-            print("[BAGS-CREATOR] auto-recheck round budget (%d min) khatam "
-                  "- job rok do, naya round chalega" % int(
-                      RECHECK_ROUND_MAX_SEC // 60), flush=True)
-            return {"ok": True, "skipped": "round budget"}
-        # doosra (non-recheck) job chal raha hai - humara round nahi hai
+            r_epoch = float(st.get("recheck_round_epoch") or 0)
+        active = r_active + max(0.0, now - r_epoch)
+    else:
+        # job paused (VPN OFF / relay down) - clock BAND karo. Us time
+        # me koi data aa hi nahi sakta - use count karna galat hoga
+        # ( warna har 10 min par fake round churn hoga).
+        if r_epoch:
+            st = state()
+            r_active = float(st.get("recheck_round_active_sec") or 0) + \
+                max(0.0, now - r_epoch)
+            st["recheck_round_active_sec"] = r_active
+            st["recheck_round_epoch"] = 0
+            save_state(st)
+        active = r_active
+    if (our_recheck and jstatus == "running"
+            and active >= RECHECK_ROUND_MAX_SEC):
+        try:
+            bulkbags.cancel()
+        except Exception as e:
+            print("[BAGS-CREATOR] round budget cancel failed: %s"
+                  % e, flush=True)
         st = state()
+        st["recheck_round_timed_out"] = True
         st["recheck_round_epoch"] = 0
+        st["recheck_round_active_sec"] = 0
+        st["recheck_next_at"] = 0
+        st["recheck_timed_out_rounds"] = (
+            int(st.get("recheck_timed_out_rounds") or 0) + 1)
+        st["recheck_message"] = (
+            "round %d ka %d-minute budget khatam - naya round start ho "
+            "raha hai" % (int(st.get("recheck_round") or 0),
+                          int(RECHECK_ROUND_MAX_SEC // 60)))
         save_state(st)
+        print("[BAGS-CREATOR] auto-recheck round budget (%d min) khatam "
+              "- job rok do, naya round chalega" % int(
+                  RECHECK_ROUND_MAX_SEC // 60), flush=True)
+        return {"ok": True, "skipped": "round budget"}
     if jstatus in ("running", "paused"):
         stopped = bool(bs.get("admin_stopped"))
         jerr = str(bs.get("error") or "")
@@ -607,6 +625,7 @@ def _supervisor_tick(force=False, todo=None, active=None):
         st["recheck_round_epoch"] = 0
     else:
         st["recheck_round_epoch"] = time.time()
+    st["recheck_round_active_sec"] = 0
     st["recheck_round_max_sec"] = RECHECK_ROUND_MAX_SEC
     st["recheck_round_timed_out"] = False
     st["recheck_message"] = "round %d chal raha hai (%d min max) - %d bag " \

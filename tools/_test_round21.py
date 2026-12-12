@@ -360,16 +360,17 @@ def main():
             bulkbags._read_lines = (
                 lambda p: list(SHEET_IDS)
                 if p == bulkbags.IDS_FILE else _s_read(p))
-            # 11 minute pehle ka round start
+            # 11 minute pehle ka round start (ACTIVE kaam 11 min)
             st = bagscreator.state()
             st["recheck_active"] = True
             st["ids"] = list(SHEET_IDS)
             st["recheck_round"] = 3
             st["recheck_round_epoch"] = time.time() - 660
+            st["recheck_round_active_sec"] = 0
             bagscreator.save_state(st)
             r = bagscreator._supervisor_tick(
                 force=True, todo=["EDELRC21-000009"], active=True)
-            ok("11-min purana round -> budget stop",
+            ok("11-min active round -> budget stop",
                r.get("skipped") == "round budget", r)
             ok("bulk job cancel() call hua", cancelled.get("cancel") is True,
                cancelled)
@@ -380,6 +381,9 @@ def main():
             ok("state: epoch reset (naya round fresh clock)",
                float(st2.get("recheck_round_epoch") or 0) == 0,
                st2.get("recheck_round_epoch"))
+            ok("state: active_sec reset",
+               float(st2.get("recheck_round_active_sec") or 0) == 0,
+               st2.get("recheck_round_active_sec"))
             ok("state: timed_out_rounds counter badha",
                int(st2.get("recheck_timed_out_rounds") or 0) >= 1,
                st2.get("recheck_timed_out_rounds"))
@@ -391,12 +395,43 @@ def main():
             cancelled.clear()
             st = bagscreator.state()
             st["recheck_round_epoch"] = time.time() - 300
+            st["recheck_round_active_sec"] = 0
             st["recheck_round_timed_out"] = False
             bagscreator.save_state(st)
             r2 = bagscreator._supervisor_tick(
                 force=True, todo=["EDELRC21-000009"], active=True)
-            ok("5-min purana round -> cancel nahi hua",
+            ok("5-min active round -> cancel nahi hua",
                cancelled.get("cancel") is None, (r2, cancelled))
+
+            # ⚠️ VPN OFF (job paused) - paused time count NAHI hona chahiye
+            cancelled.clear()
+            # (a) job 5 min chala (real kaam), phir pause hua
+            st = bagscreator.state()
+            st["recheck_round_epoch"] = time.time() - 300
+            st["recheck_round_active_sec"] = 0
+            bagscreator.save_state(st)
+            bulkbags.status = lambda: {"status": "paused", "phase": "paused",
+                                       "recheck": True, "admin_stopped": False,
+                                       "error": "VPN OFF", "running": False}
+            bagscreator._supervisor_tick(
+                force=True, todo=["EDELRC21-000009"], active=True)
+            st3 = bagscreator.state()
+            ok("paused hote hi segment accumulate hua",
+               250 < float(st3.get("recheck_round_active_sec") or 0) < 400,
+               st3.get("recheck_round_active_sec"))
+            ok("paused hote hi epoch 0 (clock band)",
+               float(st3.get("recheck_round_epoch") or 0) == 0,
+               st3.get("recheck_round_epoch"))
+            # (b) 10 min aur paused - active_sec NAHI badhna chahiye
+            time.sleep(1.1)
+            bagscreator._supervisor_tick(
+                force=True, todo=["EDELRC21-000009"], active=True)
+            st4 = bagscreator.state()
+            ok("paused me time count nahi hua",
+               float(st4.get("recheck_round_active_sec") or 0) < 400,
+               st4.get("recheck_round_active_sec"))
+            ok("paused job (VPN OFF) -> cancel nahi hua",
+               cancelled.get("cancel") is None, (None, cancelled))
         finally:
             bulkbags.status = _s_status
             bulkbags.cancel = _s_cancel
