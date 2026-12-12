@@ -749,6 +749,9 @@ def status(refresh=True):
         "recheck_message": st.get("recheck_message") or "",
         "recheck_waiting_for_job": bool(st.get("recheck_waiting_for_job")),
         "recheck_job_status": st.get("recheck_job_status") or "",
+        "recheck_job_error": (str(bs.get("error") or "")
+                              if (st.get("recheck_waiting_for_job")
+                                  or bs.get("status") == "paused") else ""),
         "recheck_started_at": st.get("recheck_started_at") or "",
         "recheck_last_started_at": st.get("recheck_last_started_at") or "",
         "recheck_done_at": st.get("recheck_done_at") or "",

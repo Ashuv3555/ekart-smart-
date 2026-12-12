@@ -2546,7 +2546,8 @@ async function loadBagsCreator() {
             (left ? `, is round me ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')} bacha (max ${Math.round((c.recheck_round_max_sec || 600) / 60)} min/round)` : '') +
             `)`;
           if (c.recheck_waiting_for_job)
-            run += ` · doosra bulk job: ${c.recheck_job_status || 'busy'}`;
+            run += ` · doosra bulk job: ${c.recheck_job_status || 'busy'}` +
+              (c.recheck_job_error ? ` (${String(c.recheck_job_error).slice(0, 120)})` : '');
         } else if (c.running) run = ' · check chal raha hai';
         else if (c.queued) run = ' · list queue me hai (current job ke baad chalegi)';
         else if (c.other_job_running) run = ' · doosra bulk job chal raha hai';

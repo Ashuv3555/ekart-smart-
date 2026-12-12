@@ -441,7 +441,8 @@ def main():
         # status me budget fields
         s2 = bagscreator.status()
         for f in ("recheck_round_max_sec", "recheck_round_left_sec",
-                  "recheck_round_timed_out", "recheck_timed_out_rounds"):
+                  "recheck_round_timed_out", "recheck_timed_out_rounds",
+                  "recheck_job_error"):
             ok("status me '%s' field hai" % f, f in s2, sorted(s2.keys()))
     finally:
         tms._api = saved["api"]
