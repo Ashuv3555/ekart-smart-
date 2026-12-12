@@ -4975,13 +4975,21 @@ async function repSetStatus(ids, note) {
   const st = (($('#repStatusSel') || {}).value || '').trim();
   if (!st) { toast('Pehle status choose karo', 'bad'); return false; }
   const lbl = REP_STATUS_LABEL[st] || st;
+  // ⚠️ (12-Dec round-25) FORCE - delivered/cancelled lead ko bhi
+  //    "NEW / Blank" (change to fresh) kholne ke liye. Server par POD
+  //    record bhi 'reopened' ho jata hai (COD settlement se hat jata hai).
+  const force = !!((($('#repStatusForce') || {}).checked));
   let ask = `${list.length} lead(s) ka status "${lbl}" kar dein?\n\n` +
     `(Ye hamara status hai - TMS ka delivery/cancellation status alag hai.)`;
   if (st === 'blank') {
     ask = `${list.length} lead(s) ka status BLANK kar dein?\n\n` +
       `Iska matlab: lead ka status hat jayega aur wahi lead\n` +
       `TELECALLER KE QUEUE ME WAPAS AA JAYEGI (dobara call ho sakti hai).\n` +
-      `(Jo lead deliver ho chuki hai wo blank nahi hogi.)`;
+      (force
+        ? `(FORCE ON: delivered lead bhi khol diya jayega - uska COD\n` +
+          `settlement se hat jayega aur POD record "reopened" ho jayega.)`
+        : `(Jo lead deliver ho chuki hai wo blank nahi hogi -\n` +
+          `checkbox "Force - delivered bhi khol do" ON karo.)`);
   }
   if (!confirm(ask)) return false;
   const msg = $('#repStatusMsg');
@@ -4990,7 +4998,7 @@ async function repSetStatus(ids, note) {
     const r = await api('/api/lead-status', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        ids: list, status: st,
+        ids: list, status: st, force: force,
         note: note || ('Admin correction - Call Reports (' + lbl + ')'),
       }),
     });

@@ -1580,6 +1580,12 @@
                   title="Selected lead(s) ka LAST status change revert karo
                          (purana status wapas - audit history bachegi)">
             ⟲ Undo last change (selected)</button>
+          <label class="prefix-rule" style="display:inline-flex;align-items:center;
+                 gap:6px;margin:0" title="DELIVERED lead par bhi blank/NEW karo
+                 (galti se delivered mark hua order wapas fresh queue me)">
+            <input type="checkbox" id="repStatusForce">
+            <span><b>Force</b> — delivered bhi khol do</span>
+          </label>
           <span class="hint" id="repStatusMsg"></span>
           <div class="hint" style="flex-basis:100%;margin-top:4px">
             ⚠️ Ye <b>HAMARA</b> lead status hai (TC / delivery boy ka update +
@@ -1588,6 +1594,10 @@
             se update hota hai) aur isse kabhi touch nahi hota.
             <br>⟲ <b>NEW / Blank</b> = lead ka status hata do — wahi lead
             <b>dobara call</b> ho sakti hai (jo lead deliver nahi hui hai).
+            <br>☐ <b>Force</b> = ye checkbox ON karo tab delivered/cancelled
+            lead bhi <b>NEW / Blank</b> ho jayega (galti se delivered mark
+            kiya tha to wapas fresh queue me) — uska COD settlement se hat
+            jayega aur POD record “reopened” ho jayega (audit bachega).
             <br>⟲ <b>Undo last change</b> = team / DP / Ashu ke last status
             change ko <b>purane status par wapas</b> le aata hai (history +
             audit bache rehte hain).

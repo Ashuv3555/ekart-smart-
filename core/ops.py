@@ -449,7 +449,9 @@ def team_changes(limit=100, kind="", role=""):
                 "at": e.get("at") or "", "kind": _kind,
                 "tracking_id": e.get("tracking_id") or "",
                 "who": nm, "by": e.get("by") or "",
-                "role": "admin",
+                # ⚠️ (12-Dec round-25) role ab audit entry se aata hai -
+                #    "change to fresh" jaise DP actions 'admin' nahi hain.
+                "role": e.get("role") or "admin",
                 "change": (e.get("to_status") or "") if _kind != "status_clear"
                           else "blank",
                 "detail": e.get("note") or "",
@@ -698,8 +700,15 @@ def set_status_bulk(ids, status=STATUS_CALLED, outcome="", by="", name="",
     return {"ok": True, "updated": len(rows), "status": st, "rows": rows}
 
 
-def clear_status_bulk(ids, by="", note="", admin=True, force=False):
-    """BULK blank (dobara calling) - delivered lead block (force se override)."""
+def clear_status_bulk(ids, by="", note="", admin=True, force=False,
+                     action="status_clear", actor_role=""):
+    """BULK blank (dobara calling) - delivered lead block (force se override).
+
+    ⚠️ (12-Dec round-25) `force=True` + delivery record (POD) ho to wo
+       record bhi 'reopened' mark ho jata hai (delivery.reopen) - warna
+       lead blank hone ke baad bhi terminal lock chala rehta aur COD
+       settlement me galat paisa count hota.
+    """
     sid_list = []
     for x in (ids or []):
         s = str(x or "").strip()
@@ -715,6 +724,7 @@ def clear_status_bulk(ids, by="", note="", admin=True, force=False):
         delivered_st = delivery.STATUS_DELIVERED
     except Exception:
         delivered = {}
+    act = str(action or "status_clear").strip() or "status_clear"
     now = _stamp()
     rows = []
     audits = []
@@ -739,30 +749,96 @@ def clear_status_bulk(ids, by="", note="", admin=True, force=False):
                              "cleared": False,
                              "error": msg})
                 continue
+            # ── POD record bhi kholo (force) - COD settlement se hat jayega
+            pod_reopened = False
+            if delivered_done:
+                try:
+                    from core import delivery as _dl
+                    _r = _dl.reopen(sid, by=by,
+                                    note=note or "Change to fresh - delivery "
+                                                 "mark galti se laga tha")
+                    pod_reopened = bool(_r.get("reopened"))
+                except Exception:
+                    pod_reopened = False
             existed = m.pop(sid, None) is not None
             _history_append(data, sid, _status_event(
-                "status_clear", sid, old, "", "", by, "", note,
-                role="admin" if admin else _actor_role(by, admin=False),
+                act, sid, old, "", "", by, "", note,
+                role=actor_role or ("admin" if admin else
+                                    _actor_role(by, admin=False)),
                 at=now))
             rows.append({"tracking_id": sid, "status": "",
                          "previous": old.get("status") or "",
-                         "cleared": existed, "error": ""})
-            if admin:
-                audits.append({
-                    "at": now, "kind": "status_clear", "tracking_id": sid,
-                    "by": _s(by), "name": "",
-                    "from_status": old.get("status") or "", "to_status": "",
-                    "from_outcome": old.get("outcome") or "", "to_outcome": "",
-                    "note": _s(note),
-                })
+                         "cleared": existed, "pod_reopened": pod_reopened,
+                         "error": ""})
+            audits.append({
+                "at": now, "kind": act, "tracking_id": sid,
+                "by": _s(by), "name": "",
+                "role": actor_role or ("admin" if admin else
+                                       _actor_role(by, admin=False)),
+                "from_status": old.get("status") or "", "to_status": "",
+                "from_outcome": old.get("outcome") or "", "to_outcome": "",
+                "pod_reopened": pod_reopened, "note": _s(note),
+            })
         data["status"] = m
         data["count"] = len(m)
         data["updated"] = now
         _write(STATUS_FILE, data)
-    if admin and audits:
+    if audits:
         _audit_append_many(audits)
     return {"ok": not skipped, "updated": len(rows) - len(skipped),
             "skipped": len(skipped), "skipped_ids": skipped, "rows": rows}
+
+
+def reopen_fresh(tracking_id, by="", name="", note="", admin=False,
+                 force=False):
+    """CHANGE TO FRESH - galti se 'delivered' mark ki hui lead ko wapas
+    fresh (dobara calling / delivery) queue me kholo.
+
+    ⚠️ USER RULE (12-Dec): "ye delivered status kiska dia hua hai tms ka ya
+       fir humare delivery boy ka - agar humara status toh isko change to
+       fresh ka option daalo".
+
+    Sirf HAMARA status (lead_status.json) khola jaata hai. TMS ka delivered
+    status kabhi nahi khulta - wo exclusion rule se handle hota hai
+    (TMS delivered -> shipment EXCLUDE).
+
+    Kya hota hai:
+      * lead_status.json se status entry hat jati hai -> lead fresh queue me,
+      * delivery.json ka POD record 'reopened' ho jata hai (COD settlement
+        se hat jata hai; photos / history audit me bache rehte hain),
+      * durable history + team_changes audit me entry (kaun, kab, kyun).
+    """
+    sid = str(tracking_id or "").strip()
+    if not sid:
+        return {"ok": False, "error": "tracking id is required"}
+    old = get_status(sid)
+    cur = str((old or {}).get("status") or "").strip().lower()
+    pod_status = ""
+    try:
+        from core import delivery
+        pod_status = str((delivery.get(sid) or {}).get("status")
+                         or "").strip().lower()
+    except Exception:
+        pod_status = ""
+    if cur not in TERMINAL_STATUSES and pod_status != "delivered":
+        return {"ok": False,
+                "error": "ye lead terminal status me nahi hai (status: %s) - "
+                         "change to fresh ki zaroorat nahi" % (cur or "blank")}
+    who = _s(by) if admin else norm_mobile(by)
+    actor_role = "admin" if admin else _actor_role(who, admin=False)
+    r = clear_status_bulk(
+        [sid], by=who,
+        note=note or "Change to fresh - delivery mark galti se laga tha",
+        admin=True, force=True, action="status_reopen",
+        actor_role=actor_role)
+    rows = r.get("rows") or []
+    row = rows[0] if rows else {}
+    if row.get("error"):
+        return {"ok": False, "error": row.get("error")}
+    return {"ok": True, "cleared": True, "previous": cur,
+            "pod_reopened": bool(row.get("pod_reopened")),
+            "message": "Lead ka status blank ho gaya - dobara calling / "
+                       "delivery ho sakti hai."}
 
 
 def clear_status(tracking_id, by="", note="", admin=False, force=False):
@@ -784,6 +860,7 @@ def clear_status(tracking_id, by="", note="", admin=False, force=False):
     if not sid:
         return {"ok": False, "error": "tracking id is required"}
     old = get_status(sid)
+    pod_reopened = False
     if not force:
         if is_terminal((old or {}).get("status") or ""):
             return {"ok": False,
@@ -798,6 +875,20 @@ def clear_status(tracking_id, by="", note="", admin=False, force=False):
                                  "nahi kar sakte (force se kar sakte ho)"}
         except Exception:
             pass
+    else:
+        # ⚠️ (12-Dec round-25) force blank par POD record bhi 'reopened'
+        #    hona chahiye - warna lead terminal lock me hi rahega aur COD
+        #    settlement me galat paisa count hota.
+        try:
+            from core import delivery
+            d = delivery.get(sid) or {}
+            if (d.get("status") or "") == delivery.STATUS_DELIVERED:
+                _r = delivery.reopen(sid, by=by,
+                                     note=note or "Change to fresh - delivery "
+                                                  "mark galti se laga tha")
+                pod_reopened = bool(_r.get("reopened"))
+        except Exception:
+            pod_reopened = False
     with _lock:
         data = _read(STATUS_FILE, {})
         m = data.get("status") or {}
@@ -822,6 +913,7 @@ def clear_status(tracking_id, by="", note="", admin=False, force=False):
         })
     return {"ok": True, "cleared": existed,
             "previous": (old or {}).get("status") or "",
+            "pod_reopened": pod_reopened,
             "message": "Lead ka status blank ho gaya - dobara calling ho "
                        "sakti hai."}
 

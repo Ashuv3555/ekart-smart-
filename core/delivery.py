@@ -47,6 +47,10 @@ FAILED_REASONS = (
 
 STATUS_DELIVERED = "delivered"
 STATUS_FAILED = "failed"
+# "reopened" = delivery record galti se 'delivered' mark ho gaya tha aur
+# lead ko wapas FRESH khol diya gaya. Ye record ab terminal NAHI hai -
+# lead dobara calling / delivery queue me aa sakta hai.
+STATUS_REOPENED = "reopened"
 
 
 def _stamp():
@@ -226,6 +230,70 @@ def record_failure(tracking_id, by="", reason="", reattempt_at="", note="",
                              "(storage error). Please try again.",
                     "delivery": entry}
     return {"ok": True, "delivery": entry}
+
+
+def reopen(tracking_id, by="", note="", customer_name="", at=None):
+    """Delivery record ko 'reopened' mark karo (CHANGE TO FRESH).
+
+    ⚠️ USER RULE (12-Dec): "agar humara status [delivered] toh isko change to
+       fresh ka option daalo".  Jab DP ne galti se 'delivered' mark kar diya
+       ho, to wo order wapas FRESH (dobara calling / delivery) queue me
+       chahiye.
+
+    Kya hota hai:
+      * `status` = 'reopened'  -> lead ab terminal NAHI hai (app me lock
+        nahi, dobara mark kiya ja sakta hai),
+      * COD amount settlement se HAT jata hai (cash actually collect nahi
+        hua) - amount `cod_amount_before_reopen` + history me bacha rehta
+        hai (audit),
+      * photos / signature / history BACHE rehte hain - kuch delete nahi
+        hota.
+    """
+    sid = str(tracking_id or "").strip()
+    if not sid:
+        return {"ok": False, "error": "tracking id is required"}
+    with _lock:
+        d = _read()
+        rec = d.get("deliveries") or {}
+        old = rec.get(sid) or {}
+        if not old:
+            return {"ok": True, "reopened": False, "message": "no delivery record"}
+        if old.get("status") == STATUS_REOPENED:
+            return {"ok": True, "reopened": False, "already": True,
+                    "delivery": old}
+        stamp = at or _stamp()
+        who = str(by or "").strip()
+        entry = dict(old)
+        entry.update({
+            "tracking_id": sid,
+            "status": STATUS_REOPENED,
+            "by": who or str(old.get("by") or "").strip(),
+            "name": str(customer_name or old.get("name") or "").strip(),
+            "note": str(note or "").strip(),
+            "updated": stamp,
+            "reopened_at": stamp,
+            "reopened_by": who,
+            "reopened_note": str(note or "").strip(),
+            "history": (old.get("history") or []) + [
+                {"at": stamp, "status": STATUS_REOPENED, "by": who,
+                 "cod_amount": old.get("cod_amount"),
+                 "photos": len(old.get("photos") or []),
+                 "prev_status": old.get("status") or "",
+                 "note": str(note or "").strip()}],
+        })
+        if old.get("cod_amount") is not None:
+            entry["cod_amount_before_reopen"] = old.get("cod_amount")
+            entry["cod_amount"] = None
+        rec[sid] = entry
+        d["deliveries"] = rec
+        d["count"] = len(rec)
+        d["updated"] = stamp
+        if not _write(d):
+            return {"ok": False,
+                    "error": "Could not save the reopened delivery record "
+                             "(storage error). Please try again.",
+                    "delivery": entry}
+    return {"ok": True, "reopened": True, "delivery": entry}
 
 
 def set_expected_cod(tracking_id, amount):

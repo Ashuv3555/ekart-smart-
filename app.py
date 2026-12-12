@@ -5809,6 +5809,33 @@ def api_app_leads():
             my_pins = set()
         my_assigned = set(sid for sid, rec in a.items()
                           if rec.get("dp") == mob)
+        # ── scope=delivered : DP ke apne CLOSED orders ──────────────────
+        # ⚠️ (12-Dec round-25) delivered / cancelled orders ACTIVE list me
+        #    nahi hote (terminal) - isliye DP unhe dekh hi nahi paata tha
+        #    aur galti wale 'delivered' order ko wapas fresh nahi kar sakta
+        #    tha. Ye list sirf DP ke apne terminal orders dikhati hai
+        #    ("Change to Fresh" button yahan se kaam karta hai).
+        scope = str(request.args.get("scope") or "").strip().lower()
+        if scope in ("delivered", "terminal", "closed", "done"):
+            rows = []
+            for sid, rec in (a or {}).items():
+                if str((rec or {}).get("dp") or "") != mob:
+                    continue
+                stt = (sm.get(sid) or {}).get("status") or ""
+                if stt not in ops.TERMINAL_STATUSES:
+                    continue
+                try:
+                    if store.is_shipment_excluded(sid):
+                        continue
+                except Exception:
+                    pass
+                s = store.get(sid) or {}
+                rows.append(_lead_row(sid, s, rec, mem, sm, cm, bm))
+            rows.sort(key=lambda r: str(r.get("lead_status_at") or ""),
+                      reverse=True)
+            return jsonify({"ok": True, "role": "dp", "scope": scope,
+                            "total": len(rows), "assigned_total": len(rows),
+                            "rows": rows[:limit]})
         # ⚠️ (10-Dec) AREA COUNT (sirf info ke liye) - app me dikhane
         #    ke liye, list me NAHI.
         area_total = 0
@@ -6024,6 +6051,66 @@ APP_STATUS_ALLOWED = (
 
 # Backward-compatible name used by older imports/tests.
 ALL_STATUS_ALLOWED = APP_STATUS_ALLOWED
+
+
+@app.route("/api/app/reopen", methods=["POST"])
+def api_app_reopen():
+    """Delivery boy: galti se 'delivered' mark ki hui order ko FRESH kholo.
+
+    ⚠️ USER RULE (12-Dec): "ye delivered status kiska dia hua hai tms ka ya
+       fir humare delivery boy ka - agar humara status toh isko change to
+       fresh ka option daalo".
+
+    Body: {tracking_id, note}
+
+    Rules (fail closed):
+      * sirf APNA assigned order,
+      * sirf HAMARA status (lead_status.json) - TMS ka delivered status
+        kabhi nahi khulta,
+      * excluded shipment (TMS delivered / prefix rule) reopen NAHI hota -
+        wo exclusion rule se handle hota hai.
+    """
+    u, err = _app_guard()
+    if err:
+        return err
+    role_err = _app_role_error(u, ("dp", "both"))
+    if role_err:
+        return role_err
+    p = request.get_json(silent=True) or {}
+    sid = _txt(p.get("tracking_id") or p.get("shipment_id"))
+    if not sid:
+        return jsonify({"ok": False, "error": "tracking_id is required"}), 400
+    # ⚠️ SECURITY: sirf apne lead/parcel ka status update karo.
+    allowed, why = _app_can_act(u, sid)
+    if not allowed:
+        return jsonify({"ok": False, "error": why}), 403
+    # TMS-delivered / excluded shipment reopen nahi hota.
+    try:
+        if store.is_shipment_excluded(sid):
+            return jsonify({"ok": False,
+                            "error": "ye shipment exclude hai (TMS delivered "
+                                     "ya prefix rule) - ise change to fresh "
+                                     "nahi kar sakte"}), 409
+    except Exception:
+        pass
+    r = ops.reopen_fresh(sid, by=u.get("mobile"), name=u.get("name") or "",
+                         note=_txt(p.get("note")))
+    if not r.get("ok"):
+        return jsonify({"ok": False,
+                        "error": r.get("error") or "change to fresh nahi hua",
+                        "rows": r.get("rows") or []}), 400
+    ops.touch(u.get("mobile"), state="working", current_lead=sid)
+    try:
+        hook = advance.on_status_changed([sid], "blank",
+                                         by=u.get("mobile") or "dp",
+                                         actor_role="dp")
+    except Exception:
+        hook = {}
+    return jsonify({"ok": True, "tracking_id": sid, "status": "blank",
+                    "previous": r.get("previous") or "",
+                    "pod_reopened": bool(r.get("pod_reopened")),
+                    "advance": hook,
+                    "message": r.get("message") or ""})
 
 
 @app.route("/api/app/hubs")
