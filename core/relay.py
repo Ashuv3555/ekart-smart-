@@ -520,6 +520,20 @@ def _post_inner(url, payload, timeout=120, retries=3, connect_timeout=None):
             raise RelayError("relay %s slow/failed (%s)" % (host, last_err),
                              connect=False)
         t = (txt or "").lstrip()
+        if not t:
+            # ⚠️ (12-Dec round-26) EMPTY body - PHP fatal error / killed
+            #    worker (ya json_encode false). Ye "endpoint kharab" nahi
+            #    hai - fresh connection se dobara try karo.
+            last_err = "empty response body"
+            _drop_session(host)
+            if attempt < retries - 1:
+                time.sleep(0.5)
+                continue
+            _mark_dead(url, long=False)
+            _log_failure(url, (payload or {}).get("action"), last_err,
+                         "empty-body")
+            raise RelayError("relay %s empty response" % host,
+                             connect=True, long=False)
         if t.startswith("{") or t.startswith("["):
             try:
                 return json.loads(txt)

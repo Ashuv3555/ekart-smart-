@@ -259,8 +259,51 @@ finally:
     T._HEALTH_CACHE["d"] = None
     T._HEALTH_CACHE["at"] = 0
 
-# ── 8) bagscreator backoff (round ke beech gap) ────────────────────────
-print("\n=== 8) bagscreator recheck backoff ===")
+# ── 8) empty body -> retry + short TTL (not 'broken endpoint') ──────────
+print("\n=== 8) empty response body ===")
+R._DEAD.clear()
+_empty_calls = {"n": 0}
+
+
+def _empty_post_once(u, payload, timeout, cookie="", connect_timeout=None):
+    _empty_calls["n"] += 1
+    if _empty_calls["n"] == 1:
+        return ""            # PHP fatal / killed worker
+    return '{"ok": true}'
+
+
+R._post_once = _empty_post_once
+try:
+    out = R.post(URL1, {"key": "k", "action": "ping"}, timeout=5, retries=2)
+    ok("empty body -> retry ke baad SUCCESS", out.get("ok") is True,
+       str(out)[:120])
+    ok("empty body -> relay DEAD mark NAHI hua (retry ke baad)",
+       not R.dead_hosts(), str(R.dead_hosts()))
+finally:
+    R._post_once = old_once
+    R._DEAD.clear()
+
+# empty body + no retry left -> SHORT ttl, not long
+def _empty_always(u, payload, timeout, cookie="", connect_timeout=None):
+    return ""
+
+
+R._post_once = _empty_always
+try:
+    R.post(URL1, {"key": "k", "action": "ping"}, timeout=5, retries=1)
+    ok("empty body (no retry left) -> exception", False, "no exception")
+except R.RelayError as e:
+    ok("empty body -> RelayError", True)
+    ok("empty body -> long=False (CHHOTA TTL)", e.long is False)
+finally:
+    R._post_once = old_once
+d = R._dead_entry(R._host(URL1))
+ok("empty body -> TTL 120 s (30 min NAHI)",
+   d and abs(float(d.get("ttl")) - 120.0) < 1, str(d))
+R._DEAD.clear()
+
+# ── 9) bagscreator backoff (round ke beech gap) ────────────────────────
+print("\n=== 9) bagscreator recheck backoff ===")
 from core import bagscreator as BC  # noqa: E402
 
 ok("_recheck_delay monotonically badhta hai",

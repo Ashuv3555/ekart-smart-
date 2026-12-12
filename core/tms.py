@@ -2858,7 +2858,7 @@ def relay_health(timeout=12):
         devs = r.get("devices") or []
         st = states.get(u) or {}
         err = r.get("_error") or r.get("error") or ""
-        if st.get("dead") and not err:
+        if st.get("dead") and not err and not r.get("ok"):
             err = ("unreachable (last checked %.0fs ago)"
                    % (st.get("dead_for") or 0))
         row = {
@@ -2879,6 +2879,10 @@ def relay_health(timeout=12):
             row["dead"] = True
             row["dead_left"] = st.get("dead_left")
             row["last_error"] = st.get("last_error") or ""
+        # ⚠️ half-open probe ne recover kar liya -> dead flag ab stale hai
+        if row.get("ok") and st.get("dead"):
+            row["dead"] = False
+            row["recovered"] = True
         out.append(row)
     live = [r for r in out if r["ok"]]
     out_d = {"ok": bool(live), "relays": out,
