@@ -3617,40 +3617,64 @@ def _lead_row(sid, s=None, a=None, mem=None, status_map=None, calls_map=None,
         ingest.read_bridge(store.DATA_DIR)
     det = store.detail(sid) or {}
     hub = s.get("delivery_hub") or det.get("hub_display_name") or ""
-    br = (bridge_map or {}).get(sid) or {}
-    # Strict current-IST-day view (fail closed for stale/future records).
-    br = bridgevalid.active(br)
-    if not br.get("bridge"):
-        br = ops.bridge_for_hub(hub)
     dp = a.get("dp") or ""
     tc = a.get("tc") or ""
-    # ⚠️ Delivery boy / telecaller ka APNA bridge (aaj ka, midnight pe
-    #    expire) - app me yahi dikhta hai: "08069617777,132"
+    # ── PER-ORDER BRIDGE = SIRF IS TRACKING ID KA APNA BRIDGE ────────────
+    # `bridge_map` already strict hai (ingest.read_bridge -> active_map:
+    # sirf AAJ ka IST record). Stale / undated / future fail closed.
+    br = bridgevalid.active((bridge_map or {}).get(sid) or {})
+    # ── FALLBACK bridges (order ke AGAINST kabhi nahi) ────────────────────
+    # ⚠️ Perf: hubs.json / bridge_sides.json me koi cache nahi hai - dono
+    #    har call par file read hote hain. Fallback sirf tab padhe jab
+    #    order ka apna bridge NAHI hai (wahi pehle ka behaviour tha, par
+    #    ab har row par 2 file read nahi - 1 se kam).
+    hub_bridge = {}
     side_bridge = {}
-    try:
-        if dp:
-            _sr = advance.bridge_record("dp", dp)
-            if _sr.get("bridge") and not _sr.get("expired"):
-                side_bridge = {"bridge": _sr.get("bridge"),
-                               "pin": _sr.get("pin") or "",
-                               "source": "dp-side"}
-        if not side_bridge and tc:
-            _sr = advance.bridge_record("tc", tc)
-            if _sr.get("bridge") and not _sr.get("expired"):
-                side_bridge = {"bridge": _sr.get("bridge"),
-                               "pin": _sr.get("pin") or "",
-                               "source": "tc-side"}
-    except Exception:
-        side_bridge = {}
-    # ⚠️ (10-Dec round-13) BUG FIX: pehle DP ka APNA bridge har order
-    #    par override kar deta tha (`br = side_bridge`) - isliye app me
-    #    har order par SAME number dikhta tha (user: "2 numbers aa rahe
-    #    hain, number+PIN chahiye"). Ab PEHLE order ka apna bridge
-    #    (har tracking ID ka alag bridge + PIN), uske baad side bridge.
-    if not br.get("bridge") and side_bridge:
-        br = side_bridge
+    if not br.get("bridge"):
+        # HUB ka bridge - admin ne hub-wise set kiya, poore hub ke orders
+        # ke liye ek hi number.
+        try:
+            if hub:
+                hub_bridge = ops.bridge_for_hub(hub) or {}
+        except Exception:
+            hub_bridge = {}
+        # DP / TC ka APNA bridge (aaj ka, midnight pe expire) - app header
+        # me dikhta hai, order ke against nahi.
+        try:
+            if dp:
+                _sr = advance.bridge_record("dp", dp)
+                if _sr.get("bridge") and not _sr.get("expired"):
+                    side_bridge = {"bridge": _sr.get("bridge"),
+                                   "pin": _sr.get("pin") or "",
+                                   "source": "dp-side",
+                                   "shipment_id": _sr.get("shipment_id") or ""}
+            if not side_bridge and tc:
+                _sr = advance.bridge_record("tc", tc)
+                if _sr.get("bridge") and not _sr.get("expired"):
+                    side_bridge = {"bridge": _sr.get("bridge"),
+                                   "pin": _sr.get("pin") or "",
+                                   "source": "tc-side",
+                                   "shipment_id": _sr.get("shipment_id") or ""}
+        except Exception:
+            side_bridge = {}
+    # ⚠️ (12-Dec round-24) BUG FIX - per-order `bridge` field me SIRF us
+    #    tracking ID ka apna bridge aata hai.
+    #    Pehle order ka apna bridge na hone par HUB ka bridge / DP ka
+    #    "side" bridge yahan aa jaata tha - matlab jis tracking ID ka
+    #    bridge BANTA HI NAHI tha, us par bhi ek number dikhta tha
+    #    (user: "DAWC2612070446 par bridge number dikha rahi hai, iska
+    #    bridge to bana hi nahi hai"). Wo number KISI AUR shipment ka
+    #    hota hai - DP usse dial karke GALAT customer ko call kar sakta
+    #    tha. Web par ye number nahi dikhta tha (web sirf order ka apna
+    #    bridge dekhta hai) -> app aur web me bhi farak tha.
+    #    Ab fallback sirf ALAG fields me (hub_bridge / side_bridge) taaki
+    #    UI kabhi bhi dikha sake, par order ke against na lage.
     bridge_display = advance.bridge_display_str(br.get("bridge") or "",
                                                  br.get("pin") or "")
+    hub_bridge_display = advance.bridge_display_str(
+        hub_bridge.get("bridge") or "", hub_bridge.get("pin") or "")
+    side_bridge_display = advance.bridge_display_str(
+        side_bridge.get("bridge") or "", side_bridge.get("pin") or "")
     lst = calls_map.get(sid) or []
     last = lst[-1] if lst else {}
     dp = a.get("dp") or ""
@@ -3683,6 +3707,14 @@ def _lead_row(sid, s=None, a=None, mem=None, status_map=None, calls_map=None,
         "bridge_pin": br.get("pin") or "",
         "bridge_display": bridge_display,
         "bridge_source": br.get("source") or "",
+        # ⚠️ Fallback bridges - ye order ka apna bridge NAHI hai. Alag
+        #    fields me hain taaki kabhi bhi galat order ke against na lage.
+        "hub_bridge": hub_bridge.get("bridge") or "",
+        "hub_bridge_pin": hub_bridge.get("pin") or "",
+        "hub_bridge_display": hub_bridge_display,
+        "side_bridge": side_bridge.get("bridge") or "",
+        "side_bridge_pin": side_bridge.get("pin") or "",
+        "side_bridge_display": side_bridge_display,
         "dp": dp, "dp_name": (mem.get(dp) or {}).get("name", dp),
         "tc": tc, "tc_name": (mem.get(tc) or {}).get("name", tc),
         "lead_status": (status_map.get(sid) or {}).get("status") or "pending",

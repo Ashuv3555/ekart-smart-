@@ -381,6 +381,10 @@ def set_bridge(side, mobile, rec):
         d[side][mob] = {"bridge": (rec or {}).get("bridge") or "",
                         "pin": (rec or {}).get("pin") or "",
                         "source": (rec or {}).get("source") or "",
+                        # ⚠️ (12-Dec round-24) side bridge kis shipment ka
+                        #    hai - track karte hain taaki wo kisi GALAT
+                        #    order par use na ho.
+                        "shipment_id": str((rec or {}).get("shipment_id") or ""),
                         "at": _stamp(),
                         "date": _today()}
         d["updated"] = _stamp()
@@ -400,9 +404,12 @@ def set_bridges(side, mobile, records):
     if not mob or not records:
         return {"ok": False, "error": "mobile number or records required"}
     best = None
-    for rec in records.values():
+    best_sid = ""
+    for sid, rec in records.items():
         if (rec or {}).get("bridge"):
             best = rec
+            best_sid = (str(sid or "") or
+                        str((rec or {}).get("shipment_id") or ""))
             break
     if not best:
         return {"ok": False, "error": "no bridge number found"}
@@ -412,6 +419,10 @@ def set_bridges(side, mobile, records):
         d[side][mob] = {"bridge": best.get("bridge") or "",
                         "pin": best.get("pin") or "",
                         "source": best.get("source") or "",
+                        # ⚠️ (12-Dec round-24) side bridge kis shipment ka
+                        #    hai - track karte hain taaki wo kisi GALAT
+                        #    order par use na ho.
+                        "shipment_id": best_sid,
                         "at": _stamp(),
                         "date": _today()}
         d["updated"] = _stamp()
