@@ -161,11 +161,17 @@ class RelayError(RuntimeError):
                         mila. Aise case me relay DEAD mark NAHI karna -
                         warna 120 s tak har push "PUSH_FAIL" hokar job
                         ko maar deta hai (06-Dec ka 300-bag failure).
+    `long=True`     -> ye failure PERMANENT hai (hosting suspended /
+                        hosting broken page) -> lamba TTL (30 min).
+                        Transient failure (timeout / stale keep-alive
+                        connection) -> CHHOTA TTL (2 min) taaki relay
+                        jaldi wapas live ho.
     """
 
-    def __init__(self, msg, connect=False):
+    def __init__(self, msg, connect=False, long=False):
         super().__init__(msg)
         self.connect = bool(connect)
+        self.long = bool(long)
 
 # ── keep-alive sessions (TLS handshake har call me 0.5s+ lagta tha) ─────
 try:
@@ -479,18 +485,38 @@ def _post_inner(url, payload, timeout=120, retries=3, connect_timeout=None):
                              connect_timeout=connect_timeout)
         except Exception as e:
             last_err = "%s: %s" % (type(e).__name__, e)
+            # ⚠️ (12-Dec round-26) STALE keep-alive connection - host
+            #    reachable hai, bas pool ka band connection reuse hua.
+            #    Isko DEAD mark NAHI karna (pehle yahi "relay dead" ka
+            #    main reason tha). Fresh session ke saath dobara try.
+            if _is_stale_conn_error(last_err):
+                _drop_session(host)
+                if attempt < retries - 1:
+                    time.sleep(0.5)
+                    continue
+                raise RelayError("relay %s stale connection (%s)"
+                                 % (host, last_err), connect=False)
             # ⚠️ Connect timeout (dead host / blocked datacenter IP) ka
             # turant retry bekaar hai - wahi host phir se 5s jhelega.
             # Circuit breaker ko chance do: mark karke turant return.
             if _is_connect_error(e):
-                _mark_dead(url, long=True)
+                # ⚠️ (12-Dec round-26) transient connect failure -> CHHOTA
+                #    TTL (2 min). Pehle bhi long (30 min) mark hota tha -
+                #    ek load-induced timeout ne relay 30 min tak "dead"
+                #    dikha diya tha jabki wo bilkul healthy tha.
+                _mark_dead(url, long=False)
+                _log_failure(url, (payload or {}).get("action"),
+                             last_err, "connect")
                 raise RelayError("relay %s unreachable (%s)"
-                                 % (host, last_err), connect=True)
+                                 % (host, last_err), connect=True,
+                                 long=False)
             if attempt < retries - 1:
                 time.sleep(2 + attempt * 2)
                 continue
             # read timeout / bad answer - relay SAAF hai, sirf slow tha.
             # Isko dead mark nahi karna (warna 120 s PUSH_FAIL storm).
+            _log_failure(url, (payload or {}).get("action"), last_err,
+                         "slow")
             raise RelayError("relay %s slow/failed (%s)" % (host, last_err),
                              connect=False)
         t = (txt or "").lstrip()
@@ -508,16 +534,23 @@ def _post_inner(url, payload, timeout=120, retries=3, connect_timeout=None):
         #    Turant dead mark karo (har call me 50 KB HTML download na ho).
         if _looks_broken(txt):
             _mark_dead(url, long=True)
+            _log_failure(url, (payload or {}).get("action"),
+                         (txt or "")[:200], "suspended")
             raise RelayError("relay %s SUSPENDED/broken (%s)"
                              % (host, (txt or "")[:120].replace("\n", " ")),
-                             connect=True)
+                             connect=True, long=True)
         last_err = "non-json answer: %s" % (txt or "")[:120]
         time.sleep(2)
     if last_err.startswith("non-json") or last_err == "bad json":
-        # non-JSON / broken JSON -> endpoint kharab hai -> dead mark
-        _mark_dead(url, long=True)
+        # non-JSON / broken JSON -> endpoint kharab hai.
+        # ⚠️ (12-Dec round-26) generic HTML error page (load-induced 503/
+        #    504) ko 30 min "dead" mat mark karo - CHHOTA TTL (2 min),
+        #    warna ek blip poora relay 30 min band kar deta tha.
+        #    Sirf hosting-suspended page ko LONGA TTL milta hai (upar).
+        _mark_dead(url, long=False)
+        _log_failure(url, (payload or {}).get("action"), last_err, "non-json")
         raise RelayError("relay %s broken (%s)" % (_host(url), last_err),
-                         connect=True)
+                         connect=True, long=False)
     raise RelayError("relay %s failed (%s)" % (_host(url), last_err),
                      connect=False)
 
@@ -527,11 +560,23 @@ def _is_connect_error(e):
 
     Sirf connect-level failures - read timeout (slow response) ko count
     NAHI karte, warna slow-but-alive relay galti se dead mark ho jayegi.
+
+    ⚠️ (12-Dec round-26) STALE KEEP-ALIVE connection bhi "ConnectionError"
+       deta hai (urllib3: "Connection aborted" / "RemoteDisconnected" /
+       "Connection reset by peer") - ye connectivity problem NAHI hai, sirf
+       pool me band connection reuse hua. Pehle ye 'max retries exceeded'
+       keyword se CONNECT-error maan liya jata tha -> relay 2-30 MIN tak
+       "DEAD" mark ho jata tha jabki relay bilkul healthy tha (health
+       screen par "skipped - relay abhi dead hai" dikhta tha). Ab inhe
+       alag se pehchana hai - inka matlab hai "retry with fresh
+       connection", DEAD mark nahi.
     """
+    txt = str(e).lower()
+    if _is_stale_conn_error(txt):
+        return False
     name = type(e).__name__.lower()
     if "connecttimeout" in name or "newconnectionerror" in name:
         return True
-    txt = str(e).lower()
     for marker in ("connecttimeout", "connection refused",
                    "failed to establish", "max retries exceeded",
                    "name or service not known",
@@ -539,6 +584,103 @@ def _is_connect_error(e):
         if marker in txt:
             return True
     return False
+
+
+# ⚠️ (12-Dec round-26) stale keep-alive / server-closed connection ke
+#    signatures - ye connectivity failure NAHI hain.
+_STALE_CONN_MARKERS = (
+    "connection aborted",
+    "remotedisconnected",
+    "remote end closed connection",
+    "connection reset by peer",
+    "server disconnected",
+    "did not receive a response",
+    "peer closed connection",
+    "broken pipe",
+)
+
+
+def _is_stale_conn_error(txt):
+    """Ye error stale/closed keep-alive connection ka hai?"""
+    t = str(txt or "").lower()
+    return any(m in t for m in _STALE_CONN_MARKERS)
+
+
+def _drop_session(host):
+    """Thread ka stale session band karo (fresh connection next time)."""
+    try:
+        sessions = getattr(_TLS, "sessions", None) or {}
+        s = sessions.pop(_host(host), None)
+        if s is not None:
+            try:
+                s.close()
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+# ── PERSISTENT failure log (round-26) ────────────────────────────────────
+# Circuit breaker kab mark hua + KIS error se hua - ye RAM me nahi raha
+# (app restart = history khatam). Ab private/relay_failures.jsonl me
+# likhte hain taaki "relay dead" hone par exact reason pata chale.
+_FAIL_LOG = None
+try:
+    if paths is not None:
+        _FAIL_LOG = os.path.join(paths.PRIVATE_DIR, "relay_failures.jsonl")
+except Exception:
+    _FAIL_LOG = None
+
+
+def _log_failure(url, action, err, kind="error"):
+    """Relay failure ko disk par likho (best effort, no crash)."""
+    if not _FAIL_LOG:
+        return
+    try:
+        rec = {"at": time.strftime("%Y-%m-%d %H:%M:%S"),
+               "ts": round(time.time(), 1),
+               "host": _host(url), "url": str(url)[:120],
+               "action": str(action or "")[:40],
+               "kind": kind, "err": str(err or "")[:220]}
+        os.makedirs(os.path.dirname(_FAIL_LOG), exist_ok=True)
+        with open(_FAIL_LOG, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def _norm_host(x):
+    """URL ya plain host dono se host nikalo (lowercase)."""
+    s = str(x or "").strip()
+    if not s:
+        return ""
+    if "://" in s:
+        return _host(s).lower()
+    return s.split("/")[0].lower()
+
+
+def last_failure(host=None):
+    """Last logged failure (health screen ke liye)."""
+    if not _FAIL_LOG or not os.path.exists(_FAIL_LOG):
+        return None
+    want = _norm_host(host)
+    try:
+        last = None
+        with open(_FAIL_LOG, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    r = json.loads(line)
+                except Exception:
+                    continue
+                if want and _norm_host(r.get("host")) != want:
+                    continue
+                last = r
+        return last
+    except Exception:
+        return None
 
 
 def post_any(payload, timeout=120, retries=3):
@@ -615,11 +757,27 @@ def post_all(payload, timeout=60, retries=2, probe=False, post_retries=2,
                 hit = r
                 break
         if hit is None:
+            # ⚠️ (12-Dec round-26) message me REAL baaki time dikhao -
+            #    pehle hard-coded "1800 s" likha tha jabki TTL actually
+            #    120 s tha (user ko 30 min wait karwa raha tha).
+            left = _dead_left(u)
             hit = {"_error": "skipped - relay abhi dead hai (circuit "
-                             "breaker), agli probe %s s baad"
-                             % int(DEAD_TTL_LONG)}
+                             "breaker), agli probe %d s baad" % int(left)}
         out.append((u, hit))
     return out
+
+
+def _dead_left(url):
+    """Dead window me baaki kitne second (0 = abhi retry ho sakta hai)."""
+    e = _dead_entry(_host(url))
+    if not e:
+        return 0
+    try:
+        left = float(e.get("ttl") or DEAD_TTL) - (time.time() -
+                                                  float(e.get("at") or 0))
+    except Exception:
+        return 0
+    return max(0, int(left))
 
 
 def cleanup_stale(timeout=40):
@@ -746,10 +904,19 @@ def relay_states():
         dead_for = 0.0
         if e and _is_dead_entry(h):
             dead_for = now - float(e.get("at") or 0)
-        out.append({"url": u, "host": h,
-                    "role": "primary" if i == 0 else "standby",
-                    "dead": bool(dead_for),
-                    "dead_for": round(dead_for, 1)})
+        rec = {"url": u, "host": h,
+               "role": "primary" if i == 0 else "standby",
+               "dead": bool(dead_for),
+               "dead_for": round(dead_for, 1),
+               "dead_left": _dead_left(u)}
+        # ⚠️ (12-Dec round-26) last failure ka reason - UI me dikhane ke
+        #    liye (RAM me nahi, disk se).
+        lf = last_failure(h)
+        if lf:
+            rec["last_error"] = lf.get("err") or ""
+            rec["last_error_at"] = lf.get("at") or ""
+            rec["last_error_kind"] = lf.get("kind") or ""
+        out.append(rec)
     return out
 
 
@@ -855,8 +1022,11 @@ def _post_parallel(urls, payload, timeout, first_ok=False, post_retries=2,
                     # ⚠️ SIRF connect-level failure par dead mark karo.
                     # Read timeout (relay slow tha) par dead mark karne se
                     # 120 s tak har push "skipped" hokar PUSH_FAIL deta hai.
+                    # ⚠️ (12-Dec round-26) `long` flag bhi saath me rakh -
+                    #    pehle ye HAR dead mark ko CHHOTA (120 s) TTL de
+                    #    deta tha (long TTL downgrade ho jata tha).
                     if getattr(e, "connect", False):
-                        _mark_dead(u)
+                        _mark_dead(u, long=getattr(e, "long", False))
                     res.append((u, {"_error": str(e)[:160]}))
         # pending futures (timeout / cancel) - best effort result
         for f in list(pending):
@@ -869,7 +1039,7 @@ def _post_parallel(urls, payload, timeout, first_ok=False, post_retries=2,
                 res.append((u, r))
             except Exception as e:
                 if getattr(e, "connect", False):
-                    _mark_dead(u)
+                    _mark_dead(u, long=getattr(e, "long", False))
                 res.append((u, {"_error": str(e)[:160]}))
     finally:
         ex.shutdown(wait=False)

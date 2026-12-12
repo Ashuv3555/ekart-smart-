@@ -534,17 +534,26 @@ def _supervisor_tick(force=False, todo=None, active=None):
         st["recheck_round_timed_out"] = True
         st["recheck_round_epoch"] = 0
         st["recheck_round_active_sec"] = 0
-        st["recheck_next_at"] = 0
+        # ⚠️ (12-Dec round-26) BACKOFF ZAROORI: pehle yahan `recheck_next_at
+        #    = 0` hota tha -> backoff ZERO ho jata tha -> naya round 15 SECOND
+        #    baad shuru ho jata tha -> relay lane HAMESHA saturated rehta
+        #    tha (round 29 -> 30 -> 31 back-to-back) -> baaki sab job
+        #    (status refresh / bridge / pull) LANE_BUSY hokar "data nahi
+        #    aa raha" dikha raha tha. Ab proper delay rakhte hain
+        #    (round 1-2: 2-5 min, aage 10-15 min).
+        _rd = _recheck_delay(int(st.get("recheck_round") or 0))
+        st["recheck_next_at"] = time.time() + _rd
         st["recheck_timed_out_rounds"] = (
             int(st.get("recheck_timed_out_rounds") or 0) + 1)
         st["recheck_message"] = (
-            "round %d ka %d-minute budget khatam - naya round start ho "
-            "raha hai" % (int(st.get("recheck_round") or 0),
-                          int(RECHECK_ROUND_MAX_SEC // 60)))
+            "round %d ka %d-minute budget khatam - %d min baad naya round "
+            "start hoga" % (int(st.get("recheck_round") or 0),
+                            int(RECHECK_ROUND_MAX_SEC // 60),
+                            int(_rd // 60)))
         save_state(st)
         print("[BAGS-CREATOR] auto-recheck round budget (%d min) khatam "
-              "- job rok do, naya round chalega" % int(
-                  RECHECK_ROUND_MAX_SEC // 60), flush=True)
+              "- job rok do, naya round %d min baad chalega" % (
+                  int(RECHECK_ROUND_MAX_SEC // 60), int(_rd // 60)), flush=True)
         return {"ok": True, "skipped": "round budget"}
     if jstatus in ("running", "paused"):
         stopped = bool(bs.get("admin_stopped"))

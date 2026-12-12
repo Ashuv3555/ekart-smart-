@@ -2839,8 +2839,15 @@ def relay_health(timeout=12):
     t0 = time.time()
     states = {s["url"]: s for s in relay_client.relay_states()}
     try:
+        # ⚠️ (12-Dec round-26) HALF-OPEN PROBE: pehle `probe=False` tha -
+        #    dead relay ko BILKUL probe nahi kiya jata tha, is liye health
+        #    screen "skipped - relay abhi dead hai" dikhata rehta tha
+        #    (jabki relay bilkul healthy tha - 40 parallel POST sab 200).
+        #    Ab dead relay ko bhi CHHOTA timeout (2.5 s) ke saath probe
+        #    karte hain - alive hua to `_mark_alive` dead flag hata deta
+        #    hai aur status screen SACH dikhata hai.
         res = relay_client.post_all({"key": secret(), "action": "client_status"},
-                                     timeout=timeout, retries=2, probe=False,
+                                     timeout=timeout, retries=2, probe=True,
                                      dead_timeout=2.5)
     except Exception as e:
         return {"ok": False, "error": "%s: %s" % (type(e).__name__, e),
@@ -2854,7 +2861,7 @@ def relay_health(timeout=12):
         if st.get("dead") and not err:
             err = ("unreachable (last checked %.0fs ago)"
                    % (st.get("dead_for") or 0))
-        out.append({
+        row = {
             "url": u,
             "host": st.get("host") or relay_client._host(u),
             "role": st.get("role") or ("primary" if i == 0 else "standby"),
@@ -2865,7 +2872,14 @@ def relay_health(timeout=12):
                          "version": v.get("version")}
                         for v in devs],
             "counts": r.get("counts") or [],
-        })
+        }
+        # ⚠️ (12-Dec round-26) dead flag + last error - UI me dikhane ke
+        #    liye (circuit breaker state + reason).
+        if st.get("dead"):
+            row["dead"] = True
+            row["dead_left"] = st.get("dead_left")
+            row["last_error"] = st.get("last_error") or ""
+        out.append(row)
     live = [r for r in out if r["ok"]]
     out_d = {"ok": bool(live), "relays": out,
              "active": live[0]["url"] if live else "",
