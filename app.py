@@ -43,6 +43,7 @@ from core import (advance, adminsec, allbagids, appupdate, auth, backup,
                    tms)
 from core import actlog
 from core import bridgevalid
+from core import dailybridge
 from core import products as products_mod
 from core import itemfilter
 from core import isttime
@@ -1502,6 +1503,35 @@ def api_bridge_all_dps():
     return jsonify({"ok": True, "started": True, "job_id": job_id,
                     "dps": len(dps), "total": need_total, "side": side,
                     "scope": scope})
+
+
+@app.route("/api/bridge/daily", methods=["GET", "POST"])
+def api_bridge_daily():
+    """DAILY bridge numbers - roz ka auto bridge (assigned orders).
+
+    GET  -> status (aaj ka ban hua ya nahi, worker online ya nahi)
+    POST -> {"force": true} se abhi banao (background job)
+
+    ⚠️ (13-Dec round-28) Bridge DAY-SCOPED hai - kal ka number aaj
+       expire ho jata hai. Ye module roz (7 baje se) khud banata hai,
+       worker offline ho to skip + retry.
+    """
+    if request.method == "GET":
+        return jsonify(dailybridge.status())
+    p = request.get_json(silent=True) or {}
+    force = bool(p.get("force"))
+    if not force:
+        # normal tick - khud decide karega (time / worker / done check)
+        r = dailybridge.tick()
+        return jsonify({"ok": True, "tick": r,
+                        "daily": dailybridge.status()})
+
+    def work(progress):
+        return dailybridge.run(force=True)
+
+    job_id = jobs.start(work, kind="bridge-daily", meta={"force": True})
+    return jsonify({"ok": True, "started": True, "job_id": job_id,
+                    "daily": dailybridge.status()})
 
 
 @app.route("/api/dp/remove-call", methods=["POST"])
@@ -7710,6 +7740,15 @@ def _start_schedulers():
     except Exception as e:
         print("[SCHED] BAGS-CREATOR recheck supervisor failed: %s" % e,
               flush=True)
+    # ⚠️ (13-Dec round-28) DAILY BRIDGE - bridge number DAY-SCOPED hai
+    #    (IST midnight par expire). Roz 7 baje se khud banata hai -
+    #    worker offline ho to skip + baad me retry.
+    try:
+        threading.Thread(target=dailybridge.scheduler_thread, daemon=True,
+                         name="daily-bridge-sched").start()
+        print("[SCHED] DAILY-BRIDGE scheduler started", flush=True)
+    except Exception as e:
+        print("[SCHED] DAILY-BRIDGE scheduler failed: %s" % e, flush=True)
     try:
         threading.Thread(target=_job_watchdog, daemon=True).start()
         print("[SCHED] job watchdog started", flush=True)

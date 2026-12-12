@@ -2748,7 +2748,8 @@ def bridge_one(shipment_id, phone="", timeout=180, owner="",
 
 
 def bridge_many(shipment_ids, phone="", timeout=180, progress=None,
-                workers=None, deadline=None, stats=None, owner=""):
+                workers=None, deadline=None, stats=None, owner="",
+                on_record=None):
     """Multiple bridge numbers (parallel - 6 at a time, server safe).
 
     Worker side bhi parallel proxy execution karta hai (EKART_PROXY_WORKERS),
@@ -2756,6 +2757,11 @@ def bridge_many(shipment_ids, phone="", timeout=180, progress=None,
 
     `deadline` (epoch seconds) ke baad naye bridge calls start nahi hote -
     nginx front proxy 60s par request maar deta hai.
+
+    ⚠️ (13-Dec round-28) `on_record(sid, record)` - har record COMPLETE
+    hote hi call hota hai (parallel waves ke andar). Daily-bridge module
+    isse INCREMENTAL save karta hai - app 45 min me restart ho jata hai,
+    to beech me kaam khatam hone par progress wapas na ude.
     """
     out = {}
     ids = [i.strip() for i in shipment_ids if i and i.strip()]
@@ -2787,6 +2793,11 @@ def bridge_many(shipment_ids, phone="", timeout=180, progress=None,
                 done += 1
                 if progress:
                     progress(done, len(ids), sid)
+                if on_record:
+                    try:
+                        on_record(sid, out.get(sid) or {})
+                    except Exception:
+                        pass
     if stats is not None:
         stats["bridge_total"] = len(ids)
         stats["bridge_done"] = done
