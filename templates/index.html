@@ -476,6 +476,7 @@
           <div class="card-head"><h2>bags_creator — Google Sheet bag IDs</h2>
             <span class="hint" style="display:flex;gap:7px">
               <button class="btn sm primary" id="bcStartBtn">Start checking</button>
+              <button class="btn sm ghost" id="bcStopBtn">Stop auto-recheck</button>
               <button class="btn sm ghost" id="bcRefreshBtn">↻ Sheet refresh</button>
             </span>
           </div>
@@ -489,6 +490,11 @@
             (hamare data me un bag ki shipment IDs hain) wo <b>dobara check
             nahi hote</b> — sirf jinke liye shipments nahi aayi, wahi dobara
             check hote hain.
+            <br>🔁 <b>Auto recheck</b>: <b>“Start checking”</b> dabate hi
+            <b>saari sheet bag IDs</b> check hoti hain, aur jin IDs ka
+            <b>data abhi tak nahi aaya</b> unhe apne aap <b>baar baar dobara
+            check</b> kiya jaata hai — <b>jab tak kisi ID ka data na mil
+            jaaye</b>. Aapko dobara button dabane ki zaroorat nahi.
           </p>
           <div class="kpi-row" id="bcKpis"></div>
           <div class="table-wrap"><table class="tbl hover" id="bcHubTbl">

@@ -324,6 +324,234 @@ def refresh_background(timeout=25):
     return True
 
 
+# ── AUTO RECHECK LOOP (12-Dec) ────────────────────────────────────────────
+# USER RULE (12-Dec, verbatim):
+#   "BAGS_CREATOR - GOOGLE SHEET BAG IDS - google sheet mai jitni bag ids
+#    hai vo baar baar recheck karni hai pr tab tak karni hai jab tak usme
+#    se koi data na mile, dashboard pr jo button hai start checking uspe
+#    jab bhi click krunga mai toh apne aap saari ids check ho jaye"
+#
+# => Sheet ke SAARE bag IDs har round me TMS se check hote hain.
+#    Jin IDs se abhi tak koi DATA (shipment) nahi aaya, unhe NEXT round me
+#    dobara poochha jaata hai - jab tak SAARE IDs ka data na aa jaaye.
+#    "Start checking" dabate hi loop ON ho jaata hai - user ko dobara
+#    kuch dabane ki zaroorat NAHI padti.
+#
+# Round ka target = sheet IDs MINUS shipped (jinse shipment aa chuki hai
+# wo auto-skip rehte hain - 10-Dec ka rule).
+#
+# Safety:
+#   * loop ka state state file me DURABLE hai (app restart ke baad bhi
+#     chalta rehta hai)
+#   * round ke beech backoff (VPN/TMS ko zyada load nahi)
+#   * max-rounds safety (infinite loop nahi)
+#   * "Stop auto-recheck" button se admin band kar sakta hai
+RECHECK_TICK = 20                    # supervisor tick (seconds)
+RECHECK_DELAY = [120, 300, 600, 900]   # round ke beech backoff (seconds)
+RECHECK_MAX_ROUNDS = 500
+
+_SUP = {"thread": None, "running": False}
+
+
+def _recheck_delay(round_n):
+    """Round ke beech ka backoff (dheere-dheere zyada)."""
+    i = max(0, int(round_n or 1) - 1)
+    if i < len(RECHECK_DELAY):
+        return RECHECK_DELAY[i]
+    return RECHECK_DELAY[-1]
+
+
+def remaining_ids(st=None):
+    """Sheet ke bag IDs jinse ABHI tak koi shipment data nahi aaya.
+
+    Ye hi recheck ka target hai (jinse shipment aa chuki hai - wo
+    auto-skip hote hain, 10-Dec ka rule).
+    """
+    st = st if st is not None else state()
+    ids = st.get("ids") or []
+    if not ids:
+        return []
+    shipped = shipped_bag_ids()
+    return [i for i in ids
+            if str(i or "").strip().upper() not in shipped]
+
+
+def start_recheck_loop(reason="manual"):
+    """Auto-recheck loop ON (durable) + supervisor thread start."""
+    st = state()
+    st["recheck_active"] = True
+    st["recheck_reason"] = reason
+    st["recheck_started_at"] = _stamp()
+    st["recheck_stopped_at"] = ""
+    st["recheck_message"] = "auto-recheck chal raha hai"
+    save_state(st)
+    ensure_supervisor()
+    return {"ok": True, "active": True, "reason": reason}
+
+
+def stop_recheck_loop(reason="admin"):
+    """Auto-recheck loop BAND (admin ke button se)."""
+    st = state()
+    st["recheck_active"] = False
+    st["recheck_stopped_at"] = _stamp()
+    st["recheck_reason"] = reason
+    st["recheck_message"] = "auto-recheck band hai"
+    save_state(st)
+    return {"ok": True, "active": False, "reason": reason}
+
+
+def ensure_supervisor():
+    """Supervisor thread ON karo (agar pehle se chal raha hai to no-op)."""
+    with _lock:
+        t = _SUP.get("thread")
+        if t is not None and t.is_alive():
+            return False
+        t = threading.Thread(target=_supervisor_loop, daemon=True,
+                             name="bags-creator-recheck")
+        _SUP["thread"] = t
+        t.start()
+        return True
+
+
+def resume_if_needed():
+    """App boot: agar loop ON tha to supervisor wapas chalao."""
+    st = state()
+    if not st.get("recheck_active"):
+        return {"ok": True, "skipped": True, "reason": "not active"}
+    started = ensure_supervisor()
+    print("[BAGS-CREATOR] auto-recheck supervisor resumed (round %s, "
+          "%s IDs bina data)" % (st.get("recheck_round") or 0,
+                                 st.get("recheck_remaining") or 0), flush=True)
+    return {"ok": True, "started": started}
+
+
+def _supervisor_loop():
+    """Supervisor - har tick par state dekho + round chalu karo."""
+    while True:
+        time.sleep(RECHECK_TICK)
+        try:
+            _supervisor_tick()
+        except Exception as e:
+            print("[BAGS-CREATOR] recheck tick failed: %s: %s"
+                  % (type(e).__name__, e), flush=True)
+
+
+def _supervisor_tick(force=False, todo=None, active=None):
+    """Ek supervisor step - zaroorat ho to agla round start karo.
+
+    `todo`  = target IDs (diye gaye to dobara compute nahi hote)
+    `active` = loop ON hai ya nahi (None = state file se padho)
+    """
+    st = state()
+    if active is None and not st.get("recheck_active"):
+        return {"ok": True, "skipped": "not active"}
+    # 1) sheet fresh nahi hai to pehle refresh (next tick me kaam hoga)
+    age = time.time() - float(st.get("_ts") or 0)
+    if age > READ_TTL and not force:
+        refresh_background()
+        return {"ok": True, "skipped": "sheet refresh"}
+    ids = st.get("ids") or []
+    if not ids:
+        return {"ok": True, "skipped": "no sheet ids"}
+    # 2) target - jin IDs ka abhi tak data nahi aaya
+    if todo is None:
+        todo = remaining_ids(st)
+    else:
+        todo = list(todo)
+    st = state()
+    st["recheck_remaining"] = len(todo)
+    if not todo:
+        st["recheck_active"] = False
+        st["recheck_done_at"] = _stamp()
+        st["recheck_message"] = "sab %d bag ID ka data aa gaya - recheck " \
+                                "band" % len(ids)
+        save_state(st)
+        print("[BAGS-CREATOR] auto-recheck complete - all %d sheet bag IDs "
+              "have data" % len(ids), flush=True)
+        return {"ok": True, "done": True, "remaining": 0}
+    # 3) koi bulk job chal raha hai? (running/paused - uska wait karo)
+    try:
+        bs = bulkbags.status()
+    except Exception:
+        bs = {}
+    jstatus = str(bs.get("status") or "")
+    if jstatus in ("running", "paused"):
+        stopped = bool(bs.get("admin_stopped"))
+        # ye hamara job hai? (current list sheet IDs ka subset)
+        try:
+            cur = bulkbags._read_lines(bulkbags.IDS_FILE)
+        except Exception:
+            cur = []
+        our = bool(cur) and bool(ids) and set(cur).issubset(set(ids))
+        if jstatus == "paused" and stopped:
+            # admin ne Stop dabaya tha. "Start checking" click par job
+            # wapas chalna chahiye ( Warna click kuch nahi karta).
+            if our:
+                try:
+                    bulkbags.resume()
+                    st = state()
+                    st["recheck_message"] = "puraana job resume kar diya"
+                    save_state(st)
+                    print("[BAGS-CREATOR] auto-recheck - paused job resumed",
+                          flush=True)
+                    return {"ok": True, "resumed": True}
+                except Exception as e:
+                    print("[BAGS-CREATOR] resume failed: %s: %s"
+                          % (type(e).__name__, e), flush=True)
+            # doosra job admin-stopped tha - hamari round start kar sakte hain
+        else:
+            st = state()
+            st["recheck_waiting_for_job"] = True
+            st["recheck_job_status"] = jstatus
+            save_state(st)
+            return {"ok": True, "skipped": "bulk job %s" % jstatus}
+    st = state()
+    st["recheck_waiting_for_job"] = False
+    # 4) backoff (round ke beech wait)
+    now = time.time()
+    nxt = float(st.get("recheck_next_at") or 0)
+    if (not force) and now < nxt:
+        return {"ok": True, "skipped": "backoff"}
+    # 5) max-rounds safety
+    round_n = int(st.get("recheck_round") or 0) + 1
+    if round_n > RECHECK_MAX_ROUNDS:
+        st["recheck_active"] = False
+        st["recheck_message"] = "max recheck rounds (%d) ho gaye" \
+                                % RECHECK_MAX_ROUNDS
+        save_state(st)
+        print("[BAGS-CREATOR] auto-recheck stopped - max rounds reached",
+              flush=True)
+        return {"ok": True, "skipped": "max rounds"}
+    # 6) round start - SAARE pending IDs (recheck=True: known-missing
+    #    bhi dobara poochhe jate hain)
+    with_ships = bool(st.get("recheck_with_shipments", True))
+    with_det = bool(st.get("recheck_with_detail", False))
+    try:
+        r = bulkbags.start(todo, with_shipments=with_ships,
+                            with_detail=with_det, recheck=True)
+    except Exception as e:
+        st["recheck_message"] = "%s: %s" % (type(e).__name__, e)
+        save_state(st)
+        return {"ok": False, "error": str(e)}
+    st = state()
+    st["recheck_round"] = round_n
+    st["recheck_rounds_done"] = int(st.get("recheck_rounds_done") or 0) + 1
+    st["recheck_remaining"] = len(todo)
+    st["recheck_last_ids"] = len(todo)
+    st["recheck_last_started_at"] = _stamp()
+    st["recheck_next_at"] = now + _recheck_delay(round_n)
+    st["recheck_job_id"] = r.get("job_id") or ""
+    st["recheck_queued"] = bool(r.get("queued"))
+    st["recheck_message"] = "round %d chal raha hai - %d bag ID dobara " \
+                            "check ho rahe hain" % (round_n, len(todo))
+    save_state(st)
+    print("[BAGS-CREATOR] auto-recheck round %d start - %d IDs (%s)"
+          % (round_n, len(todo), r.get("queued") and "queued" or "running"),
+          flush=True)
+    return {"ok": True, "round": round_n, "ids": len(todo),
+            "queued": bool(r.get("queued")), "bulk": r}
+
+
 # ── STATUS (dashboard ke live counts) ─────────────────────────────────────
 def _checked_sets():
     found = set()
@@ -422,6 +650,20 @@ def status(refresh=True):
         "shipped": len(sh_ids),
         "to_check": len(todo_ids),
         "skipped_shipped": len(sh_ids),
+        # ── AUTO RECHECK loop (12-Dec) ─────────────────────────────────
+        # "jab tak kisi ID ka data na mile, dobara check karo"
+        "recheck_active": bool(st.get("recheck_active")),
+        "recheck_round": int(st.get("recheck_round") or 0),
+        "rounds_done": int(st.get("recheck_rounds_done") or 0),
+        "remaining_no_data": len(todo_ids),
+        "recheck_remaining": int(st.get("recheck_remaining") or len(todo_ids)),
+        "recheck_next_at": st.get("recheck_next_at") or "",
+        "recheck_message": st.get("recheck_message") or "",
+        "recheck_waiting_for_job": bool(st.get("recheck_waiting_for_job")),
+        "recheck_job_status": st.get("recheck_job_status") or "",
+        "recheck_started_at": st.get("recheck_started_at") or "",
+        "recheck_last_started_at": st.get("recheck_last_started_at") or "",
+        "recheck_done_at": st.get("recheck_done_at") or "",
         "errors": int(bs.get("errors") or 0) if our_job else 0,
         "ship_total": int(bs.get("ship_total") or 0) if our_job else 0,
         "ship_done": int(bs.get("ship_done") or 0) if our_job else 0,
@@ -445,6 +687,14 @@ def start(with_shipments=True, with_detail=False, timeout=25):
        me hain, unhe SKIP kar dete hain. Sirf metadata me shipment_ids
        hone par skip nahi hota - actual row na ho to bag dobara check hota
        hai.
+
+    ⚠️ USER RULE (12-Dec): "google sheet mai jitni bag ids hai vo baar baar
+    recheck karni hai pr tab tak karni hai jab tak usme se koi data na
+    mile ... start checking dabate hi apne aap saari ids check ho jaye".
+    => Yahan se AUTO-RECHECK LOOP ON hota hai: SAARE sheet IDs check hote
+       hain, aur jinse data nahi aaya unhe next round me dobara poochha
+       jaata hai - jab tak kisi ID ka data na mile. User ko dobara button
+       dabane ki zaroorat NAHI padti.
     """
     res = _refresh_now(timeout=timeout)
     if not res.get("ok"):
@@ -460,20 +710,47 @@ def start(with_shipments=True, with_detail=False, timeout=25):
         st["last_skip_shipped"] = len(skip_ids)
         st["last_to_check"] = 0
         st["last_started_at"] = _stamp()
+        # sab ka data aa gaya - loop band (kuch karne ko nahi bacha)
+        st["recheck_active"] = False
+        st["recheck_remaining"] = 0
+        st["recheck_done_at"] = _stamp()
+        st["recheck_message"] = "sab %d bag ID ka data aa chuka hai" \
+                                % len(ids)
         save_state(st)
         return {"ok": True, "started": False, "total": len(ids),
                 "skipped_shipped": len(skip_ids), "to_check": 0,
+                "recheck_active": False,
                 "message": "Sab %d bag ID ki shipments aa chuki hain - "
                            "dobara check karne ko kuch nahi bacha."
                            % len(skip_ids)}
-    try:
-        r = bulkbags.start(todo_ids, with_shipments=bool(with_shipments),
-                            with_detail=bool(with_detail))
-    except Exception as e:
-        return {"ok": False,
-                "error": "%s: %s" % (type(e).__name__, str(e)[:160])}
+    # ── auto-recheck loop ON (durable) + supervisor thread ──────────────
+    st["recheck_active"] = True
+    st["recheck_reason"] = "start checking clicked"
+    st["recheck_started_at"] = st.get("recheck_started_at") or _stamp()
+    st["recheck_remaining"] = len(todo_ids)
+    st["recheck_with_shipments"] = bool(with_shipments)
+    st["recheck_with_detail"] = bool(with_detail)
+    st["recheck_message"] = "auto-recheck ON - %d bag ID check honge" \
+                            % len(todo_ids)
+    save_state(st)
+    ensure_supervisor()
+    # ── pehla round TURANT start (user ko turant progress dikhe) ────────
+    #    (supervisor hi round chalata hai - dobara start nahi karna!)
+    round_res = _supervisor_tick(force=True, todo=todo_ids, active=True)
+    r = (round_res or {}).get("bulk") or {}
+    if not r:
+        return {"ok": True, "started": False, "total": len(todo_ids),
+                "sheet_total": len(ids),
+                "skipped_shipped": len(skip_ids), "to_check": len(todo_ids),
+                "recheck_active": True,
+                "recheck_round": int((round_res or {}).get("round") or 0),
+                "message": "Auto-recheck ON. %d bag ID ka data abhi nahi aaya "
+                           "hai - check apne aap chalega (koi doosra bulk job "
+                           "chal raha hai, isliye abhi queue me hai)."
+                           % len(todo_ids)}
     if not r.get("ok"):
         return r
+    st = state()
     st["started_at"] = _stamp()
     st["start_total"] = len(todo_ids)
     st["last_skip_shipped"] = len(skip_ids)
@@ -484,7 +761,11 @@ def start(with_shipments=True, with_detail=False, timeout=25):
             "sheet_total": len(ids),
             "skipped_shipped": len(skip_ids), "to_check": len(todo_ids),
             "already": bool(r.get("already")), "queued": bool(r.get("queued")),
+            "recheck_active": True,
+            "recheck_round": int((round_res or {}).get("round") or 0),
             "bags": r.get("bags"),
             "message": ("%d bag ID check honge - %d jinki shipments aa "
-                        "chuki hain wo auto skip ho gaye."
+                        "chuki hain wo auto skip ho gaye. Jo IDs ka data "
+                        "nahi aaya, wo apne aap dobara check honge jab tak "
+                        "sab ka data na aa jaaye."
                         % (len(todo_ids), len(skip_ids)))}

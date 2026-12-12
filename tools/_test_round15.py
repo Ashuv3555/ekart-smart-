@@ -116,8 +116,10 @@ _bulkbags_start = bagscreator.bulkbags.start
 _captured = {}
 
 
-def _fake_start(ids=None, with_shipments=True, with_detail=False):
+def _fake_start(ids=None, with_shipments=True, with_detail=False,
+               recheck=False):
     _captured["ids"] = list(ids or [])
+    _captured["recheck"] = bool(recheck)
     return {"ok": True, "already": False, "queued": False, "bags": {}}
 
 

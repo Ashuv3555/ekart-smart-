@@ -3199,6 +3199,10 @@ def api_bags_creator_start():
     """Sheet se bag IDs lekar bulk search start.
 
     Body: {"with_shipments": true, "with_detail": false}
+
+    ⚠️ (12-Dec) Ye button ab SAARI sheet IDs ko check karta hai + auto-
+    recheck loop ON kar deta hai: jin IDs ka data nahi aaya, wo apne aap
+    dobara check hote rahenge jab tak sab ka data na aa jaaye.
     """
     p = request.get_json(silent=True) or {}
     r = bagscreator.start(
@@ -3206,6 +3210,14 @@ def api_bags_creator_start():
         ("0", "false", "no"),
         with_detail=bool(p.get("with_detail")))
     return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+@app.route("/api/bags-creator/stop", methods=["POST"])
+def api_bags_creator_stop():
+    """Auto-recheck loop BAND karo (admin ke button se)."""
+    p = request.get_json(silent=True) or {}
+    r = bagscreator.stop_recheck_loop(reason=str(p.get("reason") or "admin"))
+    return jsonify(r)
 
 
 @app.route("/api/bags-creator/refresh", methods=["POST"])
@@ -7492,6 +7504,13 @@ def _start_schedulers():
                                            bulkbags.DAILY_HOUR), flush=True)
     except Exception as e:
         print("[SCHED] BULKBAGS-DAILY scheduler failed: %s" % e, flush=True)
+    # ⚠️ (12-Dec) BAGS-CREATOR auto-recheck supervisor - app restart ke
+    #    baad bhi loop chalta rahe (state file me DURABLE hai).
+    try:
+        bagscreator.resume_if_needed()
+    except Exception as e:
+        print("[SCHED] BAGS-CREATOR recheck supervisor failed: %s" % e,
+              flush=True)
     try:
         threading.Thread(target=_job_watchdog, daemon=True).start()
         print("[SCHED] job watchdog started", flush=True)

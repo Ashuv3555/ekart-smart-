@@ -2486,6 +2486,7 @@ async function loadBagsCreator() {
   try {
     const r = await api('/api/bags-creator');
     const c = r.creator || {};
+    const rcActive = !!c.recheck_active;
     const kp = [
       ['Bag IDs (sheet)', c.sheet_total || 0,
         `${Number(c.sheet_cells || c.sheet_total || 0).toLocaleString('en-IN')} cells in range · ${c.sheet_rows || 0} rows`, 'info'],
@@ -2498,6 +2499,9 @@ async function loadBagsCreator() {
       ['Found (TMS)', c.found || 0, 'record mila', 'ok'],
       ['Missing', c.missing || 0, 'TMS me nahi mila', 'bad'],
       ['Shipments', c.ship_found || 0, 'shipments mila', 'purple'],
+      ['Recheck round', c.recheck_round || 0,
+        rcActive ? `auto-recheck ON · ${Number(c.remaining_no_data || 0).toLocaleString('en-IN')} ID ka data abhi nahi aaya`
+                 : 'auto-recheck band', rcActive ? 'purple' : 'info'],
     ];
     if ($('#bcKpis')) $('#bcKpis').innerHTML = kp.map(x => `
       <div class="kpi ${x[3]}">
@@ -2527,7 +2531,14 @@ async function loadBagsCreator() {
         msg.textContent = 'Sheet se bag IDs padh rahe hain…';
       } else {
         let run = '';
-        if (c.running) run = ' · check chal raha hai';
+        if (c.recheck_active) {
+          const rem = Number(c.remaining_no_data || 0).toLocaleString('en-IN');
+          run = ` · 🔁 auto-recheck ON (round ${c.recheck_round || 0}` +
+            `, ${rem} ID ka data abhi nahi aaya — apne aap dobara check` +
+            ` honge)`;
+          if (c.recheck_waiting_for_job)
+            run += ` · doosra bulk job: ${c.recheck_job_status || 'busy'}`;
+        } else if (c.running) run = ' · check chal raha hai';
         else if (c.queued) run = ' · list queue me hai (current job ke baad chalegi)';
         else if (c.other_job_running) run = ' · doosra bulk job chal raha hai';
         else if (Number(c.checked || 0) > 0)
@@ -8973,8 +8984,8 @@ function init() {
       const skip = Number(r.skipped_shipped || 0);
       const todo = Number(r.to_check || r.total || 0);
       toast(`Started — ${todo.toLocaleString('en-IN')} bag ID check honge` +
-        (skip ? ` · ${skip.toLocaleString('en-IN')} auto-skip (shipments aa chuki)` : ''),
-        'ok');
+        (skip ? ` · ${skip.toLocaleString('en-IN')} auto-skip (shipments aa chuki)` : '') +
+        ` · 🔁 auto-recheck ON`, 'ok');
       if (msg) {
         msg.className = 'msg show';
         msg.textContent = r.message ||
@@ -8984,6 +8995,28 @@ function init() {
     } catch (e) {
       if (msg) { msg.className = 'msg bad show'; msg.textContent = e.message; }
       else toast(e.message, 'bad');
+    }
+  };
+  const bcStop = $('#bcStopBtn');
+  if (bcStop) bcStop.onclick = async () => {
+    const msg = $('#bcMsg');
+    if (!confirm('Auto-recheck band karein?\n\n' +
+      'Jo bag IDs ka data abhi nahi aaya, unke dobara check band ho jayenge.'))
+      return;
+    try {
+      const r = await api('/api/bags-creator/stop', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: 'dashboard button' })
+      });
+      toast(r.ok ? 'Auto-recheck band kar diya' : (r.error || 'fail'),
+        r.ok ? 'ok' : 'bad');
+      if (msg) {
+        msg.className = 'msg show';
+        msg.textContent = 'Auto-recheck band kar diya.';
+      }
+      loadBagsCreator();
+    } catch (e) {
+      toast(e.message, 'bad');
     }
   };
   const clRefresh = $('#clRefreshBtn');

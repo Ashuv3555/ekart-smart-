@@ -430,6 +430,10 @@ def status():
     st.setdefault("detail_pending", 0)
     st.setdefault("calls", 0)
     st.setdefault("split", 0)
+    # ⚠️ (12-Dec) recheck round info - "known missing" IDs dobara poochhe
+    #    gaye (Bags Creator auto-recheck loop).
+    st["recheck"] = bool(st.get("recheck"))
+    st["recheck_count"] = len(st.get("recheck_ids") or [])
     st["state_file"] = STATE_FILE
     st["max_bags"] = MAX_BAGS
     st["chunk_size"] = BAG_SIZES[0] if BAG_SIZES else BAG_CHUNK
@@ -460,21 +464,32 @@ def status():
 
 
 # ── start / cancel / resume / clear ──────────────────────────────────────
-def start(bag_ids=None, with_shipments=True, with_detail=False):
+def start(bag_ids=None, with_shipments=True, with_detail=False,
+          recheck=False):
     """Super bulk bag search start (background job).
 
     Agar ek search pehle se chal rahi hai to nayi list "next" me rakh di
     jati hai - current search khatam hone par wo apne aap chalu ho jati
     hai. (Pehle nayi list chup-chaap ignore ho jati thi aur UI galat
     message dikhata tha - user ko pata hi nahi chalta tha.)
+
+    ⚠️ (12-Dec) recheck=True -> "known missing" IDs dobara TMS se poochhe
+       jate hain (normal run me wo KABHI dobara nahi bhejte - 06-Dec ka
+       speed fix). Bags Creator ka auto-recheck loop isi se kaam karta
+       hai: sheet ke bag IDs jinse data nahi aaya, unhe round baar round
+       dobara check karna hai jab tak data na aa jaaye.
     """
-    return _start(bag_ids, with_shipments, with_detail, continue_results=False)
+    return _start(bag_ids, with_shipments, with_detail,
+                  continue_results=False, recheck=recheck)
 
 
 def _start(bag_ids=None, with_shipments=True, with_detail=False,
-           continue_results=False, force=False):
+           continue_results=False, force=False, recheck=False):
     """Asli start. continue_results=True -> purane found/missing rakh ke
-    nayi list usi set me add hoti hai (chained job)."""
+    nayi list usi set me add hoti hai (chained job).
+    recheck=True -> purane found/missing/shipments files BHI rehte hain
+    (archive/clear nahi hote) aur is list ke IDs known-missing se hat kar
+    dobara TMS se poochhe jate hain."""
     if not tms.secret():
         return {"ok": False,
                 "error": "EKART_RELAY_SECRET is not configured"}
@@ -482,7 +497,7 @@ def _start(bag_ids=None, with_shipments=True, with_detail=False,
     if not bags:
         return {"ok": False, "error": "No bag IDs found in the list"}
     cur = _read_lines(IDS_FILE)
-    if bags == cur:
+    if bags == cur and not recheck:
         # bilkul wahi list pehle se chal rahi hai - kuch nahi karna
         return {"ok": True, "already": True, "bags": status()}
     st = _read_state()
@@ -494,6 +509,7 @@ def _start(bag_ids=None, with_shipments=True, with_detail=False,
         _write_lines(NEXT_FILE, bags)
         _write_json(NEXT_META, {"with_shipments": bool(with_shipments),
                                 "with_detail": bool(with_detail),
+                                "recheck": bool(recheck),
                                 "queued": _stamp(), "total": len(bags)})
         print("[BULKBAGS] next list queued (%d IDs) - current job khatam "
               "hone par ye chalu hogi" % len(bags), flush=True)
@@ -509,13 +525,13 @@ def _start(bag_ids=None, with_shipments=True, with_detail=False,
         flags.clear_flag(FLAG)
     except Exception:
         pass
-    if not continue_results:
+    if not continue_results and not recheck:
         # ⚠️ nayi list = purani list ka data pehle ARCHIVE karo (wipe nahi).
         #    (Order zaroori hai - nayi ID list likhne se PEHLE archive karo,
         #     warna archive me nayi list archive ho jayegi.)
         archive_current("new list started")
     _write_lines(IDS_FILE, bags)
-    if not continue_results:
+    if not continue_results and not recheck:
         _write_lines(FOUND_FILE, [])
         _write_lines(MISSING_FILE, [])
         _write_lines(UNCONFIRMED_FILE, [])
@@ -530,8 +546,10 @@ def _start(bag_ids=None, with_shipments=True, with_detail=False,
         "found": 0,
         "missing": 0,
         "unconfirmed": 0,
-        "found_total": len(_read_lines(FOUND_FILE)) if continue_results else 0,
-        "missing_total": len(_read_lines(MISSING_FILE)) if continue_results else 0,
+        "found_total": len(set(_read_lines(FOUND_FILE))) if (continue_results
+                                                             or recheck) else 0,
+        "missing_total": len(set(_read_lines(MISSING_FILE))) if (continue_results
+                                                                 or recheck) else 0,
         "errors": 0, "calls": 0, "split": 0,
         "with_shipments": bool(with_shipments),
         "with_detail": bool(with_detail),
@@ -543,6 +561,11 @@ def _start(bag_ids=None, with_shipments=True, with_detail=False,
         "finished": "", "error": "",
         "admin_stopped": False,
     }
+    if recheck:
+        # ⚠️ (12-Dec) recheck round: in IDs ko known-missing se hat kar
+        #    dobara TMS se poochha jayega (multi phase me).
+        st["recheck"] = True
+        st["recheck_ids"] = list(bags)
     _write_state(st)
     job_id = jobs.start(_run, kind="bulk-bags",
                         meta={"bags": len(bags),
@@ -703,7 +726,8 @@ def _run(progress):
               % len(nxt), flush=True)
         try:
             _start(nxt, meta.get("with_shipments", True),
-                   bool(meta.get("with_detail")), continue_results=True)
+                   bool(meta.get("with_detail")), continue_results=True,
+                   recheck=bool(meta.get("recheck")))
         except Exception as e:
             print("[BULKBAGS] next list start failed: %s" % e, flush=True)
     return result
@@ -730,6 +754,20 @@ def _phase_multi(st, bags, progress):
     """Bag IDs -> TMS bag records (QUEUE se, chunk by chunk)."""
     queue = st.get("queue") or []
     known_missing = set(_read_lines(MISSING_FILE))
+    # ⚠️ (12-Dec) logged_missing = MISSING_FILE me ALREADY likhe gaye IDs.
+    #    Recheck round me `known_missing` se IDs hat jaate hain (dobaara
+    #    TMS se poochhne ke liye) - lekin file me dobara LIKHE nahi jaate
+    #    (warna file duplicate lines se bhar jaati hai).
+    logged_missing = set(known_missing)
+    # ⚠️ (12-Dec) RECHECK round: is list ke IDs known-missing se hata do -
+    #    warna 06-Dec ka speed fix unhe dobara TMS ko bhejega hi nahi
+    #    (aur "baar baar recheck" ka maqsad hi poora nahi hoga).
+    recheck_ids = set(st.get("recheck_ids") or [])
+    if recheck_ids:
+        known_missing -= recheck_ids
+        st["recheck_count"] = len(recheck_ids)
+        print("[BULKBAGS] recheck round - %d ID(s) dobara TMS se poochhe "
+              "ja rahe hain" % len(recheck_ids), flush=True)
     # ⚠️ 06-Dec speed fix: CONFIRMED-missing bag IDs (jinke liye TMS ne
     #    single-ID probe par bola "not found") dobara TMS ko NAHI bhejte.
     #    Pehle har run me wahi galat IDs phir se jaate the -> chunk fail ->
@@ -795,10 +833,19 @@ def _phase_multi(st, bags, progress):
                     if visible:
                         _append_lines(SHIPMENTS_FILE, sorted(set(visible)))
             if miss:
+                # ⚠️ (12-Dec) sirf NAYA missing likho - pehle se file me
+                #    hua ID dobara mat likho (recheck rounds me file
+                #    duplicate lines se bhar jaati thi).
+                fresh = sorted(set(miss) - logged_missing)
+                logged_missing.update(miss)
                 known_missing.update(miss)
-                _append_lines(MISSING_FILE, sorted(miss))
+                if fresh:
+                    _append_lines(MISSING_FILE, fresh)
+                # ⚠️ Counter poore round ka hai (fresh nahi) - recheck
+                #    round me dobara confirm hue IDs bhi "checked" hain,
+                #    warna progress 0/2 dikhta rahta.
                 st["missing"] = (st.get("missing") or 0) + len(miss)
-                st["missing_total"] = (st.get("missing_total") or 0) + len(miss)
+                st["missing_total"] = len(logged_missing)
             # ── PARTIAL: inke liye data nahi aaya - chhote chunk me ────
             #    dobara check karenge (queue me hi - kaam chalta rahe)
             if part:
