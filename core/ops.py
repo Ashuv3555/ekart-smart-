@@ -445,6 +445,13 @@ def team_changes(limit=100, kind="", role=""):
                 continue
             nm = e.get("name") or e.get("by") or "admin"
             _kind = e.get("kind") or "status_edit"
+            # ⚠️ (12-Dec round-25) 'status_reopen' = change to fresh -
+            #    UI me "fresh" dikhana hai (blank status).
+            _chg = (e.get("to_status") or "")
+            if _kind == "status_clear":
+                _chg = "blank"
+            elif _kind == "status_reopen":
+                _chg = "fresh"
             rows.append({
                 "at": e.get("at") or "", "kind": _kind,
                 "tracking_id": e.get("tracking_id") or "",
@@ -452,8 +459,7 @@ def team_changes(limit=100, kind="", role=""):
                 # ⚠️ (12-Dec round-25) role ab audit entry se aata hai -
                 #    "change to fresh" jaise DP actions 'admin' nahi hain.
                 "role": e.get("role") or "admin",
-                "change": (e.get("to_status") or "") if _kind != "status_clear"
-                          else "blank",
+                "change": _chg,
                 "detail": e.get("note") or "",
                 "from_status": e.get("from_status") or "",
                 "to_status": e.get("to_status") or "",

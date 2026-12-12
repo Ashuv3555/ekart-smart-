@@ -5109,6 +5109,8 @@ async function loadReports(tab) {
         ['Calls (TC)', kindCount('call'), 'telecaller ke call logs', 'purple'],
         ['Delivery (DP)', kindCount('delivery'), 'delivery boy ke updates', 'ok'],
         ['Status', kindCount('status'), 'lead status change', 'warn'],
+        ['Change to Fresh', kindCount('status_reopen'),
+          'galti wala delivered wapas fresh', 'purple'],
         ['Admin edits', kindCount('status_edit'), 'admin ke correction', 'bad'],
         ['People', people.size, 'jitne logon ne change kiya', ''],
       ];
