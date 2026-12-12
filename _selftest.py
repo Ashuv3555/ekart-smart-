@@ -1162,13 +1162,17 @@ try:
              "item": "Polo TShirt"}],
             by="selftest")
         _a = _saved_dict[-1] if _saved_dict else {}
+        # ⚠️ (12-Dec round-23) STRICT RULE: delivery-boy assignment sirf
+        #    pincode se. AA0000000002 ka pincode (722151) map me nahi ->
+        #    usko koi delivery boy NAHI milega (round-robin fallback band).
         if (_res["assigned"] == 3 and _res["pincode_hits"] == 2
                 and len(_writes) == 1
                 and _a["AA0000000001"]["dp"] == "1111111111"
                 and _a["AA0000000003"]["dp"] == "1111111111"
-                and _a["AA0000000002"]["dp"] == "1111111111"
+                and not _a["AA0000000002"].get("dp")
                 and _a["AA0000000001"]["tc"] == "3333333333"):
-            ok("advance assignment -> pincode-wise DP + telecaller, one write")
+            ok("advance assignment -> pincode-wise DP + telecaller, one write "
+               "(strict: pincode na mile to DP nahi)")
         else:
             bad("advance assignment -> %s writes=%s" % (_res, _writes))
     finally:
@@ -1659,11 +1663,15 @@ try:
     _body = r.get_json() or {}
     _mobiles2 = [m["mobile"] for m in leads.team()]
     _a = leads.assignments()
+    # ⚠️ (12-Dec round-23) STRICT RULE: DP hatate hi uske parcels ko
+    #    ARBITRARY doosre DP par nahi daalte - naye pincode map me jis
+    #    DP ke area me wo pincode hai wahi milta hai; warna parcel
+    #    UNASSIGNED (telecaller/calls flow chalti rahegi).
     if (r.status_code == 200 and "4444444444" not in _mobiles2
             and "777777" not in (_dpa2.serve_pincodes() or [])
-            and _a.get("AA0000000001", {}).get("dp") in
-            ("1111111111", "2222222222")):
-        ok("DELETE /api/routes/dp/<mobile> -> team + area hata, lead reassign")
+            and not _a.get("AA0000000001", {}).get("dp")):
+        ok("DELETE /api/routes/dp/<mobile> -> team + area hata, parcel "
+           "strict rule ke hisaab se unassigned (koi arbitrary DP nahi)")
     else:
         bad("DELETE /api/routes/dp -> %s %s %s" % (r.status_code, _mobiles2,
                                                   _a))
@@ -1678,6 +1686,13 @@ try:
             "records": {"AA0000000001": {"delivery_pincode": "777777"},
                         "AA0000000002": {"delivery_pincode": "888888"}}}
         _adv.working_pincodes = lambda cfg=None: {"777777"}
+        # ⚠️ (12-Dec round-23) STRICT RULE: delivery boy assignment SIRF
+        #    pincode map se hoti hai - pehle DP Three delete ho chuka hai
+        #    (uska area "777777" gaya), isliye pincode "777777" wale DP
+        #    ko area do taaki assignment ho sake.
+        c.post("/api/routes/area", json={"mobile": "1111111111",
+                                         "name": "DP One",
+                                         "pincodes": "777777"})
         r = c.post("/api/routes/apply", json={})
         _body = r.get_json() or {}
         _res = _body.get("result") or {}
@@ -2838,8 +2853,14 @@ else:
     bad("capacity.report -> %r" % (_rep,))
 _rows2 = [{"shipment_id": "ZZTOP15A002", "dp": "3333333333"}]
 _enf = _cap.enforce(_rows2, by="selftest")
-if _enf.get("moved") >= 1 and _rows2[0]["dp"] != "3333333333":
-    ok("capacity.enforce -> limit cross hone par agle DP par shift")
+# ⚠️ (12-Dec round-23) STRICT RULE: delivery-boy assignment SIRF pincode
+#    se hoti hai - capacity cross hone par doosre DP ko shift BAND
+#    (warna pincode rule toot'ta tha). Shift off hote hi parcel usi DP
+#    ke paas hi rehta hai.
+if (_enf.get("moved") == 0 and _rows2[0]["dp"] == "3333333333"
+        and _enf.get("shift_disabled")):
+    ok("capacity.enforce -> STRICT: limit cross par doosre DP par shift "
+       "BAND (parcel usi DP ke paas)")
 else:
     bad("capacity.enforce -> %r" % (_enf,))
 _cap.set_limit("3333333333", 0)
@@ -5515,6 +5536,8 @@ try:
             _leads8e.team_stats = lambda: {
                 "dps": [{"mobile": "1111111111"}], "tcs": []}
             _leads8e.pincode_map = lambda *a, **k: {}
+            # ⚠️ (12-Dec round-23) STRICT: pincode map khaali -> koi DP
+            #    assign nahi hoga (pehle round-robin se DP mil jata tha).
             _out8f = _leads8e.auto_assign(
                 [{"shipment_id": "S1", "delivery_pincode": "722150",
                   "item_names": "Polo TShirt"},
@@ -5524,10 +5547,10 @@ try:
             _r2 = _la8e.get("S2") or {}
             if (_out8f.get("assigned") == 1
                     and _out8f.get("stock_blocked") == 1
-                    and _r1.get("dp") == "1111111111"
+                    and not _r1.get("dp")
                     and not _r2.get("dp")):
                 ok("leads.auto_assign -> out-of-stock order ko DP nahi mila "
-                   "(stock gate)")
+                   "(stock gate) + pincode na mile to bhi koi DP nahi (strict)")
             else:
                 bad("leads.auto_assign stock gate -> out=%s r1=%s r2=%s"
                     % (_out8f, _r1, _r2))

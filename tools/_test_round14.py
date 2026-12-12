@@ -309,8 +309,11 @@ for route in ("/api/master/dashboard", "/api/master/salary",
 asrc = open(os.path.join(BASE, "core", "advance.py"), encoding="utf-8").read()
 i_pin = asrc.find('pin_dp = str(pm.get(pin) or "").strip()')
 i_hub = asrc.find('hub_dp = str(hm.get(hub) or "").strip()')
-ok("advance: pincode map PEHLE use hota hai",
-   i_pin > 0 and i_hub > 0 and i_pin < i_hub, (i_pin, i_hub))
+# ⚠️ (12-Dec round-23) STRICT RULE: delivery-boy assignment SIRF pincode
+#    se - hub fallback aur round-robin fallback dono BAND.
+ok("advance: pincode-only strict rule (hub + round-robin fallback hat gaye)",
+   i_pin > 0 and i_hub < 0 and "dps[dp_i % len(dps)]" not in asrc,
+   (i_pin, i_hub))
 
 # ═════════════════════════════════════════════════ 6) ITEM FILTER
 section("6) itemfilter - strict whole-word keyword")

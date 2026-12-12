@@ -280,6 +280,11 @@ def remove_dp(mobile, reassign_to=None):
     Uske leads kisi aur delivery boy ko de diye jaate hain (taaki koi
     parcel orphan na ho). Koi delivery boy nahi bacha to sirf DP hat
     jaata hai (lead TC ke paas hi rehta hai).
+
+    ⚠️ (12-Dec round-23) STRICT RULE: jab admin target EXPLICITLY nahi
+    diya, to parcel ARBITRARY ("others[0]") DP par nahi jaata - naye
+    pincode map me jis DP ke area me wo pincode hai wahi milta hai;
+    warna parcel unassigned reh jata hai (calls flow chalti rahegi).
     """
     mob = _norm_mobile(mobile)
     if not mob:
@@ -313,24 +318,53 @@ def remove_dp(mobile, reassign_to=None):
         #    usi (deleted) DP ko reassign ho jate.
         others = [m for m in dp_order()]
         target = asked if asked in others else (others[0] if others else "")
+        # ⚠️ (12-Dec round-23) STRICT RULE: delivery-boy assignment SIRF
+        #    pincode se hoti hai. Jab admin ne target EXPLICITLY nahi
+        #    diya, to hataaye DP ke parcels ko ARBITRARY ("others[0]")
+        #    DP par daalna galat hai - wo pincode rule toot'ta tha.
+        #    Ab har parcel ko NAYA pincode map dekh kar assign hota hai
+        #    (jiska area me wo pincode hai); jiska koi DP nahi -> parcel
+        #    unassigned (telecaller/calls flow chalti rahegi).
+        if not asked:
+            target = ""
         # ⚠️ (09-Dec) shared assignment lock (lost-update fix)
         with leads.assignment_lock():
             a = leads.assignments()
             moved = 0
-            for rec in a.values():
+            unassigned = 0
+            new_map = {}
+            if not target:
+                try:
+                    new_map = pincode_map() or {}
+                except Exception:
+                    new_map = {}
+            for sid, rec in list(a.items()):
                 if rec.get("dp") != mob:
                     continue
                 if target:
                     rec["dp"] = target
                 else:
-                    rec.pop("dp", None)
+                    pin = str(rec.get("pincode") or "").strip()
+                    if not pin:
+                        try:
+                            from core import advance as _adv
+                            pin = str(_adv._pin_for(sid) or "").strip()
+                        except Exception:
+                            pin = ""
+                    new_dp = str(new_map.get(pin) or "").strip()
+                    if new_dp:
+                        rec["dp"] = new_dp
+                    else:
+                        rec.pop("dp", None)
+                        unassigned += 1
                 rec["at"] = _stamp()
                 rec["by"] = "routes"
                 moved += 1
             if moved:
                 leads.save_assignments(a)
     return {"ok": True, "deleted": mob, "reassigned": moved,
-            "new_dp": target}
+            "new_dp": target,
+            "unassigned": unassigned if not asked else 0}
 
 
 # ── derived data ─────────────────────────────────────────────────────────

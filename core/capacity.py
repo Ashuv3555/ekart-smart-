@@ -26,6 +26,12 @@ except ImportError:                     # direct module import
 PRIVATE_DIR = paths.PRIVATE_DIR
 FILE = os.path.join(PRIVATE_DIR, "dp_capacity.json")
 
+# ⚠️ (12-Dec round-23) STRICT RULE: delivery-boy assignment sirf
+#    PINCODE se hoti hai - capacity cross hone par doosre DP ko shift
+#    BAND (warna pincode rule toot'ta tha). Load report phir bhi milta
+#    rahega (dashboard ke liye).
+SHIFT_ENABLED = False
+
 _lock = threading.Lock()
 
 
@@ -179,6 +185,12 @@ def enforce(rows, by="capacity"):
     """Limit cross kar gayi DP ko agle DP pe shift karo.
 
     rows: [{shipment_id, dp, pincode}]  ->  list mutate hoti hai
+
+    ⚠️ (12-Dec round-23) STRICT RULE: delivery-boy assignment SIRF
+    pincode se hoti hai - capacity cross hone par parcel DOOSRE DP ko
+    shift NAHI hoga (pincode rule toot'ta tha). Shift band hai:
+    overloaded DP ke parcels usi DP ke queue me rahenge. Load report
+    phir bhi milta rahega (dashboard ke liye).
     """
     try:
         from core import advance, leads
@@ -193,6 +205,10 @@ def enforce(rows, by="capacity"):
     load = load_today()
     moved = 0
     details = {}
+    # ⚠️ (12-Dec round-23) SHIFT BAND - strict pincode rule.
+    if not SHIFT_ENABLED:
+        return {"moved": 0, "from": details, "load": load,
+                "shift_disabled": True}
     # ⚠️ (09-Dec) shared assignment lock (lost-update fix) - poora
     #    read-modify-write ek transaction jaisa.
     with leads.assignment_lock():

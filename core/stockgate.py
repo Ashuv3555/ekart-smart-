@@ -41,6 +41,112 @@ REASON = {
     "no_data": "product list unavailable (Master Data padhi nahi ja saki)",
 }
 
+# ⚠️ (12-Dec round-23) USER RULE: "item name match hua toh vo product
+#    aayega - hume product match keyword se khelna hai".
+#    Multi-product shipment me HAR line item apne keyword se match hoga:
+#      * ek shipment me 2+ products -> sab apne-apne keyword se check
+#      * sab items available hone hi se shipment assign hoga
+#      * item text " | " se join hota hai (comma NAHI - description me
+#        comma aa sakta hai, isliye comma se split KABHI nahi)
+ITEM_SEP = " | "
+
+
+def split_item_text(text):
+    """Joined item text -> list of individual item names.
+
+    ⚠️ Sirf " | " separator se split (comma description ka hissa ho
+    sakta hai - jaise "Glue + Brush Roof, Bat").
+    """
+    t = str(text or "").strip()
+    if not t:
+        return []
+    parts = [p.strip() for p in t.split(ITEM_SEP)]
+    return [p for p in parts if p]
+
+
+def item_lines_for_ids(ids):
+    """{sid: [item_description, ...]} - items table se (batch query).
+
+    ⚠️ (12-Dec) per-item stock check ke liye ASLI line items chahiye -
+    joined "item_names" string me ek hi product do baar ho sakta hai
+    aur multi-product shipment ka verdict galat ban sakta tha.
+    """
+    clean = []
+    seen = set()
+    for x in (ids or []):
+        s = str(x or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            clean.append(s)
+    out = {}
+    if not clean:
+        return out
+    try:
+        from core import sq
+    except ImportError:                                # direct module import
+        from . import sq                                # type: ignore
+    try:
+        conn = sq.connect(sq.DB_FILE)
+    except Exception:
+        return out
+    for i in range(0, len(clean), 400):
+        part = clean[i:i + 400]
+        qs = ",".join("?" for _ in part)
+        try:
+            for r in conn.execute(
+                    "SELECT shipment_id, item_description FROM items "
+                    "WHERE shipment_id IN (%s) ORDER BY shipment_id, item_key"
+                    % qs, part):
+                sid = str(r[0] or "")
+                nm = str(r[1] or "").strip()
+                if not sid:
+                    continue
+                lst = out.setdefault(sid, [])
+                if nm and nm not in lst:
+                    lst.append(nm)
+        except Exception:
+            continue
+    return out
+
+
+def check_items(item_names, items=None, idx=None):
+    """Multiple line items -> stock verdict (SAARE items available hone
+    chahiye).
+
+    ⚠️ (12-Dec round-23) user rule - shipment tabhi assign ho jab uska
+    har product hamare paas stock me available ho. Pehle joined string
+    ek saath check hoti thi (multi-product me galat verdict ban sakta
+    tha - ek item in stock, doosra unknown).
+    """
+    lst = []
+    for x in (item_names or []):
+        nm = str(x or "").strip()
+        if nm and nm not in lst:
+            lst.append(nm)
+    if items is None or idx is None:
+        items, idx = _items()
+    if not lst:
+        # ⚠️ Koi line item nahi -> check_item("") ko hi delegate karo
+        #    (policy / custom override ek hi jagah se aata hai).
+        c = check_item("", items=items, idx=idx)
+        c["items"] = []
+        c["blocked_items"] = []
+        return c
+    allp = []
+    bad = []
+    for nm in lst:
+        c = check_item(nm, items=items, idx=idx)
+        allp.extend(c.get("products") or [])
+        if not c["ok"]:
+            bad.append({"item": nm, "reason": c.get("reason"),
+                        "label": c.get("label")})
+    if bad:
+        return {"ok": False, "reason": bad[0]["reason"],
+                "label": bad[0]["label"], "available": False,
+                "products": allp, "items": lst, "blocked_items": bad}
+    return {"ok": True, "reason": "", "label": "in stock", "available": True,
+            "products": allp, "items": lst, "blocked_items": []}
+
 
 def policy():
     return POLICY
@@ -166,6 +272,10 @@ def gate_rows(rows, item_key="item", items=None, idx=None):
     """Rows -> (allowed_rows, blocked_rows)
 
     blocked row me "_stock_reason" aur "_stock_label" add hote hain.
+
+    ⚠️ (12-Dec round-23) PER-ITEM check - har line item apne keyword se
+    match hota hai; shipment tabhi allowed hai jab SAARE items stock me
+    available hon (multi-product shipment ka galat verdict nahi hoga).
     """
     if POLICY == "off":
         return list(rows or []), []
@@ -184,13 +294,21 @@ def gate_rows(rows, item_key="item", items=None, idx=None):
             rr["_stock_available"] = None
             blocked.append(rr)
         return [], blocked
+    # ⚠️ (12-Dec) ASLI line items (items table) - joined string nahi.
+    _ids = [str(r.get("shipment_id") or "").strip()
+            for r in (rows or []) if r.get("shipment_id")]
+    lines_map = item_lines_for_ids(_ids) if _ids else {}
     ok_rows = []
     blocked = []
     for r in rows or []:
-        item = r.get(item_key)
-        if item is None:
-            item = r.get("item_names") or r.get("item") or ""
-        c = check_item(item, items=items, idx=idx)
+        sid = str(r.get("shipment_id") or "").strip()
+        lines = list(lines_map.get(sid) or [])
+        if not lines:
+            txt = r.get(item_key)
+            if txt is None:
+                txt = r.get("item_names") or r.get("item") or ""
+            lines = split_item_text(txt)
+        c = check_items(lines, items=items, idx=idx)
         if c["ok"]:
             ok_rows.append(r)
         else:
@@ -198,6 +316,8 @@ def gate_rows(rows, item_key="item", items=None, idx=None):
             rr["_stock_reason"] = c["reason"]
             rr["_stock_label"] = c["label"]
             rr["_stock_available"] = c["available"]
+            rr["_stock_items"] = c.get("items") or []
+            rr["_stock_blocked_items"] = c.get("blocked_items") or []
             blocked.append(rr)
     return ok_rows, blocked
 
@@ -244,16 +364,24 @@ def gate_ids(ids, item_key="item"):
                    for sid in ids]
         return [], blocked
     imap = items_for_ids(ids)
+    # ⚠️ (12-Dec) per-item line items (items table) - joined string nahi.
+    lines_map = item_lines_for_ids(ids)
     ok = []
     blocked = []
     for sid in ids:
-        c = check_item(imap.get(sid) or "", items=items, idx=idx)
+        lines = list(lines_map.get(sid) or [])
+        if not lines:
+            lines = split_item_text(imap.get(sid) or "")
+        c = check_items(lines, items=items, idx=idx)
         if c["ok"]:
             ok.append(sid)
         else:
-            blocked.append({"shipment_id": sid, "item": imap.get(sid) or "",
+            blocked.append({"shipment_id": sid,
+                            "item": imap.get(sid) or "",
                             "_stock_reason": c["reason"],
-                            "_stock_label": c["label"]})
+                            "_stock_label": c["label"],
+                            "_stock_items": c.get("items") or [],
+                            "_stock_blocked_items": c.get("blocked_items") or []})
     return ok, blocked
 
 

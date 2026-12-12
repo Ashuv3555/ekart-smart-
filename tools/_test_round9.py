@@ -137,9 +137,14 @@ rows = [
 r = leads.auto_assign(rows, by="test")
 a = leads.assignments()
 ok("auto_assign ok", r.get("ok"), r)
-ok("stale sheet number use NAHI hua",
-   a.get("SUR_SHIP_001", {}).get("dp") == DP_MOB,
+# ⚠️ (12-Dec round-23) STRICT RULE: pincode map me stale (roster me nahi)
+#    number hai -> us number par assign NAHI, aur ab round-robin fallback
+#    bhi band hai -> is shipment ko koi delivery boy nahi mila.
+ok("stale sheet number use NAHI hua (strict: koi DP nahi mila)",
+   not a.get("SUR_SHIP_001", {}).get("dp"),
    a.get("SUR_SHIP_001"))
+ok("stale number par assign nahi hua",
+   all((v or {}).get("dp") != STALE_DP_MOB for v in a.values()), a)
 ok("Ashu ke pincode wala parcel Ashu ko gaya",
    a.get("ASH_SHIP_002", {}).get("dp") == DP_MOB,
    a.get("ASH_SHIP_002"))

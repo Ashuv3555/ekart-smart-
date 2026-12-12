@@ -7,7 +7,9 @@ delivery boy se hat jana chahiye (rules wise)."
 Checks:
   1) pincode area me hai           -> assignment theek (retain)
   2) pincode area me NAHI hai      -> delivery boy HATA (TC chalti rahe)
-  3) hub us DP ka hai              -> assignment theek (retain)
+  3) hub us DP ka hai              -> pincode mismatch par bhi DP HATA
+                                     (12-Dec strict rule: assignment
+                                      SIRF pincode se hoti hai)
   4) pincode change detect + audit (old -> new)
   5) delivered status par removal NAHI (history)
   6) area map khaali               -> check skip (koi order na nikle)
@@ -151,8 +153,11 @@ ok("hatne ki wajah record me hai",
    "not in the delivery boy's area"
    in str((a.get("PW_OUT_AREA") or {}).get("dp_removed_reason") or ""),
    a.get("PW_OUT_AREA"))
-ok("hub us DP ka hai -> assignment theek",
-   (a.get("PW_HUB_OWNED") or {}).get("dp") == DP_MOB, a.get("PW_HUB_OWNED"))
+# ⚠️ (12-Dec round-23) STRICT RULE: delivery-boy assignment SIRF pincode
+#    se hoti hai - hub-wise assignment ab "legit" nahi hai, isliye hub DP
+#    ka assignment bhi pincode mismatch par HATA diya jaata hai.
+ok("hub us DP ka hai -> phir bhi pincode mismatch = DP HATA (strict)",
+   not (a.get("PW_HUB_OWNED") or {}).get("dp"), a.get("PW_HUB_OWNED"))
 ok("pincode change detect hua (old -> new)",
    (a.get("PW_CHANGED") or {}).get("pincode") == "110999"
    and (a.get("PW_CHANGED") or {}).get("pincode_from") == "110078",
@@ -161,8 +166,8 @@ ok("pincode change + area mismatch -> DP hata",
    not (a.get("PW_CHANGED") or {}).get("dp"), a.get("PW_CHANGED"))
 ok("doosre DP ka pincode -> hamare DP se hat gaya",
    not (a.get("PW_NEW_AREA") or {}).get("dp"), a.get("PW_NEW_AREA"))
-ok("summary: removed count = 3",
-   r.get("removed") == 3, r)
+ok("summary: removed count = 4 (hub-based bhi hat gaya - strict rule)",
+   r.get("removed") == 4, r)
 ok("summary: changed count = 5",
    r.get("changed") == 5, r)
 ok("summary: no-area DP count = 1",

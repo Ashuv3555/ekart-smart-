@@ -997,10 +997,15 @@ def pincode_map(max_wait=0):
 
 
 def auto_assign(shipment_rows, by="admin", use_pincode=True):
-    """DP = pincode map se, fallback round-robin. TC = round-robin.
+    """DP = SIRF pincode map se. TC = round-robin (equal calls).
 
     ⚠️ STOCK GATE (06-Dec): out-of-stock order ko delivery boy NAHI
        milega (core/stockgate.py).
+
+    ⚠️ (12-Dec round-23) STRICT RULE: delivery-boy assignment SIRF
+       pincode se hoti hai - round-robin fallback BAND. Pincode map me
+       koi DP nahi (ya wo roster me nahi) -> us shipment ko koi
+       delivery boy NAHI milega (calls/telecaller chalti rahegi).
     """
     mem = team_stats()
     dps = mem["dps"]
@@ -1009,7 +1014,6 @@ def auto_assign(shipment_rows, by="admin", use_pincode=True):
         return {"ok": False, "error": "the team list is empty - import the team first "
                                       "(from the sheet or manually)"}
     pinmap = pincode_map(max_wait=12) if use_pincode else {}
-    dp_i = 0
     tc_i = 0
     n = 0
     blocked = []
@@ -1035,6 +1039,7 @@ def auto_assign(shipment_rows, by="admin", use_pincode=True):
     for _b in blocked:
         _k = _b.get("_stock_reason") or "blocked"
         blocked_by[_k] = blocked_by.get(_k, 0) + 1
+    no_pincode_dp = 0
     # ⚠️ EK hi file write (pehle har shipment par assign() -> 1,400+
     #    file writes = web request timeout). Audit bhi ek hi event me.
     # ⚠️ (09-Dec) poora read-modify-write `_ASSIGN_LOCK` ke andar -
@@ -1060,8 +1065,12 @@ def auto_assign(shipment_rows, by="admin", use_pincode=True):
                 if _m and any(_m == (d or {}).get("mobile") for d in dps):
                     dp = _m
             if not dp:
-                dp = dps[dp_i % len(dps)]["mobile"]
-                dp_i += 1
+                # ⚠️ (12-Dec round-23) STRICT RULE: delivery boy assignment
+                #    SIRF pincode se. Pincode map me koi DP nahi (ya wo
+                #    roster me nahi) -> koi delivery boy assign NAHI hoga.
+                #    Pehle yahan round-robin se kisi bhi DP ko parcel chala
+                #    jata tha - pincode rule toot'ta tha.
+                no_pincode_dp += 1
             tc = ""
             if tcs:
                 tc = tcs[tc_i % len(tcs)]["mobile"]
@@ -1097,6 +1106,8 @@ def auto_assign(shipment_rows, by="admin", use_pincode=True):
     # audit: har delivery boy ke liye ek event (kitne IDs us par)
     try:
         for _dp, _ids in by_dp.items():
+            if not _dp:
+                continue          # ⚠️ strict: koi DP assign nahi hua
             log_assignment("assign", _ids, dp=_dp, tc="", by=by,
                            note="auto-assign", source="auto",
                            count=len(_ids))
@@ -1116,6 +1127,10 @@ def auto_assign(shipment_rows, by="admin", use_pincode=True):
             "stock_blocked": len(blocked),
             "stock_blocked_by": blocked_by,
             "stock_unassigned": _unassigned,
+            # ⚠️ (12-Dec round-23) strict pincode rule - in shipments ko
+            #    koi delivery boy nahi mila (stock gate ke baad).
+            "no_pincode_dp": no_pincode_dp,
+            "no_dp": no_pincode_dp,
             "stock_blocked_sample": blocked[:10]}
 
 

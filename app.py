@@ -2214,8 +2214,26 @@ def api_products_refresh():
     ⚠️ Sheet read slow/503 deta hai - is liye BACKGROUND me chalta hai
        (web request 60s timeout pe fail ho jaati hai). UI polling karta
        hai aur jaise hi cache bhar jaaye update ho jaata hai.
+
+    ⚠️ (12-Dec round-23) Refresh ke baad stock-blocked parcels wapas
+       assign ho sakte hain (keyword + in-stock ab list me hai) -
+       is liye refresh ke baad stock-recovery pass chalta hai.
     """
     started = products_mod.refresh_async()
+    if started:
+        def _after():
+            try:
+                for _ in range(120):
+                    time.sleep(2)
+                    if not products_mod.is_refreshing():
+                        break
+            except Exception:
+                pass
+            _stock_recovery_bg("products refresh")
+        try:
+            threading.Thread(target=_after, daemon=True).start()
+        except Exception:
+            pass
     return jsonify({"ok": True, "started": bool(started),
                     "status": products_mod.status()})
 
@@ -3142,7 +3160,31 @@ def api_master_stock_save():
     r = stock.save_row(p)
     if not r.get("ok"):
         return jsonify(r), 400
+    _stock_recovery_bg("stock save")
     return jsonify(r)
+
+
+def _stock_recovery_bg(reason="stock change"):
+    """Stock list change -> purane stock-blocked parcels wapas assign karo.
+
+    ⚠️ (12-Dec round-23) USER RULE: keyword add / stock update ke baad
+       jin parcels ka product ab available hai, wo AUTOMATIC delivery boy
+       ko mil jane chahiye (pincode + stock dono match).
+    """
+    def _work():
+        try:
+            from core import advance as _adv
+            out = _adv.recover_stock_blocked(by="stock-recovery")
+            if out.get("assigned"):
+                print("[STOCK-RECOVERY] %s -> %d parcel assign hua"
+                      % (reason, out.get("assigned")), flush=True)
+        except Exception as e:
+            print("[STOCK-RECOVERY] failed (%s): %s"
+                  % (type(e).__name__, e), flush=True)
+    try:
+        threading.Thread(target=_work, daemon=True).start()
+    except Exception:
+        pass
 
 
 @app.route("/api/master/stock/keyword/add", methods=["POST"])
@@ -3154,6 +3196,7 @@ def api_master_stock_keyword_add():
                           or p.get("keywords"))
     if not r.get("ok"):
         return jsonify(r), 400
+    _stock_recovery_bg("stock keyword add")
     return jsonify(r)
 
 
@@ -3165,6 +3208,7 @@ def api_master_stock_keyword_delete():
     r = stock.remove_keyword(p.get("id"), p.get("keyword"))
     if not r.get("ok"):
         return jsonify(r), 400
+    _stock_recovery_bg("stock keyword delete")
     return jsonify(r)
 
 
@@ -3176,6 +3220,7 @@ def api_master_stock_delete():
     r = stock.delete_row(p.get("id"))
     if not r.get("ok"):
         return jsonify(r), 400
+    _stock_recovery_bg("stock delete")
     return jsonify(r)
 
 
@@ -7423,6 +7468,19 @@ def _resume_scheduler():
             print("[ADVANCE] auto-resume -> %s" % _brief(ra), flush=True)
         except Exception as e:
             print("[ADVANCE] auto-resume failed: %s: %s"
+                  % (type(e).__name__, e), flush=True)
+        # ⚠️ (12-Dec round-23) STOCK RECOVERY: keyword / stock update ke
+        #    baad purane stock-blocked parcels wapas delivery boy ko
+        #    milne chahiye (pincode + stock dono match). Ye har 5 min
+        #    safety-net hai (turant trigger stock save / products refresh
+        #    par chalta hai).
+        try:
+            rr2 = advance.recover_stock_blocked(by="stock-recovery")
+            if rr2.get("assigned"):
+                print("[STOCK-RECOVERY] %d parcel assign hua (pincode + "
+                      "stock match)" % rr2.get("assigned"), flush=True)
+        except Exception as e:
+            print("[STOCK-RECOVERY] failed: %s: %s"
                   % (type(e).__name__, e), flush=True)
         # 5 min baad phir try (relay wapas aaye to pull chal padega)
         time.sleep(300)

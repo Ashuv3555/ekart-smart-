@@ -47,15 +47,14 @@ def preview(ids, dp=None, tc=None):
         dp_now[r["shipment_id"]] = rec.get("dp") or ""
         tc_now[r["shipment_id"]] = rec.get("tc") or ""
     pm = advance.pincode_dp_map()
-    hm = advance.hub_dp_map()
     new_dp = {}
     new_tc = {}
     for r in rows:
         sid = r["shipment_id"]
         want_dp = str(dp or "").strip()
         if not want_dp:
-            want_dp = hm.get(r.get("hub") or "") or ""
-        if not want_dp:
+            # ⚠️ (12-Dec round-23) STRICT: preview bhi pincode-only rule
+            #    follow karta hai (hub fallback BAND).
             want_dp = pm.get(r.get("pincode") or "") or ""
         new_dp[sid] = want_dp or dp_now.get(sid) or ""
         new_tc[sid] = str(tc or "").strip() or tc_now.get(sid) or ""
@@ -171,17 +170,16 @@ def assign(ids, dp=None, tc=None, by="admin", keep_tc=True, note=""):
                 "stock_unassigned": stock_unassigned,
                 "stock_blocked_sample": blocked[:10]}
 
-    # auto: hub-wise DP pehle, phir pincode, phir route order
-    hm = advance.hub_dp_map()
+    # auto: ⚠️ (12-Dec round-23) STRICT RULE - delivery-boy assignment
+    # SIRF pincode map se + stock gate se. HUB-wise DP aur route-order
+    # round-robin fallback dono BAND (pincode rule toot'ta tha).
+    # `advance.assign_rows()` pincode map resolve karta hai aur stock
+    # gate already upar laga hai.
     pm = advance.pincode_dp_map()
     dps = advance._dp_list()
-    for r in rows:
-        h = r.get("hub") or ""
-        if h and hm.get(h):
-            r["dp"] = hm[h]
     out = advance.assign_rows(rows, by=by, keep_tc=keep_tc)
-    # capacity limit - limit cross kar gaye DP ko agla DP do
-    # (advance.assign_rows ke andar hi apply hota hai)
+    # capacity limit - limit cross par doosre DP par shift BAND hai
+    # (12-Dec strict rule - pincode rule toot'ta tha)
     cap = out.get("capacity") or {}
     return {"ok": True, "assigned": out.get("assigned") or len(rows),
             "mode": "auto", "dp_split": out.get("dp_split") or {},

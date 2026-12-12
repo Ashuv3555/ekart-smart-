@@ -1,8 +1,8 @@
 """Focused offline regressions for LEAD retry / BUSY / shipment-row logic.
 
 Covers:
-  * reopened LEAD reassignment (pincode -> hub -> round-robin), stock gate,
-    and capacity enforcement;
+  * reopened LEAD reassignment (STRICT: pincode-only - hub/round-robin
+    fallback band), stock gate, and capacity enforcement;
   * BUSY keeps the acting delivery boy and telecaller even when pincode
     revalidation removes the delivery boy first;
   * unsupported app statuses / outcomes / delivery states return HTTP 400;
@@ -142,8 +142,6 @@ merge_shipments({
 
 leads.save_assignments({
     "LEADPIN": {"dp": DP2, "tc": TC1},
-    "LEADHUB": {"dp": DP1, "tc": TC1},
-    "LEADRR": {"dp": DP1, "tc": TC1},
     "LEADSTOCK": {"dp": DP2, "tc": TC1},
     "BUSYLEAD": {"dp": DP2, "tc": TC1},
 })
@@ -207,10 +205,15 @@ try:
     a = leads.assignments()
     ok("reopened LEAD: pincode rule assigns mapped DP",
        (a.get("LEADPIN") or {}).get("dp") == DP1, a.get("LEADPIN"))
-    ok("reopened LEAD: hub fallback assigns hub DP",
-       (a.get("LEADHUB") or {}).get("dp") == DP2, a.get("LEADHUB"))
-    ok("reopened LEAD: route-order round-robin fallback assigns DP",
-       (a.get("LEADRR") or {}).get("dp") == DP1, a.get("LEADRR"))
+    # ⚠️ (12-Dec round-23) STRICT RULE: delivery-boy assignment SIRF
+    #    pincode se. HUB fallback aur round-robin fallback BAND.
+    ok("reopened LEAD: hub fallback BAND - pincode na hai to koi DP nahi",
+       not (a.get("LEADHUB") or {}).get("dp"), a.get("LEADHUB"))
+    ok("reopened LEAD: round-robin fallback BAND - pincode na hai to koi DP nahi",
+       not (a.get("LEADRR") or {}).get("dp"), a.get("LEADRR"))
+    ok("reopened LEAD: calls (TC) phir bhi assign hote hain",
+       bool((a.get("LEADHUB") or {}).get("tc")),
+       a.get("LEADHUB"))
     ok("reopened LEAD: stock gate runs", bool(stock_calls), stock_calls)
     ok("reopened LEAD: capacity enforcement runs", bool(capacity_calls),
        capacity_calls)

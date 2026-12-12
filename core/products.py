@@ -408,6 +408,16 @@ def refresh(timeout=90, rows_hint=1100, merge=True, budget=None):
             _mem["items"] = merged
             _mem["at"] = time.time()
             _mem["error"] = ""
+        # ⚠️ (12-Dec round-23) NAYA keyword / stock status turant use ho -
+        #    stockgate ka 120-second index cache PURANA ho sakta hai
+        #    (warna naya keyword 2 min tak match hi nahi hota).
+        try:
+            from core import stockgate as _sg
+            _sg._IDX_CACHE["at"] = 0.0
+            _sg._IDX_CACHE["items"] = None
+            _sg._IDX_CACHE["idx"] = None
+        except Exception:
+            pass
         return {"ok": True, "count": len(merged), "error": "",
                 "partial": bool(partial), "failed_chunks": len(failed),
                 "read_items": len(items)}
@@ -441,6 +451,12 @@ def refresh_async():
     t = threading.Thread(target=_run, daemon=True)
     t.start()
     return True
+
+
+def is_refreshing():
+    """Background refresh chal raha hai? (stock-recovery wait karta hai)"""
+    with _lock:
+        return bool(_refreshing.get("busy"))
 
 
 def products(max_age=None):

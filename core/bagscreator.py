@@ -575,6 +575,23 @@ def _supervisor_tick(force=False, todo=None, active=None):
                     print("[BAGS-CREATOR] resume failed: %s: %s"
                           % (type(e).__name__, e), flush=True)
             # doosra job admin-stopped tha - hamari round start kar sakte hain
+        elif jstatus == "paused" and timed_out:
+            # ⚠️ (12-Dec round-23 BUG FIX): round BUDGET khatam hone par
+            #    humne job cancel kiya tha (status = paused + "cancelled by
+            #    admin"). Pehle yahan supervisor WAIT kar raha tha - job
+            #    hamesha paused rehta -> NAYA round kabhi start hi nahi hota
+            #    (loop deadlock!). Ab: purana job band ho gaya to NAYA
+            #    round start karo (waise hi jaise user rule me hai - 10 min
+            #    ka ek round, phir agla round apne aap).
+            if bs.get("running"):
+                # purana thread abhi wind-down me hai - ek do tick wait
+                st = state()
+                st["recheck_waiting_for_job"] = True
+                st["recheck_job_status"] = jstatus
+                save_state(st)
+                return {"ok": True, "skipped": "old round winding down"}
+            print("[BAGS-CREATOR] auto-recheck - budget ke baad naya round "
+                  "start ho raha hai", flush=True)
         else:
             st = state()
             st["recheck_waiting_for_job"] = True

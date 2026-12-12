@@ -169,6 +169,7 @@ def revalidate(ids, by="system", status="", source="status-change"):
     checked = changed = removed = kept = 0
     delivered_kept = 0
     no_area_kept = 0
+    hub_kept = 0
     removed_ids = []
     details = []
     with leads.assignment_lock():
@@ -193,9 +194,13 @@ def revalidate(ids, by="system", status="", source="status-change"):
             st = str(status or "").strip().lower().replace(" ", "_") \
                 or shipment_status(sid).replace(" ", "_")
             keep = False
+            # ⚠️ (12-Dec round-23) STRICT RULE: delivery-boy assignment
+            #    SIRF pincode se hoti hai - hub-wise assignment ab nahi
+            #    banta, isliye hub DP ko "legit" rakhna BAND (warna purane
+            #    hub-based assignments zindagi chalte rehte).
             if hub_dp and dp == hub_dp:
-                keep = True               # hub-wise assignment (legit)
-            elif dp_has_area and dp not in dp_has_area:
+                hub_kept += 1
+            if dp_has_area and dp not in dp_has_area:
                 keep = True               # DP ka area hi nahi - judge nahi
                 no_area_kept += 1
             elif dp == owner:
@@ -255,5 +260,6 @@ def revalidate(ids, by="system", status="", source="status-change"):
             "removed": removed, "kept": kept,
             "delivered_kept": delivered_kept,
             "no_area_kept": no_area_kept,
+            "hub_kept": hub_kept,
             "removed_ids": removed_ids[:100], "details": details[:50],
             "areas": len(owners), "source": source}

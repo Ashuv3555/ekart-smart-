@@ -432,6 +432,66 @@ def main():
                st4.get("recheck_round_active_sec"))
             ok("paused job (VPN OFF) -> cancel nahi hua",
                cancelled.get("cancel") is None, (None, cancelled))
+
+            # ⚠️ (12-Dec round-23 BUG FIX): budget ke baad NAYA round
+            #    apne aap start hona chahiye (pehle supervisor WAIT kar
+            #    raha tha -> loop deadlock - job paused hi rehta tha).
+            started = {}
+
+            def _fake_start(bag_ids=None, with_shipments=True,
+                            with_detail=False, recheck=False):
+                started["ids"] = list(bag_ids or [])
+                started["recheck"] = bool(recheck)
+                return {"ok": True, "job_id": "JOBR23", "queued": False}
+
+            _s_start = bulkbags.start
+            try:
+                bulkbags.start = _fake_start
+                bulkbags.status = lambda: {
+                    "status": "paused", "phase": "follow", "recheck": True,
+                    "admin_stopped": True, "error": "cancelled by admin",
+                    "running": False}
+                st = bagscreator.state()
+                st["recheck_active"] = True
+                st["recheck_round"] = 4
+                st["recheck_round_timed_out"] = True
+                st["recheck_round_epoch"] = 0
+                st["recheck_round_active_sec"] = 0
+                st["recheck_next_at"] = 0
+                bagscreator.save_state(st)
+                r3 = bagscreator._supervisor_tick(
+                    force=True, todo=["EDELRC21-000009"], active=True)
+                ok("budget ke baad NAYA round start hua (deadlock fix)",
+                   r3.get("round") == 5, r3)
+                ok("naye round me bulkbags.start(recheck=True) call hua",
+                   started.get("recheck") is True and started.get("ids"),
+                   started)
+                st5 = bagscreator.state()
+                ok("state: naya round number 5",
+                   int(st5.get("recheck_round") or 0) == 5,
+                   st5.get("recheck_round"))
+                ok("state: timed_out flag reset (naya round fresh)",
+                   st5.get("recheck_round_timed_out") is False,
+                   st5.get("recheck_round_timed_out"))
+
+                # purana thread abhi wind-down me hai -> wait (double-run se
+                # bachne ke liye)
+                bulkbags.status = lambda: {
+                    "status": "paused", "phase": "follow", "recheck": True,
+                    "admin_stopped": True, "error": "cancelled by admin",
+                    "running": True}
+                started.clear()
+                st = bagscreator.state()
+                st["recheck_round_timed_out"] = True
+                st["recheck_next_at"] = 0
+                bagscreator.save_state(st)
+                r4 = bagscreator._supervisor_tick(
+                    force=True, todo=["EDELRC21-000009"], active=True)
+                ok("purana job wind-down me hai -> naya round start nahi",
+                   not started and r4.get("skipped") == "old round winding down",
+                   (r4, started))
+            finally:
+                bulkbags.start = _s_start
         finally:
             bulkbags.status = _s_status
             bulkbags.cancel = _s_cancel

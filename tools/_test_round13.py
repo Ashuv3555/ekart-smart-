@@ -58,6 +58,24 @@ print("=" * 76)
 from core import (advance, ingest, itemfilter, leads, ops, ourareas,  # noqa: E402
                   sq, store)
 
+# ⚠️ (12-Dec round-23) STRICT RULE: delivery-boy assignment SIRF pincode
+#    map se + stock gate se hoti hai (round-robin fallback BAND). Is liye
+#    test me pincode map + fake product list lagate hain.
+from core import products as _prod13, stockgate as _sg13         # noqa: E402
+
+_real_prod13 = _prod13.products
+_prod13.products = lambda max_age=None: [
+    {"keyword": "diabetic patches", "key": "diabetic patches",
+     "category": "medical", "available": True, "qty": 5, "note": ""},
+    {"keyword": "face wash", "key": "face wash", "category": "misc",
+     "available": True, "qty": 5, "note": ""},
+]
+_sg13._IDX_CACHE["at"] = 0.0
+_sg13._IDX_CACHE["items"] = None
+_sg13._IDX_CACHE["idx"] = None
+leads.pincode_map = lambda max_wait=0: {
+    "110059": {"user": "DP One", "mobile": DP1}}
+
 ops.create_app_user("TC One", TC1, "pass1234", role="tc")
 ops.create_app_user("TC Two", TC2, "pass1234", role="tc")
 ops.create_app_user("DP One", DP1, "pass1234", role="dp")
@@ -142,7 +160,8 @@ ok("apply assigned = 2", r.get("assigned") == 2, r)
 a = leads.assignments()
 tcs = sorted(a[x]["tc"] for x in ("R13_001", "R13_002") if x in a)
 ok("2 different telecallers (equal)", tcs == sorted([TC1, TC2]), tcs)
-ok("DP assign hua", all(a[x].get("dp") for x in ("R13_001", "R13_002")),
+ok("DP assign hua (pincode match + stock available)",
+   all(a[x].get("dp") for x in ("R13_001", "R13_002")),
    a)
 ok("area tag assignment me", a["R13_001"].get("area") == "Dwarka",
    a.get("R13_001"))
@@ -157,8 +176,37 @@ ok("default apply: TC assign hua",
    all(a[x].get("tc") for x in ("R13_001", "R13_002")), a)
 r = ourareas.apply(area_names=["Dwarka"], assign_dp=True)
 a = leads.assignments()
-ok("assign_dp=True se DP assign hua",
+ok("assign_dp=True se DP assign hua (pincode + stock)",
    all(a[x].get("dp") for x in ("R13_001", "R13_002")), a)
+
+# ⚠️ (12-Dec round-23) STRICT: pincode map me DP nahi -> KOI DP nahi
+#    (round-robin fallback BAND). + stock nahi -> KOI DP nahi.
+leads.pincode_map = lambda max_wait=0: {}
+leads.save_assignments({})
+r = ourareas.apply(area_names=["Dwarka"], assign_dp=True)
+a = leads.assignments()
+ok("strict: pincode map me DP nahi -> koi DP assign nahi",
+   all(not a[x].get("dp") for x in ("R13_001", "R13_002")), a)
+ok("strict: telecaller assignment phir bhi hui",
+   all(a[x].get("tc") for x in ("R13_001", "R13_002")), a)
+leads.pincode_map = lambda max_wait=0: {
+    "110059": {"user": "DP One", "mobile": DP1}}
+_prod13.products = lambda max_age=None: [
+    {"keyword": "diabetic patches", "key": "diabetic patches",
+     "category": "medical", "available": False, "qty": 0, "note": ""},
+]
+_sg13._IDX_CACHE["at"] = 0.0
+_sg13._IDX_CACHE["items"] = None
+_sg13._IDX_CACHE["idx"] = None
+leads.save_assignments({})
+r = ourareas.apply(area_names=["Dwarka"], assign_dp=True)
+a = leads.assignments()
+ok("strict: product stock me nahi -> koi DP assign nahi",
+   all(not a[x].get("dp") for x in ("R13_001", "R13_002")), a)
+_prod13.products = _real_prod13
+_sg13._IDX_CACHE["at"] = 0.0
+_sg13._IDX_CACHE["items"] = None
+_sg13._IDX_CACHE["idx"] = None
 
 # 3rd order (item match nahi) assign nahi hona chahiye
 ok("non-matching order assign nahi hua", "R13_003" not in a, a.get("R13_003"))

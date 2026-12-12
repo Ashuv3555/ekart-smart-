@@ -16,7 +16,8 @@ FLOW:
         - jo order ka pincode area me hai
           AUR (keywords diye hain to) item name me wo keywords hain
           -> us order ko TELECALLER assign hota hai (EQUAL distribution)
-        - delivery boy: pincode map se (fallback: round-robin)
+        - delivery boy: SIRF pincode map se + stock gate (12-Dec strict
+          rule - round-robin fallback BAND)
   3) Telecaller lead par "Confirmed" karta hai
         -> core/advance.py on_status_changed -> order DELIVERY BOY ko
            assign + bridge numbers (existing flow).
@@ -388,15 +389,38 @@ def apply(area_names=None, by="our-areas", assign_dp=False, limit=5000,
         pinmap = {}
     dp_mobiles = [str((d or {}).get("mobile") or "") for d in dps]
     dp_mobiles = [m for m in dp_mobiles if m]
+    # ⚠️ (12-Dec round-23) STRICT RULE: delivery-boy assignment SIRF
+    #    pincode map se + stock gate se. Round-robin fallback BAND.
+    #    Stock gate ke liye rows (item ke saath) pehle se ready karo.
+    _stock_ok = {}
+    _gate_failed = False
+    if assign_dp:
+        try:
+            from core import stockgate as _sg
+            _gate_rows = [{"shipment_id": r.get("shipment_id"),
+                           "item": r.get("item") or "",
+                           "item_names": r.get("item") or ""}
+                          for r in (rows or [])]
+            _ok_rows, _blocked_rows = _sg.gate_rows(_gate_rows,
+                                                    item_key="item")
+            for _r in (_ok_rows or []):
+                _stock_ok[str(_r.get("shipment_id") or "")] = True
+            for _r in (_blocked_rows or []):
+                _stock_ok[str(_r.get("shipment_id") or "")] = False
+        except Exception:
+            # gate lookup failure = fail closed (koi DP assign nahi)
+            _stock_ok = {}
+            _gate_failed = True
     with leads.assignment_lock():
         a = leads.assignments() or {}
         loads = _tc_loads(a)
         rr = 0
-        dp_i = 0
         now = _stamp()
         done = []
         per_tc = {}
         per_area = {}
+        no_dp = 0
+        stock_blocked = 0
         for row in rows:
             sid = row["shipment_id"]
             tc, rr = pick_tc(tcs, loads, rr)
@@ -411,11 +435,20 @@ def apply(area_names=None, by="our-areas", assign_dp=False, limit=5000,
                     cand = str(pm.get("mobile") or "").strip()
                     if cand and cand in dp_mobiles:
                         dp = cand
-                if not dp and dp_mobiles:
-                    dp = dp_mobiles[dp_i % len(dp_mobiles)]
-                    dp_i += 1
+                # ⚠️ (12-Dec round-23) stock gate - product stock me hona
+                #    chahiye (per-item keyword match).
+                if dp and (_gate_failed or
+                           _stock_ok.get(str(sid)) is False):
+                    dp = ""
+                    stock_blocked += 1
                 if dp:
                     rec["dp"] = dp
+                else:
+                    # pincode map me DP nahi (ya stock nahi) -> KOI DP
+                    # assign nahi (strict rule - round-robin fallback BAND).
+                    no_dp += 1
+                    if rec.get("dp"):
+                        rec["dp"] = ""
             rec["at"] = now
             rec["by"] = by
             rec["area"] = row.get("area") or ""
@@ -440,6 +473,9 @@ def apply(area_names=None, by="our-areas", assign_dp=False, limit=5000,
         "dry_run": bool(dry_run),
         "per_telecaller": per_tc,
         "per_area": per_area,
+        # ⚠️ (12-Dec round-23) strict pincode + stock rule report
+        "no_pincode_dp": no_dp,
+        "stock_blocked": stock_blocked,
         "telecallers": [{"mobile": t["mobile"], "name": t["name"],
                           "assigned": per_tc.get(t["mobile"], 0)}
                          for t in tcs],
