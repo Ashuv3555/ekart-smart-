@@ -477,15 +477,19 @@ def _supervisor_tick(force=False, todo=None, active=None):
     jstatus = str(bs.get("status") or "")
     if jstatus in ("running", "paused"):
         stopped = bool(bs.get("admin_stopped"))
+        jerr = str(bs.get("error") or "")
+        cancelled = ("cancelled by admin" in jerr or
+                     "stopped by the admin" in jerr)
         # ye hamara job hai? (current list sheet IDs ka subset)
         try:
             cur = bulkbags._read_lines(bulkbags.IDS_FILE)
         except Exception:
             cur = []
         our = bool(cur) and bool(ids) and set(cur).issubset(set(ids))
-        if jstatus == "paused" and stopped:
-            # admin ne Stop dabaya tha. "Start checking" click par job
-            # wapas chalna chahiye ( Warna click kuch nahi karta).
+        if jstatus == "paused" and (stopped or cancelled):
+            # admin ne Stop dabaya tha (ya cancel hua). "Start checking"
+            # click par job wapas chalna chahiye ( warna click kuch nahi
+            # karta aur loop hamesha "busy" dikhta rahega).
             if our:
                 try:
                     bulkbags.resume()

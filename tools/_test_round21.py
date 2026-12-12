@@ -299,6 +299,43 @@ def main():
         ok("JS: stop button wired",
            "bcStopBtn" in jsf and "/api/bags-creator/stop" in jsf)
         ok("JS: recheck KPI", "Recheck round" in jsf)
+
+        # ══════════════════════════════════════════ 9) CANCELLED JOB
+        section("9) 'cancelled by admin' job par click -> RESUME")
+        _s_status = bulkbags.status
+        _s_resume = bulkbags.resume
+        _s_read = bulkbags._read_lines
+        called = {}
+
+        def _fake_status():
+            return {"status": "paused", "error": "cancelled by admin",
+                    "admin_stopped": False, "running": False}
+
+        def _fake_resume():
+            called["resume"] = True
+            return {"ok": True}
+
+        try:
+            bulkbags.status = _fake_status
+            bulkbags.resume = _fake_resume
+            bulkbags._read_lines = (
+                lambda p: list(SHEET_IDS)
+                if p == bulkbags.IDS_FILE else _s_read(p))
+            st = bagscreator.state()
+            st["recheck_active"] = True
+            st["ids"] = list(SHEET_IDS)
+            bagscreator.save_state(st)
+            r = bagscreator._supervisor_tick(
+                force=True, todo=["EDELRC21-000009"], active=True)
+            ok("cancelled job RESUME hua (click kuch nahi karta nahi)",
+               r.get("resumed") is True, r)
+            ok("bulkbags.resume() call hua", called.get("resume") is True,
+               called)
+        finally:
+            bulkbags.status = _s_status
+            bulkbags.resume = _s_resume
+            bulkbags._read_lines = _s_read
+            bagscreator.stop_recheck_loop(reason="test end 2")
     finally:
         tms._api = saved["api"]
         tms._api_many = saved["api_many"]
