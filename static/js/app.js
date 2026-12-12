@@ -9184,8 +9184,11 @@ function init() {
   };
   $('#autoAssignBtn').onclick = async () => {
     if (!confirm('Auto-assign all shipments?\n' +
-      'DP = from the pincode map, otherwise round-robin. TC = round-robin.' +
-      '\nOnly IN-STOCK orders get a delivery boy (others are skipped).')) return;
+      'DP = ONLY from the pincode map (no round-robin / hub fallback).' +
+      '\nA delivery boy gets a shipment only when the pincode is in his area' +
+      ' AND every product of that shipment is IN STOCK.' +
+      '\nIf either does not match - no delivery boy (calls keep running).' +
+      '\nTC = round-robin.')) return;
     if (await leadAction('/api/auto-assign', {}, 'Auto-assigned')) loadLeads();
   };
   // ── STOCK GATE bar (06-Dec) ────────────────────────────────────────────
