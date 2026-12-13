@@ -31,7 +31,17 @@ except ImportError:                     # direct module import
 
 TAB = "ALL_BAG_IDS"
 HEADER = "BAG_ID"
+# ⚠️ (13-Dec round-29) USER RULE: "jo bhi bag IDs jaa rahi hai A column mai
+#    automatic B column mai hub name bhi chahiye sath mai aur C column mai
+#    hub address bhi chahiye" + "bag ID ka koi date mil sakta hai toh D
+#    column mai daalni hai".
+HEADER_HUB = "HUB_NAME"
+HEADER_HUB_ADDR = "HUB_ADDRESS"
+HEADER_DATE = "BAG_DATE"
 PRIVATE_DIR = paths.PRIVATE_DIR
+# hub-address cache (detail records se banta hai - banna mehnga hai)
+HUB_ADDR_CACHE = os.path.join(PRIVATE_DIR, "hub_addresses.json")
+HUB_ADDR_TTL = 6 * 3600.0            # 6 ghante baad refresh
 STATUS_FILE = os.path.join(PRIVATE_DIR, "all_bag_ids_push.json")
 # ── AUTO-PUSH ledger (08-Dec) ────────────────────────────────────────────
 # Sheet READ abhi down hai (values.get ReadTimeout) - is liye hum khud
@@ -336,6 +346,203 @@ def _true_last_row(ws, hint=0):
         return 0
 
 
+# ── HUB NAME + ADDRESS (round-29) ────────────────────────────────────────
+def _bag_rows():
+    """bags.json ke rows -> {BAG_ID_UPPER: row} (hub name ke liye)."""
+    out = {}
+    try:
+        bags, _idx = store.bag_dataset()
+        for b in (bags or []):
+            b = b or {}
+            bid = str(b.get("bag_tracking_id") or b.get("bag_id")
+                      or "").strip().upper()
+            if bid:
+                out[bid] = b
+    except Exception:
+        pass
+    return out
+
+
+def _bag_hub(row):
+    """Bag record ka hub name (current -> source -> destination)."""
+    row = row or {}
+    for k in ("current_hub_name", "source_hub_name", "destination_hub_name",
+              "hub_name", "hub_display_name"):
+        v = str(row.get(k) or "").strip()
+        if v:
+            return v
+    return ""
+
+
+def _hub_addr_cache_read(force=False):
+    """{HUB_UPPER: {hub, address, city}} - detail table se (cached)."""
+    try:
+        st = os.stat(HUB_ADDR_CACHE)
+        fresh = (time.time() - st.st_mtime) < HUB_ADDR_TTL
+        if fresh and not force:
+            with open(HUB_ADDR_CACHE, encoding="utf-8") as f:
+                d = json.load(f)
+            if isinstance(d, dict):
+                return d
+    except Exception:
+        pass
+    # rebuild - detail table scan (hub_name/hub_display_name -> address)
+    out = {}
+    try:
+        conn = sq.connect(sq.PII_FILE)
+        for (rj,) in conn.execute("SELECT row_json FROM detail"):
+            try:
+                d = json.loads(rj) if rj else {}
+            except Exception:
+                continue
+            hub = str(d.get("hub_display_name") or d.get("hub_name")
+                      or "").strip()
+            addr = str(d.get("hub_address") or "").strip()
+            if not hub:
+                continue
+            key = hub.upper()
+            rec = out.get(key) or {}
+            if not rec.get("hub"):
+                rec["hub"] = hub
+            if not rec.get("address") and addr:
+                rec["address"] = addr
+            city = str(d.get("hub_city") or "").strip()
+            if not rec.get("city") and city:
+                rec["city"] = city
+            out[key] = rec
+        try:
+            conn.close()
+        except Exception:
+            pass
+    except Exception as e:
+        print("[ALL_BAG_IDS] hub address scan failed: %s: %s"
+              % (type(e).__name__, str(e)[:120]), flush=True)
+        return out
+    # merge purani cache entries (jo ab detail table me nahi hain)
+    try:
+        if os.path.exists(HUB_ADDR_CACHE):
+            with open(HUB_ADDR_CACHE, encoding="utf-8") as f:
+                old = json.load(f)
+            for k, v in (old or {}).items():
+                if k not in out and isinstance(v, dict):
+                    out[k] = v
+    except Exception:
+        pass
+    try:
+        os.makedirs(PRIVATE_DIR, exist_ok=True)
+        tmp = HUB_ADDR_CACHE + ".%d.tmp" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(out, f, ensure_ascii=False)
+        os.replace(tmp, HUB_ADDR_CACHE)
+    except Exception:
+        pass
+    return out
+
+
+def _ship_dates(bag_ids):
+    """{BAG_ID_UPPER: "YYYY-MM-DD"} - bag ki shipments ka sabse purana
+    scan-date (shipments.latest_update_time ka MIN per bag).
+
+    ⚠️ (13-Dec round-29) USER RULE: "bag ID ka koi date mil sakta hai toh
+    check karke D column mai daalni hai". TMS sirf 0.4% bags par
+    bag_receive_time deta hai - baaki ke liye hamara apna pehla-scan
+    date use hota hai (ek hi SQL query, batch me).
+    """
+    ids = [str(x or "").strip().upper() for x in (bag_ids or [])
+           if str(x or "").strip()]
+    if not ids:
+        return {}
+    out = {}
+    conn = None
+    try:
+        conn = sq.connect(sq.DB_FILE)
+        step = 400
+        for i in range(0, len(ids), step):
+            part = ids[i:i + step]
+            qs = ",".join("?" * len(part))
+            for bid, v in conn.execute(
+                    "SELECT bag_id, MIN(latest_update_time) "
+                    "FROM shipments WHERE bag_id IN (%s) "
+                    "AND IFNULL(latest_update_time,'') != '' "
+                    "GROUP BY bag_id" % qs, part):
+                b = str(bid or "").strip().upper()
+                d = str(v or "").strip()
+                if b and d:
+                    out[b] = d[:10]
+    except Exception as e:
+        print("[ALL_BAG_IDS] ship-date scan failed: %s: %s"
+              % (type(e).__name__, str(e)[:120]), flush=True)
+    finally:
+        try:
+            if conn is not None:
+                conn.close()
+        except Exception:
+            pass
+    return out
+
+
+def _norm_date(v):
+    """Kisi bhi date/time string se 'YYYY-MM-DD' (ya jaisa mile)."""
+    s = str(v or "").strip()
+    if not s:
+        return ""
+    # "2026-11-30 09:33:32.0" -> "2026-11-30"
+    if len(s) >= 10 and s[4] == "-" and s[7] == "-":
+        return s[:10]
+    # "30/11/2026" ya "30-11-2026"
+    for sep in ("/", "-"):
+        p = s.split(sep)
+        if len(p) == 3:
+            a, b, c = p[0].strip(), p[1].strip(), p[2].strip()
+            if len(a) == 4:
+                return "%s-%02d-%02d" % (a, int(b), int(c))
+            if len(c) == 4:
+                return "%s-%02d-%02d" % (c, int(b), int(a))
+    return s[:10]
+
+
+def _bag_date(bid, row, ship_dates):
+    """Bag ki date: pehle TMS bag_receive_time, warna pehla scan-date."""
+    row = row or {}
+    d = _norm_date(row.get("bag_receive_time"))
+    if d:
+        return d
+    return str(ship_dates.get(str(bid).upper()) or "")
+
+
+def _sheet_rows(ids):
+    """[[bag_id, hub_name, hub_address, bag_date], ...] - sheet ke liye.
+
+    * Hub name bag record se (current -> source -> destination).
+    * Hub address detail-table ke hub map se.
+    * Bag date TMS bag_receive_time se, na mile to bag ki shipments ka
+      sabse purana scan-date (round-29 user rule).
+    Na mile to khali string (columns theek rehte hain, row count nahi
+    badalta).
+    """
+    ids = [str(x or "").strip() for x in (ids or []) if str(x or "").strip()]
+    if not ids:
+        return []
+    bidx = _bag_rows()
+    amap = {}
+    try:
+        amap = _hub_addr_cache_read()
+    except Exception:
+        amap = {}
+    sd = _ship_dates(ids)
+    rows = []
+    for bid in ids:
+        key = bid.upper()
+        row = bidx.get(key) or {}
+        hub = _bag_hub(row)
+        addr = ""
+        if hub:
+            rec = amap.get(hub.upper()) or {}
+            addr = str(rec.get("address") or "").strip()
+        rows.append([bid, hub, addr, _bag_date(bid, row, sd)])
+    return rows
+
+
 def _app_bag_ids():
     """App ke paas jo bag IDs hain (bags.json + shipments table)."""
     ids = set()
@@ -511,16 +718,19 @@ def _rebuild_run():
             rows_data = sorted(all_ids)
             need = len(rows_data) + 1        # + header
             # 2) header + IDs likho (1000 rows per call)
-            _retry(lambda: ws.update("A1", [[HEADER]],
-                                     value_input_option="RAW"),
-                   label="header")
+            #    ⚠️ (13-Dec round-29) ab 4 column:
+            #       BAG_ID | HUB_NAME | HUB_ADDRESS | BAG_DATE
+            _retry(lambda: ws.update(
+                "A1:D1", [[HEADER, HEADER_HUB, HEADER_HUB_ADDR,
+                           HEADER_DATE]], value_input_option="RAW"),
+                label="header")
             step = 1000
             gap = float(os.environ.get("EKART_SHEET_WRITE_GAP", "1.6") or 1.6)
             written = 0
             for i in range(0, len(rows_data), step):
                 part = rows_data[i:i + step]
                 _retry(lambda part=part, i=i: ws.update(
-                    "A%d" % (i + 2), [[x] for x in part],
+                    "A%d" % (i + 2), _sheet_rows(part),
                     value_input_option="RAW"),
                     label="rebuild @ A%d" % (i + 2))
                 written += len(part)
@@ -530,13 +740,16 @@ def _rebuild_run():
                 if i + step < len(rows_data) and gap > 0:
                     time.sleep(gap)
             # 3) purane extra rows blank karo (A{need+1} .. old_last)
+            #    ⚠️ (13-Dec round-29) ab A:D chaar column blank hote hain
+            #    (B/C/D me purana hub/date data bache nahi).
             if old_last > need:
                 blank_from = need + 1
                 off = blank_from
                 while off <= old_last:
                     n = min(step, old_last - off + 1)
                     _retry(lambda off=off, n=n: ws.update(
-                        "A%d" % off, [[""]] * n, value_input_option="RAW"),
+                        "A%d:D%d" % (off, off + n - 1),
+                        [["", "", "", ""]] * n, value_input_option="RAW"),
                         label="clear @ A%d" % off)
                     off += n
             # 4) ledger + pointer reset (sheet ab ground truth hai)
@@ -772,7 +985,14 @@ def _auto_append(ids):
     ids = list(ids or [])
     if not ids:
         return 0
-    rows = [[i] for i in ids]
+    # ⚠️ (13-Dec round-29) 4 column per row:
+    #    BAG_ID | HUB_NAME | HUB_ADDRESS | BAG_DATE
+    try:
+        rows = _sheet_rows(ids)
+    except Exception as e:
+        print("[ALL_BAG_IDS] sheet rows (hub/date) fail: %s: %s"
+              % (type(e).__name__, str(e)[:120]), flush=True)
+        rows = [[i, "", "", ""] for i in ids]
     with _sheet_lock:
         # ── POSITION: sheet ki ASLI last row (ground truth) ───────────
         # ⚠️ (09-Dec) local pointer drift ho sakta hai (manual push ke
@@ -797,11 +1017,24 @@ def _auto_append(ids):
         need = start + len(rows) - 1
         # ⚠️ Header (row 1) - sirf tab likho jab pehle se nahi hai
         #    (manual push header likh chuka hota hai; auto-push append karta hai)
+        #    ⚠️ (13-Dec round-29) ab 4 column header: A1..D1
         if start <= 2 and not int(info.get("header") or 0):
             try:
-                _retry(lambda: ws.update("A1", [[HEADER]],
-                                         value_input_option="RAW"),
-                       label="header")
+                def _hdr4():
+                    try:
+                        cur = ws.get("A1:D1") or []
+                    except Exception:
+                        cur = []
+                    row = ["", "", "", ""]
+                    if cur and cur[0]:
+                        for i in range(min(4, len(cur[0]))):
+                            row[i] = cur[0][i]
+                    for i, h in enumerate((HEADER, HEADER_HUB,
+                                           HEADER_HUB_ADDR, HEADER_DATE)):
+                        if not str(row[i] or "").strip():
+                            row[i] = h
+                    ws.update("A1:D1", [row], value_input_option="RAW")
+                _retry(_hdr4, label="header(A1:D1)")
                 info["header"] = 1
             except Exception:
                 pass
@@ -1257,16 +1490,37 @@ def _push(ids, progress=None):
             start = 2
         need = start + len(missing) - 1
         # 3) header (sirf agar pehle se nahi hai)
+        #    ⚠️ (13-Dec round-29) ab 4 column: BAG_ID | HUB_NAME |
+        #       HUB_ADDRESS | BAG_DATE - B1/C1/D1 bhi set hote hain.
         try:
-            head = ws.get("A1")
-            has_header = bool(head and str((head[0][0] if head[0] else "")
-                                           or "").strip())
+            head = ws.get("A1:D1") or []
+            a1 = str((head[0][0] if head and head[0] else "") or "").strip()
+            b1 = str((head[0][1] if head and len(head[0]) > 1 else "") or "").strip()
+            c1 = str((head[0][2] if head and len(head[0]) > 2 else "") or "").strip()
+            d1 = str((head[0][3] if head and len(head[0]) > 3 else "") or "").strip()
         except Exception:
-            has_header = True
-        if not has_header:
-            _retry(lambda: ws.update("A1", [[HEADER]],
-                                     value_input_option="RAW"),
-                   label="header")
+            a1, b1, c1, d1 = "", "", "", ""
+        hdr = []
+        if not a1:
+            hdr.append("A1")
+        if not b1:
+            hdr.append("B1")
+        if not c1:
+            hdr.append("C1")
+        if not d1:
+            hdr.append("D1")
+        if hdr:
+            def _hdr():
+                vals = ws.get("A1:D1") or []
+                row = ["", "", "", ""]
+                for i, key in enumerate(("A1", "B1", "C1", "D1")):
+                    if key in hdr:
+                        row[i] = [HEADER, HEADER_HUB, HEADER_HUB_ADDR,
+                                  HEADER_DATE][i]
+                    elif vals and vals[0] and i < len(vals[0]):
+                        row[i] = vals[0][i]
+                ws.update("A1:D1", [row], value_input_option="RAW")
+            _retry(_hdr, label="header(A1:D1)")
         # 4) tab bada karo (agar chhota hai)
         try:
             cur = int(getattr(ws, "row_count", 0) or 0)
@@ -1280,6 +1534,8 @@ def _push(ids, progress=None):
         # 5) APPEND (1000 rows per call - Google write-quota safe)
         #    ⚠️ Google 60 write-requests/minute allow karta hai - is liye
         #    chunks ke beech thoda gap (default 1.6 s -> ~37 writes/min).
+        #    ⚠️ (13-Dec round-29) ab 4 column per row:
+        #       BAG_ID | HUB_NAME | HUB_ADDRESS | BAG_DATE
         step = 1000
         gap = float(os.environ.get("EKART_SHEET_WRITE_GAP", "1.6") or 1.6)
         written = 0
@@ -1289,8 +1545,10 @@ def _push(ids, progress=None):
                 time.sleep(gap)
 
             def _up(part=part, off=i):
-                return ws.update("A%d" % (start + off),
-                                 [[x] for x in part],
+                rows = _sheet_rows(part)
+                if not rows:
+                    rows = [[x, "", "", ""] for x in part]
+                return ws.update("A%d" % (start + off), rows,
                                  value_input_option="RAW")
 
             _retry(_up, label="append @ A%d" % (start + i))
