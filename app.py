@@ -3325,6 +3325,65 @@ def api_bags_creator_refresh():
                     "note": "sheet read background me chal raha hai"})
 
 
+@app.route("/api/bags-creator/config", methods=["GET", "POST"])
+def api_bags_creator_config():
+    """Auto-recheck ka TIME - admin apne hisaab se badal sakta hai.
+
+    ⚠️ (13-Dec round-28) USER RULE: "check krne ka time 10 minutes kyu
+    rakha hai, vaha pr time mai apne hisab se change kr saku".
+
+    GET  -> {"round_minutes": 10, "gap_minutes": 0}
+            (gap 0 = auto ladder: round 1 -> 2 min, 2 -> 5, 3 -> 10, 4+ -> 15)
+    POST -> {"round_minutes": 30, "gap_minutes": 10}
+            (dono optional; round 1..240 min, gap 0..720 min)
+
+    Ye turant agle round se lag jaata hai (state file me round budget
+    naya value use karta hai; chalu round purane budget tak chal sakta hai).
+    """
+    if request.method == "GET":
+        return jsonify({"ok": True,
+                        "round_minutes": bagscreator._round_minutes(),
+                        "gap_minutes": bagscreator._gap_minutes(),
+                        "default_round_minutes": 10,
+                        "auto_gap_ladder_min":
+                            [x // 60 for x in bagscreator.RECHECK_DELAY]})
+    p = request.get_json(silent=True) or {}
+    out = {}
+    if "round_minutes" in p:
+        try:
+            rm = int(float(p.get("round_minutes")))
+        except Exception:
+            return jsonify({"ok": False,
+                            "error": "round_minutes 1..240 (minute) hona chahiye"}), 400
+        if not (1 <= rm <= 240):
+            return jsonify({"ok": False,
+                            "error": "round_minutes 1..240 (minute) hona "
+                                     "chahiye (aapne %s bheja)" % rm}), 400
+        settings.set_value("bc_round_minutes", rm)
+        out["round_minutes"] = rm
+    if "gap_minutes" in p:
+        try:
+            gm = int(float(p.get("gap_minutes")))
+        except Exception:
+            return jsonify({"ok": False,
+                            "error": "gap_minutes 0..720 (minute) hona chahiye"}), 400
+        if not (0 <= gm <= 720):
+            return jsonify({"ok": False,
+                            "error": "gap_minutes 0..720 (minute) hona "
+                                     "chahiye (aapne %s bheja)" % gm}), 400
+        settings.set_value("bc_gap_minutes", gm)
+        out["gap_minutes"] = gm
+    if not out:
+        return jsonify({"ok": False,
+                        "error": "round_minutes ya gap_minutes bhejo"}), 400
+    out["ok"] = True
+    out["note"] = ("round budget %s min, round ke beech gap %s min "
+                   "(0 = auto ladder 2/5/10/15)" % (
+                       out.get("round_minutes", bagscreator._round_minutes()),
+                       out.get("gap_minutes", bagscreator._gap_minutes())))
+    return jsonify(out)
+
+
 # ── BAG FOLLOW-UP (bag ke shipments -> All Shipments) ────────────────────
 @app.route("/api/bag-follow", methods=["GET"])
 def api_bag_follow():

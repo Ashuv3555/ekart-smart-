@@ -495,10 +495,31 @@
             <b>data abhi tak nahi aaya</b> unhe apne aap <b>baar baar dobara
             check</b> kiya jaata hai — <b>jab tak kisi ID ka data na mil
             jaaye</b>. Aapko dobara button dabane ki zaroorat nahi.
-            <br>⏱️ <b>Har round max 10 minute</b>: 10 minute poora hone par
+            <br>⏱️ <b>Har round ka time</b>: round ka budget poora hone par
             round ruk jaata hai (jo data mil chuka hai wo saved rehta hai)
-            aur agla round apne aap shuru hota hai.
+            aur agla round apne aap shuru hota hai. <b>Ye time aap apne
+            hisaab se badal sakte hain</b> — neeche input me likho:
           </p>
+          <!-- ⚠️ (13-Dec round-28) USER RULE: "check krne ka time mai apne
+               hisaab se change kr saku" - round budget + gap configurable -->
+          <div class="row-end" style="justify-content:flex-start;align-items:center;
+               gap:12px;flex-wrap:wrap;margin:0 0 12px;padding:9px 12px;
+               border:1px solid var(--line);border-radius:9px">
+            <label style="display:flex;align-items:center;gap:7px;font-size:13px;
+                   color:var(--fg2)">
+              ⏱️ Har round ka time (min)
+              <input type="number" id="bcRoundMin" min="1" max="240" step="1"
+                     style="width:82px">
+            </label>
+            <label style="display:flex;align-items:center;gap:7px;font-size:13px;
+                   color:var(--fg2)" title="0 = auto (2/5/10/15 min ladder)">
+              Round ke beech gap (min)
+              <input type="number" id="bcGapMin" min="0" max="720" step="1"
+                     style="width:82px">
+            </label>
+            <button class="btn sm ghost" id="bcTimeSave">💾 Save</button>
+            <span class="hint" id="bcTimeMsg"></span>
+          </div>
           <div class="kpi-row" id="bcKpis"></div>
           <div class="table-wrap"><table class="tbl hover" id="bcHubTbl">
             <thead><tr><th>Hub</th><th class="num">Bag IDs</th>

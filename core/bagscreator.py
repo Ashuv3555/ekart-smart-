@@ -352,13 +352,65 @@ RECHECK_MAX_ROUNDS = 500
 # ⚠️ USER RULE (12-Dec): "koi round 10 minute se jada mat lagao"
 #    Ek round 10 min se zyada na chale - 10 min poora hone par job rok
 #    diya jata hai (data saved rehta hai) aur agla round shuru hota hai.
+#
+# ⚠️ (13-Dec round-28) USER RULE: "check karne ka time main apne hisaab se
+#    change kar saku" - ab round ka time DASHBOARD se configurable hai
+#    (settings: bc_round_minutes / bc_gap_minutes). Neeche wala 600 sirf
+#    DEFAULT hai jab user ne kuch set nahi kiya.
 RECHECK_ROUND_MAX_SEC = 600
 
 _SUP = {"thread": None, "running": False}
 
 
+def _round_minutes():
+    """Har round ka MAX time (minutes) - user dashboard se set karta hai.
+
+    Default 10 min. Range 1..240 min. settings.json key:
+    ``bc_round_minutes`` (ya env EKART_BC_ROUND_MINUTES).
+    """
+    try:
+        from core import settings
+        raw = str(settings.get("bc_round_minutes", "") or "").strip()
+        if not raw:
+            return 10
+        n = int(float(raw))
+    except Exception:
+        return 10
+    return max(1, min(n, 240))
+
+
+def _gap_minutes():
+    """Round ke beech ka WAIT (minutes) - 0/empty = auto ladder.
+
+    Auto ladder (round-26 lane-starvation fix): round 1 -> 2 min,
+    2 -> 5 min, 3 -> 10 min, 4+ -> 15 min. User custom gap set kare to
+    WO har round ke beech use hota hai. Range 0..720 min.
+    """
+    try:
+        from core import settings
+        raw = str(settings.get("bc_gap_minutes", "") or "").strip()
+        if not raw:
+            return 0
+        n = int(float(raw))
+    except Exception:
+        return 0
+    return max(0, min(n, 720))
+
+
+def _round_budget_sec():
+    """Round budget seconds (user setting se)."""
+    return _round_minutes() * 60
+
+
 def _recheck_delay(round_n):
-    """Round ke beech ka backoff (dheere-dheere zyada)."""
+    """Round ke beech ka backoff (dheere-dheere zyada).
+
+    ⚠️ (13-Dec round-28) User ne `bc_gap_minutes` set kiya hai to WAHI gap
+    har round ke baad use hota hai (auto ladder ki jagah).
+    """
+    g = _gap_minutes()
+    if g > 0:
+        return g * 60
     i = max(0, int(round_n or 1) - 1)
     if i < len(RECHECK_DELAY):
         return RECHECK_DELAY[i]
@@ -381,7 +433,7 @@ def remaining_ids(st=None):
 
 
 def _round_left(st=None):
-    """Is round me kitne second bache (10-minute budget).
+    """Is round me kitne second bache (user-set round budget).
 
     Sirf ACTIVE kaam count hota hai - job paused (VPN OFF) hai to clock
     ruk jaata hai, warna fake round churn hoga.
@@ -391,7 +443,7 @@ def _round_left(st=None):
     active = float(st.get("recheck_round_active_sec") or 0)
     if ep:
         active += max(0.0, time.time() - ep)
-    left = int(RECHECK_ROUND_MAX_SEC - active)
+    left = int(_round_budget_sec() - active)
     return left if left > 0 else 0
 
 
@@ -524,7 +576,7 @@ def _supervisor_tick(force=False, todo=None, active=None):
             save_state(st)
         active = r_active
     if (our_recheck and jstatus == "running"
-            and active >= RECHECK_ROUND_MAX_SEC):
+            and active >= _round_budget_sec()):
         try:
             bulkbags.cancel()
         except Exception as e:
@@ -540,7 +592,8 @@ def _supervisor_tick(force=False, todo=None, active=None):
         #    tha (round 29 -> 30 -> 31 back-to-back) -> baaki sab job
         #    (status refresh / bridge / pull) LANE_BUSY hokar "data nahi
         #    aa raha" dikha raha tha. Ab proper delay rakhte hain
-        #    (round 1-2: 2-5 min, aage 10-15 min).
+        #    (round 1-2: 2-5 min, aage 10-15 min; user custom gap set kare
+        #    to wo).
         _rd = _recheck_delay(int(st.get("recheck_round") or 0))
         st["recheck_next_at"] = time.time() + _rd
         st["recheck_timed_out_rounds"] = (
@@ -548,12 +601,12 @@ def _supervisor_tick(force=False, todo=None, active=None):
         st["recheck_message"] = (
             "round %d ka %d-minute budget khatam - %d min baad naya round "
             "start hoga" % (int(st.get("recheck_round") or 0),
-                            int(RECHECK_ROUND_MAX_SEC // 60),
+                            _round_minutes(),
                             int(_rd // 60)))
         save_state(st)
         print("[BAGS-CREATOR] auto-recheck round budget (%d min) khatam "
               "- job rok do, naya round %d min baad chalega" % (
-                  int(RECHECK_ROUND_MAX_SEC // 60), int(_rd // 60)), flush=True)
+                  _round_minutes(), int(_rd // 60)), flush=True)
         return {"ok": True, "skipped": "round budget"}
     if jstatus in ("running", "paused"):
         stopped = bool(bs.get("admin_stopped"))
@@ -644,7 +697,7 @@ def _supervisor_tick(force=False, todo=None, active=None):
     st["recheck_next_at"] = now + _recheck_delay(round_n)
     st["recheck_job_id"] = r.get("job_id") or ""
     st["recheck_queued"] = bool(r.get("queued"))
-    # ⚠️ (12-Dec) per-round 10-minute budget - is round ka deadline.
+    # ⚠️ (12-Dec) per-round budget - is round ka deadline (user-set).
     #    Budget poora hote hi job rok diya jayega + naya round start.
     #    (Queued round ka clock tab se shuru hoga jab wo actually chale)
     if r.get("queued"):
@@ -652,11 +705,11 @@ def _supervisor_tick(force=False, todo=None, active=None):
     else:
         st["recheck_round_epoch"] = time.time()
     st["recheck_round_active_sec"] = 0
-    st["recheck_round_max_sec"] = RECHECK_ROUND_MAX_SEC
+    st["recheck_round_max_sec"] = _round_budget_sec()
     st["recheck_round_timed_out"] = False
     st["recheck_message"] = "round %d chal raha hai (%d min max) - %d bag " \
                             "ID dobara check ho rahe hain" % (
-                                round_n, int(RECHECK_ROUND_MAX_SEC // 60),
+                                round_n, _round_minutes(),
                                 len(todo))
     save_state(st)
     print("[BAGS-CREATOR] auto-recheck round %d start - %d IDs (%s)"
@@ -781,10 +834,13 @@ def status(refresh=True):
         "recheck_started_at": st.get("recheck_started_at") or "",
         "recheck_last_started_at": st.get("recheck_last_started_at") or "",
         "recheck_done_at": st.get("recheck_done_at") or "",
-        # ⚠️ (12-Dec) per-round 10-minute budget
+        # ⚠️ (12-Dec) per-round budget (13-Dec: user-configurable)
         "recheck_round_max_sec": int(st.get("recheck_round_max_sec")
-                                     or RECHECK_ROUND_MAX_SEC),
+                                     or _round_budget_sec()),
         "recheck_round_left_sec": _round_left(st),
+        # ⚠️ (13-Dec round-28) config jo dashboard se badli ja sakti hai
+        "round_minutes": _round_minutes(),
+        "gap_minutes": _gap_minutes(),
         "recheck_round_timed_out": bool(st.get("recheck_round_timed_out")),
         "recheck_timed_out_rounds": int(st.get("recheck_timed_out_rounds")
                                         or 0),

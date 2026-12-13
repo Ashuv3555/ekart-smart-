@@ -186,6 +186,34 @@ def _has_cs_note(dt):
 
 
 # ── status ───────────────────────────────────────────────────────────────
+# ⚠️ (13-Dec round-28) LIVE count cache (30 s) - har 5 s poll par full
+#    scan nahi hota (bade dataset par mehnga).
+_live_cache = {"at": 0.0, "total": 0, "non_delivered": 0}
+
+
+def _live_counts(max_age=30.0):
+    """CURRENT visible counts -> (total, non_delivered).
+
+    ⚠️ USER RULE (13-Dec): "Refresh all shipment statuses section pr jo
+    dashboard mai hai uska count of shipments sahi nahi aa raha hai".
+    Pehle UI `state.total` (job START ka snapshot) dikhaata tha - naye
+    import / exclusion badalne par wo STALE ho jata tha. Ab live count
+    bhi milta hai (dashboard ke number ke saath match).
+    """
+    now = time.time()
+    if now - float(_live_cache.get("at") or 0) > max_age:
+        rows = _visible_rows()
+        total = len(rows)
+        nd = 0
+        for rec in rows.values():
+            if str((rec or {}).get("is_delivered") or "").upper() != "YES":
+                nd += 1
+        _live_cache["at"] = now
+        _live_cache["total"] = total
+        _live_cache["non_delivered"] = nd
+    return int(_live_cache["total"]), int(_live_cache["non_delivered"])
+
+
 def status():
     """Refresh job ka current state (counts + pending)."""
     st = _read_state()
@@ -214,6 +242,15 @@ def status():
     st.setdefault("cs_notes", 0)
     st.setdefault("errors", 0)
     st.setdefault("error", "")
+    # ⚠️ (13-Dec round-28) LIVE counts - dashboard ke number ke saath match.
+    #    `total` = job START ka snapshot hai (stale ho sakta hai - naye
+    #    import / exclusion badalne par). UI ko dono dikhane chahiye.
+    try:
+        lt, lnd = _live_counts()
+    except Exception:
+        lt, lnd = 0, 0
+    st["live_total"] = int(lt)
+    st["live_non_delivered"] = int(lnd)
     return st
 
 

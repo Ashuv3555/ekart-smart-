@@ -1,29 +1,26 @@
-"""ROUND 28 - DAILY BRIDGE (auto, assigned orders) - OFFLINE test.
+"""ROUND 28 - user-requested fixes regression test.
 
-Check karta hai:
-  1) status() - aaj ka IST din + pending sides
-  2) needed_sides() - team role se dp/tc sides
-  3) run() - worker offline ho to KOI call nahi (skip)
-  4) run() - worker online + assigned orders ke bridge banaye (fake TMS)
-  5) same din dobara run() -> "all done today" (dobara call nahi)
-  6) naye din -> phir se chalta hai
-  7) concurrency: ek saath do tick -> sirf ek chalega
-  8) role=both -> ek hi call (duplicate bridge calls nahi)
-  9) incremental save (har record ke baad bridge.json me chala gaya)
+  1) bags-creator check TIME user-configurable (round budget + gap)
+     - settings: bc_round_minutes / bc_gap_minutes
+     - default: round 10 min, gap = auto ladder (2/5/10/15)
+     - /api/bags-creator/config GET/POST + validation
+  2) Refresh-all-statuses LIVE count (stale snapshot nahi)
+     - status() me live_total / live_non_delivered
 """
 import os
 import shutil
 import sys
 import tempfile
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
 
-TMP = tempfile.mkdtemp(prefix="r28_")
+APP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, APP)
+
+TMP = tempfile.mkdtemp(prefix="ekart_r28_")
+os.environ["EKART_PRIVATE_DIR"] = TMP
 os.environ["EKART_DATA_DIR"] = os.path.join(TMP, "data")
-os.environ["EKART_PRIVATE_DIR"] = os.path.join(TMP, "private")
 os.environ["EKART_PRODUCTS_OFFLINE"] = "1"
-os.makedirs(os.environ["EKART_DATA_DIR"], exist_ok=True)
-os.makedirs(os.environ["EKART_PRIVATE_DIR"], exist_ok=True)
 
 PASS = 0
 FAIL = 0
@@ -39,172 +36,142 @@ def ok(name, cond, extra=""):
         print("  FAIL  %s  %s" % (name, extra))
 
 
-def section(t):
-    print("\n=== %s ===" % t)
+print("=" * 76)
+print("ROUND 28 - USER-REQUESTED FIXES")
+print("=" * 76)
 
+# ── 1) bags-creator time config ───────────────────────────────────────
+print("\n=== 1) bags-creator configurable time ===")
+from core import bagscreator as BC  # noqa: E402
+from core import settings  # noqa: E402
 
-from core import dailybridge, bridgebulk, isttime, leads  # noqa: E402
+ok("default round time 10 min", BC._round_minutes() == 10, BC._round_minutes())
+ok("default round budget 600 s", BC._round_budget_sec() == 600,
+   BC._round_budget_sec())
+ok("default gap = auto (0)", BC._gap_minutes() == 0, BC._gap_minutes())
+ok("auto gap ladder round 1 = 120 s", BC._recheck_delay(1) == 120,
+   BC._recheck_delay(1))
+ok("auto gap ladder round 4 = 900 s", BC._recheck_delay(4) == 900,
+   BC._recheck_delay(4))
+ok("auto gap ladder round 9 = 900 s (last)", BC._recheck_delay(9) == 900,
+   BC._recheck_delay(9))
 
-# Test-only mobile (starts with 5) - repo PII scanner 6-9 wale 10-digit
-# literals flag kar deta hai, is liye real number NAHI use hota.
-MOBILE = "5000000042"
+settings.set_value("bc_round_minutes", 30)
+ok("round time setting se 30 min", BC._round_minutes() == 30,
+   BC._round_minutes())
+ok("round budget ab 1800 s", BC._round_budget_sec() == 1800,
+   BC._round_budget_sec())
 
-# ── fake team ────────────────────────────────────────────────────────────
-try:
-    leads.save_team([{"mobile": MOBILE, "name": "DP One", "role": "both",
-                      "active": True}])
-except Exception:
-    pass
+settings.set_value("bc_gap_minutes", 7)
+ok("gap setting se 7 min", BC._gap_minutes() == 7, BC._gap_minutes())
+ok("gap override: delay round 1 = 420 s", BC._recheck_delay(1) == 420,
+   BC._recheck_delay(1))
+ok("gap override: delay round 9 = 420 s", BC._recheck_delay(9) == 420,
+   BC._recheck_delay(9))
 
-try:
-    section("1) status + needed_sides")
-    st = dailybridge.status()
-    ok("status: aaj ka IST din", st.get("date") == isttime.today(),
-       st.get("date"))
-    ok("status: worker check field hai", "worker_online" in st, st)
-    sides = dailybridge.needed_sides()
-    ok("needed_sides: role=both -> dp + tc",
-       sorted(sides) == sorted([("dp", MOBILE), ("tc", MOBILE)]), sides)
-    mobs = dailybridge.needed_mobiles()
-    ok("needed_mobiles: same mobile ek hi baar",
-       len(mobs) == 1 and sorted(mobs[0][1]) == ["dp", "tc"], mobs)
+settings.set_value("bc_round_minutes", 999)
+ok("round time clamp 240 max", BC._round_minutes() == 240, BC._round_minutes())
+settings.set_value("bc_round_minutes", "abc")
+ok("round time invalid -> default 10", BC._round_minutes() == 10,
+   BC._round_minutes())
+settings.set_value("bc_gap_minutes", -5)
+ok("gap negative -> 0 (auto)", BC._gap_minutes() == 0, BC._gap_minutes())
+settings.set_value("bc_gap_minutes", 99999)
+ok("gap clamp 720 max", BC._gap_minutes() == 720, BC._gap_minutes())
 
-    section("2) worker offline ho to run() SKIP kare (koi call nahi)")
-    calls = {"worker": 0, "mobile": 0}
+# cleanup settings (test isolation)
+settings.set_value("bc_round_minutes", "")
+settings.set_value("bc_gap_minutes", "")
 
-    def _offline():
-        calls["worker"] += 1
-        return (False, "worker offline (test)")
+# status payload me config expose hota hai
+st = BC.status()
+ok("status me round_minutes", int(st.get("round_minutes") or 0) == 10,
+   st.get("round_minutes"))
+ok("status me gap_minutes", int(st.get("gap_minutes") or 0) == 0,
+   st.get("gap_minutes"))
 
-    def _online():
-        calls["worker"] += 1
-        return (True, "")
+# ── 2) config API ─────────────────────────────────────────────────────
+print("\n=== 2) /api/bags-creator/config API ===")
+import app as appmod  # noqa: E402
 
-    def _fake_mobile(mob, sides):
-        calls["mobile"] += 1
-        return {"ok": True, "made": 1, "failed": 0}
+client = appmod.app.test_client()
+with client.session_transaction() as sess:
+    sess["admin"] = True
+    sess["admin_id"] = "r28"
 
-    orig_worker = dailybridge._worker_ok
-    orig_run = dailybridge._run_mobile
-    dailybridge._worker_ok = _offline
-    dailybridge._run_mobile = _fake_mobile
-    r = dailybridge.run()
-    ok("run: worker offline -> skipped", r.get("skipped") == "worker offline",
-       r)
-    ok("run: worker offline -> koi bridge call nahi",
-       calls["mobile"] == 0, calls)
-    dailybridge._worker_ok = orig_worker
-    dailybridge._run_mobile = orig_run
+r = client.get("/api/bags-creator/config")
+j = r.get_json() or {}
+ok("GET config -> 200", r.status_code == 200, r.status_code)
+ok("GET config round=10 gap=0", (j.get("round_minutes") == 10
+                                 and j.get("gap_minutes") == 0), j)
 
-    section("3) worker online -> assigned orders ke bridge bane")
-    made = {"n": 0, "sides": []}
+r = client.post("/api/bags-creator/config",
+                json={"round_minutes": 45, "gap_minutes": 12})
+j = r.get_json() or {}
+ok("POST config ok", r.status_code == 200 and j.get("ok") is True, j)
+ok("POST config round=45 gap=12", (j.get("round_minutes") == 45
+                                   and j.get("gap_minutes") == 12), j)
+ok("settings me round 45",
+   str(settings.get("bc_round_minutes", "")) == "45",
+   settings.get("bc_round_minutes", ""))
+ok("_round_budget_sec() 2700", BC._round_budget_sec() == 2700,
+   BC._round_budget_sec())
 
-    def _fake_side(mob, sides):
-        made["n"] += 1
-        made["sides"].append(list(sides))
-        return {"ok": True, "made": 7, "failed": 0}
+r = client.post("/api/bags-creator/config", json={"round_minutes": 9999})
+ok("POST config round 9999 -> 400", r.status_code == 400, r.status_code)
+r = client.post("/api/bags-creator/config", json={"round_minutes": "abc"})
+ok("POST config abc -> 400", r.status_code == 400, r.status_code)
+r = client.post("/api/bags-creator/config", json={"gap_minutes": -3})
+ok("POST config gap -3 -> 400", r.status_code == 400, r.status_code)
+r = client.post("/api/bags-creator/config", json={})
+ok("POST config empty -> 400", r.status_code == 400, r.status_code)
 
-    dailybridge._worker_ok = _online
-    dailybridge._run_mobile = _fake_side
-    r = dailybridge.run()
-    ok("run: ok", r.get("ok") is True, r)
-    ok("run: role=both -> EK hi call (duplicate nahi)", made["n"] == 1, made)
-    ok("run: dono sides ek saath process",
-       made["sides"] and sorted(made["sides"][0]) == ["dp", "tc"], made)
-    ok("run: made count", r.get("made") == 7, r)
-    st = dailybridge.status()
-    ok("status: aaj ke dono sides done", st.get("all_done") is True, st)
-    ok("state file bani", os.path.exists(dailybridge.STATE_FILE))
+# ── 3) refresh-status live count ──────────────────────────────────────
+print("\n=== 3) refresh-status LIVE count ===")
+from core import refreshstatus as RS  # noqa: E402
 
-    section("4) same din dobara run() -> nahi chalta (no double call)")
-    made["n"] = 0
-    r = dailybridge.run()
-    ok("run: all done today -> skipped", r.get("skipped") == "all done today",
-       r)
-    ok("run: dobara koi call nahi", made["n"] == 0, made)
+st = RS.status()
+ok("status me live_total hai", "live_total" in st, sorted(st.keys())[:12])
+ok("live_total int >= 0",
+   isinstance(st.get("live_total"), int) and st["live_total"] >= 0,
+   st.get("live_total"))
+ok("live_non_delivered int >= 0",
+   isinstance(st.get("live_non_delivered"), int)
+   and st["live_non_delivered"] >= 0, st.get("live_non_delivered"))
+lt1, nd1 = RS._live_counts()
+lt2, nd2 = RS._live_counts(max_age=0)
+ok("_live_counts dobara call -> values consistent", (lt1, nd1) == (lt2, nd2),
+   "%s vs %s" % ((lt1, nd1), (lt2, nd2)))
+ok("_live_counts <= visible_ids total",
+   lt2 <= len(RS.visible_ids()) + len(RS.visible_ids(True)),
+   "%s vs %s" % (lt2, len(RS.visible_ids())))
 
-    section("5) force=True -> phir se chalta hai")
-    made["n"] = 0
-    r = dailybridge.run(force=True)
-    ok("run(force): chala", made["n"] == 1, made)
+r = client.get("/api/refresh-status")
+j = (r.get_json() or {}).get("refresh") or {}
+ok("API refresh-status me live_total",
+   "live_total" in j and "live_non_delivered" in j,
+   {k: j.get(k) for k in ("total", "live_total", "live_non_delivered")})
 
-    section("6) naye din -> phir se chalta hai")
-    d = dailybridge.state()
-    for k in list((d.get("done") or {}).keys()):
-        (d.get("done") or {})[k]["date"] = "2020-01-01"
-    dailybridge._save(d)
-    made["n"] = 0
-    r = dailybridge.run()
-    ok("run: kal ka done tha -> aaj phir chala", made["n"] == 1, made)
+# ── 4) UI wiring (static checks) ──────────────────────────────────────
+print("\n=== 4) UI wiring ===")
+js = open(os.path.join(APP, "static", "js", "app.js"),
+          encoding="utf-8", errors="replace").read()
+html = open(os.path.join(APP, "templates", "index.html"),
+            encoding="utf-8", errors="replace").read()
+ok("app.js -> /api/bags-creator/config call hai",
+   "/api/bags-creator/config" in js)
+ok("app.js -> live_total use hota hai", "live_total" in js)
+ok("app.js -> bcTimeSave wired", "bcTimeSave" in js)
+ok("index.html -> bcRoundMin input", 'id="bcRoundMin"' in html)
+ok("index.html -> bcGapMin input", 'id="bcGapMin"' in html)
+ok("index.html -> bcTimeSave button", 'id="bcTimeSave"' in html)
+ok("index.html -> 'har round max 10 minute' hard-code GAYA",
+   "Har round max 10 minute" not in html)
+ok("app.js -> 'har round max 10 min' hard-code GAYA",
+   "'har round max 10 min'" not in js)
 
-    section("7) tick() guards")
-    d = dailybridge.state()
-    for k in list((d.get("done") or {}).keys()):
-        (d.get("done") or {})[k]["date"] = "2020-01-01"
-    dailybridge._save(d)
-    dailybridge._worker_ok = _offline
-    r = dailybridge.tick()
-    ok("tick: worker offline -> koi thread nahi", r.get("started") is None,
-       r)
-    dailybridge._worker_ok = _online
-    # raat ka guard: test me START_HOUR 0 karke chalaate hain
-    _old_hour = dailybridge.START_HOUR
-    dailybridge.START_HOUR = 0
-    r = dailybridge.tick()
-    ok("tick: online + pending -> started", r.get("started") is True, r)
-    dailybridge.START_HOUR = _old_hour
-    # raat me (START_HOUR=7) skip hona chahiye
-    dailybridge.START_HOUR = 23
-    r = dailybridge.tick()
-    ok("tick: raat me -> too early (skip)", r.get("skipped") == "too early", r)
-    dailybridge.START_HOUR = _old_hour
-
-    section("8) incremental save (bridge.json me turant chala gaya)")
-    dailybridge._worker_ok = orig_worker
-    dailybridge._run_mobile = orig_run
-    saved = []
-    orig_merge = dailybridge.ingest.merge_bridge
-
-    def _fake_merge(recs, data_dir=None):
-        saved.append(len(recs))
-        return orig_merge(recs, data_dir)
-
-    dailybridge.ingest.merge_bridge = _fake_merge
-    orig_many = dailybridge.tms.bridge_many
-    orig_targets = dailybridge.bridgebulk.target_ids
-
-    def _fake_targets(mob, scope="assigned", hub="", limit=300,
-                      skip_existing=True, include_delivered=False, side="dp"):
-        return {"ok": True, "mobile": mob, "side": side,
-                "ids": ["S1", "S2", "S3", "S4", "S5"], "need_bridge": 5,
-                "taking": 5}
-
-    def _fake_many(ids, phone="", timeout=180, progress=None, workers=None,
-                   deadline=None, stats=None, owner="", on_record=None):
-        for i, sid in enumerate(ids):
-            rec = {"bridge": "0800000%03d" % i, "pin": "1%02d" % i,
-                   "shipment_id": sid, "date": isttime.today()}
-            if on_record:
-                on_record(sid, rec)
-        return {sid: {"bridge": "0800000000", "pin": "100",
-                      "shipment_id": sid} for sid in ids}
-
-    dailybridge.bridgebulk.target_ids = _fake_targets
-    dailybridge.tms.bridge_many = _fake_many
-    dailybridge.PERSIST_EVERY = 2
-    saved.clear()
-    r = dailybridge._run_mobile(MOBILE, ["dp", "tc"])
-    ok("_run_mobile: made 5", r.get("made") == 5, r)
-    ok("_run_mobile: incremental save 2 baar (2+2+final)",
-       len(saved) >= 3, saved)
-    dailybridge.ingest.merge_bridge = orig_merge
-    dailybridge.tms.bridge_many = orig_many
-    dailybridge.bridgebulk.target_ids = orig_targets
-
-finally:
-    shutil.rmtree(TMP, ignore_errors=True)
-
-print("\n==========================================================")
-print("ROUND 28: PASS=%d FAIL=%d" % (PASS, FAIL))
-print("==========================================================")
+print("\n" + "=" * 76)
+print("ROUND 28 RESULT: PASS=%d FAIL=%d" % (PASS, FAIL))
+print("=" * 76)
+shutil.rmtree(TMP, ignore_errors=True)
 sys.exit(1 if FAIL else 0)

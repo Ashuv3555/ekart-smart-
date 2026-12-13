@@ -2487,6 +2487,14 @@ async function loadBagsCreator() {
     const r = await api('/api/bags-creator');
     const c = r.creator || {};
     const rcActive = !!c.recheck_active;
+    // ⚠️ (13-Dec round-28) time config inputs ko server value se sync karo
+    //    (sirf tab jab user type na kar raha ho).
+    const rmIn = $('#bcRoundMin');
+    if (rmIn && document.activeElement !== rmIn && c.round_minutes != null)
+      rmIn.value = c.round_minutes;
+    const gmIn = $('#bcGapMin');
+    if (gmIn && document.activeElement !== gmIn && c.gap_minutes != null)
+      gmIn.value = c.gap_minutes;
     const kp = [
       ['Bag IDs (sheet)', c.sheet_total || 0,
         `${Number(c.sheet_cells || c.sheet_total || 0).toLocaleString('en-IN')} cells in range · ${c.sheet_rows || 0} rows`, 'info'],
@@ -2507,7 +2515,8 @@ async function loadBagsCreator() {
           : '—',
         rcActive && c.recheck_round_left_sec
           ? `har round max ${Math.round((c.recheck_round_max_sec || 600) / 60)} min · ${c.recheck_timed_out_rounds || 0} round time-out`
-          : 'har round max 10 min', rcActive && c.recheck_round_left_sec ? 'warn' : 'info'],
+          : `har round max ${c.round_minutes || 10} min (badal sakte ho)`,
+        rcActive && c.recheck_round_left_sec ? 'warn' : 'info'],
     ];
     if ($('#bcKpis')) $('#bcKpis').innerHTML = kp.map(x => `
       <div class="kpi ${x[3]}">
@@ -6892,7 +6901,19 @@ function rsRender(st) {
       ? 'status refresh (bulk search)' : phase === 'detail'
         ? 'CS notes + customer detail' : '', st.status === 'done' ? 'ok'
       : st.status === 'running' ? 'info' : st.status === 'paused' ? 'warn' : ''],
-    ['Shipments', total.toLocaleString('en-IN'), 'after exclusions', ''],
+    // ⚠️ (13-Dec round-28) USER RULE: "count of shipments sahi nahi aa
+    //    raha hai". Pehle yahan job START ka snapshot (st.total) dikhta
+    //    tha - naye import / exclusions badalne par wo STALE ho jata tha.
+    //    Ab LIVE count (dashboard ke number ke saath match) primary hai,
+    //    aur job-start wala number sub-text me reference ke liye.
+    ['Shipments (live)', Number(st.live_total != null ? st.live_total : total)
+      .toLocaleString('en-IN'),
+      st.non_delivered_only
+        ? ('non-delivered abhi: ' + Number(st.live_non_delivered || 0)
+          .toLocaleString('en-IN') + ' · job start par: '
+          + total.toLocaleString('en-IN'))
+        : ('abhi live (after exclusions) · job start par: '
+          + total.toLocaleString('en-IN')), 'ok'],
     ['Status done', multi.toLocaleString('en-IN'),
       pct.toFixed(0) + '% complete', 'info'],
     ['Status changed', (st.status_changed || 0).toLocaleString('en-IN'),
@@ -6920,16 +6941,21 @@ async function rsPoll() {
     rsRender(st);
     const info = $('#rsInfo');
     if (info) {
+      // ⚠️ (13-Dec round-28) live count dikhaao (snapshot nahi)
+      const live = Number(st.live_total != null ? st.live_total : st.total || 0);
       info.textContent = st.status === 'running'
         ? `Running · ${st.multi_done || 0}/${st.total || 0} status · ` +
-          `${st.detail_done || 0} CS notes`
+          `${st.detail_done || 0} CS notes · live shipments: ` +
+          live.toLocaleString('en-IN')
         : st.status === 'done'
           ? `Done · ${st.status_changed || 0} status changed · ` +
-            `${st.cs_notes || 0} CS notes`
+            `${st.cs_notes || 0} CS notes · live shipments: ` +
+            live.toLocaleString('en-IN')
           : st.status === 'paused'
             ? `Paused · ${st.pending_multi || 0} status + ` +
-              `${st.pending_detail || 0} CS-note pending`
-            : 'Idle';
+              `${st.pending_detail || 0} CS-note pending · live shipments: ` +
+              live.toLocaleString('en-IN')
+            : `Idle · live shipments: ${live.toLocaleString('en-IN')}`;
     }
     const msg = $('#rsMsg');
     if (msg) {
@@ -9035,6 +9061,45 @@ function init() {
       toast('Sheet refresh chal raha hai…', 'ok');
     } catch (e) { toast('Refresh fail: ' + e.message, 'bad'); }
     setTimeout(loadBagsCreator, 3000);
+  };
+  /* ⚠️ (13-Dec round-28) bags-creator TIME config - user apne hisaab se
+     round ka time + round ke beech ka gap set kar sakta hai. */
+  const bcTimeSave = $('#bcTimeSave');
+  if (bcTimeSave) bcTimeSave.onclick = async () => {
+    const msg = $('#bcTimeMsg');
+    const rm = Number(($('#bcRoundMin') || {}).value || 0);
+    const gm = Number(($('#bcGapMin') || {}).value || 0);
+    if (!rm || rm < 1 || rm > 240) {
+      if (msg) { msg.className = 'hint'; msg.textContent =
+        'Round time 1..240 minute hona chahiye.'; }
+      else toast('Round time 1..240 minute hona chahiye', 'bad');
+      return;
+    }
+    if (gm < 0 || gm > 720) {
+      if (msg) { msg.className = 'hint'; msg.textContent =
+        'Gap 0..720 minute (0 = auto).' ; }
+      else toast('Gap 0..720 minute (0 = auto)', 'bad');
+      return;
+    }
+    if (msg) { msg.className = 'hint'; msg.textContent = 'Saving…'; }
+    try {
+      const r = await api('/api/bags-creator/config', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ round_minutes: rm, gap_minutes: gm }),
+      });
+      if (!r.ok) throw new Error(r.error || 'fail');
+      if (msg) {
+        msg.className = 'hint';
+        msg.textContent = '✓ saved - round ' + rm + ' min, gap ' + gm +
+          ' min (0 = auto 2/5/10/15)';
+      }
+      toast('bags-creator time saved: round ' + rm + ' min, gap ' + gm +
+        ' min', 'ok');
+      loadBagsCreator();
+    } catch (e) {
+      if (msg) { msg.className = 'hint'; msg.textContent = 'Fail: ' + e.message; }
+      else toast('Save fail: ' + e.message, 'bad');
+    }
   };
   const lblCheck = $('#lblCheckBtn');
   if (lblCheck) lblCheck.onclick = async () => {
