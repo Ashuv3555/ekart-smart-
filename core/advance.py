@@ -226,13 +226,31 @@ def _log(run_id, msg):
 
 
 # ── ASSET (permanent bulk-search data) ───────────────────────────────────
+_SAFE_RID_RX = re.compile(r"[^A-Za-z0-9_.\-]")
+
+
+def safe_run_id(run_id):
+    """run_id ko file-name safe banao (path traversal block).
+
+    ⚠️ (13-Dec round-30) BUG FIX: `/api/advance/asset/<run_id>` route ne
+    raw run_id ko filename me joda tha - URL me `..%2F` bhejne par
+    ASSET_DIR ke BAHAR ke files padhe ja sakte the (authenticated admin
+    hi ho, par codebase ke baaki sab download endpoints sanitise karte
+    hain - export_job.file_path(), appupdate.download_path()). Legit
+    run ids `adv_YYYYMMDD_HHMMSS_xxxx` hain - sanitise par waise hi
+    rehte hain. (Content-Disposition header injection bhi block - run_id
+    me newline/quote jana band.)
+    """
+    return _SAFE_RID_RX.sub("", str(run_id or "")).strip(".")[:120]
+
+
 def asset_path(run_id):
-    return os.path.join(ASSET_DIR, "%s.json" % run_id)
+    return os.path.join(ASSET_DIR, "%s.json" % safe_run_id(run_id))
 
 
 def asset_dir(run_id):
     """Bade run ke liye records ke part files (RAM me na aayein)."""
-    return os.path.join(ASSET_DIR, "%s.d" % run_id)
+    return os.path.join(ASSET_DIR, "%s.d" % safe_run_id(run_id))
 
 
 def save_asset(run_id, payload):

@@ -5208,6 +5208,11 @@ def api_advance_pincodes():
 @app.route("/api/advance/asset/<run_id>")
 def api_advance_asset(run_id):
     """Permanent data asset download (JSON)."""
+    # ⚠️ (13-Dec round-30) path traversal + header injection block - URL
+    #    ka run_id pehle sanitise (baaki download endpoints jaisa).
+    run_id = advance.safe_run_id(run_id)
+    if not run_id:
+        return jsonify({"ok": False, "error": "asset not found"}), 404
     if not advance.asset_exists(run_id):
         return jsonify({"ok": False, "error": "asset not found"}), 404
     asset = advance.load_asset(run_id) or {}
