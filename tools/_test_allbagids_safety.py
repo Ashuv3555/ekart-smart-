@@ -178,14 +178,25 @@ ok("purane IDs intact hain (BAG001..BAG005)",
 no_blank = True
 for _rng, vals in FAKE.ws.updates:
     for row in vals:
-        for v in row:
-            if str(v or "").strip() == "":
-                no_blank = False
-ok("kisi bhi write me blank value nahi (kuch delete nahi)", no_blank,
+        # ⚠️ (13-Dec round-29) sirf COLUMN A check hota hai - B/C/D me
+        #    khaali HUB_NAME/HUB_ADDRESS/BAG_DATE ALLOWED hai (bag ka
+        #    data na mile to khali string jata hai; wo "delete" nahi
+        #    hai). Column A (BAG_ID) = sheet ki truth - wahi kabhi
+        #    khaali nahi jana chahiye.
+        if row and str(row[0] or "").strip() == "":
+            no_blank = False
+ok("column A me blank value nahi (ID delete nahi hota)", no_blank,
    FAKE.ws.updates)
-ok("A1 (header) rewrite nahi hua",
-   all(not (str(rng).startswith("A1") and rng != "A1")
-       for rng, _v in FAKE.ws.updates), FAKE.ws.updates)
+# ⚠️ (13-Dec round-29) header ab 4-column hota hai (A1:D1) - A1 ki
+#    VALUE preserve honi chahiye (BAG_ID hi rahe).
+_a1_writes = [(rng, v) for rng, v in FAKE.ws.updates
+              if str(rng).upper().startswith("A1")]
+ok("A1 header write sirf A1:D1 completion ke roop me",
+   all(":" in str(rng) or rng == "A1" for rng, _v in _a1_writes),
+   FAKE.ws.updates)
+ok("A1 ki value BAG_ID hi bachi hai",
+   all(not v or not v[0] or str(v[0][0] or "") == "BAG_ID"
+       for _rng, v in _a1_writes), FAKE.ws.updates)
 
 # ── 2b) sheet me maujood ID dobara push nahi hoti ────────────────────
 FAKE.ws.updates = []
