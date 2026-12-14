@@ -1391,6 +1391,73 @@ def api_bridge(sid):
 
 
 
+def _kick_assigned_contacts(ids=None):
+    """ASSIGNED orders ki missing CUSTOMER CONTACT details fetch (background).
+
+    ⚠️ (14-Dec round-37) USER RULE: "assigned orders ki contact details
+    nikalna sabse zaroori hai - bridge number banne se PEHLE customer
+    details nikalni chahiye". Ye helper un assigned orders (jinka naam/
+    address/pincode detail me nahi hai) ke liye contact-bulk background
+    job start/append karta hai. Kabhi exception nahi uthata (bridge flow
+    ko kabhi nahi rokna).
+    """
+    try:
+        a = leads.assignments() or {}
+        want = set(str(x or "").strip() for x in (ids or []) if str(x).strip())
+        missing = []
+        for sid, rec in a.items():
+            sid = str(sid or "").strip()
+            if not sid:
+                continue
+            if want and sid not in want:
+                continue
+            if not (str((rec or {}).get("dp") or "")
+                    or str((rec or {}).get("tc") or "")):
+                continue
+            try:
+                if store.is_shipment_excluded(sid):
+                    continue
+            except Exception:
+                pass
+            try:
+                dt = store.detail(sid) or {}
+            except Exception:
+                dt = {}
+            if not (str(dt.get("customer_name") or "").strip()
+                    or str(dt.get("address1") or "").strip()
+                    or str(dt.get("pincode") or "").strip()):
+                missing.append(sid)
+        r = contact_bulk.start(ids=missing, with_missing=False)
+        return len(missing), bool(r.get("ok")), r
+    except Exception as e:
+        return 0, False, {"error": "%s: %s" % (type(e).__name__, str(e)[:120])}
+
+
+@app.route("/api/contact/assigned", methods=["POST"])
+def api_contact_assigned():
+    """ASSIGNED orders ki missing customer contact details fetch karo.
+
+    POST {} (ya {"ids": [...]}) -> background contact-bulk job.
+    Response: {ok, missing_contact, assigned_total, follow}
+    """
+    p = request.get_json(silent=True) or {}
+    ids = p.get("ids")
+    want = None
+    if ids:
+        if isinstance(ids, str):
+            ids = [x.strip() for x in ids.replace(",", "\n").split("\n")
+                   if x.strip()]
+        want = [str(x).strip() for x in (ids or []) if str(x).strip()]
+    missing, ok, r = _kick_assigned_contacts(want)
+    a = leads.assignments() or {}
+    return jsonify({"ok": ok, "missing_contact": missing,
+                    "assigned_total": sum(
+                        1 for rec in a.values()
+                        if str(rec.get("dp") or "") or str(rec.get("tc") or "")),
+                    "follow": r.get("follow") if isinstance(r, dict) else None,
+                    "error": r.get("error") if isinstance(r, dict) else None})
+
+
 @app.route("/api/bridge/bulk", methods=["POST", "GET"])
 def api_bridge_bulk():
     """Delivery boy ke liye bridge numbers banao (bulk).
@@ -1437,6 +1504,12 @@ def api_bridge_bulk():
                               "number chahiye")
         preview.pop("ids", None)
         return jsonify(preview)
+
+    # ⚠️ (14-Dec round-37) USER RULE: bridge banne se PEHLE customer
+    #    contact details fetch (background) - popup/labels me naam+pata.
+    _miss, _okk, _rr = _kick_assigned_contacts(preview.get("ids"))
+    actlog.note_event("bridge", "contact fetch kicked: %d missing" % _miss,
+                      missing=_miss)
 
     def work(progress):
         return bridgebulk.run_bridge_bulk(
@@ -1506,6 +1579,12 @@ def api_bridge_all_dps():
         return jsonify({"ok": True, "started": False, "dps": len(rows),
                         "total": 0, "message": "Sab delivery boys ke bridge "
                         "numbers aaj ke liye pehle se maujood hain"})
+
+    # ⚠️ (14-Dec round-37) bridge banne se PEHLE assigned orders ki
+    #    missing customer contact details fetch (background, sab DPs).
+    _miss, _okk, _rr = _kick_assigned_contacts()
+    actlog.note_event("bridge", "all-dps contact fetch kicked: %d missing"
+                      % _miss, missing=_miss)
 
     def work(progress):
         out = []

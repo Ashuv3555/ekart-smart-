@@ -9054,6 +9054,40 @@ function init() {
       b.disabled = false;
     }
   };
+  // ⚠️ (14-Dec round-37) USER RULE: "assigned orders ki contact details
+  //    nikalna sabse zaroori - bridge se pehle customer details" -
+  //    dashboard se ek click me missing contacts fetch (background).
+  const dashContact = $('#dashContactBtn');
+  if (dashContact) dashContact.onclick = async () => {
+    const b = dashContact;
+    b.disabled = true;
+    const box = $('#dashDpMsg');
+    if (box) { box.className = 'msg show'; box.textContent =
+      'Assigned orders ki missing contact details fetch ho rahi hain…'; }
+    try {
+      const r = await api('/api/contact/assigned', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      if (!r.ok) throw new Error(r.error || 'fail');
+      const m = Number(r.missing_contact || 0);
+      const msg = m
+        ? `${m.toLocaleString('en-IN')} order ki contact details fetch ho ` +
+          `rahi hain (background me - khatam hote hi naam/pata list me ` +
+          `dikhega). Total assigned: ${Number(r.assigned_total || 0)}`
+        : 'Sab assigned orders ki contact details pehle se maujood hain ✓';
+      if (box) { box.className = 'msg ok show'; box.textContent = msg; }
+      toast(m ? `Contact fetch started (${m})` : 'Contacts already complete',
+        'ok');
+      loadDashDp();
+    } catch (e) {
+      if (box) { box.className = 'msg bad show'; box.textContent =
+        'Fail: ' + e.message; }
+      else toast('Contact fetch fail: ' + e.message, 'bad');
+    } finally {
+      b.disabled = false;
+    }
+  };
   const bcStart = $('#bcStartBtn');
   if (bcStart) bcStart.onclick = async () => {
     const msg = $('#bcMsg');
