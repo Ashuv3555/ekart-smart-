@@ -2137,6 +2137,107 @@ def api_bags():
     return jsonify(pg)
 
 
+_FETCH_RPT = {"at": 0.0, "data": {}}
+
+
+@app.route("/api/bags/fetch-report")
+def api_bags_fetch_report():
+    """(15-Dec round-44) LIVE REPORT - bag IDs scrap se aaye tracking IDs:
+    kitne FETCH ho gaye (data store me aa gaya) aur kitne PENDING hain.
+
+    * per tracking ID: bag ke shipment_ids me hai to "collected";
+      shipments table me row hai YA detail data hai to "fetched".
+    * per-bag breakdown bhi (pending ke hisaab se sort).
+    * 30 s cache - live polling bhi mehnga nahi.
+    """
+    err = _admin_only()
+    if err:
+        return err
+    now = time.time()
+    if now - float(_FETCH_RPT.get("at") or 0) > 30 or not _FETCH_RPT.get("data"):
+        try:
+            bags, _idx = store.bag_dataset()
+            # 1) done set (ship phase complete)
+            done = set()
+            try:
+                from core import bulkbags as _bb
+                with open(_bb.PRIV_DONE if hasattr(_bb, "PRIV_DONE")
+                          else os.path.join(_bb.PRIVATE_DIR,
+                                            "bulk_bags_ship_done.txt"),
+                          encoding="utf-8") as f:
+                    done = {x.strip() for x in f if x.strip()}
+            except Exception:
+                done = set()
+            # 2) detail IDs (customer contact aayi)
+            detail_ids = set()
+            try:
+                conn = sq.connect(sq.PII_FILE)
+                for r in conn.execute("SELECT shipment_id FROM detail"):
+                    detail_ids.add(str(r[0] or "").strip())
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            except Exception:
+                detail_ids = set()
+            # 3) store me shipments (row aa gayi)
+            store_ids = set()
+            try:
+                store_ids = {str(x or "").strip().upper()
+                             for x in sq.shipment_ids()}
+            except Exception:
+                store_ids = set()
+
+            total = fetched = 0
+            per_bag = []
+            for b in (bags or []):
+                b = b or {}
+                bid = str(b.get("bag_tracking_id") or "").strip()
+                tids = b.get("shipment_ids") or []
+                n = len(tids)
+                f = sum(1 for t in tids
+                        if str(t or "").strip() in store_ids
+                        or str(t or "").strip() in detail_ids)
+                total += n
+                fetched += f
+                per_bag.append({"bag": bid, "total": n, "fetched": f,
+                                "pending": n - f,
+                                "status": b.get("bag_status") or ""})
+            per_bag.sort(key=lambda x: (-x["pending"], -x["total"],
+                                        x["bag"]))
+            # state (chal raha job ka live progress)
+            try:
+                from core import bulkbags
+                st = bulkbags.status()
+            except Exception:
+                st = {}
+            _FETCH_RPT["data"] = {
+                "total_tracking_ids": total,
+                "fetched": fetched,
+                "pending": total - fetched,
+                "pct": round((fetched * 100.0 / total), 1) if total else 0,
+                "bags_total": len(per_bag),
+                "bags_with_pending": sum(1 for x in per_bag
+                                         if x["pending"] > 0),
+                "per_bag": per_bag,
+                "live_job": {k: st.get(k) for k in (
+                    "status", "phase", "ship_total", "ship_done",
+                    "ship_found", "errors", "error")},
+            }
+            _FETCH_RPT["at"] = now
+        except Exception as e:
+            return jsonify({"ok": False,
+                            "error": "%s: %s" % (type(e).__name__,
+                                                 str(e)[:120])}), 500
+    d = dict(_FETCH_RPT.get("data") or {})
+    # per_bag heavy - default sirf top 150 pending bhejo (frontend
+    # ?per_bag=all par full)
+    if str(request.args.get("per_bag") or "") != "all":
+        d["per_bag"] = (d.get("per_bag") or [])[:150]
+    d["cached_at"] = round(now - float(_FETCH_RPT.get("at") or 0), 1)
+    return jsonify({"ok": True, "report": d})
+
+
 @app.route("/api/bags/all-bag-ids", methods=["GET", "POST"])
 def api_bags_all_bag_ids():
     """ALL_BAG_IDS - web ke saare bag IDs sheet tab me push karo.

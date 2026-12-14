@@ -2590,6 +2590,79 @@ async function loadBagsCreator() {
   }
 }
 
+/* ══ TRACKING IDs FETCH LIVE REPORT (round-44) ════════════════════════ */
+let FR_TIMER = null;
+
+function frPoll(on) {
+  if (FR_TIMER) { clearInterval(FR_TIMER); FR_TIMER = null; }
+  if (on) { loadFetchReport(); FR_TIMER = setInterval(loadFetchReport, 10000); }
+}
+
+async function loadFetchReport(perBag) {
+  const body = $('#frKpis');
+  if (!body) return;
+  try {
+    const r = await api('/api/bags/fetch-report' +
+      (perBag ? '?per_bag=all' : ''));
+    const d = r.report || {};
+    const pct = Number(d.pct || 0);
+    const bar = $('#frBar');
+    if (bar) {
+      bar.style.width = pct.toFixed(1) + '%';
+      bar.style.background = pct >= 99 ? '#16a34a' : '#3b82f6';
+    }
+    const kp = [
+      ['Tracking IDs', d.total_tracking_ids || 0,
+        'bag IDs scrap se aaye (total)', 'info'],
+      ['Fetched', d.fetched || 0,
+        'data store me aa gaya (' + pct + '%)', 'ok'],
+      ['Pending', d.pending || 0,
+        (d.bags_with_pending || 0) + ' bag(s) me data baaki', 'warn'],
+      ['Bags', d.bags_total || 0,
+        (d.bags_with_pending || 0) + ' me pending hai', 'purple'],
+    ];
+    body.innerHTML = kp.map(c => `
+      <div class="kpi ${c[3]}">
+        <div class="kpi-label">${esc(c[0])}</div>
+        <div class="kpi-val">${esc(Number(c[1]).toLocaleString('en-IN'))}</div>
+        <div class="kpi-sub">${esc(c[2])}</div>
+      </div>`).join('');
+    const lj = d.live_job || {};
+    const job = $('#frJob');
+    if (job) {
+      job.textContent = 'Live job: ' + (lj.status || 'idle') +
+        (lj.phase ? ' (' + lj.phase + ')' : '') +
+        (lj.ship_total ? ` · shipments ${Number(lj.ship_done || 0)
+          .toLocaleString('en-IN')}/${Number(lj.ship_total)
+          .toLocaleString('en-IN')}` +
+          (lj.ship_found ? ` · found ${Number(lj.ship_found)
+            .toLocaleString('en-IN')}` : '') : '') +
+        (lj.errors ? ` · errors ${lj.errors}` : '');
+    }
+    if (perBag) {
+      const tb = $('#frTbl tbody');
+      if (tb) {
+        const rows = d.per_bag || [];
+        tb.innerHTML = rows.map(b => `<tr>
+          <td class="mono">${esc(b.bag)}</td>
+          <td class="num">${Number(b.total).toLocaleString('en-IN')}</td>
+          <td class="num">${Number(b.fetched).toLocaleString('en-IN')}</td>
+          <td class="num">${Number(b.pending).toLocaleString('en-IN')}</td>
+          <td>${esc(b.status || '—')}</td>
+        </tr>`).join('') ||
+          '<tr><td colspan="5" class="dim pad">No bag data</td></tr>';
+      }
+      const w = $('#frPerBagWrap');
+      if (w) w.classList.remove('hidden');
+    }
+    const msg = $('#frMsg');
+    if (msg && !perBag) msg.className = 'msg';
+  } catch (e) {
+    const msg = $('#frMsg');
+    if (msg) { msg.className = 'msg bad show'; msg.textContent = e.message; }
+  }
+}
+
 /* ══ CALL LOG (live) ═══════════════════════════════════════════════════ */
 let CL_TIMER = null;
 
@@ -9100,6 +9173,14 @@ function init() {
   if (lblAllBridge) lblAllBridge.onclick = () => brRunAllDps('assigned');
   const dashAllBridge = $('#dashAllBridgeBtn');
   if (dashAllBridge) dashAllBridge.onclick = () => brRunAllDps('assigned');
+    const frRefresh = $('#frRefresh');
+  if (frRefresh) frRefresh.onclick = () => loadFetchReport();
+  const frPerBag = $('#frPerBag');
+  if (frPerBag) frPerBag.onclick = () => {
+    const w = $('#frPerBagWrap');
+    const open = w && !w.classList.contains('hidden');
+    loadFetchReport(!open);
+  };
   const dashDpRefresh = $('#dashDpRefresh');
   if (dashDpRefresh) dashDpRefresh.onclick = () => loadDashDp();
   // ⚠️ (14-Dec round-36) USER RULE: "auto-assign all ka button dashboard
