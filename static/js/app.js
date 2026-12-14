@@ -9033,6 +9033,27 @@ function init() {
   if (dashAllBridge) dashAllBridge.onclick = () => brRunAllDps('assigned');
   const dashDpRefresh = $('#dashDpRefresh');
   if (dashDpRefresh) dashDpRefresh.onclick = () => loadDashDp();
+  // ⚠️ (14-Dec round-36) USER RULE: "auto-assign all ka button dashboard
+  //    pr bhi karo" - Leads section wala hi action, dashboard se bhi.
+  const dashAutoAssign = $('#dashAutoAssignBtn');
+  if (dashAutoAssign) dashAutoAssign.onclick = async () => {
+    if (!confirm('Auto-assign all shipments?\n' +
+      'DP = ONLY from the pincode map (no round-robin / hub fallback).' +
+      '\nA delivery boy gets a shipment only when the pincode is in his area' +
+      ' AND every product of that shipment is IN STOCK.' +
+      '\nIf either does not match - no delivery boy (calls keep running).' +
+      '\nTC = round-robin.')) return;
+    const b = dashAutoAssign;
+    b.disabled = true;
+    try {
+      if (await leadAction('/api/auto-assign', {}, 'Auto-assigned')) {
+        loadDashDp();
+        loadLeads();
+      }
+    } finally {
+      b.disabled = false;
+    }
+  };
   const bcStart = $('#bcStartBtn');
   if (bcStart) bcStart.onclick = async () => {
     const msg = $('#bcMsg');
