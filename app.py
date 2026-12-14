@@ -1867,6 +1867,18 @@ def api_bags():
     out = _filter_rows(out, ("bag_tracking_id", "source_hub_name",
                              "destination_hub_name", "current_hub_name",
                              "bag_status"))
+    # ⚠️ (14-Dec round-35c) exclusions active hon to shipment_count =
+    #    VISIBLE count (ek SQL map) - sort + display dono consistent.
+    #    (Warna raw-count sort par page-1 sab 0 dikhता tha.)
+    if active:
+        try:
+            _vmap = _bag_visible_counts()
+            for b in out:
+                b["shipment_count"] = int(_vmap.get(
+                    str(b.get("bag_tracking_id") or "").strip().upper(), 0))
+        except Exception as e:
+            print("[BAGS] vmap apply failed: %s: %s"
+                  % (type(e).__name__, str(e)[:90]), flush=True)
     # ⚠️ (14-Dec round-34) user rule: bags list me ascending/descending
     #    sort option (Bag ID / Shipments / Status / Hubs par).
     pg = _paginate(out, sortable=(
