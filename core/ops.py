@@ -67,6 +67,19 @@ ALL_STATUSES = (STATUS_PENDING, STATUS_LEAD, STATUS_CALLED, STATUS_CONFIRMED,
 # RTO bhi terminal hai (cancelled ke barabar).
 TERMINAL_STATUSES = (STATUS_DELIVERED, STATUS_CANCELLED, STATUS_RTO)
 
+# ⚠️ (15-Dec round-43) USER RULE: "failed / cancelled / already received
+#    karne par calls DUBARA nahi aayengi dial ke liye jab tak admin status
+#    change na kare". In statuses wale leads app ki dial/retry queue me
+#    wapas NAHI aate - sirf "Blocked" section me dikhte hain (details +
+#    kisne change kiya). Admin web se status change kare to wapas aate hain.
+DIAL_BLOCKED_STATUSES = (STATUS_DELIVERED, STATUS_CANCELLED, STATUS_RTO,
+                         STATUS_NOT_DELIVERED)
+
+
+def is_dial_blocked(status):
+    """True = ye lead dial/retry queue me wapas nahi aayegi (admin reopen)."""
+    return str(status or "").strip().lower() in DIAL_BLOCKED_STATUSES
+
 
 def is_terminal(status):
     """True agar status lead retry queue ko permanently band kar deta hai."""
@@ -88,7 +101,7 @@ def terminal_conflict(current_status, next_status):
 # retry me eligible rehta hai; sirf exclusion ya terminal status use hata
 # deti hai.
 RETRY_STATUSES = (STATUS_PENDING, STATUS_LEAD, STATUS_CALLED,
-                   STATUS_CONFIRMED, STATUS_NOT_DELIVERED, STATUS_BUSY)
+                   STATUS_CONFIRMED, STATUS_BUSY)
 
 # telecaller feedback ke options (app + web dono)
 # "confirmed" = customer ne call confirm kar liya -> order delivery boy ko

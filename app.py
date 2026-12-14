@@ -6219,7 +6219,9 @@ def _tc_lead_rows(mobile, status_map=None, calls_map=None, fresh_only=False):
         if store.is_shipment_excluded(sid):
             continue
         stt = (sm.get(sid) or {}).get("status") or ""
-        if stt in ops.TERMINAL_STATUSES:
+        # ⚠️ (15-Dec round-43) DIAL-BLOCKED (failed/cancelled/received)
+        #    leads TC queue me wapas nahi aati (admin reopen kare tabhi).
+        if stt in ops.DIAL_BLOCKED_STATUSES:
             continue
         row = _lead_row(sid, None, rec, mem, sm, cm, bm)
         cb = due_cb.get(sid)
@@ -6585,6 +6587,54 @@ def api_app_reopen():
                     "pod_reopened": bool(r.get("pod_reopened")),
                     "advance": hook,
                     "message": r.get("message") or ""})
+
+
+@app.route("/api/app/blocked")
+def api_app_blocked():
+    """(15-Dec round-43) BLOCKED orders - failed / cancelled / already
+    received (dial-blocked). Ye leads dial queue me wapas NAHI aati jab
+    tak admin status change na kare. Har row me FULL details + KISNE
+    status change kiya (naam / role / kab) + note.
+    """
+    u, errp = _app_guard()
+    if errp:
+        return errp
+    mob = str(u.get("mobile") or "")
+    role = str(u.get("role") or "").strip().lower()
+    store.load()
+    a = leads.assignments() or {}
+    sm = ops.status_map() or {}
+    mem = {m["mobile"]: m for m in leads.team()}
+    rows = []
+    for sid, rec in a.items():
+        mine = ((role in ("dp", "both")
+                 and str(rec.get("dp") or "") == mob)
+                or (role in ("tc", "both")
+                    and str(rec.get("tc") or "") == mob))
+        if not mine:
+            continue
+        srec = sm.get(sid) or {}
+        stt = str(srec.get("status") or "").strip().lower()
+        if stt not in ops.DIAL_BLOCKED_STATUSES:
+            continue
+        try:
+            if store.is_shipment_excluded(sid):
+                continue
+        except Exception:
+            pass
+        s = store.get(sid) or {}
+        row = _lead_row(sid, s, rec, mem, sm)
+        who = str(srec.get("by") or "")
+        row["blocked_status"] = stt
+        row["changed_by"] = who
+        row["changed_by_name"] = ((mem.get(who) or {}).get("name")) or who
+        row["changed_by_role"] = srec.get("role") or ""
+        row["changed_at"] = srec.get("at") or ""
+        row["changed_note"] = srec.get("note") or ""
+        rows.append(row)
+    rows.sort(key=lambda r: str(r.get("changed_at") or ""), reverse=True)
+    return jsonify({"ok": True, "role": role, "total": len(rows),
+                    "rows": rows})
 
 
 @app.route("/api/app/hubs")

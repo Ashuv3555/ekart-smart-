@@ -63,7 +63,12 @@ def assigned_ids(mobile, assignments=None):
 
 
 def active_ids(mobile, assignments=None, status_map=None, visible=None):
-    """Canonical "assigned + active" shipment IDs for one delivery boy."""
+    """Canonical "assigned + active" shipment IDs for one delivery boy.
+
+    ⚠️ (15-Dec round-43) USER RULE: not_delivered (failed) bhi DIAL-BLOCKED
+    hai - app ki fresh queue me nahi aata (sirf Blocked section me). Isliye
+    active set se bhi hata (web == app count parity bani rehti hai).
+    """
     a = assignments if assignments is not None else leads.assignments()
     sm = status_map if status_map is not None else ops.status_map()
     vis = visible if visible is not None else visible_ids()
@@ -72,6 +77,9 @@ def active_ids(mobile, assignments=None, status_map=None, visible=None):
         if sid not in vis:
             continue
         if _is_terminal(sid, sm):
+            continue
+        stt = str((sm.get(sid) or {}).get("status") or "").strip().lower()
+        if stt == ops.STATUS_NOT_DELIVERED:
             continue
         out.append(sid)
     return out
