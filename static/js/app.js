@@ -2140,7 +2140,7 @@ async function loadDpOrders() {
     body.innerHTML = `
       <div class="dp-toolbar">
         <input id="dpOrdSearch" class="sel" style="max-width:220px"
-               type="search" placeholder="Search tracking ID / item / pincode…"
+               type="search" placeholder="Search ID / item / customer / pincode…"
                value="${esc(DPO.q)}">
         <label class="chk" title="Sirf wo orders jo delivery boy ke app me active hain">
           <input type="checkbox" id="dpOrdActive"
@@ -2197,6 +2197,7 @@ async function loadDpOrders() {
           <th class="sel" style="width:32px"><input type="checkbox" id="dpOrdSelAll"></th>
           <th class="sortable" data-sort="shipment_id">Tracking ID${dpoSortIcon('shipment_id')}</th>
           <th class="sortable" data-sort="item">Item${dpoSortIcon('item')}</th>
+          <th class="sortable" data-sort="customer_name">Customer${dpoSortIcon('customer_name')}</th>
           <th class="sortable" data-sort="hub">Hub${dpoSortIcon('hub')}</th>
           <th class="sortable" data-sort="pincode">Pincode${dpoSortIcon('pincode')}</th>
           <th class="num sortable" data-sort="cod">COD${dpoSortIcon('cod')}</th>
@@ -2212,6 +2213,12 @@ async function loadDpOrders() {
           <td class="wrap">${o.missing
             ? '<span class="dim">data nahi aaya abhi</span>'
             : esc(o.item || '—')}</td>
+          <td class="wrap">${o.missing
+            ? '<span class="dim">—</span>'
+            : `<b>${esc(o.customer_name || '—')}</b>` +
+              (o.address || o.city
+                ? `<div class="dim">${esc([o.address, o.city].filter(Boolean).join(', '))}</div>`
+                : '')}</td>
           <td class="dim">${esc(o.hub || '—')}</td>
           <td>${esc(o.pincode || '—')}</td>
           <td class="num">${o.cod ? Number(o.cod).toLocaleString('en-IN') : '—'}</td>
@@ -2229,7 +2236,7 @@ async function loadDpOrders() {
             <button class="btn sm ghost" data-dpUnassign="${esc(o.shipment_id)}"
               title="Delivery boy ki list se hatao">Unassign</button>
           </td>
-        </tr>`).join('') || '<tr><td colspan="10" class="dim pad">No orders (filter hatao)</td></tr>'}
+        </tr>`).join('') || '<tr><td colspan="11" class="dim pad">No orders (filter hatao)</td></tr>'}
         </tbody></table></div>
       <div id="dpOrdMsg" class="msg"></div>`;
     const si = $('#dpOrdSelInfo');

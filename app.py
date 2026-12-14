@@ -4207,6 +4207,29 @@ def api_dp_orders():
         if _lstat == "confirmed":
             confirmed_n += 1
         s = store.get_full(sid) or {}
+
+        # ⚠️ (14-Dec round-32) USER RULE: "list mai na customer name and
+        #    address bhi add kr do" - DP orders popup me customer ka naam
+        #    + address bhi dikhao (shipment row -> items fill -> detail
+        #    PII fallback).
+        def _cust():
+            nm = str(s.get("customer_name") or "").strip()
+            addr = ", ".join(x for x in (
+                str(s.get("address1") or "").strip(),
+                str(s.get("address2") or "").strip()) if x)
+            city = str(s.get("city") or "").strip()
+            if not (nm or addr):
+                try:
+                    dt = store.detail(sid) or {}
+                    nm = nm or str(dt.get("customer_name") or "").strip()
+                    addr = addr or ", ".join(x for x in (
+                        str(dt.get("address1") or "").strip(),
+                        str(dt.get("address2") or "").strip()) if x)
+                    city = city or str(dt.get("city") or "").strip()
+                except Exception:
+                    pass
+            return {"customer_name": nm, "address": addr, "city": city}
+
         if not s:
             # Assigned hai par na shipment record na item rows
             # (data fetch nahi hua) - chhupa mat do, admin ko dikhao
@@ -4221,6 +4244,7 @@ def api_dp_orders():
                 "status": "",
                 "status_group": "",
                 "bag_id": "",
+                **_cust(),
                 "at": rec_a.get("at") or "",
                 "by": rec_a.get("by") or "",
                 "tc": rec_a.get("tc") or "",
@@ -4240,6 +4264,7 @@ def api_dp_orders():
             "status": s.get("status") or "",
             "status_group": s.get("status_group") or "",
             "bag_id": s.get("bag_id") or "",
+            **_cust(),
             "at": rec_a.get("at") or "",
             "by": rec_a.get("by") or "",
             "tc": rec_a.get("tc") or "",
@@ -4267,7 +4292,8 @@ def api_dp_orders():
         def _hit(r):
             return _q in " ".join(str(r.get(k) or "") for k in (
                 "shipment_id", "item", "hub", "pincode", "tc",
-                "status", "lead_status", "bridge")).lower()
+                "status", "lead_status", "bridge",
+                "customer_name", "address")).lower()
         rows = [r for r in rows if _hit(r)]
     # sirf app-wale (active) orders
     if str(request.args.get("active") or "").lower() in ("1", "true", "yes"):
