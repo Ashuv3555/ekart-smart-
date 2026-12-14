@@ -733,11 +733,15 @@ def _paginate(rows, default_per=50, max_per=500, sortable=None):
 
         def _key(r):
             v = (r or {}).get(sort)
-            if isinstance(v, bool):
-                return (1, 0, str(v).lower())
-            if isinstance(v, (int, float)):
-                return (0, v, "")
-            return (1, 0, str(v or "").strip().lower())
+            # ⚠️ (14-Dec) numbers STRING me bhi aa sakte hain (JSON) -
+            #    "12" aur 12 dono numeric bucket me (stable desc sort).
+            try:
+                if v is not None and str(v).strip() != "":
+                    return (0, float(v), "")
+            except (TypeError, ValueError):
+                pass
+            return (1, 0, str(v if v is not None else "")
+                    .strip().lower())
         try:
             rows = sorted(rows, key=_key, reverse=rev)
         except Exception:
