@@ -1353,7 +1353,10 @@ async function loadBags() {
   const tb = $('#bagTbl tbody');
   tb.innerHTML = '<tr><td colspan="9" class="dim pad">Loading…</td></tr>';
   try {
-    const r = await api('/api/bags?' + lsParams('bags'));
+    const bs = ls('bags');
+    const r = await api('/api/bags?' + lsParams('bags', {
+      sort: bs.sort, order: bs.order,
+    }));
     const s = r.summary || {};
     $('#bagSub').textContent =
       `${s.bags || 0} bags · ${s.links || 0} shipment links · ` +
@@ -1394,6 +1397,12 @@ async function loadBags() {
     lsSetIds('bags', bags.map(b => b.bag_tracking_id));
     lsWireChecks('bags');
     lsPager('bags', r);
+    // ⚠️ (14-Dec round-34) sort dropdown state sync (server ne jo lagaya)
+    const bs2 = ls('bags');
+    const sortSel = $('#bagSortSel');
+    if (sortSel) sortSel.value = bs2.sort || '';
+    const sortDir = $('#bagSortDir');
+    if (sortDir) sortDir.textContent = (bs2.order === 'desc') ? '↓ Descending' : '↑ Ascending';
     $$('#bagTbl tbody a[data-bag]').forEach(a => a.onclick = ev => {
       ev.preventDefault(); ev.stopPropagation();
       openBag(a.dataset.bag);
@@ -8225,6 +8234,22 @@ function init() {
   /* ── GENERIC LISTS: pagination + filter + delete ── */
   lsInit('shipments', loadShipments, 'shipments');
   lsInit('bags', loadBags, 'bags');
+  // ⚠️ (14-Dec round-34) BAGS sort - ascending / descending (user rule)
+  const bagSortSel = $('#bagSortSel');
+  if (bagSortSel) bagSortSel.onchange = () => {
+    const st = ls('bags');
+    st.sort = bagSortSel.value;
+    st.order = st.sort ? (st.order || 'asc') : '';
+    st.page = 1;
+    loadBags();
+  };
+  const bagSortDir = $('#bagSortDir');
+  if (bagSortDir) bagSortDir.onclick = () => {
+    const st = ls('bags');
+    st.order = (st.order === 'desc') ? 'asc' : 'desc';
+    if (!st.sort) { st.sort = 'bag_tracking_id'; }
+    loadBags();
+  };
   lsInit('items', loadItems, 'items');
   lsInit('itemlist', loadItemList, 'itemlist');
   lsInit('leads', loadLeads, 'leads');

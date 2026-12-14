@@ -1054,6 +1054,18 @@ def auto_assign(shipment_rows, by="admin", use_pincode=True):
             sid = s.get("shipment_id")
             if not sid:
                 continue
+            # ⚠️ (14-Dec round-35) EXCLUSION GUARD: excluded (TMS Delivered /
+            #    Marked RTO / Delivery_Update / prefix) shipment ko DP/TC
+            #    assign NAHI hota. Pehle visibility-view stale ho to aisa
+            #    shipment assign ho jata tha (HDFC0006559438 case). Row-level
+            #    full check - fail-closed.
+            try:
+                from core import store as _store
+                if _store.is_shipment_excluded(str(sid)):
+                    no_pincode_dp += 1
+                    continue
+            except Exception:
+                pass
             pin = str(s.get("delivery_pincode") or "").strip()
             dp = ""
             if pin and pin in pinmap:

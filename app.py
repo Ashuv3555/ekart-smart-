@@ -715,16 +715,41 @@ def _filter_rows(rows, fields=None):
     return rows
 
 
-def _paginate(rows, default_per=50, max_per=500):
-    """rows -> {total, page, per_page, pages, rows} (sirf ek page)."""
+def _paginate(rows, default_per=50, max_per=500, sortable=None):
+    """rows -> {total, page, per_page, pages, rows} (sirf ek page).
+
+    ⚠️ (14-Dec round-34) USER RULE: "BAGS section mai leads ko ascending
+    descending karna ka option add karna hai" - ?sort=<col>&order=asc|desc
+    support (sirf `sortable` whitelist columns par; `sortable=None` =
+    purana behaviour - baaki endpoints unaffected).
+    """
     a = request.args
+    sort = str(a.get("sort") or "").strip()
+    order = str(a.get("order") or a.get("dir") or "").strip().lower()
+    applied_sort, applied_order = "", ""
+    if sort and (not sortable or sort in sortable):
+        rev = (order == "desc")
+        applied_sort, applied_order = sort, ("desc" if rev else "asc")
+
+        def _key(r):
+            v = (r or {}).get(sort)
+            if isinstance(v, bool):
+                return (1, 0, str(v).lower())
+            if isinstance(v, (int, float)):
+                return (0, v, "")
+            return (1, 0, str(v or "").strip().lower())
+        try:
+            rows = sorted(rows, key=_key, reverse=rev)
+        except Exception:
+            applied_sort, applied_order = "", ""
     per_page = max(10, min(_int(a.get("per_page"), default_per), max_per))
     total = len(rows)
     pages = max(1, (total + per_page - 1) // per_page)
     page = min(max(1, _int(a.get("page"), 1)), pages)
     start = (page - 1) * per_page
     return {"total": total, "page": page, "per_page": per_page,
-            "pages": pages, "rows": rows[start:start + per_page]}
+            "pages": pages, "rows": rows[start:start + per_page],
+            "sort": applied_sort, "order": applied_order}
 
 
 # ── REPORT ADVANCED FILTERS + SORT (round-15, Call Reports) ──────────────
@@ -1801,7 +1826,12 @@ def api_bags():
     out = _filter_rows(out, ("bag_tracking_id", "source_hub_name",
                              "destination_hub_name", "current_hub_name",
                              "bag_status"))
-    pg = _paginate(out)
+    # ⚠️ (14-Dec round-34) user rule: bags list me ascending/descending
+    #    sort option (Bag ID / Shipments / Status / Hubs par).
+    pg = _paginate(out, sortable=(
+        "bag_tracking_id", "shipment_count", "bag_status",
+        "source_hub_name", "destination_hub_name", "current_hub_name",
+        "consignment_id"))
     page_rows = pg["rows"]
     if active:
         for bb in page_rows:
@@ -4170,6 +4200,7 @@ def api_dp_orders():
            if str((rec or {}).get("dp") or "") == dp]
     rows = []
     missing = 0
+    _excl_skipped = 0
     # Telecaller confirmation (app se "confirmed" mark) - taaki admin ko
     # dikhe ki kaun se orders TC ne confirm kiye hain.
     try:
@@ -4196,10 +4227,15 @@ def api_dp_orders():
         }
 
     for sid in ids:
-        # This is the admin's assignment/history view, not the mobile app
-        # queue. Keep terminal deliveries visible here; the app_count and
-        # active_count below use the comprehensive shipment exclusion.
-        if store.is_excluded(sid):
+        # ⚠️ (14-Dec round-35) USER RULE: "Exclusions wale status ke orders
+        #    nahi aane chahiye list mai" (TMS Delivered / Marked RTO /
+        #    Delivery_Update). Pehle yahan `is_excluded()` tha jo SIRF
+        #    prefix/4th-char rules dekhta tha - TMS-Delivered shipment
+        #    (HDFC0006559438) list me aa jati thi. Ab FULL exclusion check
+        #    (is_shipment_excluded = ID + STATUS/RTO rules) - wahi jo DP
+        #    APP queue use karta hai (web = app).
+        if store.is_shipment_excluded(sid):
+            _excl_skipped += 1
             continue
         rec_a = a.get(sid) or {}
         _lrec = _sm.get(sid) or {}
@@ -4388,11 +4424,15 @@ def api_dp_orders():
     }
     pg["stats"] = {
         "assigned": len(rows),
-        "assigned_total": len(ids),
+        # ⚠️ (14-Dec round-35) excluded (TMS Delivered/RTO/Delivery_Update)
+        #    rows ab list se SKIP hote hain - assigned_total bhi usi hisaab
+        #    se (warna popup count aur rows match nahi karte the).
+        "assigned_total": len(ids) - _excl_skipped,
         # Canonical (== app) count - web/app parity ka single source.
         "assigned_active": app_count,
         "shown": _shown,
         "app_count": app_count,
+        "excluded_skipped": _excl_skipped,
         "cod": round(sum(float(r.get("cod") or 0) for r in rows), 2),
         "delivered": sum(1 for r in rows
                          if str(r.get("status") or "").lower()
