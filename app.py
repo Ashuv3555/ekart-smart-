@@ -1808,7 +1808,44 @@ def api_items():
     return jsonify(r)
 
 
-@app.route("/api/bags")
+_BAG_VMAP = {"at": 0.0, "m": {}}
+
+
+def _bag_visible_counts(max_age=60.0):
+    """{BAG_ID: visible_shipment_count} - EK SQL query (60 s cache).
+
+    ⚠️ (14-Dec round-35c) bags sort raw `shipment_count` par hota tha par
+    LIST me VISIBLE count dikhta tha (exclusions active hon to page-1 par
+    sab 0 dikhta tha aur sort "kharab" lagta tha). Ab sort + display dono
+    VISIBLE count par - ek hi SQL (vis_ship join), 60 s cache.
+    """
+    now = time.time()
+    if now - float(_BAG_VMAP.get("at") or 0) <= max_age and _BAG_VMAP.get("m"):
+        return _BAG_VMAP["m"]
+    m = {}
+    try:
+        conn = sq.connect(sq.DB_FILE)
+        for bid, n in conn.execute(
+                "SELECT s.bag_id, COUNT(*) FROM shipments s "
+                "JOIN vis_ship v ON v.shipment_id = s.shipment_id "
+                "WHERE IFNULL(s.bag_id,'') != '' GROUP BY s.bag_id"):
+            b = str(bid or "").strip().upper()
+            if b:
+                m[b] = int(n)
+        try:
+            conn.close()
+        except Exception:
+            pass
+    except Exception as e:
+        print("[BAGS] visible-count map failed: %s: %s"
+              % (type(e).__name__, str(e)[:100]), flush=True)
+    if m:
+        _BAG_VMAP["at"] = now
+        _BAG_VMAP["m"] = m
+    return _BAG_VMAP.get("m") or m
+
+
+@app.route("/api/bags", methods=["GET"])
 def api_bags():
     store.load()
     rows, index = store.bag_dataset()
