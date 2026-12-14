@@ -37,7 +37,7 @@ from core import (advance, adminsec, allbagids, appupdate, auth, backup,
                    bulkassign, bulkbags, bulkdraft, bulkimport, bulkpull,
                    callbacks, capacity, contact, contact_bulk, crashes,
                    dailysummary, delivery, dpareas, dpcount, exporter, export_job, ourareas,
-                   ingest, jobs, leads, ops, pincodes, purge,
+                   ingest, jobs, leads, ops, payu, pincodes, purge,
                    queues, refreshstatus, relay, retryq, settings,
                    sheets_mirror, sq, store,
                    tms)
@@ -1456,6 +1456,138 @@ def api_contact_assigned():
                         if str(rec.get("dp") or "") or str(rec.get("tc") or "")),
                     "follow": r.get("follow") if isinstance(r, dict) else None,
                     "error": r.get("error") if isinstance(r, dict) else None})
+
+
+# ── PAYU PAYMENT GATEWAY (round-39) ─────────────────────────────────────
+def _app_user_dp():
+    """App token se user (DP/TC) - payment requests ke liye."""
+    return _app_user()
+
+
+@app.route("/api/payu/config", methods=["GET", "POST"])
+def api_payu_config():
+    """PayU ON/OFF + credentials (ADMIN ONLY - Settings + Dashboard toggle).
+
+    GET  -> {enabled, mode, key_set} (salt KABHI nahi jata response me)
+    POST -> {"enabled": true/false, "key": "...", "salt": "...",
+             "mode": "test|live"} (sirf jo bhejo wo update)
+    """
+    err = _admin_only()
+    if err:
+        return err
+    if request.method == "GET":
+        c = payu.config()
+        c["key_set"] = bool(c.pop("key", ""))
+        c["salt_set"] = bool(payu._salt())
+        return jsonify({"ok": True, "payu": c})
+    p = request.get_json(silent=True) or {}
+    c = payu.set_config(
+        enabled=p.get("enabled"),
+        key=p.get("key"),
+        salt=p.get("salt"),
+        mode=p.get("mode"))
+    actlog.note_event("payu", "config updated",
+                      enabled=c.get("enabled"), mode=c.get("mode"))
+    c["key_set"] = bool(c.pop("key", ""))
+    c["salt_set"] = bool(payu._salt())
+    return jsonify({"ok": True, "payu": c})
+
+
+@app.route("/api/payu/app-config", methods=["GET"])
+def api_payu_app_config():
+    """APP ke liye: PayU enabled hai ya nahi (token auth, salt nahi)."""
+    u, errp = _app_guard()
+    if errp:
+        return errp
+    c = payu.config()
+    return jsonify({"ok": True, "enabled": c["enabled"], "mode": c["mode"]})
+
+
+@app.route("/api/payu/create", methods=["POST"])
+def api_payu_create():
+    """DP APP: ek order ka PayU payment session (form fields + hash).
+
+    Body: {"tracking_id": "..."}  (dp apne token se; order uska hona chahiye)
+    """
+    u, errp = _app_guard()
+    if errp:
+        return errp
+    p = request.get_json(silent=True) or {}
+    sid = str(p.get("tracking_id") or "").strip()
+    if not sid:
+        return jsonify({"ok": False, "error": "tracking_id is required"}), 400
+    allowed, why = _app_can_act(u, sid)
+    if not allowed:
+        return jsonify({"ok": False, "error": why}), 403
+    r = payu.create_payment(sid, dp=str(u.get("mobile") or ""))
+    if not r.get("ok"):
+        return jsonify(r), 400
+    actlog.note_event("payu", "payment created", txnid=r.get("txnid"),
+                      tracking_id=sid, amount=r.get("amount"))
+    return jsonify(r)
+
+
+@app.route("/api/payu/callback", methods=["GET", "POST"])
+def api_payu_callback():
+    """PayU surl/furl - hash VERIFY + payment record + HTML status page."""
+    post = {}
+    if request.method == "POST":
+        post = request.form.to_dict() or {}
+        if not post:
+            post = request.get_json(silent=True) or {}
+    else:
+        post = request.args.to_dict()
+    ok, rec = payu.verify_and_record(post)
+    txnid = str(post.get("txnid") or "")
+    sid = str(rec.get("tracking_id") or "")
+    actlog.note_event("payu", "callback %s" % rec.get("status"),
+                      txnid=txnid, tracking_id=sid,
+                      amount=rec.get("amount"), verified=ok)
+    color = "#16a34a" if rec.get("status") == "success" else "#dc2626"
+    title = ("Payment Successful" if rec.get("status") == "success"
+             else "Payment Failed")
+    html = (
+        "<html><head><meta name='viewport' content='width=device-width, "
+        "initial-scale=1'><style>body{font-family:sans-serif;display:flex;"
+        "align-items:center;justify-content:center;height:100vh;margin:0;"
+        "background:#f6f7fb} .c{padding:26px;border-radius:16px;background:"
+        "#fff;box-shadow:0 4px 18px rgba(0,0,0,.08);text-align:center;"
+        "max-width:420px} h2{margin:0 0 8px;color:%s} p{color:#475569;"
+        "margin:4px 0} b{color:#0f172a}</style></head><body><div class='c'>"
+        "<h2>%s</h2><p>Tracking ID</p><b>%s</b>"
+        "<p>Amount: <b>\\u20B9%s</b></p><p>TXN: %s</p>"
+        "<p style='margin-top:14px;font-size:12px'>App par wapas jaye kar "
+        "'I HAVE PAID / CHECK STATUS' dabaye.</p></div></body></html>"
+        % (color, title, sid, rec.get("amount") or post.get("amount") or "",
+           txnid))
+    return app.response_class(html, mimetype="text/html")
+
+
+@app.route("/api/payu/status")
+def api_payu_status():
+    """APP poll: txnid ka payment status (token auth)."""
+    u, errp = _app_guard()
+    if errp:
+        return errp
+    txnid = (request.args.get("txnid") or "").strip()
+    rec = payu.payment(txnid)
+    if not rec:
+        return jsonify({"ok": False, "error": "unknown txnid"}), 404
+    return jsonify({"ok": True, "txnid": txnid,
+                    "status": rec.get("status"),
+                    "amount": rec.get("amount"),
+                    "tracking_id": rec.get("tracking_id")})
+
+
+@app.route("/api/payu/payments")
+def api_payu_payments():
+    """Admin: ek shipment ke saare PayU payments."""
+    err = _admin_only()
+    if err:
+        return err
+    sid = (request.args.get("tracking_id") or "").strip()
+    return jsonify({"ok": True, "payments": payu.payments_for_shipment(sid),
+                    "paid_total": payu.shipment_paid_amount(sid)})
 
 
 @app.route("/api/bridge/bulk", methods=["POST", "GET"])
