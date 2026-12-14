@@ -8668,6 +8668,75 @@ function init() {
   }
   const advPick = $('#advPinPick');
   if (advPick) advPick.onchange = loadAdvanceRows;
+  // ── PAYU PAYMENT GATEWAY (round-39) - Admin & Tools card + dashboard toggle
+  async function payuLoad() {
+    const info = $('#payuInfo'), tg = $('#payuToggleBtn');
+    const dt = $('#dashPayuToggle');
+    try {
+      const r = await api('/api/payu/config');
+      const c = r.payu || {};
+      const on = !!c.enabled;
+      if (info) info.textContent =
+        `Status: ${on ? 'ON' : 'OFF'} · mode: ${c.mode} · key: ${c.key_set ? 'set' : 'MISSING'} · salt: ${c.salt_set ? 'set' : 'MISSING'}`;
+      if (tg) { tg.textContent = on ? '⏸ TURN OFF' : '▶ TURN ON';
+        tg.className = 'btn ' + (on ? 'ghost' : 'primary'); }
+      if (dt) dt.textContent = `PayU: ${on ? 'ON' : 'OFF'}`;
+      const ms = $('#payuModeSel');
+      if (ms && c.mode) ms.value = c.mode;
+    } catch (e) {
+      if (info) info.textContent = 'PayU config unavailable';
+    }
+  }
+  const payuToggle = $('#payuToggleBtn');
+  if (payuToggle) payuToggle.onclick = async () => {
+    const cur = ($('#payuInfo').textContent || '').includes('ON');
+    const r = await api('/api/payu/config', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: !cur }),
+    });
+    toast(r.ok ? ('PayU ' + (r.payu.enabled ? 'ON' : 'OFF')) :
+      (r.error || 'fail'), r.ok ? 'ok' : 'bad');
+    payuLoad();
+  };
+  const payuSave = $('#payuSaveBtn');
+  if (payuSave) payuSave.onclick = async () => {
+    const msg = $('#payuMsg');
+    const body = { mode: ($('#payuModeSel') || {}).value };
+    const k = ($('#payuKeyIn') || {}).value || '';
+    const sl = ($('#payuSaltIn') || {}).value || '';
+    if (k.trim()) body.key = k.trim();
+    if (sl.trim()) body.salt = sl.trim();
+    if (msg) { msg.className = 'hint'; msg.textContent = 'Saving…'; }
+    try {
+      const r = await api('/api/payu/config', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (!r.ok) throw new Error(r.error || 'fail');
+      if (msg) msg.textContent = '✓ saved';
+      toast('PayU config saved', 'ok');
+      if ($('#payuKeyIn')) $('#payuKeyIn').value = '';
+      if ($('#payuSaltIn')) $('#payuSaltIn').value = '';
+      payuLoad();
+    } catch (e) {
+      if (msg) msg.textContent = 'Fail: ' + e.message;
+      else toast('PayU save fail: ' + e.message, 'bad');
+    }
+  };
+  const dashPayu = $('#dashPayuToggle');
+  if (dashPayu) dashPayu.onclick = async () => {
+    const cur = (dashPayu.textContent || '').includes('ON');
+    try {
+      const r = await api('/api/payu/config', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: !cur }),
+      });
+      if (!r.ok) throw new Error(r.error || 'fail');
+      toast('PayU ' + (r.payu.enabled ? 'ON' : 'OFF'), 'ok');
+      payuLoad();
+    } catch (e) { toast('Fail: ' + e.message, 'bad'); }
+  };
+  payuLoad();
   // Call reports tabs
   $$('[data-rep]').forEach(b => b.onclick = () => loadReports(b.dataset.rep));
   const sbp = $('#saveBridgePhone');
