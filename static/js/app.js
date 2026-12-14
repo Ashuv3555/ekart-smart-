@@ -8226,8 +8226,8 @@ function showView(v) {
   if (v === 'bulk') loadBulkSection();
   if (v === 'leads') loadLeads();
   if (v === 'labels') loadLabels();
-  if (v === 'dashboard') { loadDashDp(); loadBagsCreator(); bcPoll(true); clPoll(true); }
-  else { bcPoll(false); clPoll(false); }
+  if (v === 'dashboard') { loadDashDp(); loadBagsCreator(); bcPoll(true); clPoll(true); frPoll(true); }
+  else { bcPoll(false); clPoll(false); frPoll(false); }
   if (v === 'team') loadTeamSection();
   if (v === 'routes') { loadRoutes(); loadCreateUsers(); }
   if (v === 'advance') loadAdvance();
