@@ -1887,12 +1887,40 @@ def api_bags():
         "consignment_id"))
     page_rows = pg["rows"]
     if active:
+        # ⚠️ (14-Dec round-35c) visible IDs bhi VIS_SHIP side-table se
+        #    (sort jaisa hi source) - pehle `bag_visible_ids()` (rules
+        #    live evaluate) use hota tha jo vis_ship se ALAG verdict
+        #    deta tha -> sorted count aur displayed count mismatch.
+        _vmap2 = _bag_visible_counts()
+        conn_bv = None
+        try:
+            conn_bv = sq.connect(sq.DB_FILE)
+        except Exception:
+            conn_bv = None
         for bb in page_rows:
-            # vmap = {} -> direct compute (sirf is bag ke links)
-            ids = store.bag_visible_ids(bb, {})
+            bid = str(bb.get("bag_tracking_id") or "").strip().upper()
+            ids = []
+            if conn_bv is not None:
+                try:
+                    ids = [r[0] for r in conn_bv.execute(
+                        "SELECT s.shipment_id FROM shipments s "
+                        "JOIN vis_ship v ON v.shipment_id = s.shipment_id "
+                        "WHERE s.bag_id = ?", (bid,))]
+                except Exception:
+                    ids = []
+            if not ids and not _vmap2.get(bid):
+                try:
+                    ids = store.bag_visible_ids(bb, {})
+                except Exception:
+                    ids = []
             bb["hidden_count"] = len(bb.get("shipment_ids") or []) - len(ids)
             bb["shipment_ids"] = ids
             bb["shipment_count"] = len(ids)
+        try:
+            if conn_bv is not None:
+                conn_bv.close()
+        except Exception:
+            pass
     pg["bags"] = page_rows
     pg["summary"] = store.bag_summary()
     return jsonify(pg)
