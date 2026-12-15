@@ -1040,6 +1040,7 @@ def auto_assign(shipment_rows, by="admin", use_pincode=True):
         _k = _b.get("_stock_reason") or "blocked"
         blocked_by[_k] = blocked_by.get(_k, 0) + 1
     no_pincode_dp = 0
+    no_bridge = 0
     # ⚠️ EK hi file write (pehle har shipment par assign() -> 1,400+
     #    file writes = web request timeout). Audit bhi ek hi event me.
     # ⚠️ (09-Dec) poora read-modify-write `_ASSIGN_LOCK` ke andar -
@@ -1085,8 +1086,24 @@ def auto_assign(shipment_rows, by="admin", use_pincode=True):
                 no_pincode_dp += 1
             tc = ""
             if tcs:
-                tc = tcs[tc_i % len(tcs)]["mobile"]
-                tc_i += 1
+                # ⚠️ (16-Dec round-50) USER RULE: "jis bhi lead pr bridge
+                #    number nahi bana hai vo kabhi bhi telecaller ko assign
+                #    nahi hogi" - bridge (aaj ka, day-valid) na ho to TC
+                #    assign NAHI hota. DP pincode se hota rahega.
+                try:
+                    from core import bridgevalid as _bv
+                    from core import ingest as _ing
+                    from core import store as _st
+                    _bv_view = _bv.active((_ing.read_bridge(
+                        _st.DATA_DIR) or {}).get(sid) or {})
+                    _has_bridge = bool(_bv_view.get("bridge"))
+                except Exception:
+                    _has_bridge = False
+                if not _has_bridge:
+                    no_bridge += 1
+                else:
+                    tc = tcs[tc_i % len(tcs)]["mobile"]
+                    tc_i += 1
             rec = a.get(sid) or {"dp": "", "tc": ""}
             rec["dp"] = _norm_mobile(dp)
             if tc:
@@ -1136,6 +1153,7 @@ def auto_assign(shipment_rows, by="admin", use_pincode=True):
     _unassigned = len(_removed)
     return {"ok": True, "assigned": n, "dp_used": len(dps),
             "tc_used": len(tcs), "pincode_hits": len(pinmap),
+            "no_bridge": no_bridge,
             "stock_blocked": len(blocked),
             "stock_blocked_by": blocked_by,
             "stock_unassigned": _unassigned,

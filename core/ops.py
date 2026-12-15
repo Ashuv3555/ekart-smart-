@@ -100,8 +100,11 @@ def terminal_conflict(current_status, next_status):
 # Non-terminal lead statuses. In par wahi tracking ID delivery / calling
 # retry me eligible rehta hai; sirf exclusion ya terminal status use hata
 # deti hai.
+# ⚠️ (16-Dec round-51) USER RULE: "status change karte hi agla lead
+#    aani chahiye" - CONFIRMED is list se HATA (confirm karte hi lead
+#    TC queue se nikal jati hai aur agla lead auto aata hai).
 RETRY_STATUSES = (STATUS_PENDING, STATUS_LEAD, STATUS_CALLED,
-                   STATUS_CONFIRMED, STATUS_BUSY)
+                   STATUS_BUSY)
 
 # telecaller feedback ke options (app + web dono)
 # "confirmed" = customer ne call confirm kar liya -> order delivery boy ko

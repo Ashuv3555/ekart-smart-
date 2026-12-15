@@ -448,8 +448,11 @@ ok("TC queue excludes RTO terminal lead", "TERM_RTO" not in returned,
    returned)
 ok("TC queue keeps BUSY lead for same-ID retry",
    "WAITBUSY" in returned, returned)
-ok("TC queue keeps not-delivered lead for same-ID retry",
-   "WAITND" in returned, returned)
+# ⚠️ (16-Dec round-51) USER RULE (round-43): not-delivered (FAILED) ab
+#    DIAL-BLOCKED hai - TC queue me wapas NAHI aata (admin reopen kare
+#    tabhi). Purana "same-ID retry" behaviour user ne badla hai.
+ok("TC queue EXCLUDES not-delivered lead (dial-blocked)",
+   "WAITND" not in returned, returned)
 
 # Excluded shipments must not be returned to either app queue.
 # ⚠️ Ab REAL exclusion rule use hota hai (settings prefix) - canonical
