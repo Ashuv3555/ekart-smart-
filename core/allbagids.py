@@ -364,10 +364,14 @@ def _bag_rows():
 
 
 def _bag_hub(row):
-    """Bag record ka hub name (current -> source -> destination)."""
+    """Bag record ka hub name.
+
+    ⚠️ (15-Dec round-47) USER RULE: "destination hub vala hub chahiye" -
+    priority ab: destination -> current -> source.
+    """
     row = row or {}
-    for k in ("current_hub_name", "source_hub_name", "destination_hub_name",
-              "hub_name", "hub_display_name"):
+    for k in ("destination_hub_name", "current_hub_name",
+              "source_hub_name", "hub_name", "hub_display_name"):
         v = str(row.get(k) or "").strip()
         if v:
             return v
