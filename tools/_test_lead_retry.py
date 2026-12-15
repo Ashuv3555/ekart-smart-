@@ -491,9 +491,12 @@ r = client.post("/api/app/submit",
 body = r.get_json() or {}
 ok("TC submit BUSY -> 200", r.status_code == 200,
    "%s %s" % (r.status_code, body))
-ok("TC submit BUSY returns the SAME tracking ID as next",
-   (body.get("next") or {}).get("tracking_id") == "TCQUEUE",
-   body.get("next"))
+# ⚠️ (16-Dec round-51) USER RULE: "status change karte hi automatic
+#    next lead aa jayegi" - BUSY ke baad bhi NEXT lead alag aati hai
+#    (same lead wapas nahi - wo busy list me rehti hai).
+_nxt = (body.get("next") or {}).get("tracking_id")
+ok("TC submit BUSY returns a DIFFERENT lead as next",
+   _nxt != "TCQUEUE", body.get("next"))
 ok("TC submit BUSY preserves delivery boy",
    (leads.assignments().get("TCQUEUE") or {}).get("dp") == DP1,
    leads.assignments().get("TCQUEUE"))

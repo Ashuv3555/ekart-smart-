@@ -6340,9 +6340,18 @@ def _tc_lead_rows(mobile, status_map=None, calls_map=None, fresh_only=False):
         if store.is_shipment_excluded(sid):
             continue
         stt = (sm.get(sid) or {}).get("status") or ""
-        # ⚠️ (15-Dec round-43) DIAL-BLOCKED (failed/cancelled/received)
-        #    leads TC queue me wapas nahi aati (admin reopen kare tabhi).
-        if stt in ops.DIAL_BLOCKED_STATUSES:
+        # ⚠️ (15-Dec round-43 + 16-Dec round-51) DIAL-BLOCKED (failed/
+        #    cancelled/received) leads FRESH dial queue me wapas nahi aati
+        #    (admin reopen kare tabhi). EXCEPTIONS:
+        #      * CALLBACK-DUE lead (explicitly scheduled follow-up) - wahi
+        #        pehle dikhegi (customer ne call back manga tha).
+        #      * FULL list (fresh_only=False) me sab dikhte hain (history).
+        if (fresh_only and stt in ops.DIAL_BLOCKED_STATUSES
+                and (sid not in due_cb
+                     or stt != ops.STATUS_NOT_DELIVERED)):
+            # callback-due exception SIRF not_delivered (failed delivery
+            # jiska follow-up schedule hua) ke liye - delivered/cancelled
+            # order band hai, callback bhi nahi dikhata.
             continue
         row = _lead_row(sid, None, rec, mem, sm, cm, bm)
         cb = due_cb.get(sid)
@@ -6564,21 +6573,16 @@ def api_app_submit():
     nxt = None
     _rows, _total, _ncb = _tc_lead_rows(u.get("mobile"), sm, cm,
                                         fresh_only=True)
-    # Retry outcomes re-open the SAME tracking ID.  The app should keep
-    # working on that lead (BUSY / not-delivered), rather than silently
-    # moving to an unrelated fresh lead.
-    if status in (ops.STATUS_BUSY, ops.STATUS_NOT_DELIVERED,
-                  ops.STATUS_LEAD):
-        for _r in _rows:
-            if _r.get("tracking_id") == sid:
-                nxt = _r
-                break
-    if nxt is None:
-        for _r in _rows:
-            if _r.get("tracking_id") == sid:
-                continue
-            nxt = _r
-            break
+    # ⚠️ (16-Dec round-51) USER RULE: "jab bhi kisi order ka status change
+    #    kra jayega toh automatic next lead aa jayegi jo usko assigned hai"
+    #    - har status submit ke baad AGAL lead (same lead kabhi wapas nahi,
+    #    wo Blocked section me jata hai - dial-blocked). Pehle BUSY/
+    #    not_delivered par SAME lead wapas jata tha - wo hataya gaya.
+    for _r in _rows:
+        if _r.get("tracking_id") == sid:
+            continue
+        nxt = _r
+        break
     return jsonify({"ok": True, "tracking_id": sid, "status": status,
                     "outcome": outcome, "next": nxt,
                     "remaining": len(_rows),

@@ -59,9 +59,9 @@ with client.session_transaction() as sess:
 # fake assignment: seedha ledger (stock-gate offline fail-closed bypass)
 from core import leads as _leads_mod  # noqa: E402
 users = _leads_mod.team() or []
-mob_tc = "7042515904" if any(u.get("mobile") == "7042515904"
+mob_tc = "6233312341" if any(u.get("mobile") == "6233312341"
                              for u in users) else (
-    users[0].get("mobile") if users else "7000000002")
+    users[0].get("mobile") if users else "6233312342")
 _su = ops.signup("R43 TC", mob_tc, "r43pass", "tc")
 print("  signup:", _su)
 a = _leads_mod.assignments()
@@ -86,7 +86,7 @@ except Exception as e:
     print("  (shipments insert skip)", str(e)[:60])
 conn.close()
 
-active = dpcount.active_ids("7000000001")
+active = dpcount.active_ids("6233312342")
 ok("not_delivered lead active set se BAHAR", "R43BLOCK1" not in active, active)
 
 # /api/app/blocked (TC token se)

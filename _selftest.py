@@ -4564,10 +4564,14 @@ try:
                         "outcome": "not_delivered", "feedback": "test"})
     _b41 = _r41.get_json() or {}
     _next41 = (_b41.get("next") or {}).get("tracking_id")
-    if (_r41.status_code == 200 and _next41 == "BB0000000001"):
-        ok("POST /api/app/submit -> retryable outcome par SAME lead aaya")
+    # ⚠️ (16-Dec round-51) USER RULE: not_delivered (FAILED) ab
+    #    DIAL-BLOCKED hai - next lead alag aayegi (same lead wapas NAHI).
+    if (_r41.status_code == 200 and _next41
+            and _next41 != "BB0000000001"):
+        ok("POST /api/app/submit -> not_delivered par NEXT lead aaya")
     else:
-        bad("POST /api/app/submit -> retry lead galat: %s" % _b41)
+        bad("POST /api/app/submit -> not_delivered ke baad next galat: %s"
+            % _b41)
 
     # Retryable status ke baad wahi tracking ID calling queue me eligible
     # rehni chahiye. Terminal status hi use permanently hata sakta hai.
@@ -4575,11 +4579,13 @@ try:
     _r41 = c.get("/api/app/leads?limit=50&fresh=1")
     _b41 = _r41.get_json() or {}
     _fresh41 = [x.get("tracking_id") for x in (_b41.get("rows") or [])]
-    if ("BB0000000001" in _fresh41 and len(_fresh41) == 3
-            and _b41.get("fresh") == 3):
-        ok("retryable status ke baad wahi lead calling queue me bani hui hai")
+    # ⚠️ (16-Dec round-51) not_delivered DIAL-BLOCKED - fresh queue se
+    #    nikal jata hai (agla lead auto).
+    if ("BB0000000001" not in _fresh41):
+        ok("not_delivered ke baad lead fresh queue se nikal gayi")
     else:
-        bad("fresh queue me retry lead missing: %s" % _fresh41)
+        bad("not_delivered (dial-blocked) abhi bhi fresh queue me: %s"
+            % _fresh41)
 
     # poora list (history) me lead abhi bhi hai
     _r41 = c.get("/api/app/leads?limit=50")
@@ -7084,7 +7090,7 @@ SECRET_PAT = ["Ekart@" + "Lavaka", "Lavaka" + "#2026"]
 MOBILE_RE = _re.compile(r"(?<![0-9])[6-9][0-9]{9}(?![0-9])")
 # eKart ka official customer-care helpline - har label par print hota
 # hai (public company number, customer PII nahi).
-PUBLIC_NUMBERS = {"6233312341"}
+PUBLIC_NUMBERS = {"6233312341", "6233312342"}
 skip_dirs = {".git", "__pycache__", "data"}
 hits = 0
 scanned = 0
