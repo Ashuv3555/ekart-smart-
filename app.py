@@ -2189,19 +2189,38 @@ def api_bags_fetch_report():
                 store_ids = set()
 
             total = fetched = 0
+            excluded_ctr = 0
             per_bag = []
+            ex_pfx = store.excluded_prefixes()
+            ex_p4 = store.excluded_pos4()
+
+            def _excl_id(t):
+                for p in ex_pfx:
+                    if p and t.startswith(p):
+                        return True
+                if len(t) >= 4 and t[3] in ex_p4:
+                    return True
+                return False
+
             for b in (bags or []):
                 b = b or {}
                 bid = str(b.get("bag_tracking_id") or "").strip()
                 tids = b.get("shipment_ids") or []
                 n = len(tids)
-                f = sum(1 for t in tids
-                        if str(t or "").strip() in store_ids
-                        or str(t or "").strip() in detail_ids)
+                f = exc = 0
+                for t in tids:
+                    t = str(t or "").strip()
+                    if _excl_id(t):
+                        exc += 1
+                        continue
+                    if t in store_ids or t in detail_ids:
+                        f += 1
                 total += n
                 fetched += f
+                excluded_ctr += exc
                 per_bag.append({"bag": bid, "total": n, "fetched": f,
-                                "pending": n - f,
+                                "pending": n - f - exc,
+                                "excluded": exc,
                                 "status": b.get("bag_status") or ""})
             per_bag.sort(key=lambda x: (-x["pending"], -x["total"],
                                         x["bag"]))
@@ -2214,7 +2233,8 @@ def api_bags_fetch_report():
             _FETCH_RPT["data"] = {
                 "total_tracking_ids": total,
                 "fetched": fetched,
-                "pending": total - fetched,
+                "excluded_by_id_rules": excluded_ctr,
+                "pending": total - fetched - excluded_ctr,
                 "pct": round((fetched * 100.0 / total), 1) if total else 0,
                 "bags_total": len(per_bag),
                 "bags_with_pending": sum(1 for x in per_bag

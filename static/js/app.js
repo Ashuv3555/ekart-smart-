@@ -2616,6 +2616,8 @@ async function loadFetchReport(perBag) {
         'bag IDs scrap se aaye (total)', 'info'],
       ['Fetched', d.fetched || 0,
         'data store me aa gaya (' + pct + '%)', 'ok'],
+      ['Excluded', d.excluded_by_id_rules || 0,
+        'aapke exclusion rules se (ye fetch nahi hongi)', ''],
       ['Pending', d.pending || 0,
         (d.bags_with_pending || 0) + ' bag(s) me data baaki', 'warn'],
       ['Bags', d.bags_total || 0,
