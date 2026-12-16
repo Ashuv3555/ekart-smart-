@@ -162,6 +162,15 @@ def _guard():
     # karta hai - admin session ki zaroorat nahi.
     if p.startswith("/api/app/"):
         return None
+    # ⚠️ (16-Dec round-57) PAYU APP + CALLBACK routes - inka apna auth
+    #    hai (app token via _app_guard / PayU hash verify). Global
+    #    admin-guard inhe 401 "login required" kar raha tha jisse DP
+    #    app lead detail kholte hi "session expired" aa jaata tha
+    #    (payu app-config har detail screen par call hota hai). Aur
+    #    PayU ka payment callback bhi block ho raha tha.
+    if p in ("/api/payu/app-config", "/api/payu/create",
+             "/api/payu/status", "/api/payu/callback"):
+        return None
     # POD photo - admin ya app user (sirf apne parcel ki photo - endpoint
     # khud ownership check karta hai).
     if p.startswith("/api/delivery/pod/"):
