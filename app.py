@@ -2148,13 +2148,13 @@ def api_bags_fetch_report():
     * per tracking ID: bag ke shipment_ids me hai to "collected";
       shipments table me row hai YA detail data hai to "fetched".
     * per-bag breakdown bhi (pending ke hisaab se sort).
-    * 30 s cache - live polling bhi mehnga nahi.
+    * 180 s cache - live polling sasti rehti hai.
     """
     err = _admin_only()
     if err:
         return err
     now = time.time()
-    if now - float(_FETCH_RPT.get("at") or 0) > 30 or not _FETCH_RPT.get("data"):
+    if now - float(_FETCH_RPT.get("at") or 0) > 180 or not _FETCH_RPT.get("data"):
         try:
             bags, _idx = store.bag_dataset()
             # 1) done set (ship phase complete)
