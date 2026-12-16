@@ -58,6 +58,7 @@ def add(payload=None):
         "mobile": str(p.get("mobile") or "")[:20],
         "role": str(p.get("role") or "")[:20],
         "where": str(p.get("where") or "")[:60],
+        "version": str(p.get("version") or "")[:40],
         "message": str(p.get("message") or "")[:800],
         "stack": str(p.get("stack") or "")[:4000],
         "component_stack": str(p.get("component_stack") or "")[:2000],
