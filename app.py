@@ -2224,6 +2224,31 @@ def api_bags():
 _FETCH_RPT = {"at": 0.0, "data": {}}
 
 
+@app.route("/api/tms/gate", methods=["GET", "POST"])
+def api_tms_gate():
+    """(17-Dec round-65) TMS REQUEST GATE - saari TMS requests STOP/RESUME.
+
+    GET  -> gate status (stopped, inflight/semaphore, calls, errors,
+            lane_busy, cache hits)
+    POST {"stopped": true, "reason": "..."}  -> saari TMS calls fail-fast
+    POST {"stopped": false}                  -> wapas chalu
+    """
+    err = _admin_only()
+    if err:
+        return err
+    if request.method == "POST":
+        p = request.get_json(silent=True) or {}
+        if "stopped" in p:
+            if p.get("stopped"):
+                tms.tms_stop(str(p.get("reason") or "admin"))
+                actlog.note_event("tms", "gate STOPPED by admin")
+            else:
+                tms.tms_resume()
+                actlog.note_event("tms", "gate RESUMED by admin")
+        return jsonify({"ok": True, "gate": tms.tms_gate_status()})
+    return jsonify({"ok": True, "gate": tms.tms_gate_status()})
+
+
 @app.route("/api/bags/fetch-pending", methods=["POST"])
 def api_bags_fetch_pending():
     """(17-Dec round-63) PENDING tracking IDs ka fetch START (button).

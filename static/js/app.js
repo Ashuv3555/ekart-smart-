@@ -2628,6 +2628,56 @@ async function frFetchPending() {
   }
 }
 
+/* ⚠️ (17-Dec round-65) TMS GATE - saari TMS requests STOP/RESUME +
+   live metrics (calls, errors, lane_busy, cache hits). */
+async function frTmsGateLoad() {
+  const info = $('#frTmsGateInfo');
+  const btn = $('#frTmsGateBtn');
+  try {
+    const r = await api('/api/tms/gate');
+    const g = r.gate || {};
+    if (btn) {
+      btn.textContent = g.stopped ? '▶ Resume TMS' : '⏹ Stop TMS';
+      btn.className = 'btn sm ' + (g.stopped ? 'primary' : 'danger');
+    }
+    if (info) {
+      info.textContent =
+        (g.stopped ? 'STOPPED (' + (g.reason || 'admin') + ') · ' : '') +
+        'calls ' + Number(g.calls || 0).toLocaleString('en-IN') +
+        ' · errors ' + Number(g.errors || 0) +
+        ' · lane-busy ' + Number(g.lane_busy || 0) +
+        ' · cache-hits ' + Number(g.cache_hits || 0);
+    }
+  } catch (e) {
+    if (info) info.textContent = 'gate status fail: ' + e.message;
+  }
+}
+
+async function frTmsGateToggle() {
+  const btn = $('#frTmsGateBtn');
+  const stopping = !(btn && /Resume/.test(btn.textContent || ''));
+  if (btn) { btn.disabled = true; }
+  try {
+    await api('/api/tms/gate', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({stopped: stopping,
+        reason: stopping ? 'admin - web button' : ''})
+    });
+    const msg = $('#frMsg');
+    if (msg) {
+      msg.className = stopping ? 'msg warn show' : 'msg ok show';
+      msg.textContent = stopping
+        ? 'TMS requests STOP ho gayi — chal rahi jobs fail-fast hongi.'
+        : 'TMS requests RESUME — jobs apne aap chalenge.';
+    }
+    frTmsGateLoad();
+  } catch (e) {
+    toast('TMS gate fail: ' + e.message, 'bad');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 function frPoll(on) {
   if (FR_TIMER) { clearInterval(FR_TIMER); FR_TIMER = null; }
   if (on) { loadFetchReport(); FR_TIMER = setInterval(loadFetchReport, 10000); }
@@ -2636,6 +2686,7 @@ function frPoll(on) {
 async function loadFetchReport(perBag) {
   const body = $('#frKpis');
   if (!body) return;
+  frTmsGateLoad();
   try {
     const r = await api('/api/bags/fetch-report' +
       (perBag ? '?per_bag=all' : ''));
@@ -9319,6 +9370,8 @@ function init() {
   if (frRefresh) frRefresh.onclick = () => loadFetchReport();
   const frFetchBtn = $('#frFetchBtn');
   if (frFetchBtn) frFetchBtn.onclick = frFetchPending;
+  const frTmsGateBtn = $('#frTmsGateBtn');
+  if (frTmsGateBtn) frTmsGateBtn.onclick = frTmsGateToggle;
   const frPerBag = $('#frPerBag');
   if (frPerBag) frPerBag.onclick = () => {
     const w = $('#frPerBagWrap');

@@ -30,6 +30,65 @@ except ImportError:                     # direct module import
     from . import bagdata, paths  # type: ignore
     from . import isttime  # type: ignore
 
+# ── TMS REQUEST GATE (17-Dec round-65) ─────────────────────────────────
+# GLOBAL request manager: STOP switch + concurrency limit + metrics +
+# multi-track dedup cache. Isse:
+#   * admin WEB se saari TMS requests TURANT rok/resume kar sakta hai
+#     (stopped gate par har call FAST-FAIL karti hai - koi hang nahi),
+#   * concurrent TMS calls limit (default 2) - relay lane par stampede
+#     nahi (LANE_BUSY kam),
+#   * bulkbags/bagfollow/import ke REPEATED same-ID requests 10 min ke
+#     andar CACHE se poorre hote hain (relay par bilkul nahi jaate).
+_TMS_GATE = {"stopped": False, "reason": "", "at": 0.0}
+_TMS_METRICS = {"calls": 0, "errors": 0, "lane_busy": 0,
+                "stopped_blocks": 0, "cache_hits": 0}
+_TMS_SEM = threading.BoundedSemaphore(
+    int(os.environ.get("EKART_TMS_CONCURRENCY", "2")))
+_TMS_GATE_LOCK = threading.Lock()
+# multi-track dedup cache: sid -> {"t": ts, "rec": {...}}
+_MT_CACHE = {}
+_MT_CACHE_LOCK = threading.Lock()
+_MT_CACHE_TTL = int(os.environ.get("EKART_TMS_CACHE_TTL", "600"))
+_MT_CACHE_MAX = int(os.environ.get("EKART_TMS_CACHE_MAX", "30000"))
+
+
+def tms_stop(reason="admin"):
+    """Saari TMS requests TURANT rok do (fail-fast)."""
+    with _TMS_GATE_LOCK:
+        _TMS_GATE["stopped"] = True
+        _TMS_GATE["reason"] = str(reason or "admin")[:120]
+        _TMS_GATE["at"] = time.time()
+    return {"ok": True, "stopped": True}
+
+
+def tms_resume():
+    """TMS requests wapas chalu (gate open)."""
+    with _TMS_GATE_LOCK:
+        _TMS_GATE["stopped"] = False
+        _TMS_GATE["reason"] = ""
+        _TMS_GATE["at"] = time.time()
+    return {"ok": True, "stopped": False}
+
+
+def tms_gate_check():
+    """True = call allowed. False = STOPPED (caller fast-fail kare)."""
+    if _TMS_GATE.get("stopped"):
+        with _TMS_GATE_LOCK:
+            _TMS_METRICS["stopped_blocks"] += 1
+        return False
+    return True
+
+
+def tms_gate_status():
+    with _TMS_GATE_LOCK:
+        d = dict(_TMS_GATE)
+    d.update(_TMS_METRICS)
+    with _MT_CACHE_LOCK:
+        d["cache_entries"] = len(_MT_CACHE)
+    return d
+
+# ── /TMS REQUEST GATE ──────────────────────────────────────────────────
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # ⚠️ 06-Dec: PRIMARY = Hostinger (humanrightswing.in), fallback = byethost.
@@ -1149,6 +1208,38 @@ def _json(resp):
 def _api(method, path, body=None, timeout=240, retries=2, allow_refresh=True,
          poll_sleep=None, owner="", wait_cap=None, stop_check=None,
          deadline=None):
+    """(round-65) GATE wrapper - STOP switch + concurrency + metrics.
+
+    Asli request `_api_inner` me hai. Gate STOPPED ho to turant
+    fail-fast (koi hang nahi), concurrency semaphore relay lane par
+    stampede rokta hai, metrics web card me dikhte hain.
+    """
+    if not tms_gate_check():
+        return {"status_code": 0, "text": "",
+                "error": "TMS_STOPPED",
+                "detail": _TMS_GATE.get("reason") or "stopped by admin"}
+    with _TMS_SEM:
+        with _TMS_GATE_LOCK:
+            _TMS_METRICS["calls"] += 1
+        r = _api_inner(method, path, body=body, timeout=timeout,
+                       retries=retries, allow_refresh=allow_refresh,
+                       poll_sleep=poll_sleep, owner=owner,
+                       wait_cap=wait_cap, stop_check=stop_check,
+                       deadline=deadline)
+        code = int((r or {}).get("status_code") or 0)
+        err = str((r or {}).get("error") or "")
+        with _TMS_GATE_LOCK:
+            if code != 200 or err:
+                _TMS_METRICS["errors"] += 1
+            if "LANE_BUSY" in err or "LANE_BUSY" in str(
+                    (r or {}).get("detail") or ""):
+                _TMS_METRICS["lane_busy"] += 1
+        return r
+
+
+def _api_inner(method, path, body=None, timeout=240, retries=2,
+               allow_refresh=True, poll_sleep=None, owner="", wait_cap=None,
+               stop_check=None, deadline=None):
     """Central TMS call - session/cookie/csrf manage + auto refresh.
 
     ⚠️ POST (multi-track) par TMS 205 `EBADCSRFTOKEN` ("invalid csrf
@@ -1538,6 +1629,52 @@ def _split_parts(ch, parts=4):
 def multi_track(ids, chunk=None, timeout=300, progress=None, deadline=None,
                 stats=None, missing=None, partial=None, owner="",
                 stop_check=None, split=True, call_budget=None):
+    """(round-65) DEDUP CACHE wrapper - 10 min ke andar same ID ka result
+    cache se (relay par bilkul nahi jaata). bulkbags/bagfollow/import ke
+    repeated requests isse collapse ho jaate hain. Asli call
+    `_multi_track_impl` me hai."""
+    ids = [str(i or "").strip() for i in (ids or []) if i and str(i).strip()]
+    if not ids or not secret():
+        return {}
+    now = time.time()
+    cached_out = {}
+    fresh = []
+    with _MT_CACHE_LOCK:
+        for i in ids:
+            hit = _MT_CACHE.get(i)
+            if hit and now - hit.get("t", 0) < _MT_CACHE_TTL:
+                cached_out[i] = hit.get("rec") or {}
+                _TMS_METRICS["cache_hits"] += 1
+            else:
+                fresh.append(i)
+    if not fresh:
+        return cached_out
+    res = _multi_track_impl(fresh, chunk=chunk, timeout=timeout,
+                            progress=progress, deadline=deadline,
+                            stats=stats, missing=missing, partial=partial,
+                            owner=owner, stop_check=stop_check, split=split,
+                            call_budget=call_budget)
+    # successful records cache karo (purane/expired prune)
+    with _MT_CACHE_LOCK:
+        for k, v in (res or {}).items():
+            if isinstance(v, dict) and (v.get("status") or v.get("found")):
+                _MT_CACHE[k] = {"t": time.time(), "rec": v}
+        if len(_MT_CACHE) > _MT_CACHE_MAX:
+            cut = now - _MT_CACHE_TTL
+            for k in [k for k, h in _MT_CACHE.items()
+                      if h.get("t", 0) < cut][:len(_MT_CACHE) - _MT_CACHE_MAX]:
+                _MT_CACHE.pop(k, None)
+    if not cached_out:
+        return res
+    merged = dict(cached_out)
+    merged.update(res or {})
+    return merged
+
+
+def _multi_track_impl(ids, chunk=None, timeout=300, progress=None,
+                      deadline=None, stats=None, missing=None, partial=None,
+                      owner="", stop_check=None, split=True,
+                      call_budget=None):
     """Bulk search. Returns dict of shipment_id -> record.
 
     ⚠️ TMS ka shipment/multi-track bhi ALL-OR-NOTHING hai - batch me
