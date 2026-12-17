@@ -1379,19 +1379,25 @@ def api_bridge(sid):
         return jsonify({"ok": False,
                         "error": "EKART_RELAY_SECRET is not configured"}), 503
     p = request.get_json(silent=True) or {}
-    # ⚠️ (17-Dec round-59) PHONE PRIORITY - bridge+PIN relay me usi
-    #    number se BIND hota hai jisne fetch kiya. Pehle YAHAN global
-    #    bridge_phone setting (admin ka apna number) use hota tha ->
-    #    naye DP/TC ke bridges unke number ke bajaye admin ke number par
-    #    ban rahe the. Ab: body phone -> shipment ka ASSIGNED TC ->
-    #    ASSIGNED DP -> global setting (last resort).
+    # ⚠️ (17-Dec round-59 + round-62) PHONE PRIORITY - bridge+PIN relay
+    #    me usi number se BIND hota hai jisne fetch kiya. Pehle YAHAN
+    #    global bridge_phone setting (admin ka apna number) use hota tha
+    #    -> naye DP/TC ke bridges admin ke number par ban rahe the.
+    #    Ab: body phone -> ASSIGNED TC (agar ROSTER me hai) -> ASSIGNED
+    #    DP (agar roster me hai) -> global setting (last resort).
+    #    ⚠️ round-62: ROSTER VALIDATION zaroori - purana/stale tc (jo
+    #    team se nikal chuka hai, jaise 7042515904) skip hota hai.
     phone = str(p.get("phone") or "").strip()
     if not phone:
         try:
             _a = leads.assignments() or {}
             _rec = _a.get(str(sid or "").strip()) or {}
-            phone = str(_rec.get("tc") or "").strip() \
-                or str(_rec.get("dp") or "").strip()
+            _roster = set(str(m.get("mobile") or "") for m in leads.team())
+            for _k in ("tc", "dp"):
+                _mob = str(_rec.get(_k) or "").strip()
+                if _mob and _mob in _roster:
+                    phone = _mob
+                    break
         except Exception:
             phone = ""
     if not phone:
@@ -1933,6 +1939,59 @@ def api_bridge_dp_list():
     out.sort(key=lambda r: (-r["assigned"], str(r["name"]).lower()))
     return jsonify({"ok": True, "rows": out, "side": side,
                     "bridge_table": advance.bridge_table()})
+
+
+@app.route("/api/team/assignments", methods=["GET"])
+def api_team_assignments():
+    """Ek staff (TC/DP) ke assigned orders ki list (Team page se).
+
+    GET /api/team/assignments?mobile=9927361536[&limit=100]
+    Response rows: {tracking_id, customer, pincode, status, bridge,
+                    bridge_display}
+    """
+    mob = str(request.args.get("mobile") or "").strip()
+    mob = "".join(ch for ch in mob if ch.isdigit())[-10:]
+    try:
+        limit = max(1, min(int(request.args.get("limit") or 100), 500))
+    except Exception:
+        limit = 100
+    if len(mob) != 10:
+        return jsonify({"ok": False,
+                        "error": "valid 10-digit mobile required"}), 400
+    mem = {m["mobile"]: m for m in leads.team()}
+    if mob not in mem:
+        return jsonify({"ok": False,
+                        "error": "ye number team me nahi hai"}), 404
+    role = (mem[mob].get("role") or "dp")
+    side = "tc" if role in ("tc", "both") else "dp"
+    a = leads.assignments() or {}
+    sm = ops.status_map()
+    cm = ops.calls_map()
+    bmap = ingest.read_bridge(store.DATA_DIR) or {}
+    rows = []
+    for sid, rec in a.items():
+        if str((rec or {}).get(side) or "") != mob:
+            continue
+        stt = (sm.get(sid) or {}).get("status") or "pending"
+        if stt in ops.TERMINAL_STATUSES:
+            continue
+        det = store.detail(sid) or {}
+        srow = store.get(sid) or {}
+        b = bmap.get(sid) or {}
+        rows.append({
+            "tracking_id": sid,
+            "customer": det.get("customer_name") or "",
+            "pincode": det.get("pincode") or srow.get("delivery_pincode") or "",
+            "status": stt,
+            "bridge": b.get("bridge") or "",
+            "bridge_display": advance.bridge_display_str(
+                b.get("bridge") or "", b.get("pin") or ""),
+        })
+        if len(rows) >= limit:
+            break
+    rows.sort(key=lambda r: (r.get("status") or "", r.get("tracking_id")))
+    return jsonify({"ok": True, "mobile": mob, "side": side,
+                    "total": len(rows), "rows": rows})
 
 
 # ── ONE-TIME sheet imports (admin explicit button se) ──────────────────

@@ -1085,7 +1085,13 @@ def auto_assign(shipment_rows, by="admin", use_pincode=True):
                 #    jata tha - pincode rule toot'ta tha.
                 no_pincode_dp += 1
             tc = ""
-            if tcs:
+            # ⚠️ (17-Dec round-62) USER RULE: "telecallers UNHI orders par
+            #    call krenge jo delivery boys ko assign hain" - TC
+            #    assignment TABHI hoti hai jab shipment par DP assigned
+            #    ho (pincode se). DP na mile to TC ko bhi nahi jati.
+            #    TCs me ROUND-ROBIN baant hota hai (1 ho ya 10 - sab me
+            #    divide hota hai).
+            if tcs and dp:
                 # ⚠️ (16-Dec round-50) USER RULE: "jis bhi lead pr bridge
                 #    number nahi bana hai vo kabhi bhi telecaller ko assign
                 #    nahi hogi" - bridge (aaj ka, day-valid) na ho to TC

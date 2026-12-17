@@ -4186,8 +4186,14 @@ async function loadTeamBridges() {
         ? (r.bridge ? '<span class="chip green">ready</span>'
                     : '<span class="chip warn">bridge banana hai</span>')
         : '<span class="chip gray">koi lead assign nahi</span>'}</td>
+      <td>${Number(r.assigned || 0) > 0
+        ? `<button class="btn sm ghost" data-tborders="${esc(r.mobile)}"
+           data-sidetbl="${esc(tblSel)}">Orders dekho</button>`
+        : ''}</td>
     </tr>`).join('') ||
-      `<tr><td colspan="5" class="dim pad">Koi ${esc(roleLabel)} nahi</td></tr>`;
+      `<tr><td colspan="6" class="dim pad">Koi ${esc(roleLabel)} nahi</td></tr>`;
+    $$(tblSel + ' button[data-tborders]').forEach(b => b.onclick =
+      () => tbToggleOrders(b));
   };
   try {
     const [tc, dp] = await Promise.all([fetchSide('tc'), fetchSide('dp')]);
@@ -4196,6 +4202,45 @@ async function loadTeamBridges() {
     if (msg) msg.textContent = '';
   } catch (e) {
     if (msg) msg.textContent = 'Load fail: ' + e.message;
+  }
+}
+
+/* Staff ka assigned-orders list (Team page card se). */
+async function tbToggleOrders(btn) {
+  const mob = btn.dataset.tborders;
+  const panel = $('#teamOrdersPanel');
+  const tbody = $('#teamOrdersTbl tbody');
+  const title = $('#teamOrdersTitle');
+  if (!panel || !tbody) return;
+  if (panel.dataset.mob === mob && !panel.classList.contains('hidden')) {
+    panel.classList.add('hidden');
+    panel.dataset.mob = '';
+    return;
+  }
+  panel.classList.remove('hidden');
+  panel.dataset.mob = mob;
+  title.textContent = 'Loading orders for ' + mob + '…';
+  tbody.innerHTML = '<tr><td colspan="5" class="dim pad">Loading…</td></tr>';
+  try {
+    const r = await api('/api/team/assignments?mobile=' +
+      encodeURIComponent(mob) + '&limit=300');
+    if (!r.ok) throw new Error(r.error || 'fail');
+    title.textContent = (r.side === 'tc' ? 'Telecaller' : 'Delivery boy') +
+      ' ' + mob + ' — ' + Number(r.total || 0).toLocaleString('en-IN') +
+      ' assigned order(s)';
+    tbody.innerHTML = (r.rows || []).map(o => `<tr>
+      <td class="mono">${esc(o.tracking_id)}</td>
+      <td>${esc(o.customer || '—')}</td>
+      <td>${esc(o.pincode || '—')}</td>
+      <td>${esc(o.status || '')}</td>
+      <td>${o.bridge
+        ? '<span class="mono">' + esc(o.bridge_display || o.bridge) + '</span>'
+        : '<span class="chip gray">bridge nahi</span>'}</td>
+    </tr>`).join('') ||
+      '<tr><td colspan="5" class="dim pad">Koi active order nahi</td></tr>';
+  } catch (e) {
+    title.textContent = 'Load fail: ' + e.message;
+    tbody.innerHTML = '';
   }
 }
 
@@ -9803,6 +9848,11 @@ async function stockGateCleanup() {
   if (tcb1) tcb1.onclick = loadTeamCache;
   const tbr = $('#teamBridgeRefresh');
   if (tbr) tbr.onclick = loadTeamBridges;
+  const tbc = $('#teamOrdersClose');
+  if (tbc) tbc.onclick = () => {
+    const p = $('#teamOrdersPanel');
+    if (p) { p.classList.add('hidden'); p.dataset.mob = ''; }
+  };
   const tcb2 = $('#teamCacheImportBtn2');
   if (tcb2) tcb2.onclick = async () => {
     const mobs = [...document.querySelectorAll('.tcc:checked')]
