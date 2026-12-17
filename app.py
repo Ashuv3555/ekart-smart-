@@ -4768,9 +4768,11 @@ def api_dp_orders():
                         "missing": lbl_missing.get("total", 0),
                         "with_orders": sum(1 for r in rows if r["assigned"]),
                         "dps": len(rows)})
-    # ek DP ke orders
+    # ek DP (ya TC - ?side=tc, round-62 Team page) ke orders
+    side = "tc" if str(request.args.get("side") or "dp").lower() == "tc" \
+        else "dp"
     ids = [str(sid) for sid, rec in a.items()
-           if str((rec or {}).get("dp") or "") == dp]
+           if str((rec or {}).get(side) or "") == dp]
     rows = []
     missing = 0
     _excl_skipped = 0

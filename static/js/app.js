@@ -4208,7 +4208,7 @@ async function loadTeamBridges() {
     return '<span class="mono">' + esc(row.bridge_display || row.bridge) +
       '</span>' + exp;
   };
-  const fill = (tblSel, rows, roleLabel) => {
+  const fill = (tblSel, rows, roleLabel, side) => {
     const tb = $(tblSel + ' tbody');
     if (!tb) return;
     tb.innerHTML = rows.map(r => `<tr>
@@ -4223,7 +4223,7 @@ async function loadTeamBridges() {
         : '<span class="chip gray">koi lead assign nahi</span>'}</td>
       <td>${Number(r.assigned || 0) > 0
         ? `<button class="btn sm ghost" data-tborders="${esc(r.mobile)}"
-           data-sidetbl="${esc(tblSel)}">Orders dekho</button>`
+           data-tbside="${esc(side)}">Orders dekho</button>`
         : ''}</td>
     </tr>`).join('') ||
       `<tr><td colspan="6" class="dim pad">Koi ${esc(roleLabel)} nahi</td></tr>`;
@@ -4232,47 +4232,62 @@ async function loadTeamBridges() {
   };
   try {
     const [tc, dp] = await Promise.all([fetchSide('tc'), fetchSide('dp')]);
-    fill('#teamBridgeTcTbl', tc, 'telecaller');
-    fill('#teamBridgeDpTbl', dp, 'delivery boy');
+    fill('#teamBridgeTcTbl', tc, 'telecaller', 'tc');
+    fill('#teamBridgeDpTbl', dp, 'delivery boy', 'dp');
     if (msg) msg.textContent = '';
   } catch (e) {
     if (msg) msg.textContent = 'Load fail: ' + e.message;
   }
 }
 
-/* Staff ka assigned-orders list (Team page card se). */
+/* Staff ka assigned-orders list - DP Orders view jaisi RICH details
+   (item, customer+address, hub, COD, status, bridge) - round-62.
+   Data /api/dp/orders?dp=<mob>&side=tc|dp se (wahi endpoint). */
 async function tbToggleOrders(btn) {
   const mob = btn.dataset.tborders;
+  const side = btn.dataset.tbside === 'tc' ? 'tc' : 'dp';
   const panel = $('#teamOrdersPanel');
   const tbody = $('#teamOrdersTbl tbody');
   const title = $('#teamOrdersTitle');
   if (!panel || !tbody) return;
-  if (panel.dataset.mob === mob && !panel.classList.contains('hidden')) {
+  if (panel.dataset.mob === mob + ':' + side &&
+      !panel.classList.contains('hidden')) {
     panel.classList.add('hidden');
     panel.dataset.mob = '';
     return;
   }
   panel.classList.remove('hidden');
-  panel.dataset.mob = mob;
+  panel.dataset.mob = mob + ':' + side;
   title.textContent = 'Loading orders for ' + mob + '…';
-  tbody.innerHTML = '<tr><td colspan="5" class="dim pad">Loading…</td></tr>';
+  tbody.innerHTML = '<tr><td colspan="9" class="dim pad">Loading…</td></tr>';
   try {
-    const r = await api('/api/team/assignments?mobile=' +
-      encodeURIComponent(mob) + '&limit=300');
-    if (!r.ok) throw new Error(r.error || 'fail');
-    title.textContent = (r.side === 'tc' ? 'Telecaller' : 'Delivery boy') +
-      ' ' + mob + ' — ' + Number(r.total || 0).toLocaleString('en-IN') +
+    const r = await api('/api/dp/orders?dp=' + encodeURIComponent(mob) +
+      '&side=' + side + '&per_page=1000');
+    const rows = r.rows || [];
+    title.textContent = (side === 'tc' ? 'Telecaller' : 'Delivery boy') +
+      ' ' + mob + ' — ' + Number(rows.length).toLocaleString('en-IN') +
       ' assigned order(s)';
-    tbody.innerHTML = (r.rows || []).map(o => `<tr>
-      <td class="mono">${esc(o.tracking_id)}</td>
-      <td>${esc(o.customer || '—')}</td>
+    tbody.innerHTML = rows.map(o => `<tr>
+      <td class="mono">${esc(o.shipment_id)}</td>
+      <td class="wrap">${esc(o.item || '—')}</td>
+      <td><b>${esc(o.customer_name || '—')}</b>${(o.address || o.city)
+        ? `<div class="dim">${esc([o.address, o.city].filter(Boolean)
+            .join(', '))}</div>` : ''}</td>
+      <td class="dim">${esc(o.hub || '—')}</td>
       <td>${esc(o.pincode || '—')}</td>
-      <td>${esc(o.status || '')}</td>
+      <td class="num">${o.cod ? Number(o.cod).toLocaleString('en-IN') : '—'}</td>
+      <td>${groupChip(o.status_group || o.status || '')}</td>
       <td>${o.bridge
         ? '<span class="mono">' + esc(o.bridge_display || o.bridge) + '</span>'
         : '<span class="chip gray">bridge nahi</span>'}</td>
+      <td>${o.lead_status === 'confirmed'
+        ? `<span class="chip ok" title="${esc(o.confirmed_by || '')}">
+           ✓ confirmed</span>`
+        : (o.lead_status
+          ? '<span class="chip gray">' + esc(o.lead_status) + '</span>'
+          : '')}</td>
     </tr>`).join('') ||
-      '<tr><td colspan="5" class="dim pad">Koi active order nahi</td></tr>';
+      '<tr><td colspan="9" class="dim pad">Koi active order nahi</td></tr>';
   } catch (e) {
     title.textContent = 'Load fail: ' + e.message;
     tbody.innerHTML = '';
