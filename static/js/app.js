@@ -2593,6 +2593,41 @@ async function loadBagsCreator() {
 /* ══ TRACKING IDs FETCH LIVE REPORT (round-44) ════════════════════════ */
 let FR_TIMER = null;
 
+/* ⚠️ (17-Dec round-63) "Fetch pending now" - report ke pending IDs ka
+   fetch background me start (bulkimport job). Worker (VPN) off ho to
+   job pause/resume khud sambhalta hai. */
+async function frFetchPending() {
+  const msg = $('#frMsg');
+  const btn = $('#frFetchBtn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Starting…'; }
+  try {
+    const r = await api('/api/bags/fetch-pending', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({})
+    });
+    if (!r.ok) throw new Error(r.error || 'start fail');
+    if (msg) {
+      if (r.started) {
+        msg.className = 'msg ok show';
+        msg.textContent =
+          'Started — ' + Number(r.pending || 0).toLocaleString('en-IN') +
+          ' pending tracking ID(s) fetch ho rahi hain' +
+          (r.worker_ok === false
+            ? ' · ⚠️ worker (VPN) OFF dikha — job pause/resume khud karega'
+            : '');
+      } else {
+        msg.className = 'msg show';
+        msg.textContent = r.message || 'Koi pending tracking ID nahi';
+      }
+    }
+    loadFetchReport();
+  } catch (e) {
+    if (msg) { msg.className = 'msg bad show'; msg.textContent = e.message; }
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '⬇ Fetch pending now'; }
+  }
+}
+
 function frPoll(on) {
   if (FR_TIMER) { clearInterval(FR_TIMER); FR_TIMER = null; }
   if (on) { loadFetchReport(); FR_TIMER = setInterval(loadFetchReport, 10000); }
@@ -9267,6 +9302,8 @@ function init() {
   if (dashAllBridge) dashAllBridge.onclick = () => brRunAllDps('assigned');
     const frRefresh = $('#frRefresh');
   if (frRefresh) frRefresh.onclick = () => loadFetchReport();
+  const frFetchBtn = $('#frFetchBtn');
+  if (frFetchBtn) frFetchBtn.onclick = frFetchPending;
   const frPerBag = $('#frPerBag');
   if (frPerBag) frPerBag.onclick = () => {
     const w = $('#frPerBagWrap');

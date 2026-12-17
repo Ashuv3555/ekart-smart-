@@ -2224,6 +2224,82 @@ def api_bags():
 _FETCH_RPT = {"at": 0.0, "data": {}}
 
 
+@app.route("/api/bags/fetch-pending", methods=["POST"])
+def api_bags_fetch_pending():
+    """(17-Dec round-63) PENDING tracking IDs ka fetch START (button).
+
+    Fetch Live Report ke pending IDs (bag scrap se aaye, data store me
+    abhi nahi aaye, excluded nahi) nikal kar bulkimport background job
+    start karta hai. Worker (VPN) off ho to job pause/resume khud
+    sambhalta hai.
+    """
+    err = _admin_only()
+    if err:
+        return err
+    try:
+        bags, _idx = store.bag_dataset()
+    except Exception as e:
+        return jsonify({"ok": False,
+                        "error": "%s: %s" % (type(e).__name__, e)}), 500
+    detail_ids = set()
+    try:
+        conn = sq.connect(sq.PII_FILE)
+        for r in conn.execute("SELECT shipment_id FROM detail"):
+            detail_ids.add(str(r[0] or "").strip())
+        try:
+            conn.close()
+        except Exception:
+            pass
+    except Exception:
+        detail_ids = set()
+    store_ids = set()
+    try:
+        store_ids = {str(x or "").strip().upper()
+                     for x in sq.shipment_ids()}
+    except Exception:
+        store_ids = set()
+    ex_pfx = store.excluded_prefixes()
+    ex_p4 = store.excluded_pos4()
+
+    def _excl_id(t):
+        for p in ex_pfx:
+            if p and t.startswith(p):
+                return True
+        if len(t) >= 4 and t[3] in ex_p4:
+            return True
+        return False
+
+    pending = []
+    seen = set()
+    for b in (bags or []):
+        for t in (b.get("shipment_ids") or []):
+            t = str(t or "").strip()
+            if not t or t in seen or _excl_id(t):
+                continue
+            seen.add(t)
+            if t in store_ids or t in detail_ids:
+                continue
+            pending.append(t)
+    if not pending:
+        return jsonify({"ok": True, "started": False, "pending": 0,
+                        "message": "Koi pending tracking ID nahi - "
+                                   "sab fetch ho chuki hain"})
+    r = bulkimport.start(pending, with_detail=False)
+    if not r.get("ok"):
+        return jsonify({"ok": False,
+                        "error": r.get("error") or "fetch start fail"}), 500
+    actlog.note_event("fetch", "pending fetch started: %d ids" % len(pending),
+                      pending=len(pending))
+    worker_ok = None
+    try:
+        worker_ok = bool(tms.vpn_ready())
+    except Exception:
+        worker_ok = None
+    return jsonify({"ok": True, "started": True, "pending": len(pending),
+                    "job_id": r.get("job_id") or "",
+                    "worker_ok": worker_ok})
+
+
 @app.route("/api/bags/fetch-report")
 def api_bags_fetch_report():
     """(15-Dec round-44) LIVE REPORT - bag IDs scrap se aaye tracking IDs:
