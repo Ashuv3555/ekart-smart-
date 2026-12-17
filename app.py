@@ -1386,7 +1386,7 @@ def api_bridge(sid):
     #    Ab: body phone -> ASSIGNED TC (agar ROSTER me hai) -> ASSIGNED
     #    DP (agar roster me hai) -> global setting (last resort).
     #    ⚠️ round-62: ROSTER VALIDATION zaroori - purana/stale tc (jo
-    #    team se nikal chuka hai, jaise 7042515904) skip hota hai.
+    #    team se nikal chuka hai) skip hota hai.
     phone = str(p.get("phone") or "").strip()
     if not phone:
         try:
@@ -1945,7 +1945,7 @@ def api_bridge_dp_list():
 def api_team_assignments():
     """Ek staff (TC/DP) ke assigned orders ki list (Team page se).
 
-    GET /api/team/assignments?mobile=9927361536[&limit=100]
+    GET /api/team/assignments?mobile=99999XXXXX[&limit=100]
     Response rows: {tracking_id, customer, pincode, status, bridge,
                     bridge_display}
     """
