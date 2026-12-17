@@ -4147,10 +4147,55 @@ function renderTeamMembers(data) {
 /* Team section load karo (list + app logins) */
 async function loadTeamSection() {
   try {
-    await Promise.all([loadRoutes(), loadCreateUsers()]);
+    await Promise.all([loadRoutes(), loadCreateUsers(), loadTeamBridges()]);
     renderTeamMembers(ROUTES_LAST);
   } catch (e) {
     toast('Fail: ' + e.message, 'bad');
+  }
+}
+
+/* ⚠️ (17-Dec round-60) TEAM VIEW - "kis staff ko kitni leads assign
+   hain + bridge number bana hai ya nahi" - dono sides (TC + DP) ek
+   jagah. Data: /api/bridge/dp-list?side=tc|dp (assigned count +
+   aaj ka bridge + expiry). */
+async function loadTeamBridges() {
+  const msg = $('#teamBridgeMsg');
+  const fetchSide = async (side) => {
+    try {
+      const r = await api('/api/bridge/dp-list?side=' + side);
+      return (r && r.rows) || [];
+    } catch (e) { return []; }
+  };
+  const chipBridge = (row) => {
+    if (!row.bridge) return '<span class="chip gray">bridge nahi bana</span>';
+    const exp = row.bridge_expired
+      ? ' <span class="chip gray">expired</span>' : '';
+    return '<span class="mono">' + esc(row.bridge_display || row.bridge) +
+      '</span>' + exp;
+  };
+  const fill = (tblSel, rows, roleLabel) => {
+    const tb = $(tblSel + ' tbody');
+    if (!tb) return;
+    tb.innerHTML = rows.map(r => `<tr>
+      <td>${esc(r.name || '—')}${r.active === false
+        ? ' <span class="chip gray">inactive</span>' : ''}</td>
+      <td class="mono dim">${esc(r.mobile || '—')}</td>
+      <td class="num"><b>${Number(r.assigned || 0).toLocaleString('en-IN')}</b></td>
+      <td>${chipBridge(r)}</td>
+      <td>${Number(r.assigned || 0) > 0
+        ? (r.bridge ? '<span class="chip green">ready</span>'
+                    : '<span class="chip warn">bridge banana hai</span>')
+        : '<span class="chip gray">koi lead assign nahi</span>'}</td>
+    </tr>`).join('') ||
+      `<tr><td colspan="5" class="dim pad">Koi ${esc(roleLabel)} nahi</td></tr>`;
+  };
+  try {
+    const [tc, dp] = await Promise.all([fetchSide('tc'), fetchSide('dp')]);
+    fill('#teamBridgeTcTbl', tc, 'telecaller');
+    fill('#teamBridgeDpTbl', dp, 'delivery boy');
+    if (msg) msg.textContent = '';
+  } catch (e) {
+    if (msg) msg.textContent = 'Load fail: ' + e.message;
   }
 }
 
@@ -9756,6 +9801,8 @@ async function stockGateCleanup() {
   }
   const tcb1 = $('#teamCacheImportBtn');
   if (tcb1) tcb1.onclick = loadTeamCache;
+  const tbr = $('#teamBridgeRefresh');
+  if (tbr) tbr.onclick = loadTeamBridges;
   const tcb2 = $('#teamCacheImportBtn2');
   if (tcb2) tcb2.onclick = async () => {
     const mobs = [...document.querySelectorAll('.tcc:checked')]

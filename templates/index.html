@@ -1216,6 +1216,34 @@
         </div>
         <div class="kpi-row" id="teamKpis"></div>
 
+        <!-- 0 · assigned leads + bridge status (per person) -->
+        <div class="card" style="padding:14px 16px;margin-bottom:14px">
+          <div class="card-head">
+            <h2>Assigned leads &amp; bridge status</h2>
+            <span class="hint">Kis staff ko kitni leads assign hain aur uska
+              bridge number bana hai ya nahi (bridge din bhar valid rehta
+              hai — raat 12 baje expire)</span>
+            <button class="btn sm ghost" id="teamBridgeRefresh"
+                    style="margin-left:auto">Refresh</button>
+          </div>
+          <div id="teamBridgeWrap">
+            <div class="table-wrap" style="max-height:300px;overflow:auto">
+              <table class="tbl hover" id="teamBridgeTcTbl">
+                <thead><tr><th>Telecaller</th><th>Mobile</th>
+                  <th class="num">Assigned leads</th><th>Bridge (aaj ka)</th>
+                  <th>Status</th></tr></thead>
+                <tbody></tbody></table></div>
+            <div class="table-wrap" style="max-height:300px;overflow:auto;
+                 margin-top:12px">
+              <table class="tbl hover" id="teamBridgeDpTbl">
+                <thead><tr><th>Delivery boy</th><th>Mobile</th>
+                  <th class="num">Assigned parcels</th><th>Bridge (aaj ka)</th>
+                  <th>Status</th></tr></thead>
+                <tbody></tbody></table></div>
+            <div class="msg" id="teamBridgeMsg"></div>
+          </div>
+        </div>
+
         <!-- 1 · add a person -->
         <div class="card" style="padding:14px 16px;margin-bottom:14px">
           <div class="card-head"><h2>1 · Add a person</h2>
