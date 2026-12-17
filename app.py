@@ -1379,7 +1379,23 @@ def api_bridge(sid):
         return jsonify({"ok": False,
                         "error": "EKART_RELAY_SECRET is not configured"}), 503
     p = request.get_json(silent=True) or {}
-    phone = str(p.get("phone") or settings.get("bridge_phone") or "").strip()
+    # ⚠️ (17-Dec round-59) PHONE PRIORITY - bridge+PIN relay me usi
+    #    number se BIND hota hai jisne fetch kiya. Pehle YAHAN global
+    #    bridge_phone setting (admin ka apna number) use hota tha ->
+    #    naye DP/TC ke bridges unke number ke bajaye admin ke number par
+    #    ban rahe the. Ab: body phone -> shipment ka ASSIGNED TC ->
+    #    ASSIGNED DP -> global setting (last resort).
+    phone = str(p.get("phone") or "").strip()
+    if not phone:
+        try:
+            _a = leads.assignments() or {}
+            _rec = _a.get(str(sid or "").strip()) or {}
+            phone = str(_rec.get("tc") or "").strip() \
+                or str(_rec.get("dp") or "").strip()
+        except Exception:
+            phone = ""
+    if not phone:
+        phone = str(settings.get("bridge_phone") or "").strip()
     if not phone:
         return jsonify({"ok": False,
                         "error": "Enter the telecaller mobile number"}), 400
