@@ -1128,24 +1128,26 @@ def auto_assign(shipment_rows, by="admin", use_pincode=True):
             #    TCs me ROUND-ROBIN baant hota hai (1 ho ya 10 - sab me
             #    divide hota hai).
             if tcs and dp:
-                # ⚠️ (16-Dec round-50) USER RULE: "jis bhi lead pr bridge
-                #    number nahi bana hai vo kabhi bhi telecaller ko assign
-                #    nahi hogi" - bridge (aaj ka, day-valid) na ho to TC
-                #    assign NAHI hota. DP pincode se hota rahega.
+                # ⚠️ (18-Dec round-75) BRIDGE GATE HATA (round-50 wala):
+                #    ab ONE-BUTTON flow hai - Auto assign all ke turant
+                #    baad background job HAR staff ke apne number se
+                #    bridges banati hai (30-60s me). Gate rakhne se naye
+                #    telecallers ko kabhi leads hi nahi milti thi (unke
+                #    orders ka bridge tab tak banta nahi). no_bridge ab
+                #    sirf INFO counter hai (block nahi karta).
+                _has_bridge = False
                 try:
                     from core import bridgevalid as _bv
                     from core import ingest as _ing
                     from core import store as _st
-                    _bv_view = _bv.active((_ing.read_bridge(
-                        _st.DATA_DIR) or {}).get(sid) or {})
+                    _bv_view = _bv.active(_bridges_cache.get(sid) or {})
                     _has_bridge = bool(_bv_view.get("bridge"))
                 except Exception:
                     _has_bridge = False
                 if not _has_bridge:
                     no_bridge += 1
-                else:
-                    tc = tcs[tc_i % len(tcs)]["mobile"]
-                    tc_i += 1
+                tc = tcs[tc_i % len(tcs)]["mobile"]
+                tc_i += 1
             rec = a.get(sid) or {"dp": "", "tc": ""}
             # ⚠️ (18-Dec round-70) USER RULE: "data repeat ho raha hai" -
             #    auto_assign har run par ROUND-ROBIN 0 se shuru hota tha
