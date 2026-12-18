@@ -534,11 +534,32 @@ def _sheet_rows(ids):
     except Exception:
         amap = {}
     sd = _ship_dates(ids)
+    # ⚠️ (18-Dec round-74) B column (DESTINATION HUB) fallback - bag
+    #    record me hub na ho to shipments table se delivery_hub lo
+    #    (round-29 user rule: hub ALWAYS filled - destination preferred).
+    _need_hub = [b for b in ids if b.upper() not in bidx]
+    _bag_hub_map = {}
+    if _need_hub:
+        try:
+            conn = sq.connect(sq.DB_FILE)
+            for i in range(0, len(_need_hub), 500):
+                part = _need_hub[i:i + 500]
+                marks = ",".join("?" for _ in part)
+                for (bid, hub) in conn.execute(
+                        "SELECT bag_id, delivery_hub FROM shipments "
+                        "WHERE bag_id IN (%s) AND delivery_hub != '' "
+                        "LIMIT 5000" % marks, part):
+                    k = str(bid or "").strip().upper()
+                    if k and k not in _bag_hub_map and hub:
+                        _bag_hub_map[k] = str(hub).strip()
+            conn.close()
+        except Exception:
+            pass
     rows = []
     for bid in ids:
         key = bid.upper()
         row = bidx.get(key) or {}
-        hub = _bag_hub(row)
+        hub = _bag_hub(row) or _bag_hub_map.get(key, "")
         addr = ""
         if hub:
             rec = amap.get(hub.upper()) or {}
@@ -548,22 +569,20 @@ def _sheet_rows(ids):
 
 
 def _app_bag_ids():
-    """App ke paas jo bag IDs hain (bags.json + shipments table)."""
+    """App ke paas jo bag IDs hain.
+
+    ⚠️ (18-Dec round-74) USER RULE: "bag ids maine sab delete kr di thi
+    fir bhi wapas aa rahi hain" - pehle YAHAN shipments table ke bag_id
+    bhi push hote the (fetched shipments ke) -> bags.json purge ke baad
+    bhi purane bag IDs sheet me wapas aa jaate the. Ab SIRF bags.json
+    (bulk bag search ke records) - delete kiya hua bag wapas NAHI aayega
+    jab tak naya bag search na ho.
+    """
     ids = set()
     try:
         bags, _ = store.bag_dataset()
         for b in (bags or []):
             v = str(b.get("bag_tracking_id") or "").strip().upper()
-            if v:
-                ids.add(v)
-    except Exception:
-        pass
-    try:
-        conn = sq.connect(sq.DB_FILE)
-        for (v,) in conn.execute(
-                "SELECT DISTINCT bag_id FROM shipments "
-                "WHERE bag_id IS NOT NULL AND bag_id != ''"):
-            v = str(v or "").strip().upper()
             if v:
                 ids.add(v)
     except Exception:
