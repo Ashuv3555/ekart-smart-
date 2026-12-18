@@ -6600,6 +6600,19 @@ def _tc_lead_rows(mobile, status_map=None, calls_map=None, fresh_only=False):
             row["callback_note"] = cb.get("note") or ""
         rows.append(row)
     route = {m: i for i, m in enumerate(dpareas.dp_order())}
+    # ⚠️ (18-Dec round-74) USER RULE - CALLING SEQUENCE:
+    #    "pehle aryan or uske pincode sequence wise, fir bhupender or
+    #    uske pincodes" - yani DP ROUTE order -> USI DP ka AREA PINCODE
+    #    sequence (Routes & Areas me jis order me pincodes diye hain:
+    #    110059 pehle, fir 110078...). Pehle yahan pincode STRING-sort
+    #    hota tha jo user ki sequence follow nahi karta tha.
+    _amap = dpareas.area_map() or {}
+    _pin_seq = {}
+    for _m, _ar in _amap.items():
+        _seq = {}
+        for _i, _p in enumerate((_ar or {}).get("pincodes") or []):
+            _seq.setdefault(str(_p).strip(), _i)
+        _pin_seq[_m] = _seq
     rows.sort(key=lambda r: (
         0 if r.get("callback_due") else 1,
         # A lead explicitly waiting for a retry (BUSY / not-delivered /
@@ -6609,7 +6622,8 @@ def _tc_lead_rows(mobile, status_map=None, calls_map=None, fresh_only=False):
             ops.STATUS_LEAD) else 1,
         r["calls"],
         route.get(r.get("dp") or "", 9999),
-        str(r.get("pincode") or ""),
+        _pin_seq.get(r.get("dp") or "", {}).get(
+            str(r.get("pincode") or ""), 9999),
         str(r["tracking_id"])))
     total_all = len(rows)
     if fresh_only:
