@@ -1111,8 +1111,16 @@ def auto_assign(shipment_rows, by="admin", use_pincode=True):
                     tc = tcs[tc_i % len(tcs)]["mobile"]
                     tc_i += 1
             rec = a.get(sid) or {"dp": "", "tc": ""}
+            # ⚠️ (18-Dec round-70) USER RULE: "data repeat ho raha hai" -
+            #    auto_assign har run par ROUND-ROBIN 0 se shuru hota tha
+            #    -> sab TC assignments SHUFFLE ho jaate the -> ek TC ki
+            #    called/hui leads doosre TC ko chali jaati thi aur wahi
+            #    leads dobara dikhti thi (REPEAT). Ab: jis shipment par
+            #    TC pehle se assigned hai use CHHODO - sirf NAYI
+            #    (bina-TC) shipments ko round-robin se baanto.
+            _had_tc = bool(str(rec.get("tc") or "").strip())
             rec["dp"] = _norm_mobile(dp)
-            if tc:
+            if tc and not _had_tc:
                 rec["tc"] = _norm_mobile(tc)
             # ⚠️ (10-Dec) pincode baseline store karo - status change par
             #    pincode change detect hoga (core/pinwatch.py).
