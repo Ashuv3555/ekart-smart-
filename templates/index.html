@@ -546,6 +546,7 @@
             <span class="hint" style="display:flex;gap:7px">
               <button class="btn sm ghost" id="frRefresh">↻ Refresh</button>
               <button class="btn sm ghost" id="frPerBag">Per-bag breakdown</button>
+              <button class="btn sm ghost" id="frPendingIds">Pending IDs dekho</button>
               <button class="btn sm primary" id="frFetchBtn"
                 title="Pending tracking IDs ka fetch background me start karo (worker VPN se chalega)">
                 ⬇ Fetch pending now</button>
@@ -568,6 +569,21 @@
                 <thead><tr><th>Bag ID</th><th class="num">Tracking IDs</th>
                   <th class="num">Fetched</th><th class="num">Pending</th>
                   <th>Status</th></tr></thead>
+                <tbody></tbody></table></div>
+          </div>
+          <div id="frPendingPanel" class="hidden" style="margin-top:10px;
+               border:1px solid #E0E4EA;border-radius:10px;padding:12px">
+            <div style="display:flex;align-items:center;gap:10px">
+              <b id="frPendingTitle">Pending tracking IDs</b>
+              <button class="btn sm ghost" id="frPendingCopy">Copy all</button>
+              <button class="btn sm ghost" id="frPendingClose"
+                      style="margin-left:auto">Close</button>
+            </div>
+            <div class="table-wrap" style="max-height:420px;overflow:auto;
+                 margin-top:10px">
+              <table class="tbl hover" id="frPendingTbl">
+                <thead><tr><th class="num" style="width:50px">#</th>
+                  <th>Tracking ID</th><th>Bag ID</th></tr></thead>
                 <tbody></tbody></table></div>
           </div>
           <div id="frMsg" class="msg"></div>

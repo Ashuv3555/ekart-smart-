@@ -2628,6 +2628,57 @@ async function frFetchPending() {
   }
 }
 
+/* ⚠️ (18-Dec round-72) PENDING IDs LIST - click par 853 wali list
+   khulti hai (tracking ID + bag), "Copy all" se paste bhi. */
+async function frPendingList() {
+  const panel = $('#frPendingPanel');
+  const tbody = $('#frPendingTbl tbody');
+  const title = $('#frPendingTitle');
+  const btn = $('#frPendingIds');
+  if (!panel || !tbody) return;
+  if (!panel.classList.contains('hidden')) {
+    panel.classList.add('hidden');
+    return;
+  }
+  panel.classList.remove('hidden');
+  title.textContent = 'Loading pending IDs…';
+  tbody.innerHTML = '<tr><td colspan="3" class="dim pad">Loading…</td></tr>';
+  if (btn) btn.disabled = true;
+  try {
+    const r = await api('/api/bags/pending-ids');
+    if (!r.ok) throw new Error(r.error || 'fail');
+    const rows = r.rows || [];
+    title.textContent = 'Pending tracking IDs — ' +
+      Number(r.total || 0).toLocaleString('en-IN');
+    tbody.innerHTML = rows.map((o, i) => `<tr>
+      <td class="num dim">${i + 1}</td>
+      <td class="mono">${esc(o.tid)}</td>
+      <td class="mono dim">${esc(o.bag || '—')}</td>
+    </tr>`).join('') ||
+      '<tr><td colspan="3" class="dim pad">Koi pending ID nahi</td></tr>';
+    panel.dataset.ids = rows.map(o => o.tid).join('\n');
+  } catch (e) {
+    title.textContent = 'Load fail: ' + e.message;
+    tbody.innerHTML = '';
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function frPendingCopy() {
+  const panel = $('#frPendingPanel');
+  const ids = (panel && panel.dataset.ids) || '';
+  if (!ids) return;
+  const done = () => toast('Copied ' + ids.split('\n').length + ' tracking ID(s)', 'ok');
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(ids).then(done).catch(() => {
+      window.prompt('Copy karke paste karo:', ids);
+    });
+  } else {
+    window.prompt('Copy karke paste karo:', ids);
+  }
+}
+
 /* ⚠️ (17-Dec round-65) TMS GATE - saari TMS requests STOP/RESUME +
    live metrics (calls, errors, lane_busy, cache hits). */
 async function frTmsGateLoad() {
@@ -9370,6 +9421,15 @@ function init() {
   if (frRefresh) frRefresh.onclick = () => loadFetchReport();
   const frFetchBtn = $('#frFetchBtn');
   if (frFetchBtn) frFetchBtn.onclick = frFetchPending;
+  const frPend = $('#frPendingIds');
+  if (frPend) frPend.onclick = frPendingList;
+  const frPendCopy = $('#frPendingCopy');
+  if (frPendCopy) frPendCopy.onclick = frPendingCopy;
+  const frPendClose = $('#frPendingClose');
+  if (frPendClose) frPendClose.onclick = () => {
+    const p = $('#frPendingPanel');
+    if (p) p.classList.add('hidden');
+  };
   const frTmsGateBtn = $('#frTmsGateBtn');
   if (frTmsGateBtn) frTmsGateBtn.onclick = frTmsGateToggle;
   const frPerBag = $('#frPerBag');

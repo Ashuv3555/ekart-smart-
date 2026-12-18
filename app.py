@@ -2325,6 +2325,57 @@ def api_bags_fetch_pending():
                     "worker_ok": worker_ok})
 
 
+@app.route("/api/bags/pending-ids")
+def api_bags_pending_ids():
+    """(18-Dec round-72) PENDING tracking IDs ki LIST (click par dekho).
+
+    Fetch Live Report ke pending IDs - bag ID ke saath. Copy karke
+    Smart Search / bulk me paste bhi kar sakte hain.
+    """
+    err = _admin_only()
+    if err:
+        return err
+    try:
+        bags, _idx = store.bag_dataset()
+    except Exception as e:
+        return jsonify({"ok": False,
+                        "error": "%s: %s" % (type(e).__name__, e)}), 500
+    detail_ids = set()
+    try:
+        conn = sq.connect(sq.PII_FILE)
+        for r in conn.execute("SELECT shipment_id FROM detail"):
+            detail_ids.add(str(r[0] or "").strip())
+        try:
+            conn.close()
+        except Exception:
+            pass
+    except Exception:
+        detail_ids = set()
+    store_ids = {str(x or "").strip().upper() for x in sq.shipment_ids()}
+    ex_pfx, ex_p4 = store.excluded_prefixes(), store.excluded_pos4()
+
+    def _excl(t):
+        for p in ex_pfx:
+            if p and t.startswith(p):
+                return True
+        if len(t) >= 4 and t[3] in ex_p4:
+            return True
+        return False
+
+    rows, seen = [], set()
+    for b in (bags or []):
+        bid = str(b.get("bag_tracking_id") or "").strip()
+        for t in (b.get("shipment_ids") or []):
+            t = str(t or "").strip()
+            if not t or t in seen or _excl(t):
+                continue
+            seen.add(t)
+            if t in store_ids or t in detail_ids:
+                continue
+            rows.append({"tid": t, "bag": bid})
+    return jsonify({"ok": True, "total": len(rows), "rows": rows})
+
+
 @app.route("/api/bags/fetch-report")
 def api_bags_fetch_report():
     """(15-Dec round-44) LIVE REPORT - bag IDs scrap se aaye tracking IDs:
@@ -6744,7 +6795,18 @@ def api_app_submit():
               "busy": ops.STATUS_BUSY,
               "lead": ops.STATUS_LEAD,
               "cancelled": ops.STATUS_CANCELLED,
-              "rto": ops.STATUS_RTO}.get(outcome, ops.STATUS_CALLED)
+              "rto": ops.STATUS_RTO,
+              # ⚠️ (18-Dec round-71) USER BUG: "koi koi lead baar baar
+              #    repeat ho rahi hai" - ye outcomes status mapping me
+              #    nahi the -> default CALLED par jaate the -> lead
+              #    RETRY queue me rahati thi (repeat). Ab DIAL-BLOCKED
+              #    (not_delivered) - Blocked section me jayengi, outcome
+              #    call log me record rahega. Callback (Rescheduled)
+              #    callback-due hone par khud wapas aayegi (neeche).
+              "callback": ops.STATUS_NOT_DELIVERED,
+              "wrong_number": ops.STATUS_NOT_DELIVERED,
+              "not_interested": ops.STATUS_NOT_DELIVERED,
+              }.get(outcome, ops.STATUS_CALLED)
     terminal_err = _app_terminal_error(sid, status)
     if terminal_err:
         return terminal_err
@@ -6757,6 +6819,39 @@ def api_app_submit():
     ops.set_status(sid, status, outcome=outcome, by=u.get("mobile"),
                    name=u.get("name") or "", note=_txt(p.get("note")))
     ops.touch(u.get("mobile"), state="working", current_lead=sid)
+    # ⚠️ (18-Dec round-71) RESCHEDULED -> callback schedule karo.
+    #    due_at feedback text se parse hota hai ("Rescheduled to
+    #    18/12/2026 05:45 PM"). Parse fail ho to +1 din (IST).
+    #    Callback-due hone par lead fresh queue me KHUD wapas aayegi
+    #    (round-43 exception path) - pehle ye hota hi nahi tha isliye
+    #    rescheduled lead "called" ban ke baar-baar repeat hoti thi.
+    if outcome == "callback":
+        try:
+            from core import callbacks as _cb
+            import re as _re
+            _fb = _txt(p.get("feedback"))
+            _m = _re.search(
+                r"(\d{1,2})[/-](\d{1,2})[/-](\d{4})[ ,T]+"
+                r"(\d{1,2}):(\d{2})\s*(am|pm)?", _fb, _re.IGNORECASE)
+            due = ""
+            if _m:
+                _dd, _mm, _yy, _hh, _mi, _ap = _m.groups()
+                _h = int(_hh) % 12 + (12 if (_ap or "").lower() == "pm"
+                                      else 0)
+                due = "%s-%02d-%02d %02d:%02d" % (_yy, int(_mm), int(_dd),
+                                                  _h, int(_mi))
+            if not due:
+                _t = time.time() + 24 * 3600
+                _ist = time.gmtime(_t + 5 * 3600 + 30 * 60)
+                due = "%04d-%02d-%02d %02d:%02d" % (
+                    _ist.tm_year, _ist.tm_mon, _ist.tm_mday,
+                    _ist.tm_hour, _ist.tm_min)
+            _cb.add(sid, due_at=due, tc=u.get("mobile") or "",
+                    note=_fb[:200], by=u.get("mobile") or "tc")
+            actlog.note_event("callback", "scheduled from app",
+                              tracking_id=sid, due=due)
+        except Exception:
+            pass
 
     # delivered hua to pincode-wise DP assignment + bridge numbers
     # ⚠️ (10-Dec) pincode change check bhi har status change par chalta hai
