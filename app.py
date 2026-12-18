@@ -7418,7 +7418,47 @@ def api_auto_assign():
                                use_pincode=p.get("use_pincode", True))
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
-    return jsonify(r)
+    # ⚠️ (18-Dec round-75) USER RULE: "ek button - TC + DP distribute +
+    #    VPN ON ho to bridge numbers BHI automatic, late na ho" -
+    #    bridges BACKGROUND job me bante hain (har staff ka APNE number
+    #    se - round-62/67 rule), button turant response deta hai.
+    bridges = {"started": False, "vpn": None}
+    try:
+        bridges["vpn"] = bool(tms.vpn_ready())
+    except Exception:
+        bridges["vpn"] = None
+    if bridges["vpn"] is True:
+        def _bwork(progress):
+            made = {"tc": 0, "dp": 0}
+            a2 = leads.assignments() or {}
+            for _side in ("tc", "dp"):
+                by_staff = {}
+                for _sid, _rec in a2.items():
+                    _m = str((_rec or {}).get(_side) or "")
+                    if _m:
+                        by_staff.setdefault(_m, []).append(_sid)
+                for _mob, _sids in by_staff.items():
+                    _bm = tms.bridge_many(_sids[:500], phone=_mob,
+                                          timeout=90, workers=3,
+                                          owner="autoassign-bridge-%s" % _side)
+                    _good = {s: rc for s, rc in (_bm or {}).items()
+                             if rc.get("bridge")}
+                    if _good:
+                        advance.set_bridges(_side, _mob, _good)
+                        try:
+                            ingest.merge_bridge(_good, store.DATA_DIR)
+                        except Exception:
+                            pass
+                        made[_side] += len(_good)
+            return made
+        try:
+            _jid = jobs.start(_bwork, kind="autoassign-bridges",
+                              meta={"total": len(rows)})
+            bridges["started"] = True
+            bridges["job_id"] = _jid
+        except Exception as e:
+            bridges["error"] = str(e)[:120]
+    return jsonify(dict(r, bridges=bridges))
 
 
 @app.route("/api/sheet-sync", methods=["POST"])

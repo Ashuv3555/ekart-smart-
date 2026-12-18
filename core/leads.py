@@ -1041,6 +1041,42 @@ def auto_assign(shipment_rows, by="admin", use_pincode=True):
         blocked_by[_k] = blocked_by.get(_k, 0) + 1
     no_pincode_dp = 0
     no_bridge = 0
+    # ⚠️ (18-Dec round-75) SPEED FIX: bridge.json ko LOOP ke bahar EK
+    #    baar padho. Pehle har shipment par file read + JSON parse hota
+    #    tha (2000 shipments = 2000 reads) -> auto-assign dheema.
+    _bridges_cache = {}
+    try:
+        from core import ingest as _ing75
+        from core import store as _st75
+        _bridges_cache = _ing75.read_bridge(_st75.DATA_DIR) or {}
+    except Exception:
+        _bridges_cache = {}
+    # ⚠️ (18-Dec round-75) USER RULE: "aryan ki leads pehle hain toh
+    #    uske pincode wise EQUALLY pehle aaye SAB telecallers par" -
+    #    round-robin ko CALLING SEQUENCE me chalao (DP route order ->
+    #    usi DP ka area pincode sequence). Isse har TC ki queue
+    #    sequence ke saath interleaved hoti hai - sab milke pehle
+    #    aryan ke calls khatam karenge, fir bhupender ke.
+    try:
+        from core import dpareas as _dpa75
+        _route75 = {m: i for i, m in enumerate(_dpa75.dp_order())}
+        _pseq75 = {}
+        for _m75, _ar75 in (_dpa75.area_map() or {}).items():
+            _sq75 = {}
+            for _i75, _p75 in enumerate((_ar75 or {}).get("pincodes") or []):
+                _sq75.setdefault(str(_p75).strip(), _i75)
+            _pseq75[_m75] = _sq75
+
+        def _seq75_key(r):
+            _pin = str(r.get("delivery_pincode") or "").strip()
+            _rec75 = pinmap.get(_pin) or {}
+            _dp75 = _norm_mobile(_rec75.get("mobile") or "")
+            return (_route75.get(_dp75, 9999),
+                    _pseq75.get(_dp75, {}).get(_pin, 9999),
+                    str(r.get("shipment_id") or ""))
+        rows.sort(key=_seq75_key)
+    except Exception:
+        pass
     # ⚠️ EK hi file write (pehle har shipment par assign() -> 1,400+
     #    file writes = web request timeout). Audit bhi ek hi event me.
     # ⚠️ (09-Dec) poora read-modify-write `_ASSIGN_LOCK` ke andar -
