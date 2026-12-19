@@ -1303,10 +1303,22 @@ def sync_shipments_to_sheet(tab="shipments"):
     try:
         ws = sh.worksheet(tab)
     except Exception:
-        pass
+        ws = None
     
     if ws is None:
-        # Tab nahi mila -> banao (agar pehle se hai toh add_worksheet fail karega)
+        # Tab case-sensitivity ya kisi aur reason se nahi mila ->
+        # sab worksheets ki list nikalo aur case-insensitive match dhoondo
+        try:
+            all_worksheets = sh.worksheets()
+            for w in all_worksheets:
+                if str(w.title).strip().lower() == str(tab).strip().lower():
+                    ws = w
+                    break
+        except Exception:
+            pass
+    
+    if ws is None:
+        # Tab abhi bhi nahi mila -> naya banane ki koshish
         try:
             ws = sh.add_worksheet(title=tab, rows="1000", cols="10")
             ws.append_row(["TrackingID", "Status", "DeliveryHub",
@@ -1314,9 +1326,17 @@ def sync_shipments_to_sheet(tab="shipments"):
                            "LatestUpdateTime"],
                           value_input_option="USER_ENTERED")
         except Exception as e:
-            # Agar sheet pehle se exist karti hai toh usse milao
+            # Agar sheet pehle se exist karti hai (case mismatch) -> dobara dhoondo
             try:
-                ws = sh.worksheet(tab)
+                all_worksheets = sh.worksheets()
+                for w in all_worksheets:
+                    if str(w.title).strip().lower() == str(tab).strip().lower():
+                        ws = w
+                        break
+                if ws is None:
+                    return {"ok": False,
+                            "error": f"Worksheet not found and create fail: {str(e)[:160]}",
+                            "sheet": tab, "tab": tab}
             except Exception:
                 return {"ok": False,
                         "error": f"Worksheet not found and create fail: {str(e)[:160]}",
