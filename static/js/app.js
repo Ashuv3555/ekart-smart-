@@ -9431,6 +9431,35 @@ function init() {
   if (lblAllBridge) lblAllBridge.onclick = () => brRunAllDps('assigned');
   const dashAllBridge = $('#dashAllBridgeBtn');
   if (dashAllBridge) dashAllBridge.onclick = () => brRunAllDps('assigned');
+  /* ⚠️ (19-Dec round-79) SAB staff (TC + DP) ke bridges - ek button.
+     Background job - har staff ka APNA number (route: advance). */
+  const dashAllBoth = $('#dashAllBridgesBothBtn');
+  if (dashAllBoth) dashAllBoth.onclick = async () => {
+    const msg = $('#dashDpMsg');
+    if (dashAllBoth.disabled) return;
+    dashAllBoth.disabled = true;
+    const old = dashAllBoth.textContent;
+    dashAllBoth.textContent = 'Starting…';
+    try {
+      const r = await api('/api/bridges/all', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({})
+      });
+      if (!r.ok) throw new Error(r.error || 'start fail');
+      if (msg) {
+        msg.className = 'msg ok show';
+        msg.textContent = 'Started — sab staff (TC + DP) ke bridges ' +
+          'background me ban rahe hain (har staff ka apna number).';
+      }
+      toast('Bridges job started (TC + DP)', 'ok');
+    } catch (e) {
+      if (msg) { msg.className = 'msg bad show'; msg.textContent = e.message; }
+      toast('Fail: ' + e.message, 'bad');
+    } finally {
+      dashAllBoth.disabled = false;
+      dashAllBoth.textContent = old;
+    }
+  };
     const frRefresh = $('#frRefresh');
   if (frRefresh) frRefresh.onclick = () => loadFetchReport();
   const frFetchBtn = $('#frFetchBtn');

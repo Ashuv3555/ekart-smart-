@@ -7399,6 +7399,67 @@ def api_assignment_audit():
     return jsonify(aud)
 
 
+def _start_bridges_job():
+    """(19-Dec round-79) SAB active staff ke assigned orders ke bridges
+    BACKGROUND job me - har staff ka APNA number (tc/dp dono).
+    VPN off ho to started=False (koi call hang nahi hoti)."""
+    bridges = {"started": False, "vpn": None}
+    try:
+        bridges["vpn"] = bool(tms.vpn_ready())
+    except Exception:
+        bridges["vpn"] = None
+    if bridges["vpn"] is not True:
+        bridges["error"] = ("worker VPN OFF - bridge nahi ban sakte. "
+                            "VPN ON karke dobara try karo.")
+        return bridges
+
+    def _bwork(progress):
+        made = {"tc": 0, "dp": 0}
+        a2 = leads.assignments() or {}
+        for _side in ("tc", "dp"):
+            by_staff = {}
+            for _sid, _rec in a2.items():
+                _m = str((_rec or {}).get(_side) or "")
+                if _m:
+                    by_staff.setdefault(_m, []).append(_sid)
+            for _mob, _sids in by_staff.items():
+                _bm = tms.bridge_many(_sids[:500], phone=_mob,
+                                      timeout=90, workers=3,
+                                      owner="autoassign-bridge-%s" % _side)
+                _good = {s: rc for s, rc in (_bm or {}).items()
+                         if rc.get("bridge")}
+                if _good:
+                    advance.set_bridges(_side, _mob, _good)
+                    try:
+                        ingest.merge_bridge(_good, store.DATA_DIR)
+                    except Exception:
+                        pass
+                    made[_side] += len(_good)
+        return made
+
+    try:
+        _jid = jobs.start(_bwork, kind="autoassign-bridges",
+                          meta={"mode": "all-staff"})
+        bridges["started"] = True
+        bridges["job_id"] = _jid
+    except Exception as e:
+        bridges["error"] = str(e)[:120]
+    return bridges
+
+
+@app.route("/api/bridges/all", methods=["POST"])
+def api_bridges_all():
+    """(19-Dec round-79) DASHBOARD BUTTON - sab active staff (TC + DP)
+    ke assigned orders ke bridges, har staff ke APNE number se."""
+    err = _admin_only()
+    if err:
+        return err
+    bridges = _start_bridges_job()
+    code = 200 if bridges.get("started") else 503
+    return jsonify({"ok": bool(bridges.get("started")),
+                    **bridges}), code
+
+
 @app.route("/api/auto-assign", methods=["POST"])
 def api_auto_assign():
     store.load()
@@ -7427,37 +7488,7 @@ def api_auto_assign():
         bridges["vpn"] = bool(tms.vpn_ready())
     except Exception:
         bridges["vpn"] = None
-    if bridges["vpn"] is True:
-        def _bwork(progress):
-            made = {"tc": 0, "dp": 0}
-            a2 = leads.assignments() or {}
-            for _side in ("tc", "dp"):
-                by_staff = {}
-                for _sid, _rec in a2.items():
-                    _m = str((_rec or {}).get(_side) or "")
-                    if _m:
-                        by_staff.setdefault(_m, []).append(_sid)
-                for _mob, _sids in by_staff.items():
-                    _bm = tms.bridge_many(_sids[:500], phone=_mob,
-                                          timeout=90, workers=3,
-                                          owner="autoassign-bridge-%s" % _side)
-                    _good = {s: rc for s, rc in (_bm or {}).items()
-                             if rc.get("bridge")}
-                    if _good:
-                        advance.set_bridges(_side, _mob, _good)
-                        try:
-                            ingest.merge_bridge(_good, store.DATA_DIR)
-                        except Exception:
-                            pass
-                        made[_side] += len(_good)
-            return made
-        try:
-            _jid = jobs.start(_bwork, kind="autoassign-bridges",
-                              meta={"total": len(rows)})
-            bridges["started"] = True
-            bridges["job_id"] = _jid
-        except Exception as e:
-            bridges["error"] = str(e)[:120]
+    bridges.update(_start_bridges_job())
     return jsonify(dict(r, bridges=bridges))
 
 
