@@ -966,7 +966,7 @@ async function syncShipmentsToSheet() {
     const r = await api('/api/sheet-sync-shipments', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ tab: 'Shipment' })
+      body: JSON.stringify({ tab: 'shipments' })
     });
     if (r.ok === false) {
       throw new Error(r.error || 'Sheet sync failed');

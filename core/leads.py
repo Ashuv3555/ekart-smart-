@@ -1283,7 +1283,7 @@ def sync_to_sheet(ids=None, create_rows=True, detail_lookup=None):
 #   A = TrackingID, B = Status, C = DeliveryHub, D = DeliveryPincode,
 #   E = COD, F = BagID, G = LatestUpdateTime
 # Agar "Shipment" tab nahi hai toh khud bana deta hai.
-def sync_shipments_to_sheet(tab="Shipment"):
+def sync_shipments_to_sheet(tab="shipments"):
     """Shipments ko Google Sheet ke specified tab mein sync karo."""
     from gspread.cell import Cell
     sh = _sheet()

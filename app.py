@@ -7699,7 +7699,7 @@ def api_sheet_sync():
 def api_sheet_sync_shipments():
     """Shipments ko Google Sheet ke "Shipment" tab mein sync karo."""
     p = request.get_json(silent=True) or {}
-    tab = str(p.get("tab") or "Shipment").strip()
+    tab = str(p.get("tab") or "shipments").strip()
     try:
         r = leads.sync_shipments_to_sheet(tab=tab)
     except Exception as e:
