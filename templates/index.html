@@ -716,6 +716,11 @@
             <input type="checkbox" id="shShowHidden" style="width:auto">
             Show excluded too
           </label>
+          <button class="btn sm primary" id="sheetSyncShipBtn"
+                  title="Current shipments ko Google Sheet 'Shipment' tab mein push karo">
+            📊 Push to Sheet
+          </button>
+          <span class="hint" id="sheetSyncShipMsg"></span>
           <span class="hint" id="shExclInfo">—</span>
         </div>
 
@@ -1696,8 +1701,7 @@
           <button class="btn ghost sm" data-rep="calls">Call log</button>
           <button class="btn ghost sm" data-rep="summary">Call count per lead</button>
           <button class="btn ghost sm" data-rep="confirmed">Confirmed orders</button>
-          <button class="btn ghost sm" data-rep="delivered">Delivered list</button>
-          <button class="btn ghost sm" data-rep="cancelled">Cancelled orders</button>
+          <button class="btn sm primary" data-rep="delcancelled">Delivery + Cancelled</button>
           <button class="btn ghost sm" data-rep="changes">Team changes</button>
           <input id="repSearch" class="sel" style="max-width:240px"
                  placeholder="Search report…">
@@ -1707,7 +1711,7 @@
             <option value="100">100 / page</option>
             <option value="200">200 / page</option>
           </select>
-          <a class="btn ghost sm" id="repExport" href="/api/calls">Export JSON ↓</a>
+          <a class="btn sm" id="repExport" href="/api/reports/delcancelled?format=csv">Export CSV ↓</a>
         </div>
         <div class="card" style="padding:11px 14px;margin-bottom:14px;
              display:flex;gap:8px;align-items:center;flex-wrap:wrap">

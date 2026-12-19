@@ -953,6 +953,39 @@ async function loadShipments() {
   }
 }
 
+/* ── MANUAL SHEET SYNC FOR SHIPMENTS ────────────────────────────────────── */
+async function syncShipmentsToSheet() {
+  const btn = $('#sheetSyncShipBtn');
+  const msg = $('#sheetSyncShipMsg');
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '⏳ Pushing…';
+  msg.textContent = '';
+  msg.className = 'hint';
+  try {
+    const r = await api('/api/sheet-sync-shipments', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tab: 'Shipment' })
+    });
+    if (r.ok === false) {
+      throw new Error(r.error || 'Sheet sync failed');
+    }
+    msg.className = 'msg ok show';
+    msg.textContent = `✓ ${r.added || 0} naya shipment Google Sheet "Shipment" tab mein push hua.`;
+    // Reload shipments tab to refresh counts
+    loadShipments();
+  } catch (e) {
+    msg.className = 'msg bad show';
+    msg.textContent = '✗ Fail: ' + e.message;
+    console.error('Sheet sync error:', e);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+    setTimeout(() => { msg.textContent = ''; }, 8000);
+  }
+}
+
 function fullRowHtml(s) {
   return `<tr class="${rowClass(s)}" data-sid="${esc(s.shipment_id)}">
     <td class="sel"><input type="checkbox" class="ls-row" data-lskey="shipments"
@@ -8612,6 +8645,9 @@ function init() {
 
   /* ── GENERIC LISTS: pagination + filter + delete ── */
   lsInit('shipments', loadShipments, 'shipments');
+  // ── Manual sheet sync button for Shipments tab ──
+  const sheetSyncShipBtn = $('#sheetSyncShipBtn');
+  if (sheetSyncShipBtn) sheetSyncShipBtn.onclick = syncShipmentsToSheet;
   lsInit('bags', loadBags, 'bags');
   // ⚠️ (14-Dec round-34) BAGS sort - ascending / descending (user rule)
   const bagSortSel = $('#bagSortSel');
