@@ -783,6 +783,17 @@ def clear_status_bulk(ids, by="", note="", admin=True, force=False,
                 except Exception:
                     pod_reopened = False
             existed = m.pop(sid, None) is not None
+            # ⚠️ (19-Dec round-87) status clear करने के साथ calls भी हटाएं
+            # ताकि reopen के बाद lead fresh queue में वापस आ सके
+            try:
+                from core import store as _store_mod
+                cm_path = _store_mod.PRIVATE_DIR + "/calls.json"
+                cm_data = _read(cm_path, {}) if __import__("os").path.exists(cm_path) else {}
+                if sid in cm_data:
+                    del cm_data[sid]
+                    _write(cm_path, cm_data)
+            except Exception:
+                pass
             _history_append(data, sid, _status_event(
                 act, sid, old, "", "", by, "", note,
                 role=actor_role or ("admin" if admin else
