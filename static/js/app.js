@@ -3258,7 +3258,6 @@ function renderSearchResults(d) {
 /* ── HEALTH ── */
 /* ── QUEUES (background queue manager) ───────────────────────────────── */
 let Q_TIMER = null;
-let SHIP_TIMER = null;
 
 function qChip(st) {
   const s = String(st || '').toLowerCase();
@@ -3361,11 +3360,6 @@ async function loadQueues() {
 function qPolling(on) {
   if (Q_TIMER) { clearInterval(Q_TIMER); Q_TIMER = null; }
   if (on) Q_TIMER = setInterval(loadQueues, 5000);
-}
-
-function shipPolling(on) {
-  if (SHIP_TIMER) { clearInterval(SHIP_TIMER); SHIP_TIMER = null; }
-  if (on) SHIP_TIMER = setInterval(loadShipments, 30000);
 }
 
 async function loadHealth() {
@@ -5168,23 +5162,36 @@ const REP_TABS = {
       ['item', 'Item', 'wrap'],
     ],
   },
-  delcancelled: {
-    url: '/api/reports/delcancelled',
+  delivered: {
+    url: '/api/delivered',
     action: true,
     cols: [
       ['tracking_id', 'Tracking ID', 'mono'],
-      ['status', 'Status', ''],
+      ['status', 'Our status', ''],
       ['source', 'Marked by', ''],
       ['marked_by_name', 'Who', ''],
       ['at', 'When', ''],
-      ['pincode', 'Pincode', 'mono'],
-      ['hub', 'Hub', ''],
       ['calls', 'Calls', 'num'],
       ['feedback', 'Feedback', 'wrap'],
+      ['hub', 'Hub', ''],
       ['item', 'Item', 'wrap'],
     ],
   },
-
+  cancelled: {
+    url: '/api/cancelled',
+    action: true,
+    cols: [
+      ['tracking_id', 'Tracking ID', 'mono'],
+      ['status', 'Our status', ''],
+      ['cancelled_by_name', 'Cancelled by', ''],
+      ['cancelled_by', 'Mobile', 'mono'],
+      ['at', 'When', ''],
+      ['note', 'Note', 'wrap'],
+      ['feedback', 'Feedback', 'wrap'],
+      ['calls', 'Calls', 'num'],
+      ['hub', 'Hub', ''],
+    ],
+  },
   // ── TEAM CHANGES (TC + DP ke updates + admin ke edits) ────────────────
   changes: {
     url: '/api/team-changes',
@@ -5339,18 +5346,16 @@ function repReload() {
   loadReports(REP_TAB);
 }
 
-async function repSetStatus(ids, note, status = null, force = false) {
+async function repSetStatus(ids, note) {
   const list = (ids || []).filter(x => x);
   if (!list.length) { toast('Pehle lead(s) choose karo', 'bad'); return false; }
-  const st = status || (($('#repStatusSel') || {}).value || '').trim();
+  const st = (($('#repStatusSel') || {}).value || '').trim();
   if (!st) { toast('Pehle status choose karo', 'bad'); return false; }
   const lbl = REP_STATUS_LABEL[st] || st;
   // ⚠️ (12-Dec round-25) FORCE - delivered/cancelled lead ko bhi
   //    "NEW / Blank" (change to fresh) kholne ke liye. Server par POD
   //    record bhi 'reopened' ho jata hai (COD settlement se hat jata hai).
-  if (!force) {
-    force = !!((($('#repStatusForce') || {}).checked));
-  }
+  const force = !!((($('#repStatusForce') || {}).checked));
   let ask = `${list.length} lead(s) ka status "${lbl}" kar dein?\n\n` +
     `(Ye hamara status hai - TMS ka delivery/cancellation status alag hai.)`;
   if (st === 'blank') {
@@ -5534,20 +5539,23 @@ async function loadReports(tab) {
         }
         return `<td class="${cls}">${esc(out == null || out === '' ? '—' : out)}</td>`;
       }).join('')}${(withAction && row.tracking_id)
-        ? `<td>${(REP_TAB === 'changes' && /status/.test(row.kind || ''))`
-            ? `<button class="btn sm ghost" data-rep-undo="${esc(row.tracking_id)}"`
-                 title="Is lead ka last status change revert karo">Undo</button>` : ''}`              <button class="btn sm ghost" data-rep-set="${esc(row.tracking_id)}"
-               title="Is lead ka status change karo">Change</button>              ${REP_TAB === 'delcancelled' &&
-                (row.status === 'DELIVERED' || row.status === 'CANCELLED')                ? `<button class="btn sm ghost" data-rep-fresh="${esc(row.tracking_id)}"`                 title="Status hatakar dobara Calling queue me lao">Change to Fresh</button>` : ''}</td>` : ''}</tr>`).join('') ||
-                 title="Status hatakar dobara Calling queue me lao">Change to Fresh</button>` : ''}</td>` : ''}</tr>`).join('') ||
+        ? `<td>${(REP_TAB === 'changes' && /status/.test(row.kind || ''))
+            ? `<button class="btn sm ghost" data-rep-undo="${esc(row.tracking_id)}"
                  title="Is lead ka last status change revert karo">Undo</button>` : ''}
-              <button class="btn sm ghost" data-rep-set="${esc(row.tracking_id)}"
-               title="Is lead ka status change karo">Change</button>
-              ${REP_TAB === 'delcancelled' &&
-                (row.status === 'DELIVERED' || row.status === 'CANCELLED')
-                ? `<button class="btn sm ghost" data-rep-fresh="${esc(row.tracking_id)}"`
-                 title="Status hatakar dobara Calling queue me lao">Change to Fresh</button>` : ''}</td>` : ''}</tr>`).join('') ||
-                (row.status === 'DELIVERED' || row.status === 'CANCELLED')                ? `<button class="btn sm ghost" data-rep-fresh="${esc(row.tracking_id)}"`                 title="Status hatakar dobara Calling queue me lao">Change to Fresh</button>` : ''}</td>` : ''}</tr>`).join('') ||
+             <button class="btn sm ghost" data-rep-set="${esc(row.tracking_id)}"
+             title="Is lead ka status change karo">Change</button></td>` : ''}</tr>`).join('') ||
+      '<tr><td colspan="10" class="dim pad">No data</td></tr>';
+    lsSetIds('reports', rows.map(x => x.tracking_id).filter(Boolean));
+    lsWireChecks('reports');
+    lsPager('reports', r);
+    // ── sortable column headers (ascending / descending) ────────────────
+    $$('#repHead th[data-sort]').forEach(th => th.onclick = () => {
+      const k = th.dataset.sort;
+      if (REP_FILTERS.sort === k) {
+        REP_FILTERS.dir = REP_FILTERS.dir === 'asc' ? 'desc' : 'asc';
+      } else {
+        REP_FILTERS.sort = k;
+        REP_FILTERS.dir = 'asc';
       }
       repReload();
     });
@@ -5573,10 +5581,6 @@ async function loadReports(tab) {
     $$('#repTbl tbody button[data-rep-set]').forEach(b => b.onclick = ev => {
       ev.stopPropagation();
       repSetStatus([b.dataset.repSet]);
-    });
-    $$('#repTbl tbody button[data-rep-fresh]').forEach(b => b.onclick = ev => {
-      ev.stopPropagation();
-      repSetStatus([b.dataset.repFresh], 'blank', true);
     });
     $$('#repTbl tbody button[data-rep-undo]').forEach(b => b.onclick = ev => {
       ev.stopPropagation();
@@ -8544,8 +8548,7 @@ function showView(v) {
   if (v === 'exclusions') loadExclusions();
   qPolling(v === 'queues');
   if (v === 'admin') loadAdmin();
-  if (v === 'shipments') { loadShipments(); shipPolling(true); }
-  else { shipPolling(false); }
+  if (v === 'shipments') loadShipments();
   if (v === 'search') checkVpn();
 }
 
