@@ -6539,15 +6539,22 @@ def api_app_update_remove():
 def _tc_lead_is_fresh(row, sm):
     """Lead calling queue me wapas aa sakti hai?
 
-    Normal rule: status set hone ke baad lead ek hi baar dikhti hai.
-    Retry rule (11-Dec): ``lead`` / ``busy`` / ``not_delivered`` par Wahi
-    lead dobara call queue me aati hai jab tak team use cancel / deliver
-    nahi karti ya shipment exclusion apply nahi hoti. Callback-due lead
-    hamesha retryable hai.
+    ⚠️ (19-Dec round-81) USER RULE: "jis lead ka status submit hua hai
+    vo fir se nahi aani chahiye - new fresh lead aani chahiye" -
+    jis lead par EK BHI call ho chuki hai (calls > 0, chahe status
+    called/busy/pending kuch bhi ho) wo FRESH queue me NAHI aayegi.
+    Sirf BILKUL untouched leads (0 calls, koi status nahi) fresh hain.
+    Callback-due lead phir bhi pehle dikhegi (scheduled follow-up).
     """
     if row.get("callback_due"):
         return True
     sid = row.get("tracking_id") or ""
+    # ⚠️ ek bhi call ho gayi -> repeat nahi (user rule round-81)
+    try:
+        if int(row.get("calls") or 0) > 0:
+            return False
+    except Exception:
+        pass
     stt = (sm.get(sid) or {}).get("status") or ""
     return (not stt) or stt in ops.RETRY_STATUSES
 
