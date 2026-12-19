@@ -7460,6 +7460,67 @@ def api_bridges_all():
                     **bridges}), code
 
 
+@app.route("/api/bridges/delete", methods=["POST"])
+def api_bridges_delete():
+    """(19-Dec round-80) Bridge DELETE - single ya bulk (kisi bhi staff ka).
+
+    Body: {"mobiles": ["999...", ...]} ya {"mobile": "999..."}
+    Har staff ka:
+      * bridge_sides record (tc/dp) HAT jata hai
+      * uske assigned orders ke per-shipment bridge records bhi hate hain
+    -> 5-min auto system record missing dekh kar USKE apne number se
+       dobara bana dega (delete = fresh start).
+    """
+    err = _admin_only()
+    if err:
+        return err
+    p = request.get_json(silent=True) or {}
+    mobs = p.get("mobiles") or ([p.get("mobile")] if p.get("mobile") else [])
+    mobs = [str(m or "").strip() for m in (mobs or []) if str(m or "").strip()]
+    if not mobs:
+        return jsonify({"ok": False,
+                        "error": "mobile(s) required"}), 400
+    mem = {str(m.get("mobile") or ""): m for m in (leads.team() or [])}
+    a = leads.assignments() or {}
+    removed, sids_by_mob = {}, {}
+    for m in mobs:
+        role = (mem.get(m) or {}).get("role") or "dp"
+        side = "tc" if role in ("tc", "both") else "dp"
+        sids = [sid for sid, rec in a.items()
+                if str((rec or {}).get(side) or "") == m]
+        sids_by_mob[m] = sids
+        try:
+            rr = advance.remove_bridge(m)
+            removed[m] = {"removed": rr.get("removed"),
+                          "orders": len(sids)}
+        except Exception as e:
+            removed[m] = "ERR %s" % str(e)[:80]
+    # per-shipment bridge.json se bhi HATao (auto re-fetch saaf ho kar
+    # uske apne number se ho)
+    per_removed = 0
+    try:
+        from core import ingest as _ing
+        import os as _os
+        _p = _os.path.join(_ing.paths.PRIVATE_DIR, "bridge.json")
+        with _ing._write_lock, _ing._FileLock(_p):
+            _cur = _ing._read_strict(_p)
+            if _cur is not None:
+                old = (_cur or {}).get("bridge") or {}
+                for m in mobs:
+                    for sid in sids_by_mob.get(m) or []:
+                        if old.pop(sid, None) is not None:
+                            per_removed += 1
+                _ing._write_json(_p, {"updated": _ing.isttime.stamp(),
+                                      "count": len(old), "bridge": old},
+                                 indent=1)
+    except Exception as e:
+        per_removed = "ERR %s" % str(e)[:80]
+    actlog.note_event("bridge", "deleted by admin",
+                      staff=len(mobs), per_removed=per_removed)
+    return jsonify({"ok": True, "removed": removed,
+                    "per_shipment_removed": per_removed})
+
+
 @app.route("/api/auto-assign", methods=["POST"])
 def api_auto_assign():
     store.load()

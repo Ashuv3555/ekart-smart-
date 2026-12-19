@@ -4295,6 +4295,8 @@ async function loadTeamSection() {
    hain + bridge number bana hai ya nahi" - dono sides (TC + DP) ek
    jagah. Data: /api/bridge/dp-list?side=tc|dp (assigned count +
    aaj ka bridge + expiry). */
+let _TB_LAST = {tc: [], dp: []};
+
 async function loadTeamBridges() {
   const msg = $('#teamBridgeMsg');
   const fetchSide = async (side) => {
@@ -4326,19 +4328,65 @@ async function loadTeamBridges() {
       <td>${Number(r.assigned || 0) > 0
         ? `<button class="btn sm ghost" data-tborders="${esc(r.mobile)}"
            data-tbside="${esc(side)}">Orders dekho</button>`
-        : ''}</td>
+        : ''}<button class="btn sm ghost" data-tbdel="${esc(r.mobile)}"
+          title="Iska bridge record DELETE (5 min me apne number se auto ban jayega)">🗑</button></td>
     </tr>`).join('') ||
       `<tr><td colspan="6" class="dim pad">Koi ${esc(roleLabel)} nahi</td></tr>`;
     $$(tblSel + ' button[data-tborders]').forEach(b => b.onclick =
       () => tbToggleOrders(b));
+    $$(tblSel + ' button[data-tbdel]').forEach(b => b.onclick =
+      () => tbDeleteBridge(b.dataset.tbdel));
   };
   try {
     const [tc, dp] = await Promise.all([fetchSide('tc'), fetchSide('dp')]);
+    _TB_LAST = {tc: tc, dp: dp};
     fill('#teamBridgeTcTbl', tc, 'telecaller', 'tc');
     fill('#teamBridgeDpTbl', dp, 'delivery boy', 'dp');
     if (msg) msg.textContent = '';
   } catch (e) {
     if (msg) msg.textContent = 'Load fail: ' + e.message;
+  }
+}
+
+/* ⚠️ (19-Dec round-80) Bridge DELETE - single staff ka record hatao
+   (5-min auto system uske apne number se dobara bana dega). */
+async function tbDeleteBridge(mob) {
+  if (!mob) return;
+  if (!confirm(`${mob} ka bridge record DELETE kar dein?\n\n` +
+    `Delete hone ke 5 min ke andar uska bridge USKE apne number se ` +
+    `dobara ban jayega (VPN ON hona chahiye).`)) return;
+  try {
+    const r = await api('/api/bridges/delete', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({mobiles: [mob]})
+    });
+    if (!r.ok) throw new Error(r.error || 'fail');
+    toast(`${mob} ka bridge delete - auto system dobara banayega`, 'ok');
+    loadTeamBridges();
+  } catch (e) {
+    toast('Delete fail: ' + e.message, 'bad');
+  }
+}
+
+/* BULK: sab active staff ke bridges delete (fresh start). */
+async function tbDeleteAllBridges() {
+  const mobs = [];
+  ((_TB_LAST && _TB_LAST.tc) || []).forEach(r => mobs.push(r.mobile));
+  ((_TB_LAST && _TB_LAST.dp) || []).forEach(r => mobs.push(r.mobile));
+  if (!mobs.length) { toast('Koi staff nahi mila', 'bad'); return; }
+  if (!confirm(`${mobs.length} staff ke SARE bridge records delete ` +
+    `kar dein?\n\n5 min ke andar sabke bridges unke apne numbers se ` +
+    `dobara ban jayenge (VPN ON zaroori).`)) return;
+  try {
+    const r = await api('/api/bridges/delete', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({mobiles: mobs})
+    });
+    if (!r.ok) throw new Error(r.error || 'fail');
+    toast('Sare bridge records deleted - auto re-fetch hoga', 'ok');
+    loadTeamBridges();
+  } catch (e) {
+    toast('Fail: ' + e.message, 'bad');
   }
 }
 
@@ -10056,6 +10104,8 @@ async function stockGateCleanup() {
   if (tcb1) tcb1.onclick = loadTeamCache;
   const tbr = $('#teamBridgeRefresh');
   if (tbr) tbr.onclick = loadTeamBridges;
+  const tbdelall = $('#teamBridgeDelAll');
+  if (tbdelall) tbdelall.onclick = tbDeleteAllBridges;
   const tbc = $('#teamOrdersClose');
   if (tbc) tbc.onclick = () => {
     const p = $('#teamOrdersPanel');

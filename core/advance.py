@@ -2222,6 +2222,26 @@ DELIVERED_STATES = ("delivered", "confirmed", "succeeded", "delivery_confirmed")
 RETRY_ASSIGN_STATES = ("lead", "pending", "busy", "not_delivered", "blank")
 
 
+def remove_bridge(mobile):
+    """(19-Dec round-80) Staff ka bridge record DELETE (admin action).
+
+    Dono sides (tc + dp) se hata deta hai. 5-min auto system record
+    missing dekh kar USKE apne number se dobara bana dega.
+    """
+    mob = str(mobile or "").strip()
+    if not mob:
+        return {"ok": False, "error": "mobile required"}
+    with _lock:
+        d = bridge_sides()
+        n = 0
+        for side in SIDES:
+            if ((d.get(side) or {}).pop(mob, None) is not None):
+                n += 1
+        d["updated"] = _stamp()
+        _write(BRIDGE_FILE, d)
+    return {"ok": True, "removed": n}
+
+
 def auto_bridges_if_needed(max_staff=2, cap=300):
     """(18-Dec round-78) AUTOMATIC daily bridges - हर active staff के
     अपने number से, उसके assigned orders के लिए.
