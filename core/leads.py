@@ -1279,15 +1279,21 @@ def sync_to_sheet(ids=None, create_rows=True, detail_lookup=None):
 
 # ── SHIPMENT SYNC TO GOOGLE SHEET "shipments" TAB ───────────────────────────
 # Naye + current shipments Google Sheet ke "shipments" tab mein automatic
-# jaate hain. Columns:
-#   A = TrackingID, B = Status, C = DeliveryHub, D = DeliveryPincode,
-#   E = COD, F = BagID, G = LatestUpdateTime
+# jaate hain. Har tracking ID ka FULL data shamil hota hai.
+#
+# Columns (15+):
+#   A = TrackingID, B = Status, C = StatusGroup, D = DeliveryHub,
+#   E = CurrentHub, F = DeliveryPincode, G = COD, H = BagID,
+#   I = BagStatus, J = ItemsCount, K = ItemNames, L = OrderIDs,
+#   M = Attempts, N = PromiseDate, O = PromiseMet, P = DaysInTransit,
+#   Q = TierType, R = ShipmentType, S = LatestUpdateTime
+#
 # Agar "shipments" tab nahi hai toh khud bana deta hai.
 # ⚠️ Google Sheet READ API 08-Dec se globally down hai - WRITE (append)
 # abhi kaam kar sakta hai. Isliye READ fail hone par bhi append try kiya
 # jata hai (duplicate check skip ho sakta hai).
 def sync_shipments_to_sheet(tab="shipments"):
-    """Shipments ko Google Sheet ke specified tab mein sync karo."""
+    """Shipments ko Google Sheet ke specified tab mein sync karo - FULL data."""
     from gspread.cell import Cell
     
     # 1) Sheet handle lo (READ operation - fail ho sakta hai)
@@ -1320,11 +1326,14 @@ def sync_shipments_to_sheet(tab="shipments"):
     if ws is None:
         # Tab abhi bhi nahi mila -> naya banane ki koshish
         try:
-            ws = sh.add_worksheet(title=tab, rows="1000", cols="10")
-            ws.append_row(["TrackingID", "Status", "DeliveryHub",
-                           "DeliveryPincode", "COD", "BagID",
-                           "LatestUpdateTime"],
-                          value_input_option="USER_ENTERED")
+            ws = sh.add_worksheet(title=tab, rows="1000", cols="20")
+            ws.append_row([
+                "TrackingID", "Status", "StatusGroup", "DeliveryHub",
+                "CurrentHub", "DeliveryPincode", "COD", "BagID",
+                "BagStatus", "ItemsCount", "ItemNames", "OrderIDs",
+                "Attempts", "PromiseDate", "PromiseMet", "DaysInTransit",
+                "TierType", "ShipmentType", "LatestUpdateTime"
+            ], value_input_option="USER_ENTERED")
         except Exception as e:
             # Agar sheet pehle se exist karti hai (case mismatch) -> dobara dhoondo
             try:
@@ -1343,13 +1352,17 @@ def sync_shipments_to_sheet(tab="shipments"):
                         "sheet": tab, "tab": tab}
 
     # 3) Headers confirm karo (READ + WRITE - READ fail ho toh skip)
-    headers = ["TrackingID", "Status", "DeliveryHub",
-               "DeliveryPincode", "COD", "BagID",
-               "LatestUpdateTime"]
+    headers = [
+        "TrackingID", "Status", "StatusGroup", "DeliveryHub",
+        "CurrentHub", "DeliveryPincode", "COD", "BagID",
+        "BagStatus", "ItemsCount", "ItemNames", "OrderIDs",
+        "Attempts", "PromiseDate", "PromiseMet", "DaysInTransit",
+        "TierType", "ShipmentType", "LatestUpdateTime"
+    ]
     try:
         existing_headers = ws.row_values(1)
         if not existing_headers or existing_headers != headers:
-            ws.update("A1:G1", [headers], value_input_option="USER_ENTERED")
+            ws.update("A1:S1", [headers], value_input_option="USER_ENTERED")
     except Exception:
         pass  # Header update fail ho toh bhi aage badho
 
@@ -1378,14 +1391,32 @@ def sync_shipments_to_sheet(tab="shipments"):
         if sid in existing_ids:
             skipped_duplicate += 1
             continue
+        # Full data extract - har available field
+        item_names = s.get("item_names") or ""
+        order_ids = s.get("order_ids") or ""
+        item_names_str = " | ".join(item_names) if isinstance(item_names, list) else str(item_names)
+        order_ids_str = " | ".join(order_ids) if isinstance(order_ids, list) else str(order_ids)
+        
         vals = [
-            str(s.get("shipment_id") or ""),
-            str(s.get("status") or ""),
-            str(s.get("delivery_hub") or ""),
-            str(s.get("delivery_pincode") or ""),
-            str(s.get("total_price") or ""),
-            str(s.get("bag_id") or ""),
-            str(s.get("latest_update_time") or ""),
+            str(s.get("shipment_id") or ""),                                    # A - TrackingID
+            str(s.get("status") or ""),                                         # B - Status
+            str(s.get("status_group") or ""),                                   # C - StatusGroup
+            str(s.get("delivery_hub") or ""),                                   # D - DeliveryHub
+            str(s.get("current_hub") or ""),                                    # E - CurrentHub
+            str(s.get("delivery_pincode") or ""),                               # F - DeliveryPincode
+            str(s.get("total_price") or ""),                                    # G - COD
+            str(s.get("bag_id") or ""),                                         # H - BagID
+            str(s.get("bag_status") or ""),                                     # I - BagStatus
+            str(s.get("items_count") or ""),                                    # J - ItemsCount
+            item_names_str,                                                     # K - ItemNames
+            order_ids_str,                                                      # L - OrderIDs
+            str(s.get("number_of_attempts") or ""),                             # M - Attempts
+            str(s.get("customer_promise_date") or ""),                          # N - PromiseDate
+            str(s.get("promise_met") or ""),                                    # O - PromiseMet
+            str(s.get("days_in_transit") or ""),                                # P - DaysInTransit
+            str(s.get("tier_type") or ""),                                      # Q - TierType
+            str(s.get("shipment_type") or ""),                                  # R - ShipmentType
+            str(s.get("latest_update_time") or ""),                             # S - LatestUpdateTime
         ]
         appends.append(vals)
         existing_ids.add(sid)
@@ -1407,5 +1438,6 @@ def sync_shipments_to_sheet(tab="shipments"):
             "skipped_duplicate": skipped_duplicate,
             "sheet": tab,
             "tab": tab,
+            "columns": len(headers),
             "write_error": write_error,
             "read_down": len(existing_ids) == 0 and len(shipments) > 0}
