@@ -1297,35 +1297,27 @@ def sync_to_sheet(ids=None, create_rows=True, detail_lookup=None):
 def sync_shipments_to_sheet(tab="shipments"):
     """Shipments ko Google Sheet ke specified tab mein sync karo - FULL data."""
     
-    # 1) Sheet handle lo (READ operation - fail ho sakta hai)
+    # ── STEP 1: Sheet handle lo (READ operation) ─────────────────────────
     try:
         sh = _sheet()
     except Exception as e:
         return {"ok": False,
-                "error": f"Google Sheet connect fail (READ down?): {str(e)[:160]}",
-                "sheet": tab, "tab": tab}
+                "error": f"STEP1_SHEET_CONNECT_FAIL: {str(e)[:200]}",
+                "sheet": tab, "tab": tab, "step": 1}
 
-    # 2) Worksheet milao ya banao
+    # ── STEP 2: Worksheet dhoondo (case-insensitive match) ───────────────
     ws = None
+    ws_find_error = ""
     try:
-        ws = sh.worksheet(tab)
-    except Exception:
-        ws = None
-    
+        all_ws = sh.worksheets()
+        for w in all_ws:
+            if str(w.title).strip().lower() == str(tab).strip().lower():
+                ws = w
+                break
+    except Exception as e:
+        ws_find_error = str(e)[:200]
+
     if ws is None:
-        # Tab case-sensitivity ya kisi aur reason se nahi mila ->
-        # sab worksheets ki list nikalo aur case-insensitive match dhoondo
-        try:
-            all_worksheets = sh.worksheets()
-            for w in all_worksheets:
-                if str(w.title).strip().lower() == str(tab).strip().lower():
-                    ws = w
-                    break
-        except Exception:
-            pass
-    
-    if ws is None:
-        # Tab abhi bhi nahi mila -> naya banane ki koshish
         try:
             ws = sh.add_worksheet(title=tab, rows="1000", cols="25")
             ws.append_row([
@@ -1337,21 +1329,21 @@ def sync_shipments_to_sheet(tab="shipments"):
                 "CustomerName", "CustomerAddress", "CustomerPincode"
             ], value_input_option="USER_ENTERED")
         except Exception as e:
-            # Agar sheet pehle se exist karti hai (case mismatch) -> dobara dhoondo
             try:
-                all_worksheets = sh.worksheets()
-                for w in all_worksheets:
+                all_ws2 = sh.worksheets()
+                for w in all_ws2:
                     if str(w.title).strip().lower() == str(tab).strip().lower():
                         ws = w
                         break
-                if ws is None:
-                    return {"ok": False,
-                            "error": f"Worksheet not found and create fail: {str(e)[:160]}",
-                            "sheet": tab, "tab": tab}
-            except Exception:
+            except Exception as e2:
                 return {"ok": False,
-                        "error": f"Worksheet not found and create fail: {str(e)[:160]}",
-                        "sheet": tab, "tab": tab}
+                        "error": f"STEP2_WORKSHEET_FAIL: find_err={ws_find_error}, create_err={str(e)[:100]}, retry_err={str(e2)[:100]}",
+                        "sheet": tab, "tab": tab, "step": 2}
+
+    if ws is None:
+        return {"ok": False,
+                "error": f"STEP2_WORKSHEET_NOT_FOUND: tab='{tab}' not found in any worksheet list",
+                "sheet": tab, "tab": tab, "step": 2}
 
     # 3) Headers confirm karo - agar purane headers alag hain toh update karo
     headers = [
