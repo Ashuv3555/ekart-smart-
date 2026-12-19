@@ -5324,16 +5324,30 @@ async function repSetStatus(ids, note) {
   const msg = $('#repStatusMsg');
   if (msg) { msg.className = 'hint'; msg.textContent = 'Saving…'; }
   try {
-    const r = await api('/api/lead-status', {
+    const _call = (f) => api('/api/lead-status', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        ids: list, status: st, force: force,
+        ids: list, status: st, force: f,
         note: note || ('Admin correction - Call Reports (' + lbl + ')'),
       }),
     });
+    let r = await _call(force);
     if (!r.ok) throw new Error(r.error || 'fail');
-    const n = Number(r.updated != null ? r.updated : list.length);
-    const sk = Number(r.skipped || 0);
+    let n = Number(r.updated != null ? r.updated : list.length);
+    let sk = Number(r.skipped || 0);
+    // ⚠️ (18-Dec round-77) "DIRECT DELETE" - Blank par delivered/terminal
+    //    lead SKIP ho gayi to khud poochh kar FORCE se khol do (pehle
+    //    chhota message miss ho jata tha aur lagta tha kaam nahi hua).
+    if (st === 'blank' && sk > 0 && !force) {
+      if (confirm(`${sk} lead(s) DELIVERED/terminal hain — unhe bhi ` +
+        `FORCE se khol dein?\n\n(COD settlement adjust hoga — jo ` +
+        `delivered mark galti se hua tha)`)) {
+        r = await _call(true);
+        if (!r.ok) throw new Error(r.error || 'force fail');
+        n = Number(r.updated != null ? r.updated : list.length);
+        sk = Number(r.skipped || 0);
+      }
+    }
     if (msg) {
       msg.className = 'hint';
       msg.textContent = `✓ ${n.toLocaleString('en-IN')} lead(s) → ${lbl}` +
