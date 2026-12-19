@@ -423,6 +423,15 @@ def merge_shipments(records, data_dir):
         _store.clear_cache()
     except Exception:
         pass
+
+    # ── AUTO-SYNC: Naye shipments Google Sheet "Shipment" tab mein bhejo ──
+    # Non-blocking: agar sheet down hai ya koi error ho toh ingest rukta nahi.
+    try:
+        from core import leads as _leads
+        _leads.sync_shipments_to_sheet(tab="Shipment")
+    except Exception:
+        pass
+
     return {"shipments": meta["total"], "items": sq.item_count(),
             "new": res.get("new", 0), "updated": res.get("updated", 0),
             "pii": pii, "skipped_empty": _empty}

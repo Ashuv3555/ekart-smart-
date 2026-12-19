@@ -5352,6 +5352,118 @@ def api_cancelled():
     return jsonify(pg)
 
 
+@app.route("/api/reports/delcancelled")
+def api_reports_delcancelled():
+    """DELIVERED + CANCELLED combined list - ek hi jagah dono dekho.
+
+    Sirf HAMARA status (telecaller / delivery boy / admin ka status change)
+    dikhata hai. TMS ka delivery / cancellation status ALAG hai - wo kabhi
+    yahan nahi aata.
+
+    Query params:
+      ?status=delivered|cancelled|called|busy|confirmed|not_delivered|rto
+      &mobile=7042515904  (telecaller / delivery boy)
+      &from=2026-12-01&to=2026-12-31
+      &hub=DELHI
+      &q=search text
+    """
+    store.load()
+    sm = ops.status_map()
+    cm = ops.calls_map()
+    a = leads.assignments()
+    mem = {m["mobile"]: m for m in leads.team()}
+
+    rows = []
+    for sid, rec in sm.items():
+        stt = str(rec.get("status") or "").strip().lower()
+        # Sirf delivered ya cancelled dikhao
+        if stt not in (ops.STATUS_DELIVERED, ops.STATUS_CANCELLED):
+            continue
+        if store.is_excluded(sid):
+            continue
+
+        s = store.get_full(sid) or {}
+        lst = cm.get(sid) or []
+        last = lst[-1] if lst else {}
+        ar = a.get(sid) or {}
+        dp_mob = ar.get("dp") or ""
+        tc_mob = ar.get("tc") or ""
+
+        # Filter: staff (mobile match)
+        filter_mob = request.args.get("mobile", "").strip()
+        if filter_mob and filter_mob not in (dp_mob, tc_mob):
+            continue
+
+        # Filter: date range
+        f_from = request.args.get("from", "").strip()
+        f_to = request.args.get("to", "").strip()
+        if f_from or f_to:
+            at = str(rec.get("at") or "")[:10]
+            if f_from and at < f_from:
+                continue
+            if f_to and at > f_to:
+                continue
+
+        # Filter: hub / pincode
+        f_hub = request.args.get("hub", "").strip()
+        if f_hub and str(s.get("delivery_hub") or "").strip().lower() != f_hub.lower():
+            continue
+
+        rows.append({
+            "tracking_id": sid,
+            "item": s.get("item_names"),
+            "hub": s.get("delivery_hub"),
+            "pincode": s.get("delivery_pincode"),
+            "cod": s.get("total_price") if s.get("total_price") is not None else d.get("cod_amount"),
+            "status": stt.upper(),
+            "status_group": stt.upper(),
+            "source": "DELIVERY BOY" if rec.get("by") == dp_mob else ("TELECALLER" if rec.get("by") == tc_mob else "ADMIN"),
+            "marked_by": rec.get("by") or "",
+            "marked_by_name": (mem.get(rec.get("by") or "") or {}).get("name", rec.get("by") or ""),
+            "at": rec.get("at") or "",
+            "note": rec.get("note") or "",
+            "feedback": last.get("feedback") or "",
+            "calls": len(lst),
+            "dp": dp_mob, "dp_name": (mem.get(dp_mob) or {}).get("name", dp_mob),
+            "tc": tc_mob, "tc_name": (mem.get(tc_mob) or {}).get("name", tc_mob),
+        })
+
+    # Sort: newest first
+    rows.sort(key=lambda r: str(r.get("at") or ""), reverse=True)
+
+    # Search
+    q = str(request.args.get("q", "")).strip().lower()
+    if q:
+        rows = [r for r in rows if q in str(r.get("tracking_id", "")).lower()
+                or q in str(r.get("item", "")).lower()
+                or q in str(r.get("feedback", "")).lower()
+                or q in str(r.get("marked_by_name", "")).lower()
+                or q in str(r.get("hub", "")).lower()
+                or q in str(r.get("pincode", "")).lower()]
+
+    total = len(rows)
+
+    # Pagination
+    try:
+        limit = max(1, min(int(request.args.get("limit", "50")), 500))
+        offset = max(0, int(request.args.get("offset", "0")))
+    except Exception:
+        limit = 50
+        offset = 0
+
+    paged = rows[offset:offset + limit]
+
+    return jsonify({
+        "ok": True,
+        "total": total,
+        "rows": paged,
+        "stats": {
+            "delivered": sum(1 for r in rows if r["status"] == "DELIVERED"),
+            "cancelled": sum(1 for r in rows if r["status"] == "CANCELLED"),
+        },
+    })
+
+
 @app.route("/api/confirmed")
 def api_confirmed():
     """Confirmed order list - telecaller ne call confirm ki, order delivery
@@ -7578,6 +7690,18 @@ def api_sheet_sync():
         r = leads.sync_to_sheet(ids=ids,
                                 create_rows=p.get("create_rows", True),
                                 detail_lookup=store.load()["detail"])
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 502
+    return jsonify(r)
+
+
+@app.route("/api/sheet-sync-shipments", methods=["POST"])
+def api_sheet_sync_shipments():
+    """Shipments ko Google Sheet ke "Shipment" tab mein sync karo."""
+    p = request.get_json(silent=True) or {}
+    tab = str(p.get("tab") or "Shipment").strip()
+    try:
+        r = leads.sync_shipments_to_sheet(tab=tab)
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 502
     return jsonify(r)

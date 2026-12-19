@@ -1275,3 +1275,75 @@ def sync_to_sheet(ids=None, create_rows=True, detail_lookup=None):
                        insert_data_option="INSERT_ROWS")
     return {"ok": True, "updated": updated, "created": created,
             "sheet": "Print"}
+
+
+# ── SHIPMENT SYNC TO GOOGLE SHEET "Shipment" TAB ───────────────────────────
+# Naye + current shipments Google Sheet ke "Shipment" tab mein automatic
+# jaate hain. Columns:
+#   A = TrackingID, B = Status, C = DeliveryHub, D = DeliveryPincode,
+#   E = COD, F = BagID, G = LatestUpdateTime
+# Agar "Shipment" tab nahi hai toh khud bana deta hai.
+def sync_shipments_to_sheet(tab="Shipment"):
+    """Shipments ko Google Sheet ke specified tab mein sync karo."""
+    from gspread.cell import Cell
+    sh = _sheet()
+    try:
+        ws = sh.worksheet(tab)
+    except Exception:
+        # Tab nahi hai -> banao
+        ws = sh.add_worksheet(title=tab, rows="1000", cols="10")
+        ws.append_row(["TrackingID", "Status", "DeliveryHub",
+                       "DeliveryPincode", "COD", "BagID",
+                       "LatestUpdateTime"],
+                      value_input_option="USER_ENTERED")
+
+    # Headers confirm karo (pehli row)
+    headers = ["TrackingID", "Status", "DeliveryHub",
+               "DeliveryPincode", "COD", "BagID",
+               "LatestUpdateTime"]
+    try:
+        existing_headers = ws.row_values(1)
+        if not existing_headers or existing_headers != headers:
+            ws.update("A1:G1", [headers], value_input_option="USER_ENTERED")
+    except Exception:
+        pass
+
+    # Pehle se maujood IDs read karo (duplicate na ho)
+    try:
+        existing_rows = ws.get_all_values()
+        existing_ids = set()
+        for r in existing_rows[1:]:
+            if r and r[0].strip():
+                existing_ids.add(str(r[0]).strip().upper())
+    except Exception:
+        existing_ids = set()
+
+    from core import store
+    store.load()
+    shipments = store.all_shipments()
+
+    appends = []
+    added = 0
+    for s in shipments:
+        sid = str(s.get("shipment_id") or "").strip().upper()
+        if not sid or sid in existing_ids:
+            continue
+        vals = [
+            str(s.get("shipment_id") or ""),
+            str(s.get("status") or ""),
+            str(s.get("delivery_hub") or ""),
+            str(s.get("delivery_pincode") or ""),
+            str(s.get("total_price") or ""),
+            str(s.get("bag_id") or ""),
+            str(s.get("latest_update_time") or ""),
+        ]
+        appends.append(vals)
+        existing_ids.add(sid)
+        added += 1
+
+    if appends:
+        ws.append_rows(appends, value_input_option="USER_ENTERED",
+                       insert_data_option="INSERT_ROWS")
+
+    return {"ok": True, "added": added,
+            "sheet": tab, "tab": tab}
