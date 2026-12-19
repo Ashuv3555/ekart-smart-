@@ -364,10 +364,10 @@ def _bag_rows():
 
 
 def _bag_hub(row):
-    """Bag record ka hub name.
+    """Bag record ka hub name - DESTINATION HUB first (user rule round-74).
 
-    ⚠️ (15-Dec round-47) USER RULE: "destination hub vala hub chahiye" -
-    priority ab: destination -> current -> source.
+    Priority: destination_hub_name -> current_hub_name -> source_hub_name -> hub_name -> hub_display_name.
+    Ye DESTINATION hub ka naam return karta hai (B column ke liye).
     """
     row = row or {}
     for k in ("destination_hub_name", "current_hub_name",
@@ -569,22 +569,47 @@ def _sheet_rows(ids):
 
 
 def _app_bag_ids():
-    """App ke paas jo bag IDs hain.
+    """App ke paas jo bag IDs hain - SIRF jin ka tracking data mila hai.
 
-    ⚠️ (18-Dec round-74) USER RULE: "bag ids maine sab delete kr di thi
-    fir bhi wapas aa rahi hain" - pehle YAHAN shipments table ke bag_id
-    bhi push hote the (fetched shipments ke) -> bags.json purge ke baad
-    bhi purane bag IDs sheet me wapas aa jaate the. Ab SIRF bags.json
-    (bulk bag search ke records) - delete kiya hua bag wapas NAHI aayega
-    jab tak naya bag search na ho.
+    ⚠️ (19-Dec round-82) USER RULE: "ALL_BAG_IDS tab mai bag ids jo new
+    track hoti hai jisme data milta hai vahi jaye uske alava nahi" -
+    sirf wohi bag IDs sheet me jayein jinke shipment IDs ka data
+    shipments table mein hai (TMS se data aaya ho). Bag ID ke saath
+    destination hub name bhi jata hai (_sheet_rows me B column).
     """
     ids = set()
     try:
         bags, _ = store.bag_dataset()
+        # Collect all shipment_ids from all bags to check which have data
+        all_ship_ids = []
+        bag_to_sids = {}
         for b in (bags or []):
             v = str(b.get("bag_tracking_id") or "").strip().upper()
             if v:
-                ids.add(v)
+                sids = [str(x).strip().upper() for x in (b.get("shipment_ids") or []) if str(x).strip()]
+                if sids:
+                    bag_to_sids[v] = sids
+                    all_ship_ids.extend(sids)
+        # Check which shipment_ids actually have data in shipments table
+        found_ship_ids = set()
+        if all_ship_ids:
+            try:
+                conn = sq.connect(sq.DB_FILE)
+                for i in range(0, len(all_ship_ids), 500):
+                    part = all_ship_ids[i:i + 500]
+                    marks = ",".join("?" for _ in part)
+                    for (sid,) in conn.execute(
+                            "SELECT DISTINCT shipment_id FROM shipments "
+                            "WHERE shipment_id IN (%s)" % marks, part):
+                        if sid:
+                            found_ship_ids.add(str(sid).strip().upper())
+                conn.close()
+            except Exception:
+                pass
+        # Only return bag IDs whose at least one shipment_id has data
+        for bid, sids in bag_to_sids.items():
+            if any(sid in found_ship_ids for sid in sids):
+                ids.add(bid)
     except Exception:
         pass
     return ids

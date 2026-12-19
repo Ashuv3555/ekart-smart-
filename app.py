@@ -58,6 +58,11 @@ from core import isttime
 #    ~45 s me aata hai (cutoff se 7+ s pehle).
 SEARCH_BUDGET_SEC = int(os.environ.get("EKART_SEARCH_BUDGET_SEC", "35"))
 
+# ⚠️ (19-Dec round-82) /api/app/leads cache - app ki पोलिंग तेज़ करने के लिए
+#   per-mobile cache, 30 सेकंड TTL। स्टेटस चेंज होने पर auto-invalidate होता है।
+_LEADS_CACHE = {}
+_LEADS_CACHE_TTL = 30
+
 app = Flask(__name__, template_folder="templates", static_folder="static")
 app.config["JSON_SORT_KEYS"] = False
 # 8 MB - normal API calls ke liye. App update ka APK upload bade hota hai
@@ -6638,7 +6643,7 @@ def _tc_lead_rows(mobile, status_map=None, calls_map=None, fresh_only=False):
     return rows, total_all, len(due_cb)
 
 
-@app.route("/api/app/leads")
+@app.route("/api/app/leads", methods=["GET"])
 def api_app_leads():
     """Telecaller ke next leads ya delivery boy ke hub-wise parcels."""
     u, err = _app_guard()
@@ -6647,13 +6652,15 @@ def api_app_leads():
     store.load()
     role = u.get("role") or "tc"
     mob = u.get("mobile")
+    # ⚠️ (19-Dec round-82) per-mobile cache for /api/app/leads - 30s TTL
+    now = time.time()
+    cached = _LEADS_CACHE.get(mob)
+    if cached and now - cached.get("at", 0) < _LEADS_CACHE_TTL:
+        return jsonify(cached["data"])
     try:
         limit = _int(request.args.get("limit"), 1)
     except Exception:
         limit = 1
-    # ⚠️ (09-Dec) cap 200 -> 1000: DP ke area me 580 parcels
-    #    hain, app sirf 200 dikhata tha ("200" vs web ka "3" mismatch).
-    #    TC role default limit=1 hi rehta hai (lead-by-lead).
     limit = max(1, min(limit, 1000))
     a = leads.assignments()
     sm = ops.status_map()
@@ -6687,11 +6694,6 @@ def api_app_leads():
         my_assigned = set(sid for sid, rec in a.items()
                           if rec.get("dp") == mob)
         # ── scope=delivered : DP ke apne CLOSED orders ──────────────────
-        # ⚠️ (12-Dec round-25) delivered / cancelled orders ACTIVE list me
-        #    nahi hote (terminal) - isliye DP unhe dekh hi nahi paata tha
-        #    aur galti wale 'delivered' order ko wapas fresh nahi kar sakta
-        #    tha. Ye list sirf DP ke apne terminal orders dikhati hai
-        #    ("Change to Fresh" button yahan se kaam karta hai).
         scope = str(request.args.get("scope") or "").strip().lower()
         if scope in ("delivered", "terminal", "closed", "done"):
             rows = []
@@ -6710,9 +6712,11 @@ def api_app_leads():
                 rows.append(_lead_row(sid, s, rec, mem, sm, cm, bm))
             rows.sort(key=lambda r: str(r.get("lead_status_at") or ""),
                       reverse=True)
-            return jsonify({"ok": True, "role": "dp", "scope": scope,
+            resp = jsonify({"ok": True, "role": "dp", "scope": scope,
                             "total": len(rows), "assigned_total": len(rows),
                             "rows": rows[:limit]})
+            _LEADS_CACHE[mob] = {"at": now, "data": resp.get_json()}
+            return resp
         # ⚠️ (10-Dec) AREA COUNT (sirf info ke liye) - app me dikhane
         #    ke liye, list me NAHI.
         area_total = 0
@@ -6721,8 +6725,7 @@ def api_app_leads():
                 sid = s.get("shipment_id")
                 h = s.get("delivery_hub") or ""
                 pin = str(s.get("delivery_pincode") or "").strip()
-                if h not in my_hubs and pin not in my_pins \
-                        and sid not in my_assigned:
+                if h not in my_hubs and pin not in my_pins                         and sid not in my_assigned:
                     continue
                 stt = (sm.get(sid) or {}).get("status") or ""
                 if stt in ops.TERMINAL_STATUSES:
@@ -6747,10 +6750,9 @@ def api_app_leads():
             # delivery boy ke area ke pincodes ke order me parcels
             pin_order = {p: i for i, p in enumerate(sorted(my_pins))}
             rows.sort(key=lambda r: (pin_order.get(str(r.get("pincode") or ""),
-                                                   9999),
+                                                     9999),
                                      str(r["tracking_id"])))
-            _brec = advance.bridge_record("dp", mob)
-            return jsonify({"ok": True, "role": "dp", "hubs": my_hubs,
+            resp = jsonify({"ok": True, "role": "dp", "hubs": my_hubs,
                             "pincodes": sorted(my_pins),
                             "scope": "assigned",
                             "total": len(rows),
@@ -6762,6 +6764,8 @@ def api_app_leads():
                             "bridge_expired": bool(_brec.get("expired")),
                             "bridge_date": _brec.get("date") or "",
                             "rows": rows[:limit]})
+            _LEADS_CACHE[mob] = {"at": now, "data": resp.get_json()}
+            return resp
 
     if role in ("tc", "both"):
         # ?fresh=1 -> sirf wo leads jo abhi tak call/status nahi hue.
@@ -6770,11 +6774,13 @@ def api_app_leads():
         fresh_only = str(request.args.get("fresh") or "").lower() in (
             "1", "true", "yes")
         rows, total_all, n_cb = _tc_lead_rows(mob, sm, cm, fresh_only=fresh_only)
-        return jsonify({"ok": True,
+        resp = jsonify({"ok": True,
                         "role": "tc" if (role == "tc" or want_tc) else role,
                         "total": total_all,
                         "fresh": len(rows), "callbacks_due": n_cb,
                         "rows": rows[:limit]})
+        _LEADS_CACHE[mob] = {"at": now, "data": resp.get_json()}
+        return resp
 
     return jsonify({"ok": True, "role": role, "total": 0, "rows": []})
 
@@ -6839,6 +6845,8 @@ def api_app_submit():
                  outcome=outcome)
     ops.set_status(sid, status, outcome=outcome, by=u.get("mobile"),
                    name=u.get("name") or "", note=_txt(p.get("note")))
+    # ⚠️ (19-Dec round-82) app leads cache invalidate for this mobile
+    _LEADS_CACHE.pop(u.get("mobile"), None)
     ops.touch(u.get("mobile"), state="working", current_lead=sid)
     # ⚠️ (18-Dec round-71) RESCHEDULED -> callback schedule karo.
     #    due_at feedback text se parse hota hai ("Rescheduled to
@@ -6944,6 +6952,8 @@ def api_app_status():
     ops.set_status(sid, st, outcome=outcome,
                    by=u.get("mobile"), name=u.get("name") or "",
                    note=_txt(p.get("note")))
+    # ⚠️ (19-Dec round-82) app leads cache invalidate for this mobile
+    _LEADS_CACHE.pop(u.get("mobile"), None)
     if p.get("feedback"):
         ops.log_call(sid, by=u.get("mobile"), name=u.get("name") or "",
                      feedback=_txt(p.get("feedback")), outcome=outcome)

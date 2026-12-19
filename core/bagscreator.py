@@ -347,7 +347,7 @@ def refresh_background(timeout=25):
 #   * max-rounds safety (infinite loop nahi)
 #   * "Stop auto-recheck" button se admin band kar sakta hai
 RECHECK_TICK = 20                    # supervisor tick (seconds)
-RECHECK_DELAY = [120, 300, 600, 900]   # round ke beech backoff (seconds)
+RECHECK_DELAY = [60, 90, 120, 180, 240, 300, 360, 480]   # round ke beech backoff (seconds) - faster (round-82)
 RECHECK_MAX_ROUNDS = 500
 # ⚠️ USER RULE (12-Dec): "koi round 10 minute se jada mat lagao"
 #    Ek round 10 min se zyada na chale - 10 min poora hone par job rok
