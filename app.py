@@ -8604,6 +8604,17 @@ def _resume_scheduler():
         except Exception as e:
             print("[ADVANCE] auto-resume failed: %s: %s"
                   % (type(e).__name__, e), flush=True)
+        # ⚠️ (18-Dec round-78) AUTOMATIC BRIDGES - har active staff ke
+        #    apne number se, uske assigned orders ke liye. Naya member
+        #    add ho / naya din / number badle - sab AUTOMATIC (VPN ON
+        #    hone par). Har run max 2 staff (load control).
+        try:
+            _ab = advance.auto_bridges_if_needed(max_staff=2)
+            if _ab.get("checked"):
+                print("[AUTO-BRIDGES] -> %s" % _brief(_ab), flush=True)
+        except Exception as e:
+            print("[AUTO-BRIDGES] failed: %s: %s"
+                  % (type(e).__name__, e), flush=True)
         # ⚠️ (12-Dec round-23) STOCK RECOVERY: keyword / stock update ke
         #    baad purane stock-blocked parcels wapas delivery boy ko
         #    milne chahiye (pincode + stock dono match). Ye har 5 min

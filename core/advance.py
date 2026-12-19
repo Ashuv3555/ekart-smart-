@@ -2222,6 +2222,63 @@ DELIVERED_STATES = ("delivered", "confirmed", "succeeded", "delivery_confirmed")
 RETRY_ASSIGN_STATES = ("lead", "pending", "busy", "not_delivered", "blank")
 
 
+def auto_bridges_if_needed(max_staff=2, cap=300):
+    """(18-Dec round-78) AUTOMATIC daily bridges - हर active staff के
+    अपने number से, उसके assigned orders के लिए.
+
+    USER RULE: "bridge number jiske bhi ban rahe hain vo uske number se
+    banen - kisi or ke bridge number kisi or ko nahi Dene hai. Naye
+    telecaller/delivery boy ROJ add honge - sab AUTOMATIC chahiye."
+
+    * bridge record missing/expired (aaj ka nahi) + assigned orders
+      ho to fetch (phone = USI ka number) - naya member / naya din /
+      number badalne par sab AUTOMATIC.
+    * max_staff per run (server load control) - 5-min scheduler har
+      run me max 2 staff karta hai, agle run me agle 2.
+    VPN off ho to skip (agla 5-min run try karega).
+    """
+    try:
+        if not tms.vpn_ready():
+            return {"ok": True, "skipped": "vpn not ready"}
+    except Exception:
+        return {"ok": True, "skipped": "vpn check failed"}
+    mem = {}
+    for m in (leads.team() or []):
+        if m.get("active", True) is not False:
+            mem[str(m.get("mobile") or "")] = m
+    a = leads.assignments() or {}
+    need = []
+    for side in ("tc", "dp"):
+        by_staff = {}
+        for sid, rec in a.items():
+            m = str((rec or {}).get(side) or "")
+            if m in mem:
+                by_staff.setdefault(m, []).append(sid)
+        for mob, sids in sorted(by_staff.items()):
+            rec = bridge_record(side, mob)
+            if rec.get("bridge") and not rec.get("expired") \
+                    and rec.get("date") == _today():
+                continue          # aaj ka bridge already hai
+            need.append((side, mob, sids[:cap]))
+    out = {"ok": True, "checked": len(need), "fetched": {}}
+    for side, mob, sids in need[:max_staff]:
+        try:
+            bm = tms.bridge_many(sids, phone=mob, timeout=90, workers=3,
+                                 owner="auto-bridges-%s" % side)
+            good = {s: r for s, r in (bm or {}).items() if r.get("bridge")}
+            if good:
+                set_bridges(side, mob, good)
+                try:
+                    ingest.merge_bridge(good, store.DATA_DIR)
+                except Exception:
+                    pass
+            out["fetched"]["%s:%s" % (side, mob)] = len(good)
+        except Exception as e:
+            out["fetched"]["%s:%s" % (side, mob)] = "ERR %s" % str(e)[:60]
+        time.sleep(2)
+    return out
+
+
 def on_status_changed(ids, status, by="system", actor_role=""):
     """Status change ke baad assignment + both-side bridges.
 
