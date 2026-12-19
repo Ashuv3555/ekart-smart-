@@ -1277,27 +1277,44 @@ def sync_to_sheet(ids=None, create_rows=True, detail_lookup=None):
             "sheet": "Print"}
 
 
-# ── SHIPMENT SYNC TO GOOGLE SHEET "Shipment" TAB ───────────────────────────
-# Naye + current shipments Google Sheet ke "Shipment" tab mein automatic
+# ── SHIPMENT SYNC TO GOOGLE SHEET "shipments" TAB ───────────────────────────
+# Naye + current shipments Google Sheet ke "shipments" tab mein automatic
 # jaate hain. Columns:
 #   A = TrackingID, B = Status, C = DeliveryHub, D = DeliveryPincode,
 #   E = COD, F = BagID, G = LatestUpdateTime
-# Agar "Shipment" tab nahi hai toh khud bana deta hai.
+# Agar "shipments" tab nahi hai toh khud bana deta hai.
+# ⚠️ Google Sheet READ API 08-Dec se globally down hai - WRITE (append)
+# abhi kaam kar sakta hai. Isliye READ fail hone par bhi append try kiya
+# jata hai (duplicate check skip ho sakta hai).
 def sync_shipments_to_sheet(tab="shipments"):
     """Shipments ko Google Sheet ke specified tab mein sync karo."""
     from gspread.cell import Cell
-    sh = _sheet()
+    
+    # 1) Sheet handle lo (READ operation - fail ho sakta hai)
+    try:
+        sh = _sheet()
+    except Exception as e:
+        return {"ok": False,
+                "error": f"Google Sheet connect fail (READ down?): {str(e)[:160]}",
+                "sheet": tab, "tab": tab}
+
+    # 2) Worksheet milao ya banao
     try:
         ws = sh.worksheet(tab)
     except Exception:
-        # Tab nahi hai -> banao
-        ws = sh.add_worksheet(title=tab, rows="1000", cols="10")
-        ws.append_row(["TrackingID", "Status", "DeliveryHub",
-                       "DeliveryPincode", "COD", "BagID",
-                       "LatestUpdateTime"],
-                      value_input_option="USER_ENTERED")
+        # Tab nahi hai -> banao (WRITE)
+        try:
+            ws = sh.add_worksheet(title=tab, rows="1000", cols="10")
+            ws.append_row(["TrackingID", "Status", "DeliveryHub",
+                           "DeliveryPincode", "COD", "BagID",
+                           "LatestUpdateTime"],
+                          value_input_option="USER_ENTERED")
+        except Exception as e:
+            return {"ok": False,
+                    "error": f"Worksheet create fail: {str(e)[:160]}",
+                    "sheet": tab, "tab": tab}
 
-    # Headers confirm karo (pehli row)
+    # 3) Headers confirm karo (READ + WRITE - READ fail ho toh skip)
     headers = ["TrackingID", "Status", "DeliveryHub",
                "DeliveryPincode", "COD", "BagID",
                "LatestUpdateTime"]
@@ -1306,16 +1323,17 @@ def sync_shipments_to_sheet(tab="shipments"):
         if not existing_headers or existing_headers != headers:
             ws.update("A1:G1", [headers], value_input_option="USER_ENTERED")
     except Exception:
-        pass
+        pass  # Header update fail ho toh bhi aage badho
 
-    # Pehle se maujood IDs read karo (duplicate na ho)
+    # 4) Pehle se maujood IDs read karo (duplicate check - READ fail ho toh skip)
+    existing_ids = set()
     try:
         existing_rows = ws.get_all_values()
-        existing_ids = set()
         for r in existing_rows[1:]:
             if r and r[0].strip():
                 existing_ids.add(str(r[0]).strip().upper())
     except Exception:
+        # READ down hai -> duplicate check bina append karenge
         existing_ids = set()
 
     from core import store
@@ -1324,9 +1342,13 @@ def sync_shipments_to_sheet(tab="shipments"):
 
     appends = []
     added = 0
+    skipped_duplicate = 0
     for s in shipments:
         sid = str(s.get("shipment_id") or "").strip().upper()
-        if not sid or sid in existing_ids:
+        if not sid:
+            continue
+        if sid in existing_ids:
+            skipped_duplicate += 1
             continue
         vals = [
             str(s.get("shipment_id") or ""),
@@ -1341,9 +1363,21 @@ def sync_shipments_to_sheet(tab="shipments"):
         existing_ids.add(sid)
         added += 1
 
+    # 5) WRITE (append_rows) - READ na ho toh bhi kaam kar sakta hai
+    write_ok = False
+    write_error = ""
     if appends:
-        ws.append_rows(appends, value_input_option="USER_ENTERED",
-                       insert_data_option="INSERT_ROWS")
+        try:
+            ws.append_rows(appends, value_input_option="USER_ENTERED",
+                           insert_data_option="INSERT_ROWS")
+            write_ok = True
+        except Exception as e:
+            write_error = str(e)[:160]
 
-    return {"ok": True, "added": added,
-            "sheet": tab, "tab": tab}
+    return {"ok": write_ok,
+            "added": added,
+            "skipped_duplicate": skipped_duplicate,
+            "sheet": tab,
+            "tab": tab,
+            "write_error": write_error,
+            "read_down": len(existing_ids) == 0 and len(shipments) > 0}
