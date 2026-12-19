@@ -1299,10 +1299,14 @@ def sync_shipments_to_sheet(tab="shipments"):
                 "sheet": tab, "tab": tab}
 
     # 2) Worksheet milao ya banao
+    ws = None
     try:
         ws = sh.worksheet(tab)
     except Exception:
-        # Tab nahi hai -> banao (WRITE)
+        pass
+    
+    if ws is None:
+        # Tab nahi mila -> banao (agar pehle se hai toh add_worksheet fail karega)
         try:
             ws = sh.add_worksheet(title=tab, rows="1000", cols="10")
             ws.append_row(["TrackingID", "Status", "DeliveryHub",
@@ -1310,9 +1314,13 @@ def sync_shipments_to_sheet(tab="shipments"):
                            "LatestUpdateTime"],
                           value_input_option="USER_ENTERED")
         except Exception as e:
-            return {"ok": False,
-                    "error": f"Worksheet create fail: {str(e)[:160]}",
-                    "sheet": tab, "tab": tab}
+            # Agar sheet pehle se exist karti hai toh usse milao
+            try:
+                ws = sh.worksheet(tab)
+            except Exception:
+                return {"ok": False,
+                        "error": f"Worksheet not found and create fail: {str(e)[:160]}",
+                        "sheet": tab, "tab": tab}
 
     # 3) Headers confirm karo (READ + WRITE - READ fail ho toh skip)
     headers = ["TrackingID", "Status", "DeliveryHub",
