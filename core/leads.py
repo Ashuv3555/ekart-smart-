@@ -1279,14 +1279,16 @@ def sync_to_sheet(ids=None, create_rows=True, detail_lookup=None):
 
 # ── SHIPMENT SYNC TO GOOGLE SHEET "shipments" TAB ───────────────────────────
 # Naye + current shipments Google Sheet ke "shipments" tab mein automatic
-# jaate hain. Har tracking ID ka FULL data shamil hota hai.
+# jaate hain. Har tracking ID ka FULL data shamil hota hai - customer
+# contact (naam / address / pincode) aur product name bhi.
 #
-# Columns (15+):
+# Columns (20+):
 #   A = TrackingID, B = Status, C = StatusGroup, D = DeliveryHub,
 #   E = CurrentHub, F = DeliveryPincode, G = COD, H = BagID,
-#   I = BagStatus, J = ItemsCount, K = ItemNames, L = OrderIDs,
+#   I = BagStatus, J = ItemsCount, K = ItemNames (Product Name), L = OrderIDs,
 #   M = Attempts, N = PromiseDate, O = PromiseMet, P = DaysInTransit,
-#   Q = TierType, R = ShipmentType, S = LatestUpdateTime
+#   Q = TierType, R = ShipmentType, S = LatestUpdateTime,
+#   T = CustomerName, U = CustomerAddress, V = CustomerPincode
 #
 # Agar "shipments" tab nahi hai toh khud bana deta hai.
 # ⚠️ Google Sheet READ API 08-Dec se globally down hai - WRITE (append)
@@ -1326,13 +1328,14 @@ def sync_shipments_to_sheet(tab="shipments"):
     if ws is None:
         # Tab abhi bhi nahi mila -> naya banane ki koshish
         try:
-            ws = sh.add_worksheet(title=tab, rows="1000", cols="20")
+            ws = sh.add_worksheet(title=tab, rows="1000", cols="25")
             ws.append_row([
                 "TrackingID", "Status", "StatusGroup", "DeliveryHub",
                 "CurrentHub", "DeliveryPincode", "COD", "BagID",
                 "BagStatus", "ItemsCount", "ItemNames", "OrderIDs",
                 "Attempts", "PromiseDate", "PromiseMet", "DaysInTransit",
-                "TierType", "ShipmentType", "LatestUpdateTime"
+                "TierType", "ShipmentType", "LatestUpdateTime",
+                "CustomerName", "CustomerAddress", "CustomerPincode"
             ], value_input_option="USER_ENTERED")
         except Exception as e:
             # Agar sheet pehle se exist karti hai (case mismatch) -> dobara dhoondo
@@ -1357,12 +1360,13 @@ def sync_shipments_to_sheet(tab="shipments"):
         "CurrentHub", "DeliveryPincode", "COD", "BagID",
         "BagStatus", "ItemsCount", "ItemNames", "OrderIDs",
         "Attempts", "PromiseDate", "PromiseMet", "DaysInTransit",
-        "TierType", "ShipmentType", "LatestUpdateTime"
+        "TierType", "ShipmentType", "LatestUpdateTime",
+        "CustomerName", "CustomerAddress", "CustomerPincode"
     ]
     try:
         existing_headers = ws.row_values(1)
         if not existing_headers or existing_headers != headers:
-            ws.update("A1:S1", [headers], value_input_option="USER_ENTERED")
+            ws.update("A1:U1", [headers], value_input_option="USER_ENTERED")
     except Exception:
         pass  # Header update fail ho toh bhi aage badho
 
@@ -1381,6 +1385,14 @@ def sync_shipments_to_sheet(tab="shipments"):
     store.load()
     shipments = store.all_shipments()
 
+    # 5) Customer contact (PII) load karo - naam / address / pincode ke liye
+    contact_map = {}
+    try:
+        contact_map = store.detail_map() or {}
+    except Exception:
+        # detail_map method nahi hai, toh per-ID fetch karenge
+        contact_map = {}
+
     appends = []
     added = 0
     skipped_duplicate = 0
@@ -1391,11 +1403,31 @@ def sync_shipments_to_sheet(tab="shipments"):
         if sid in existing_ids:
             skipped_duplicate += 1
             continue
-        # Full data extract - har available field
+        
+        # Item names (product name)
         item_names = s.get("item_names") or ""
-        order_ids = s.get("order_ids") or ""
         item_names_str = " | ".join(item_names) if isinstance(item_names, list) else str(item_names)
+        
+        # Order IDs
+        order_ids = s.get("order_ids") or ""
         order_ids_str = " | ".join(order_ids) if isinstance(order_ids, list) else str(order_ids)
+        
+        # Customer contact (PII) - private DB se
+        customer_name = ""
+        customer_address = ""
+        customer_pincode = str(s.get("delivery_pincode") or "")  # Fallback to shipment pincode
+        
+        try:
+            detail = store.detail(sid) or {}
+            if detail:
+                customer_name = str(detail.get("customer_name") or detail.get("receiver_name") or "")
+                customer_address = str(detail.get("address1") or detail.get("receiver_address") or "")
+                if not customer_address:
+                    customer_address = str(detail.get("address2") or "")
+                if not customer_pincode:
+                    customer_pincode = str(detail.get("pincode") or detail.get("customer_pincode") or "")
+        except Exception:
+            pass
         
         vals = [
             str(s.get("shipment_id") or ""),                                    # A - TrackingID
@@ -1408,7 +1440,7 @@ def sync_shipments_to_sheet(tab="shipments"):
             str(s.get("bag_id") or ""),                                         # H - BagID
             str(s.get("bag_status") or ""),                                     # I - BagStatus
             str(s.get("items_count") or ""),                                    # J - ItemsCount
-            item_names_str,                                                     # K - ItemNames
+            item_names_str,                                                     # K - ItemNames (Product Name)
             order_ids_str,                                                      # L - OrderIDs
             str(s.get("number_of_attempts") or ""),                             # M - Attempts
             str(s.get("customer_promise_date") or ""),                          # N - PromiseDate
@@ -1417,12 +1449,15 @@ def sync_shipments_to_sheet(tab="shipments"):
             str(s.get("tier_type") or ""),                                      # Q - TierType
             str(s.get("shipment_type") or ""),                                  # R - ShipmentType
             str(s.get("latest_update_time") or ""),                             # S - LatestUpdateTime
+            customer_name,                                                      # T - CustomerName
+            customer_address,                                                   # U - CustomerAddress
+            customer_pincode,                                                   # V - CustomerPincode
         ]
         appends.append(vals)
         existing_ids.add(sid)
         added += 1
 
-    # 5) WRITE (append_rows) - READ na ho toh bhi kaam kar sakta hai
+    # 6) WRITE (append_rows) - READ na ho toh bhi kaam kar sakta hai
     write_ok = False
     write_error = ""
     if appends:
