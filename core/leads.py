@@ -1282,7 +1282,7 @@ def sync_to_sheet(ids=None, create_rows=True, detail_lookup=None):
 # jaate hain. Har tracking ID ka FULL data shamil hota hai - customer
 # contact (naam / address / pincode) aur product name bhi.
 #
-# Columns (20+):
+# Columns (22):
 #   A = TrackingID, B = Status, C = StatusGroup, D = DeliveryHub,
 #   E = CurrentHub, F = DeliveryPincode, G = COD, H = BagID,
 #   I = BagStatus, J = ItemsCount, K = ItemNames (Product Name), L = OrderIDs,
@@ -1296,7 +1296,6 @@ def sync_to_sheet(ids=None, create_rows=True, detail_lookup=None):
 # jata hai (duplicate check skip ho sakta hai).
 def sync_shipments_to_sheet(tab="shipments"):
     """Shipments ko Google Sheet ke specified tab mein sync karo - FULL data."""
-    from gspread.cell import Cell
     
     # 1) Sheet handle lo (READ operation - fail ho sakta hai)
     try:
@@ -1354,7 +1353,7 @@ def sync_shipments_to_sheet(tab="shipments"):
                         "error": f"Worksheet not found and create fail: {str(e)[:160]}",
                         "sheet": tab, "tab": tab}
 
-    # 3) Headers confirm karo (READ + WRITE - READ fail ho toh skip)
+    # 3) Headers confirm karo - agar purane headers alag hain toh update karo
     headers = [
         "TrackingID", "Status", "StatusGroup", "DeliveryHub",
         "CurrentHub", "DeliveryPincode", "COD", "BagID",
@@ -1363,12 +1362,26 @@ def sync_shipments_to_sheet(tab="shipments"):
         "TierType", "ShipmentType", "LatestUpdateTime",
         "CustomerName", "CustomerAddress", "CustomerPincode"
     ]
+    header_col_count = len(headers)  # 22
     try:
         existing_headers = ws.row_values(1)
-        if not existing_headers or existing_headers != headers:
-            ws.update("A1:U1", [headers], value_input_option="USER_ENTERED")
+        if existing_headers and len(existing_headers) > 0:
+            # Agar purane headers hain aur count match nahi karta, toh update karo
+            if existing_headers != headers:
+                try:
+                    ws.update(f"A1:{chr(64 + header_col_count)}1", [headers],
+                              value_input_option="USER_ENTERED")
+                except Exception:
+                    pass  # Header update fail ho toh bhi aage badho
+        else:
+            # Sheet khali hai - header likho
+            try:
+                ws.update(f"A1:{chr(64 + header_col_count)}1", [headers],
+                          value_input_option="USER_ENTERED")
+            except Exception:
+                pass
     except Exception:
-        pass  # Header update fail ho toh bhi aage badho
+        pass  # Header read/update fail ho toh bhi aage badho
 
     # 4) Pehle se maujood IDs read karo (duplicate check - READ fail ho toh skip)
     existing_ids = set()
@@ -1390,7 +1403,6 @@ def sync_shipments_to_sheet(tab="shipments"):
     try:
         contact_map = store.detail_map() or {}
     except Exception:
-        # detail_map method nahi hai, toh per-ID fetch karenge
         contact_map = {}
 
     appends = []
@@ -1473,6 +1485,6 @@ def sync_shipments_to_sheet(tab="shipments"):
             "skipped_duplicate": skipped_duplicate,
             "sheet": tab,
             "tab": tab,
-            "columns": len(headers),
+            "columns": header_col_count,
             "write_error": write_error,
             "read_down": len(existing_ids) == 0 and len(shipments) > 0}
