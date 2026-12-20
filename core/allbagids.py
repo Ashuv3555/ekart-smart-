@@ -1429,8 +1429,10 @@ def available():
 def collect_bag_ids():
     """Web ke saare bag IDs (sorted, unique).
     
-    ⚠️ Sirf wo bag IDs jinka koi shipment data hai - jin bag IDs ka
-    TMS se koi data nahi aaya (empty bags), wo nahi jayenge.
+    ⚠️ Sirf jo bag IDs web dashboard ke "Bags" tab mein dikhte hain,
+    wo hi sheet mein jayengi. Local SQLite se nahi - sirf app data se.
+    Jo bag ID Google Sheet se delete ki gayi hai, wo wapas nahi aayegi
+    (deleted_from_sheet.txt check hota hai).
     """
     ids = set()
     try:
@@ -1439,18 +1441,8 @@ def collect_bag_ids():
         for b in (bags or []):
             bid = str(b.get("bag_tracking_id") or "").strip().upper()
             shipment_ids = b.get("shipment_ids") or []
-            # Sirf wo bag IDs jinke paas asli shipment data hai
+            # Sirf wo bag IDs jinke paas shipment data hai
             if bid and shipment_ids:
-                ids.add(bid)
-    except Exception:
-        pass
-    try:
-        conn = sq.connect(sq.DB_FILE)
-        # Sirf wo bag IDs jinke paas actual shipment data hai
-        for r in conn.execute("SELECT DISTINCT bag_id FROM shipments "
-                              "WHERE bag_id IS NOT NULL AND bag_id != ''"):
-            bid = str(r[0] or "").strip().upper()
-            if bid:
                 ids.add(bid)
     except Exception:
         pass
