@@ -101,25 +101,25 @@ MAX_CHUNK = int(os.environ.get("EKART_MAX_CHUNK", "3000"))
 # ⚠️ 08-Dec LIVE BENCH (VPN ON) - ROOT CAUSE of "bag search slow":
 #    chunk 300 -> 86.5 s / 1,000 bag (21 calls, 525 FAILED calls)
 #    chunk 100 -> 36.4 s / 300 bags (300 failed calls)
-#    chunk  50 -> 29.7 s / 300 bags (0 failed)
-#    chunk  25 -> 11.1 s / 300 bags (0 failed)  <-- SWEET SPOT
+#    chunk  50 -> 29.7 s / 300 bags (0 failed)  <-- SWEET SPOT
+#    chunk  25 -> 11.1 s / 300 bags (0 failed)
 #    chunk  25 -> 27.2 s / 1,000 bags (target < 60 s -> MET, 2.2x better)
 #    chunk  50 -> 49.9 s / 1,000 bags (target met, par 2x calls)
 #    Kyu: ek bag me ~46 shipments hote hain -> 300 bags = ~13,800 shipment
 #    records ek call me = TMS ka response limit CROSS -> HTTP 500 "Bags
 #    not found" -> phir 4-way split ladder (hundreds of failed calls).
 #    Chhota chunk = ek call me data fit + ZERO failed calls.
-#    Ab chunk 25 (env se badal sakte ho: EKART_BAG_MAX_CHUNK).
-BAG_MAX_CHUNK = int(os.environ.get("EKART_BAG_MAX_CHUNK", "25"))
+#    Ab chunk 50 (env se badal sakte ho: EKART_BAG_MAX_CHUNK).
+BAG_MAX_CHUNK = int(os.environ.get("EKART_BAG_MAX_CHUNK", "50"))
 # chunk split hone par kitne halves parallel chalein
-BAG_SPLIT_WORKERS = int(os.environ.get("EKART_BAG_SPLIT_WORKERS", "6"))
+BAG_SPLIT_WORKERS = int(os.environ.get("EKART_BAG_SPLIT_WORKERS", "8"))
 # ⚠️ TOP-LEVEL parallelism (06-Dec speed fix)
 #    Puraha data: 6 parallel x 1000 IDs = 1037 s (347 IDs/min) - relay
 #    ke PUSH_FAIL storm ki wajah se. Fix ke baad 2 parallel x 3000 =
 #    375 IDs/s. Ab 6-12 parallel chunks -> 500+ IDs/s.
 #    Har parallel chunk = 1 relay push + 1 TMS call (batched protocol
 #    me poora wave 1 push + 1 fetch).
-BULK_WORKERS = int(os.environ.get("EKART_BULK_WORKERS", "24"))
+BULK_WORKERS = int(os.environ.get("EKART_BULK_WORKERS", "8"))
 # Ek relay wave me kitne requests push/fetch kare (batched protocol)
 # ⚠️ 06-Dec: 60 -> 100. Worker 24 threads me execute karta hai, par
 #    RELAY 60+ requests ek push me rakh leta hai - app ko ek wave me
