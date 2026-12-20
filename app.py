@@ -6864,7 +6864,7 @@ def api_app_leads():
             rows.sort(key=lambda r: (pin_order.get(str(r.get("pincode") or ""),
                                                      9999),
                                      str(r["tracking_id"])))
-            _brec = advance.bridge_for("dp", mob)
+            _brec = advance.bridge_record("dp", mob)
             resp = jsonify({"ok": True, "role": "dp", "hubs": my_hubs,
                             "pincodes": sorted(my_pins),
                             "scope": "assigned",
