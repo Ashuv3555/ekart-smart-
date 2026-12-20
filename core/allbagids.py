@@ -1411,19 +1411,26 @@ def available():
 
 
 def collect_bag_ids():
-    """Web ke saare bag IDs (sorted, unique)."""
+    """Web ke saare bag IDs (sorted, unique).
+    
+    ⚠️ Sirf wo bag IDs jinka koi shipment data hai - jin bag IDs ka
+    TMS se koi data nahi aaya (empty bags), wo nahi jayenge.
+    """
     ids = set()
     try:
         store.load()
         bags, _ = store.bag_dataset()
         for b in (bags or []):
             bid = str(b.get("bag_tracking_id") or "").strip().upper()
-            if bid:
+            shipment_ids = b.get("shipment_ids") or []
+            # Sirf wo bag IDs jinke paas asli shipment data hai
+            if bid and shipment_ids:
                 ids.add(bid)
     except Exception:
         pass
     try:
         conn = sq.connect(sq.DB_FILE)
+        # Sirf wo bag IDs jinke paas actual shipment data hai
         for r in conn.execute("SELECT DISTINCT bag_id FROM shipments "
                               "WHERE bag_id IS NOT NULL AND bag_id != ''"):
             bid = str(r[0] or "").strip().upper()
