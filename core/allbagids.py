@@ -49,6 +49,10 @@ STATUS_FILE = os.path.join(PRIVATE_DIR, "all_bag_ids_push.json")
 SENT_FILE = os.path.join(PRIVATE_DIR, "all_bag_ids_sent.txt")
 ROW_FILE = os.path.join(PRIVATE_DIR, "all_bag_ids_row.json")
 PENDING_FILE = os.path.join(PRIVATE_DIR, "all_bag_ids_pending.txt")
+# ── DELETED FROM SHEET (user deletion tracking) ──────────────────────────
+# User Google Sheet "all_bag_ids" tab se kuch bag IDs delete kar sakta hai.
+# Wo IDs is file mein save hoti hain taaki _sweep() unhe wapas na push kare.
+DELETED_FROM_SHEET_FILE = os.path.join(PRIVATE_DIR, "deleted_from_sheet.txt")
 AUTO_ON = str(os.environ.get("EKART_ALL_BAG_IDS_AUTO", "1")).lower() \
     not in ("0", "false", "no")
 AUTO_GAP = float(os.environ.get("EKART_ALL_BAG_IDS_GAP", "1.6") or 1.6)
@@ -1236,6 +1240,10 @@ def _sweep(force=False):
     se bag IDs liye jayengi. Local storage (bags.json / shipments table)
     se koi ID nahi uthayi jayegi. Agar user ne sheet se koi bag ID delete
     kar di hai, wo wapas nahi aayegi.
+
+    Deleted IDs ko `private/deleted_from_sheet.txt` me track kiya jata hai.
+    Jab user Google Sheet "all_bag_ids" tab se koi bag ID delete karta hai,
+    wo is file mein add hoti hai taaki wo wapas na aaye.
     """
     if not AUTO_ON:
         return 0
@@ -1280,10 +1288,18 @@ def _sweep(force=False):
         known = conf
     with _lock:
         already = set(_auto_pending)
-    # ⚠️ force=False: jo ID ledger (sent) ya sheet (conf) me hai, wo
-    #    dobara push nahi hoga. User ne sheet se delete kiya hai toh
-    #    wo wapas nahi aana chahiye.
-    fresh = sorted(x for x in ids if x not in known and x not in already)
+    # ⚠️ Deleted IDs ko skip karo (user ne sheet se delete kiya hai)
+    deleted_ids = set()
+    try:
+        with open(DELETED_FROM_SHEET_FILE, encoding="utf-8") as f:
+            for line in f:
+                bid = str(line or "").strip().upper()
+                if bid:
+                    deleted_ids.add(bid)
+    except Exception:
+        pass
+    # fresh = sheet mein nahi hai AND deleted_from_sheet.txt mein nahi hai
+    fresh = sorted(x for x in ids if x not in known and x not in already and x not in deleted_ids)
     if not fresh:
         return 0
     n = note_new(fresh, force=False)
