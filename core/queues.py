@@ -4,6 +4,8 @@ Dashboard me ek "Queues" view hai jahan user dekh sakta hai kaun sa
 queue chal raha hai, kitna hua, aur:
   * ek particular queue STOP kar sakta hai,
   * ya "Stop all" se sab ek saath.
+  * Priority mode - sirf ek queue ek time par chalegi.
+  * Speed tracking - items per minute dikhega.
 
 Safety:
   * Stop = pause karna (data delete NAHI hota) - checkpoint file bachi
@@ -42,6 +44,15 @@ _FIELDS = {
 }
 
 _RUNNING = ("running",)
+
+# ── PRIORITY MODE (sirf ek queue ek time par chalegi) ─────────────────────
+_PRIORITY_KIND = None  # kaun si queue priority par hai (None = sab chal sakti hain)
+_PRIORITY_LOCK = threading.Lock()
+
+# ── SPEED TRACKING (items per minute) ─────────────────────────────────────
+# har queue ka start time aur us waqt kitne honge thay
+_START_TIME = {}     # kind -> epoch time when started/resumed
+_DONE_AT_START = {}  # kind -> done count at start time
 
 
 def _mod(name):
@@ -90,6 +101,25 @@ def _row(q):
     m = _mod(q["module"])
     can_stop = bool(m is not None and hasattr(m, "cancel"))
     can_resume = bool(m is not None and hasattr(m, "resume"))
+
+    # ── SPEED CALCULATION (items per minute) ──────────────────────────
+    speed = 0.0  # items per minute
+    eta_sec = 0
+    now = time.time()
+    if running and kind in _START_TIME and kind in _DONE_AT_START:
+        elapsed = now - _START_TIME[kind]
+        if elapsed > 0:
+            current_done = done
+            done_since_start = current_done - _DONE_AT_START[kind]
+            if done_since_start > 0:
+                speed = done_since_start / elapsed * 60.0  # per minute
+                remaining = total - current_done
+                if speed > 0:
+                    eta_sec = remaining / speed * 60.0
+
+    # ── PRIORITY CHECK ──────────────────────────────────────────────
+    is_priority = (kind == _PRIORITY_KIND)
+
     return {
         "kind": kind,
         "label": q["label"],
@@ -108,7 +138,25 @@ def _row(q):
         "can_stop": can_stop,
         "can_resume": can_resume,
         "active": running or status == "paused",
+        # ── NEW FIELDS ────────────────────────────────────────────
+        "priority": is_priority,
+        "priority_active": _PRIORITY_KIND is not None,
+        "speed": round(speed, 1),          # items per minute
+        "speed_text": "%d / min" % int(speed) if speed > 0 else "--",
+        "eta_sec": int(eta_sec) if eta_sec > 0 else 0,
+        "eta_text": _format_eta(eta_sec) if eta_sec > 0 else "--",
     }
+
+
+def _format_eta(sec):
+    """seconds ko human readable mein badlo."""
+    if sec <= 0:
+        return "--"
+    if sec < 60:
+        return "%ds" % int(sec)
+    if sec < 3600:
+        return "%dm %ds" % (int(sec // 60), int(sec % 60))
+    return "%dh %dm" % (int(sec // 3600), int((sec % 3600) // 60))
 
 
 def list_queues():
@@ -125,7 +173,10 @@ def list_queues():
                         "errors": 0, "updated": "", "started": "",
                         "phase": "", "hint": q.get("hint") or "",
                         "can_stop": False, "can_resume": False,
-                        "active": False})
+                        "active": False, "priority": False,
+                        "priority_active": bool(_PRIORITY_KIND),
+                        "speed": 0, "speed_text": "--",
+                        "eta_sec": 0, "eta_text": "--"})
     return out
 
 
@@ -150,6 +201,11 @@ def stop(kind):
         except Exception as e:
             return {"ok": False,
                     "error": "%s: %s" % (type(e).__name__, e)}
+    # priority release agar yehi priority tha
+    global _PRIORITY_KIND
+    with _PRIORITY_LOCK:
+        if _PRIORITY_KIND == kind:
+            _PRIORITY_KIND = None
     return {"ok": True, "kind": kind, "result": r, "queue": _row(q)}
 
 
@@ -169,7 +225,6 @@ def stop_all():
             failed.append("%s: %s" % (row["kind"], r.get("error")))
     # sab band hone ke baad relay lane release karo - interactive searches
     # turant chal sake (background job ka lane pakad ke na rahe).
-    # ⚠️ owner "" match nahi karta - file se current owner padh ke clear karo.
     try:
         from core import tms
         owner = tms.priority_owner()
@@ -204,4 +259,48 @@ def resume(kind):
         if not (isinstance(r, dict) and r.get("already")):
             break
         time.sleep(4)
+    # priority restore agar ye priority queue tha
+    global _PRIORITY_KIND
+    with _PRIORITY_LOCK:
+        if _PRIORITY_KIND is None:
+            _PRIORITY_KIND = kind
     return {"ok": True, "kind": kind, "result": r, "queue": _row(q)}
+
+
+def set_priority(kind):
+    """Sirf ek queue ko priority par daalo - sirf wo chalegi,
+    baaki wait karenge."""
+    q = _find(kind)
+    if not q:
+        return {"ok": False, "error": "Unknown queue: %s" % kind}
+    with _PRIORITY_LOCK:
+        _PRIORITY_KIND = kind
+    return {"ok": True, "kind": kind, "priority": True}
+
+
+def get_priority():
+    """Current priority queue ka naam wapas kare."""
+    with _PRIORITY_LOCK:
+        return _PRIORITY_KIND
+
+
+def get_speed(kind):
+    """Ek queue ki current speed (items/minute) wapas kare."""
+    q = _find(kind)
+    if not q:
+        return {"ok": False, "error": "Unknown queue: %s" % kind}
+    r = _row(q)
+    return {"ok": True, "kind": kind, "speed": r["speed"],
+            "speed_text": r["speed_text"],
+            "eta_sec": r["eta_sec"], "eta_text": r["eta_text"],
+            "done": r["done"], "total": r["total"]}
+
+
+def pause(kind):
+    """Queue pause karo (same as stop)."""
+    return stop(kind)
+
+
+def resume_queue(kind):
+    """Queue resume karo."""
+    return resume(kind)

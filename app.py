@@ -3209,7 +3209,52 @@ def api_queues_resume():
     return jsonify(r) if r.get("ok") else (jsonify(r), 400)
 
 
-@app.route("/api/queue-flags", methods=["GET"])
+# ── QUEUE PRIORITY MODE (sirf ek queue ek time par chalegi) ─────────────
+@app.route("/api/queues/priority", methods=["POST"])
+def api_queues_priority():
+    """Priority queue set karo - sirf wo queue chalegi, baaki wait karenge."""
+    p = request.get_json(silent=True) or {}
+    kind = str(p.get("kind") or p.get("queue") or "").strip()
+    if not kind:
+        return jsonify({"ok": False, "error": "Which queue?"}), 400
+    r = queues.set_priority(kind)
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+@app.route("/api/queues/priority", methods=["GET"])
+def api_queues_priority_get():
+    """Current priority queue ka naam wapas kare."""
+    kind = queues.get_priority()
+    return jsonify({"ok": True, "priority": kind})
+
+
+@app.route("/api/queues/speed/<kind>", methods=["GET"])
+def api_queues_speed(kind):
+    """Ek queue ki current speed (items/minute) + ETA."""
+    r = queues.get_speed(kind)
+    return jsonify(r)
+
+
+# ── PAUSE / RESUME (alias for stop/start - frontend friendly names) ──────
+@app.route("/api/queues/pause", methods=["POST"])
+def api_queues_pause():
+    """Queue pause karo (same as stop)."""
+    p = request.get_json(silent=True) or {}
+    kind = str(p.get("kind") or p.get("queue") or "").strip()
+    if not kind:
+        return jsonify({"ok": False, "error": "Which queue?"}), 400
+    r = queues.stop(kind)
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+@app.route("/api/queues/resume/<kind>", methods=["POST"])
+def api_queues_resume_by_id(kind):
+    """Ek specific queue resume karo via URL param."""
+    r = queues.resume(kind)
+    return jsonify(r) if r.get("ok") else (jsonify(r), 400)
+
+
+# ── QUEUE FLAGS (existing) ───────────────────────────────────────────────
 def api_queue_flags():
     """Durable admin-stop flags (alag files me) - debug / UI.
 

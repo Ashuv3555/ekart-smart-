@@ -3331,6 +3331,10 @@ async function loadQueues() {
         acts = `<button class="btn ghost" data-q-stop="${esc(r.kind)}">
           Stop</button>`;
       }
+      // Priority button
+      const priBadge = r.priority ? '<span class="chip ok">PRIORITY</span>' :
+        `<button class="btn ghost sm" data-q-prio="${esc(r.kind)}">
+          Set Priority</button>`;
       const upd = r.updated ? String(r.updated).replace('T', ' ')
         .slice(0, 19) : '';
       return `<tr>
@@ -3338,7 +3342,10 @@ async function loadQueues() {
           <div class="h-sub">${esc(r.hint || '')}</div></td>
         <td>${qChip(r.status)}
           ${r.phase && r.phase !== r.status
-            ? `<div class="h-sub">${esc(r.phase)}</div>` : ''}</td>
+            ? `<div class="h-sub">${esc(r.phase)}</div>` : ''}
+          ${priBadge}</td>
+        <td class="speed-col">${r.speed_text}
+          ${r.eta_text ? `<div class="h-sub" style="font-size:11px">ETA: ${r.eta_text}</div>` : ''}</td>
         <td><div class="bi-bar" style="min-width:130px">
             <i style="width:${pct}%"></i></div>
           <div class="h-sub">${r.done} / ${r.total}${r.total
@@ -3384,6 +3391,28 @@ async function loadQueues() {
           await loadQueues();
         } catch (e) {
           toast('Resume failed - ' + e.message, 'bad');
+          b.disabled = false;
+        }
+      };
+    });
+    tb.querySelectorAll('[data-q-prio]').forEach(b => {
+      b.onclick = async () => {
+        const kind = b.dataset.qPrio;
+        b.disabled = true;
+        try {
+          const r = await api('/api/queues/priority', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({kind})});
+          if (r.ok) {
+            toast('Priority queue: ' + kind, 'ok');
+            await loadQueues();
+          } else {
+            toast(r.error || 'Could not set priority', 'bad');
+          }
+        } catch (e) {
+          toast('Priority set failed - ' + e.message, 'bad');
+        } finally {
           b.disabled = false;
         }
       };
@@ -8644,6 +8673,29 @@ function init() {
       toast('Stop all failed - ' + e.message, 'bad');
     }
     b.disabled = false;
+  };
+  $('#qPriority').onclick = async () => {
+    const btn = $('#qPriority');
+    btn.disabled = true;
+    try {
+      const r = await api('/api/queues/priority', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({kind: ''})
+      });
+      if (r.ok) {
+        const kind = r.priority || '';
+        btn.textContent = kind ? '🎯 Priority: ' + kind + ' (ON)' : '🎯 Priority Mode: OFF';
+        btn.className = kind ? 'btn sm primary' : 'btn sm ghost';
+        await loadQueues();
+      } else {
+        toast(r.error || 'Could not set priority mode', 'bad');
+      }
+    } catch (e) {
+      toast('Priority toggle failed - ' + e.message, 'bad');
+    } finally {
+      btn.disabled = false;
+    }
   };
   $('#searchRun').onclick = runSmartSearch;
   $('#searchSingle').onkeydown = e => { if (e.key === 'Enter') runSmartSearch(); };
