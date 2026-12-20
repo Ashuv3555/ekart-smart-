@@ -672,7 +672,24 @@ def reconcile(force=False):
     #    dobara push nahi hoga. User ne sheet se delete kiya hai toh
     #    wo wapas nahi aana chahiye. Sirf NAYE bag IDs (jo kabhi sheet
     #    me nahi the) hi push honge.
-    missing = sorted(_app_bag_ids() - sheet_ids)
+    # Google Sheet "bags_creator" tab se bag IDs uthayein - local storage
+    # se nahi.
+    sheet_bag_ids = set()
+    try:
+        from core import leads
+        sh = leads._sheet(timeout=120)
+        ws = sh.worksheet("bags_creator")
+        vals = ws.get("B2:CX1000")
+        for row in vals or []:
+            for cell in row:
+                bid = str(cell or "").strip().upper()
+                if bid:
+                    sheet_bag_ids.add(bid)
+    except Exception as e:
+        print("[ALL_BAG_IDS] reconcile sheet read failed: %s: %s"
+              % (type(e).__name__, str(e)[:140]), flush=True)
+        sheet_bag_ids = set()
+    missing = sorted(sheet_bag_ids - sheet_ids)
     queued = 0
     if missing:
         queued = note_new(missing, force=False)
@@ -1215,13 +1232,10 @@ def _auto_loop():
 def _sweep(force=False):
     """Safety net - koi bhi naya bag ID sheet me push ho jaaye.
 
-    Sources:
-      1) bags.json dataset (RAM-cached - koi extra file read nahi)
-      2) shipments table ke sirf NAYE rows (rowid watermark - crores of
-         rows par bhi O(naye rows) hi scan hota hai)
-
-    Jo ID ledger (SENT_FILE) me nahi hai -> note_new() -> background
-    push thread use sheet me bhej degi.
+    ⚠️ USER RULE: Sirf Google Sheet "bags_creator" tab ki range B2:CX1000
+    se bag IDs liye jayengi. Local storage (bags.json / shipments table)
+    se koi ID nahi uthayi jayegi. Agar user ne sheet se koi bag ID delete
+    kar di hai, wo wapas nahi aayegi.
     """
     if not AUTO_ON:
         return 0
@@ -1230,63 +1244,28 @@ def _sweep(force=False):
         return 0
     ids = set()
     _sweep_state["runs"] = int(_sweep_state.get("runs") or 0) + 1
-    _full = (FULL_SCAN_EVERY > 0
-             and (_sweep_state["runs"] % FULL_SCAN_EVERY) == 0)
-    # 1) bags.json dataset (RAM me hai - mtime change pe hi dobara padha
-    #    jata hai)
+    # ⚠️ SIRF Google Sheet "bags_creator" tab ki range B2:CX1000 se bag IDs
+    #    uthayein. Local storage (bags.json / shipments table) se kuch bhi
+    #    na uthayein.
     try:
-        bags, _ = store.bag_dataset()
-        for b in (bags or []):
-            bid = str(b.get("bag_tracking_id") or "").strip().upper()
-            if bid:
-                ids.add(bid)
-    except Exception:
-        pass
-    # 2) shipments table - naye rows (rowid watermark) + har FULL_SCAN
-    #    par POORA distinct bag_id scan (updated rows bhi)
-    try:
-        conn = sq.connect(sq.DB_FILE)
-        if _full:
-            try:
-                for rr in conn.execute(
-                        "SELECT DISTINCT bag_id FROM shipments "
-                        "WHERE bag_id IS NOT NULL AND bag_id != ''"):
-                    bid = str(rr[0] or "").strip().upper()
-                    if bid:
-                        ids.add(bid)
-            except Exception:
-                pass
-        last = int(_sweep_state.get("ship_rowid") or 0)
-        if not _sweep_state.get("ship_init"):
-            # pehli baar: full scan nahi (crores rows par mehna) -
-            # baseline = current max rowid (ingest hooks already cover
-            # purane rows). ⚠️ flag alag rakha hai - watermark 0 hone par
-            # dobara baseline na ho (warna naye rows kabhi na dikhenge).
-            r = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM shipments"
-                             ).fetchone()
-            last = int(r[0] or 0)
-            _sweep_state["ship_rowid"] = last
-            _sweep_state["ship_init"] = True
-        else:
-            rows = conn.execute(
-                "SELECT rowid, bag_id FROM shipments WHERE rowid > ?",
-                (last,)).fetchall()
-            mx = last
-            for rr in rows:
-                try:
-                    mx = max(mx, int(rr[0] or 0))
-                except Exception:
-                    pass
-                bid = str(rr[1] or "").strip().upper()
+        from core import leads
+        sh = leads._sheet(timeout=120)
+        ws = sh.worksheet("bags_creator")
+        # Range B2:CX1000 (row 2 se 1000, column B se CX tak)
+        vals = ws.get("B2:CX1000")
+        for row in vals or []:
+            for cell in row:
+                bid = str(cell or "").strip().upper()
                 if bid:
                     ids.add(bid)
-            _sweep_state["ship_rowid"] = mx
-    except Exception:
-        pass
+    except Exception as e:
+        print("[ALL_BAG_IDS] sweep sheet read failed: %s: %s"
+              % (type(e).__name__, str(e)[:140]), flush=True)
+        return 0
     _sweep_state["at"] = now
     _sweep_state["swept_at"] = _stamp()
     _sweep_state["swept_total"] = len(ids)
-    _sweep_state["full_scan"] = bool(_full)
+    _sweep_state["full_scan"] = False
     if not ids:
         return 0
     # ── STEP 6: Data rows taiyaar karo ───────────────────────────────────
