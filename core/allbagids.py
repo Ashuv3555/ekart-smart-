@@ -1446,6 +1446,15 @@ def collect_bag_ids():
                 ids.add(bid)
     except Exception:
         pass
+    # ⚠️ Deleted IDs ko skip karo (user ne Google Sheet se delete kiya hai)
+    try:
+        with open(DELETED_FROM_SHEET_FILE, encoding="utf-8") as f:
+            for line in f:
+                bid = str(line or "").strip().upper()
+                if bid:
+                    ids.discard(bid)
+    except Exception:
+        pass
     return sorted(ids)
 
 
