@@ -6770,10 +6770,13 @@ def api_app_leads():
     if cached and now - cached.get("at", 0) < _LEADS_CACHE_TTL:
         return jsonify(cached["data"])
     try:
-        limit = _int(request.args.get("limit"), 1)
+        limit = _int(request.args.get("limit"), 1000)
     except Exception:
-        limit = 1
+        limit = 1000
     limit = max(1, min(limit, 1000))
+    # ⚠️ Telecaller app ko sab assigned leads chahiye - limit se roko mat
+    if role == "tc" or want_tc:
+        limit = 1000
     a = leads.assignments()
     sm = ops.status_map()
     cm = ops.calls_map()
@@ -6880,11 +6883,9 @@ def api_app_leads():
             return resp
 
     if role in ("tc", "both"):
-        # ?fresh=1 -> sirf wo leads jo abhi tak call/status nahi hue.
-        #   (har lead sirf EK baar dikhna chahiye - status change ke baad
-        #    agla lead aata hai, wahi lead dobara nahi.)
-        fresh_only = str(request.args.get("fresh") or "").lower() in (
-            "1", "true", "yes")
+        # Telecaller app ko sab assigned leads chahiye - fresh_only filter
+        # mat lagao, sab dikhao
+        fresh_only = False
         rows, total_all, n_cb = _tc_lead_rows(mob, sm, cm, fresh_only=fresh_only)
         resp = jsonify({"ok": True,
                         "role": "tc" if (role == "tc" or want_tc) else role,
