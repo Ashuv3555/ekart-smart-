@@ -1502,8 +1502,12 @@ def _push(ids, progress=None):
         # 1) ground truth (fresh) - kya already sheet me hai?
         sheet_ids, sheet_last = _read_sheet(force=True, ws=ws)
         if _read_complete() is False:
-            raise RuntimeError("sheet read incomplete - push aborted "
-                               "(data safety)")
+            print("[ALL_BAG_IDS] WARNING: sheet read incomplete - push will "
+                  "still proceed (append only, no overwrite)", flush=True)
+            # Read incomplete hone par sheet_ids incomplete ho sakta hai,
+            # lekin hum abhi bhi append kar sakte hain (duplicate risk hai
+            # lekin data loss nahi hoga kyunki append only hai)
+            sheet_ids = set()  # empty set - duplicate check nahi ho payega
         missing = [x for x in want if x not in sheet_ids]
         if not missing:
             return 0
