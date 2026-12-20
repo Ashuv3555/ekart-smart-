@@ -6864,19 +6864,19 @@ def api_app_leads():
             rows.sort(key=lambda r: (pin_order.get(str(r.get("pincode") or ""),
                                                      9999),
                                      str(r["tracking_id"])))
+            _brec = advance.bridge_for("dp", mob)
             resp = jsonify({"ok": True, "role": "dp", "hubs": my_hubs,
                             "pincodes": sorted(my_pins),
                             "scope": "assigned",
                             "total": len(rows),
                             "area_total": area_total,
                             "assigned_total": len(rows),
-                            "bridge": advance.bridge_for("dp", mob),
+                            "bridge": _brec.get("bridge") or "",
                             "bridge_display": _brec.get("display") or "",
                             "bridge_pin": _brec.get("pin") or "",
                             "bridge_expired": bool(_brec.get("expired")),
                             "bridge_date": _brec.get("date") or "",
                             "rows": rows[:limit]})
-            _LEADS_CACHE[mob] = {"at": now, "data": resp.get_json()}
             return resp
 
     if role in ("tc", "both"):
