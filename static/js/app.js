@@ -963,17 +963,22 @@ async function syncShipmentsToSheet() {
   msg.textContent = '';
   msg.className = 'hint';
   try {
-    const r = await api('/api/sheet-sync-shipments', {
+    const r = await fetch('/api/sheet-sync-shipments', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ tab: 'shipments' })
     });
-    if (r.ok === false) {
-      throw new Error(r.error || 'Sheet sync failed');
+    let body = '';
+    try { body = await r.text(); } catch (e) { body = '(no body)'; }
+    if (!r.ok) {
+      let errMsg = `HTTP ${r.status}`;
+      try { const j = JSON.parse(body); errMsg = j.error || j.message || body; } catch (e) { errMsg = body; }
+      throw new Error(errMsg);
     }
+    let data = {};
+    try { data = JSON.parse(body); } catch (e) { data = {}; }
     msg.className = 'msg ok show';
-    msg.textContent = `✓ ${r.added || 0} naya shipment Google Sheet "Shipment" tab mein push hua.`;
-    // Reload shipments tab to refresh counts
+    msg.textContent = `✓ ${data.added || 0} naya shipment Google Sheet "Shipment" tab mein push hua.`;
     loadShipments();
   } catch (e) {
     msg.className = 'msg bad show';
