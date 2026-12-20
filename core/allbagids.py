@@ -668,24 +668,14 @@ def reconcile(force=False):
     except Exception:
         pass
     # 3) app ke bag IDs jo sheet me NAHI hain -> queue (dobara push)
-    # ⚠️ (09-Dec) force=True zaroori hai - ye IDs ledger me "sent" ho
-    #    sakte hain (par sheet me the hi nahi - overwrite ho gaye the).
-    #    Bina force ke note_new unhe SKIP kar deta tha -> missing IDs
-    #    kabhi push hi nahi hote (yahi user ka bug tha).
-    # ⚠️ (09-Dec) DATA-LOSS FIX: ledger me "sent" IDs jo sheet me NAHI
-    #    hain (manual push ne delete kar diye the) -> wapas queue. Ye
-    #    sirf TAB jab read COMPLETE ho - truncated read me "missing"
-    #    ka matlab hi nahi (sab kuch missing lagega -> duplicates).
-    lost = set()
-    if complete is not False:
-        try:
-            lost = set(sent_ids()) - set(sheet_ids)
-        except Exception:
-            lost = set()
-    missing = sorted((_app_bag_ids() | lost) - sheet_ids)
+    # ⚠️ force=False: jo ID ledger (sent) ya sheet me pehle se hai, wo
+    #    dobara push nahi hoga. User ne sheet se delete kiya hai toh
+    #    wo wapas nahi aana chahiye. Sirf NAYE bag IDs (jo kabhi sheet
+    #    me nahi the) hi push honge.
+    missing = sorted(_app_bag_ids() - sheet_ids)
     queued = 0
     if missing:
-        queued = note_new(missing, force=True)
+        queued = note_new(missing, force=False)
     with _lock:
         _sync_state.update({
             "at": now, "runs": int(_sync_state.get("runs") or 0) + 1,
@@ -1299,10 +1289,7 @@ def _sweep(force=False):
     _sweep_state["full_scan"] = bool(_full)
     if not ids:
         return 0
-    # ⚠️ (09-Dec) BUG FIX: pehle ye SENT LEDGER se filter karta tha.
-    #    Ledger "sent" bolke un IDs ko chhod deta tha jo sheet me
-    #    actually MISSING the. Ab ground truth (sheet) se compare karo
-    #    - jo sheet me nahi hai, wo push hona CHAHIYE.
+    # ── STEP 6: Data rows taiyaar karo ───────────────────────────────────
     conf = _confirmed()
     if conf is None:
         try:
@@ -1314,10 +1301,13 @@ def _sweep(force=False):
         known = conf
     with _lock:
         already = set(_auto_pending)
+    # ⚠️ force=False: jo ID ledger (sent) ya sheet (conf) me hai, wo
+    #    dobara push nahi hoga. User ne sheet se delete kiya hai toh
+    #    wo wapas nahi aana chahiye.
     fresh = sorted(x for x in ids if x not in known and x not in already)
     if not fresh:
         return 0
-    n = note_new(fresh, force=True)
+    n = note_new(fresh, force=False)
     _sweep_state["found"] = len(fresh)
     print("[ALL_BAG_IDS] sweep: %d naya bag ID mila -> queue me (%d total "
           "IDs dekhe)" % (n, len(ids)), flush=True)
