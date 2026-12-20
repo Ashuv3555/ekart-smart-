@@ -816,7 +816,11 @@ def _stop_data_jobs():
 
 
 def _purge_all_bags_run(backup=True):
-    """SAARE bag IDs delete (bag records + shipment links)."""
+    """SAARE bag IDs delete (bag records + shipment links + Google Sheet).
+    
+    ⚠️ USER RULE: jo bag IDs sheet se delete hui hain, wo wapas nahi aa
+    sakti - unhe deleted_from_sheet.txt me track kiya jata hai.
+    """
     out = {"ok": True, "deleted": {}, "backup": ""}
     with _lock:
         bp = os.path.join(DATA_DIR, "bags.json")
@@ -824,8 +828,17 @@ def _purge_all_bags_run(backup=True):
         bags = list(doc.get("bags") or [])
         ids = [b.get("bag_tracking_id") for b in bags]
         links = sum(len(b.get("shipment_ids") or []) for b in bags)
-        if backup and ids:
-            out["backup"] = _write_backup("purged_bags_all", ids)
+        
+        # ── STEP 1: deleted_from_sheet.txt mein save karo (wapas na aane ke liye)
+        try:
+            with open(DELETED_FROM_SHEET_FILE, "a", encoding="utf-8") as f:
+                for bid in ids:
+                    if bid:
+                        f.write(bid + "\n")
+        except Exception as e:
+            print("[ALL_BAG_IDS] deleted_from_sheet write fail: %s" % e, flush=True)
+        
+        # ── STEP 2: bags.json khali karo
         doc = {"bags": [], "index": {}, "count": 0, "unique_shipments": 0,
                "generated": _stamp()}
         _write_json(bp, doc, compact=True)
@@ -840,6 +853,33 @@ def _purge_all_bags_run(backup=True):
         store.clear_cache()
     except Exception:
         pass
+    
+    # ── STEP 3: Google Sheet "all_bag_ids" tab se delete karo
+    try:
+        from core import leads
+        sh = leads._sheet(timeout=120)
+        ws = sh.worksheet("all_bag_ids")
+        # Sheet ka content read karo
+        vals = ws.get("A:A")
+        rows_to_delete = []
+        for i, row in enumerate(vals or []):
+            if not row:
+                continue
+            bid = str(row[0] or "").strip().upper()
+            if bid and bid != HEADER:
+                rows_to_delete.append(i + 1)  # row number (1-based)
+        if rows_to_delete:
+            # Pehle se sort karo descending taaki delete karne par index shift na ho
+            rows_to_delete.sort(reverse=True)
+            for row_num in rows_to_delete:
+                try:
+                    ws.delete_rows(row_num)
+                except Exception:
+                    pass
+    except Exception as e:
+        print("[ALL_BAG_IDS] sheet delete failed: %s: %s"
+              % (type(e).__name__, str(e)[:140]), flush=True)
+    
     return out
 
 
