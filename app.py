@@ -6835,7 +6835,15 @@ def api_app_leads():
     #    the -> TC confirm kare to 403 "not assigned to you" -> app
     #    STUCK. Ab: ?role=tc (explicit) ya fresh=1 (TC queue call) par
     #    TC leads milengi; DP app bina param ke DP parcels (jaisa pehle).
+    # ⚠️ (17-Dec round-58) VIEW PARAM - role=both user ke liye zaroori.
+    #    TC app aur DP app SAME mobile par hote hain (role=both). Pehle
+    #    /api/app/leads hamesha PEHLE DP branch chalata tha -> jab DP
+    #    parcels assigned the to TC app ki QUEUE me DP parcels aa jaate
+    #    the -> TC confirm kare to 403 "not assigned to you" -> app
+    #    STUCK. Ab: ?role=tc (explicit) ya fresh=1 (TC queue call) par
+    #    TC leads milengi; DP app bina param ke DP parcels (jaisa pehle).
     req_role = str(request.args.get("role") or "").strip().lower()
+    want_tc = False  # Default: TC mode not active
     want_tc = (req_role == "tc") or (
         role == "both" and str(request.args.get("fresh") or "").lower()
         in ("1", "true", "yes"))
