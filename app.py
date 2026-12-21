@@ -6808,6 +6808,7 @@ def api_app_leads():
         return err
     store.load()
     role = u.get("role") or "tc"
+    want_tc = False  # Default: TC mode not active
     mob = u.get("mobile")
     # ⚠️ (19-Dec round-82) per-mobile cache for /api/app/leads - 30s TTL
     now = time.time()
