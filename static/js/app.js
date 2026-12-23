@@ -4389,6 +4389,10 @@ async function loadTeamBridges() {
       <td class="num"><b>${Number(r.assigned || 0).toLocaleString('en-IN')}</b></td>
       <td>${chipBridge(r)}</td>
       <td>${Number(r.assigned || 0) > 0
+        ? `<button class="btn sm ghost" data-tbgen="${esc(r.mobile)}"
+           data-tbside="${esc(side)}" title="Is staff ka bridge number banao">🔑 Generate</button>`
+        : ''}</td>
+      <td>${Number(r.assigned || 0) > 0
         ? (r.bridge ? '<span class="chip green">ready</span>'
                     : '<span class="chip warn">bridge banana hai</span>')
         : '<span class="chip gray">koi lead assign nahi</span>'}</td>
@@ -4398,11 +4402,13 @@ async function loadTeamBridges() {
         : ''}<button class="btn sm ghost" data-tbdel="${esc(r.mobile)}"
           title="Iska bridge record DELETE (5 min me apne number se auto ban jayega)">🗑</button></td>
     </tr>`).join('') ||
-      `<tr><td colspan="6" class="dim pad">Koi ${esc(roleLabel)} nahi</td></tr>`;
+      `<tr><td colspan="7" class="dim pad">Koi ${esc(roleLabel)} nahi</td></tr>`;
     $$(tblSel + ' button[data-tborders]').forEach(b => b.onclick =
       () => tbToggleOrders(b));
     $$(tblSel + ' button[data-tbdel]').forEach(b => b.onclick =
       () => tbDeleteBridge(b.dataset.tbdel));
+    $$(tblSel + ' button[data-tbgen]').forEach(b => b.onclick =
+      () => tbGenerateBridge(b.dataset.tbgen, b.dataset.tbside));
   };
   try {
     const [tc, dp] = await Promise.all([fetchSide('tc'), fetchSide('dp')]);
@@ -4454,6 +4460,55 @@ async function tbDeleteAllBridges() {
     loadTeamBridges();
   } catch (e) {
     toast('Fail: ' + e.message, 'bad');
+  }
+}
+
+/* SINGLE: ek staff ka bridge number banao */
+async function tbGenerateBridge(mob, side) {
+  if (!mob) return;
+  const btn = $(`button[data-tbgen="${esc(mob)}"]`);
+  if (btn) { btn.disabled = true; btn.textContent = 'Generating…'; }
+  try {
+    const r = await api('/api/bridge/team-generate', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({mobile: mob, role: side, scope: 'assigned',
+                            limit: 300, confirm: true})
+    });
+    if (!r.ok) throw new Error(r.error || 'fail');
+    const made = r.made || 0;
+    toast(`${mob}: ${made} bridge banaye`, 'ok');
+    loadTeamBridges();
+  } catch (e) {
+    toast('Generate fail: ' + e.message, 'bad');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '🔑 Generate'; }
+  }
+}
+
+/* BULK: sab active staff ke bridges ek saath banao */
+async function tbGenerateAllBridges() {
+  const btn = $('#teamBridgeGenAll');
+  if (!btn) return;
+  const members = [];
+  ((_TB_LAST && _TB_LAST.tc) || []).forEach(r => members.push({mobile: r.mobile, side: 'tc'}));
+  ((_TB_LAST && _TB_LAST.dp) || []).forEach(r => members.push({mobile: r.mobile, side: 'dp'}));
+  if (!members.length) { toast('Koi staff nahi mila', 'bad'); return; }
+  btn.disabled = true; btn.textContent = 'Generating…';
+  try {
+    const r = await api('/api/bridge/team-generate', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({role: 'both', scope: 'assigned',
+                            limit: 300, confirm: true})
+    });
+    if (!r.ok) throw new Error(r.error || 'fail');
+    const made = r.made || 0;
+    const membersCount = r.members || 0;
+    toast(`${membersCount} staff ke ${made} bridge banaye`, 'ok');
+    loadTeamBridges();
+  } catch (e) {
+    toast('Generate fail: ' + e.message, 'bad');
+  } finally {
+    btn.disabled = false; btn.textContent = '🌉 Sabka bridge banao';
   }
 }
 
@@ -10197,6 +10252,8 @@ async function stockGateCleanup() {
   if (tcb1) tcb1.onclick = loadTeamCache;
   const tbr = $('#teamBridgeRefresh');
   if (tbr) tbr.onclick = loadTeamBridges;
+  const tbgenall = $('#teamBridgeGenAll');
+  if (tbgenall) tbgenall.onclick = tbGenerateAllBridges;
   const tbdelall = $('#teamBridgeDelAll');
   if (tbdelall) tbdelall.onclick = tbDeleteAllBridges;
   const tbc = $('#teamOrdersClose');
