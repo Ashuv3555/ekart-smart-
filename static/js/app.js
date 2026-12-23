@@ -3859,18 +3859,23 @@ async function saveBulkSpeed() {
       const verify = r.verify || {};
       const detail = Object.entries(verify || {}).map(([k, v]) =>
         k + ': wrote=' + v.wrote + ' file=' + v.file_has).join(', ');
-      throw new Error(r.error || 'fail' + (detail ? ' | ' + detail : ''));
+      const tb = r.traceback ? ' | ' + r.traceback.join(' ') : '';
+      throw new Error((r.error || 'fail') + (detail ? ' | ' + detail : '') + tb);
     }
-    $('#bulkSpeedMsg').textContent = 'Saved: ' + JSON.stringify(r.saved || body)
+    $('#bulkSpeedMsg').textContent = '✅ Saved: ' + JSON.stringify(r.saved || body)
       + ' | file: ' + (r.file || '?');
     $('#bulkSpeedMsg').className = 'msg ok show';
+    console.log('[SPEED] Save response:', r);
     await loadBulkSpeed();
   } catch (e) {
-    $('#bulkSpeedMsg').textContent = 'Save fail: ' + e.message;
+    console.error('[SPEED] Save error:', e);
+    $('#bulkSpeedMsg').textContent = '❌ Save fail: ' + e.message;
     $('#bulkSpeedMsg').className = 'msg bad show';
+    // Also show as toast for visibility
+    if (typeof toast === 'function') toast('Speed save failed: ' + e.message, 'bad');
   } finally {
     btn.disabled = false; btn.textContent = old;
-    setTimeout(() => { $('#bulkSpeedMsg').textContent = ''; }, 8000);
+    setTimeout(() => { $('#bulkSpeedMsg').textContent = ''; }, 10000);
   }
 }
 
