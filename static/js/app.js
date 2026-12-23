@@ -3425,14 +3425,13 @@ async function loadQueues() {
 }
 
 /* Logs & Server Monitor mein dikhne wale background jobs ko stop karo */
-async function stopLogJob(kind) {
+async function stopLogJob(jobId, kind) {
   if (!confirm(kind + ' ko stop kar dein?')) return;
   try {
-    const r = await api('/api/queues/stop', {
+    const r = await api('/api/jobs/stop/' + encodeURIComponent(jobId), {
       method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({kind})});
-    toast(r.ok ? ('Job stopped - ' + kind)
+      headers: {'Content-Type': 'application/json'}});
+    toast(r.ok ? ('Job stop kiya - ' + kind)
       : (r.error || 'Could not stop job'), r.ok ? 'ok' : 'bad');
     if (r.ok) await loadLogs();
   } catch (e) {
@@ -3687,7 +3686,8 @@ async function loadLogs() {
           '<span class="chip warn">running</span><div class="h-sub">' +
           _logDur((Date.now() / 1000) - (j.started || 0)) + '</div>' +
           (j.kind ? '<button class="btn ghost sm" data-logjob-stop="' +
-          esc(j.kind) + '" style="margin-top:6px">Stop</button>' : '') +
+          esc(j.id) + '" data-logjob-kind="' + esc(j.kind) +
+          '" style="margin-top:6px">Stop</button>' : '') +
           '</div></div>';
       });
     } else {
@@ -3793,7 +3793,9 @@ async function loadLogs() {
   const rb = $('#logRunning');
   if (rb) {
     rb.querySelectorAll('[data-logjob-stop]').forEach(b => {
-      b.onclick = async () => { await stopLogJob(b.dataset.logjobStop); };
+      b.onclick = async () => {
+        await stopLogJob(b.dataset.logjobStop, b.dataset.logjobKind);
+      };
     });
   }
 }

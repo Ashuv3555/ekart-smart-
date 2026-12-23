@@ -20,6 +20,12 @@ _jobs = {}
 _lock = threading.Lock()
 _MAX_AGE = 3600          # 1 ghante purane jobs hata do
 _MAX_JOBS = 200
+_cancel = {}             # job_id -> threading.Event() for stop/cancel support
+
+
+class CancelledError(Exception):
+    """Raised when a job is cancelled by the admin."""
+    pass
 
 
 def _prune():
@@ -51,6 +57,7 @@ def start(fn, kind="job", meta=None):
         _prune()
 
     def runner():
+        job_id_local = job_id  # capture for closure
         try:
             def progress(done=0, total=0, message=""):
                 with _lock:
@@ -58,6 +65,9 @@ def start(fn, kind="job", meta=None):
                     rec["total"] = total
                     if message:
                         rec["message"] = message
+                # ⚠️ Check cancel flag - if admin stopped this job, abort
+                if is_cancelled(job_id_local):
+                    raise CancelledError("job stopped by admin")
             out = fn(progress)
             with _lock:
                 rec["result"] = out
@@ -66,6 +76,12 @@ def start(fn, kind="job", meta=None):
             _note("job", "job %s DONE (%s)" % (kind, job_id),
                   kind_=kind, job=job_id,
                   elapsed=round(time.time() - rec.get("started", time.time()), 1))
+        except CancelledError:
+            with _lock:
+                rec["state"] = "cancelled"
+                rec["finished"] = time.time()
+            _note("job", "job %s CANCELLED (%s)" % (kind, job_id),
+                  kind_=kind, job=job_id)
         except Exception as e:
             with _lock:
                 rec["state"] = "error"
@@ -88,12 +104,39 @@ def _note(kind, msg, **fields):
         pass
 
 
+def cancel(job_id):
+    """Mark a running job for cancellation. Returns True if job exists."""
+    with _lock:
+        rec = _jobs.get(job_id)
+        if not rec:
+            return False
+        if rec.get("state") != "running":
+            return False
+        evt = _cancel.get(job_id)
+        if evt is None:
+            evt = threading.Event()
+            _cancel[job_id] = evt
+        evt.set()
+        rec["state"] = "cancelling"
+        rec["message"] = (rec.get("message") or "") + " [stopping]"
+    return True
+
+
+def is_cancelled(job_id):
+    """Check if a job has been marked for cancellation."""
+    evt = _cancel.get(job_id)
+    return bool(evt and evt.is_set())
+
+
 def get(job_id):
     with _lock:
         rec = _jobs.get(job_id)
         if not rec:
             return None
         out = dict(rec)
+    # Clean up cancel event for finished jobs
+    if out.get("state") in ("done", "error", "cancelling"):
+        _cancel.pop(out.get("id"), None)
     elapsed = (out.get("finished") or time.time()) - out.get("started", time.time())
     out["elapsed"] = round(elapsed, 1)
     return out

@@ -3280,6 +3280,20 @@ def api_job(job_id):
     rec = bridgevalid.scrub_payload(rec)
     return jsonify({"ok": True, "job": rec})
 
+
+@app.route("/api/jobs/stop/<job_id>", methods=["POST"])
+def api_job_stop(job_id):
+    """Ek background job ko stop/cancel karo."""
+    err = _admin_only()
+    if err:
+        return err
+    ok = jobs.cancel(job_id)
+    if not ok:
+        return jsonify({"ok": False, "error": "job not found or not running"}), 404
+    return jsonify({"ok": True, "job_id": job_id, "state": "cancelling",
+                    "message": "Job stop kiya gaya - thread khatam hone ka wait karega"})
+
+
 @app.route("/api/jobs")
 def api_jobs_list():
     return jsonify({"jobs": jobs.list_jobs()})
