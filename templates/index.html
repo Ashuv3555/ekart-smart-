@@ -2122,6 +2122,46 @@
           <div class="pad" id="logLoad"></div>
         </div>
 
+        <div class="card">
+          <div class="card-head"><h2>Bulk Bags Speed Control</h2>
+            <span class="hint" id="bulkSpeedHint">Chunk size · parallel workers · retries</span>
+          </div>
+          <div class="pad" style="display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(200px,1fr))">
+            <div class="speed-item">
+              <label class="speed-label">Chunk size (bags per TMS call)</label>
+              <input type="number" id="bulkSpeedChunk" min="1" max="500" class="sel sm">
+              <span class="speed-val" id="bulkSpeedChunkVal">—</span>
+            </div>
+            <div class="speed-item">
+              <label class="speed-label">Parallel chunks</label>
+              <input type="number" id="bulkSpeedParallel" min="1" max="50" class="sel sm">
+              <span class="speed-val" id="bulkSpeedParallelVal">—</span>
+            </div>
+            <div class="speed-item">
+              <label class="speed-label">Max tries</label>
+              <input type="number" id="bulkSpeedMaxTries" min="1" max="10" class="sel sm">
+              <span class="speed-val" id="bulkSpeedMaxTriesVal">—</span>
+            </div>
+            <div class="speed-item">
+              <label class="speed-label">Detail workers</label>
+              <input type="number" id="bulkSpeedWorkers" min="1" max="50" class="sel sm">
+              <span class="speed-val" id="bulkSpeedWorkersVal">—</span>
+            </div>
+            <div class="speed-item">
+              <label class="speed-label">Detail batch</label>
+              <input type="number" id="bulkSpeedDetailBatch" min="1" max="1000" class="sel sm">
+              <span class="speed-val" id="bulkSpeedDetailBatchVal">—</span>
+            </div>
+            <div class="speed-item">
+              <label class="speed-label">Detail wave</label>
+              <input type="number" id="bulkSpeedDetailWave" min="1" max="100" class="sel sm">
+              <span class="speed-val" id="bulkSpeedDetailWaveVal">—</span>
+            </div>
+            <button class="btn sm primary" id="bulkSpeedSave" style="grid-column:1/-1">Save Speed Settings</button>
+          </div>
+          <div class="pad" id="bulkSpeedMsg" style="margin-top:8px"></div>
+        </div>
+
         <div class="grid-2">
           <div class="card">
             <div class="card-head"><h2>Abhi kya chal raha hai</h2>

@@ -3833,6 +3833,78 @@ def api_bulk_bags_file():
     return jsonify({"ok": True, "count": len(bags), "ids": bags})
 
 
+@app.route("/api/bulk-bags/speed", methods=["GET", "POST"])
+def api_bulk_bags_speed():
+    """Bulk bags speed config - chunk size, parallel workers, retries, etc.
+
+    GET  -> current settings (env var + private/bulk_bags_speed.json)
+    POST -> save new settings (JSON body, e.g. {"chunk": 25, "parallel": 6})
+    Settings apply immediately (no app restart needed).
+    """
+    if request.method == "GET":
+        from core import bulkbags
+        return jsonify({"ok": True, "settings": {
+            "chunk": bulkbags.BAG_CHUNK,
+            "parallel": bulkbags.QUEUE_PARALLEL,
+            "max_tries": bulkbags.MAX_TRIES,
+            "chunk_tries": bulkbags.MAX_CHUNK_TRIES,
+            "workers": bulkbags.DETAIL_WORKERS,
+            "detail_batch": bulkbags.DETAIL_BATCH,
+            "detail_wave": bulkbags.DETAIL_WAVE,
+            "sizes": list(bulkbags.BAG_SIZES),
+            "config_file": bulkbags.SPEED_CONFIG_FILE,
+        }})
+
+    err = _admin_only()
+    if err:
+        return err
+    p = request.get_json(silent=True) or {}
+    # Validate
+    allowed = {"chunk", "parallel", "max_tries", "chunk_tries",
+               "workers", "detail_batch", "detail_wave"}
+    updates = {}
+    for k in allowed:
+        if k in p:
+            try:
+                updates[k] = int(p[k])
+                if updates[k] < 1:
+                    return jsonify({"ok": False,
+                                    "error": "%s must be >= 1" % k}), 400
+            except (ValueError, TypeError):
+                return jsonify({"ok": False,
+                                "error": "%s must be a number" % k}), 400
+    if not updates:
+        return jsonify({"ok": False, "error": "No valid settings provided"}), 400
+    # Save to config file
+    import json, os
+    try:
+        os.makedirs(bulkbags.PRIVATE_DIR, exist_ok=True)
+        cfg = {}
+        if os.path.exists(bulkbags.SPEED_CONFIG_FILE):
+            with open(bulkbags.SPEED_CONFIG_FILE, encoding="utf-8") as f:
+                cfg = json.load(f) or {}
+        cfg.update(updates)
+        tmp = bulkbags.SPEED_CONFIG_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, bulkbags.SPEED_CONFIG_FILE)
+        # Reload into module
+        bulkbags._load_speed_config()
+    except Exception as e:
+        return jsonify({"ok": False,
+                        "error": "Could not save config: %s" % e}), 500
+    from core import bulkbags as bb
+    return jsonify({"ok": True, "saved": updates, "settings": {
+        "chunk": bb.BAG_CHUNK,
+        "parallel": bb.QUEUE_PARALLEL,
+        "max_tries": bb.MAX_TRIES,
+        "chunk_tries": bb.MAX_CHUNK_TRIES,
+        "workers": bb.DETAIL_WORKERS,
+        "detail_batch": bb.DETAIL_BATCH,
+        "detail_wave": bb.DETAIL_WAVE,
+    }})
+
+
 @app.route("/api/bulk-bags/daily", methods=["GET", "POST"])
 def api_bulk_bags_daily():
     """DAILY AUTO-RUN - roz 5000 bag IDs (master list se) + unki shipments.

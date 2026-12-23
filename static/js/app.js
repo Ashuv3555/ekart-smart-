@@ -3800,6 +3800,60 @@ async function loadLogs() {
   }
 }
 
+/* ── BULK BAGS SPEED CONTROL ── */
+async function loadBulkSpeed() {
+  try {
+    const r = await api('/api/bulk-bags/speed');
+    if (!r.ok) { $('#bulkSpeedMsg').textContent = 'Load fail: ' + r.error; return; }
+    const s = r.settings || {};
+    $('#bulkSpeedChunk').value = s.chunk || '';
+    $('#bulkSpeedChunkVal').textContent = s.chunk || '—';
+    $('#bulkSpeedParallel').value = s.parallel || '';
+    $('#bulkSpeedParallelVal').textContent = s.parallel || '—';
+    $('#bulkSpeedMaxTries').value = s.max_tries || '';
+    $('#bulkSpeedMaxTriesVal').textContent = s.max_tries || '—';
+    $('#bulkSpeedWorkers').value = s.workers || '';
+    $('#bulkSpeedWorkersVal').textContent = s.workers || '—';
+    $('#bulkSpeedDetailBatch').value = s.detail_batch || '';
+    $('#bulkSpeedDetailBatchVal').textContent = s.detail_batch || '—';
+    $('#bulkSpeedDetailWave').value = s.detail_wave || '';
+    $('#bulkSpeedDetailWaveVal').textContent = s.detail_wave || '—';
+    $('#bulkSpeedMsg').textContent = '';
+  } catch (e) {
+    $('#bulkSpeedMsg').textContent = 'Load fail: ' + e.message;
+  }
+}
+
+async function saveBulkSpeed() {
+  const btn = $('#bulkSpeedSave');
+  const old = btn.textContent;
+  btn.disabled = true; btn.textContent = 'Saving…';
+  const body = {};
+  const map = {
+    chunk: 'bulkSpeedChunk', parallel: 'bulkSpeedParallel',
+    max_tries: 'bulkSpeedMaxTries', workers: 'bulkSpeedWorkers',
+    detail_batch: 'bulkSpeedDetailBatch', detail_wave: 'bulkSpeedDetailWave'};
+  for (const [key, id] of Object.entries(map)) {
+    const v = $(id).value;
+    if (v && v.trim()) body[key] = parseInt(v);
+  }
+  try {
+    const r = await api('/api/bulk-bags/speed', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body)});
+    if (!r.ok) throw new Error(r.error || 'fail');
+    $('#bulkSpeedMsg').textContent = 'Saved: ' + JSON.stringify(r.saved || body);
+    $('#bulkSpeedMsg').className = 'msg ok show';
+    await loadBulkSpeed();
+  } catch (e) {
+    $('#bulkSpeedMsg').textContent = 'Save fail: ' + e.message;
+    $('#bulkSpeedMsg').className = 'msg bad show';
+  } finally {
+    btn.disabled = false; btn.textContent = old;
+    setTimeout(() => { $('#bulkSpeedMsg').textContent = ''; }, 5000);
+  }
+}
+
 function logAutoToggle(on) {
   if (LOG_TIMER) { clearInterval(LOG_TIMER); LOG_TIMER = null; }
   if (on) LOG_TIMER = setInterval(() => {
@@ -4503,7 +4557,7 @@ async function tbGenerateBridge(mob, side) {
       body: JSON.stringify({mobile: mob, role: side, scope: 'assigned',
                             limit: 300, confirm: true})
     });
-    if (!r.ok) throw new Error(r.error || 'fail');
+    if (!r.ok) throw new Error((r.error || '') + (r.detail ? ' | ' + r.detail : '') || 'fail');
     const made = r.made || 0;
     toast(`${mob}: ${made} bridge banaye`, 'ok');
     loadTeamBridges();
@@ -8693,7 +8747,7 @@ function showView(v) {
   if (v === 'stock') loadStock();
   if (v === 'hr') { loadHR(); loadAppAccess(); }
   if (v === 'health') loadHealth();
-  if (v === 'logs') { loadLogs(); logAutoToggle(($('#logAuto') || {}).checked); }
+  if (v === 'logs') { loadLogs(); logAutoToggle(($('#logAuto') || {}).checked); loadBulkSpeed(); }
   else logAutoToggle(false);
   if (v === 'queues') loadQueues();
   if (v === 'exclusions') loadExclusions();
@@ -8737,6 +8791,8 @@ function init() {
   };
   const logAuto = $('#logAuto');
   if (logAuto) logAuto.onchange = () => logAutoToggle(logAuto.checked);
+  const bulkSpeedSave = $('#bulkSpeedSave');
+  if (bulkSpeedSave) bulkSpeedSave.onclick = saveBulkSpeed;
   $('#qStopAll').onclick = async () => {
     const b = $('#qStopAll');
     if (!confirm('Stop all running queues?\n\n' +

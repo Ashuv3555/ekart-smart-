@@ -161,6 +161,42 @@ DETAIL_TIMEOUT = int(os.environ.get("EKART_BAGB_DETAIL_TIMEOUT", "90"))
 #    laata hai (worker 32 threads me parallel execute karta hai).
 DETAIL_WAVE = int(os.environ.get("EKART_BAGB_DETAIL_WAVE", "24"))
 
+# ── SPEED CONFIG FILE (runtime override without app restart) ─────────────
+# private/bulk_bags_speed.json me ye keys ho sakti hain:
+#   {"chunk": 25, "parallel": 6, "max_tries": 3, "chunk_tries": 3,
+#    "workers": 6, "detail_batch": 100, "detail_wave": 24}
+SPEED_CONFIG_FILE = os.path.join(PRIVATE_DIR, "bulk_bags_speed.json")
+
+
+def _load_speed_config():
+    """bulk_bags_speed.json se speed settings lao (env var se pehle priority)."""
+    global BAG_CHUNK, QUEUE_PARALLEL, MAX_TRIES, MAX_CHUNK_TRIES
+    global DETAIL_WORKERS, DETAIL_BATCH, DETAIL_WAVE
+    try:
+        import json
+        if os.path.exists(SPEED_CONFIG_FILE):
+            with open(SPEED_CONFIG_FILE, encoding="utf-8") as f:
+                cfg = json.load(f) or {}
+            if "chunk" in cfg:
+                BAG_CHUNK = int(cfg["chunk"])
+            if "parallel" in cfg:
+                QUEUE_PARALLEL = int(cfg["parallel"])
+            if "max_tries" in cfg:
+                MAX_TRIES = int(cfg["max_tries"])
+            if "chunk_tries" in cfg:
+                MAX_CHUNK_TRIES = int(cfg["chunk_tries"])
+            if "workers" in cfg:
+                DETAIL_WORKERS = int(cfg["workers"])
+            if "detail_batch" in cfg:
+                DETAIL_BATCH = int(cfg["detail_batch"])
+            if "detail_wave" in cfg:
+                DETAIL_WAVE = int(cfg["detail_wave"])
+    except Exception:
+        pass
+
+
+_load_speed_config()
+
 MAX_BAGS = int(os.environ.get("EKART_BAGB_MAX_BAGS", "100000"))
 
 # Relay priority lane ka naam - jab ye job chalti hai to VPN laptop ka
@@ -438,6 +474,13 @@ def status():
     st["max_bags"] = MAX_BAGS
     st["chunk_size"] = BAG_SIZES[0] if BAG_SIZES else BAG_CHUNK
     st["sizes"] = list(BAG_SIZES)
+    st["parallel"] = QUEUE_PARALLEL
+    st["max_tries"] = MAX_TRIES
+    st["chunk_tries"] = MAX_CHUNK_TRIES
+    st["workers"] = DETAIL_WORKERS
+    st["detail_batch"] = DETAIL_BATCH
+    st["detail_wave"] = DETAIL_WAVE
+    st["speed_config_file"] = SPEED_CONFIG_FILE
     # purani list ka archive (kabhi wipe nahi hota - nayi list par shift)
     try:
         h = history()
