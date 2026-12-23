@@ -1859,6 +1859,21 @@ def api_bridge_team_generate():
     if not tms.secret():
         return jsonify({"ok": False,
                         "error": "EKART_RELAY_SECRET is not configured"}), 503
+
+    # ⚠️ Bridge numbers TMS se aate hain - worker (VPN laptop) online hona
+    #    zaroori hai, warna koi call nahi hoga aur bridge nahi banega.
+    try:
+        w = tms.worker_online()
+        if not w.get("ok"):
+            return jsonify({"ok": False,
+                "error": "Worker laptop offline - bridge nahi ban sakta. "
+                "DESKTOP-3631OUD par VPN ON karo aur worker chalu karo "
+                "(schtasks /Run /TN WindowsRelayWorker). "
+                "Reason: " + (w.get("reason") or "unknown")}), 503
+    except Exception as e:
+        return jsonify({"ok": False,
+            "error": "Worker status check failed: " + str(e)}), 503
+
     from core import bridgebulk
 
     # Members list banayein

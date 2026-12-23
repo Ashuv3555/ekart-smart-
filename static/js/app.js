@@ -3424,6 +3424,22 @@ async function loadQueues() {
   }
 }
 
+/* Logs & Server Monitor mein dikhne wale background jobs ko stop karo */
+async function stopLogJob(kind) {
+  if (!confirm(kind + ' ko stop kar dein?')) return;
+  try {
+    const r = await api('/api/queues/stop', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({kind})});
+    toast(r.ok ? ('Job stopped - ' + kind)
+      : (r.error || 'Could not stop job'), r.ok ? 'ok' : 'bad');
+    if (r.ok) await loadLogs();
+  } catch (e) {
+    toast('Stop failed - ' + e.message, 'bad');
+  }
+}
+
 function qPolling(on) {
   if (Q_TIMER) { clearInterval(Q_TIMER); Q_TIMER = null; }
   if (on) Q_TIMER = setInterval(loadQueues, 5000);
@@ -3669,7 +3685,10 @@ async function loadLogs() {
           esc(j.message || '') + (j.total ? ' · ' + (j.done || 0) + '/' +
             j.total : '') + '</div></div><div style="text-align:right">' +
           '<span class="chip warn">running</span><div class="h-sub">' +
-          _logDur((Date.now() / 1000) - (j.started || 0)) + '</div></div></div>';
+          _logDur((Date.now() / 1000) - (j.started || 0)) + '</div>' +
+          (j.kind ? '<button class="btn ghost sm" data-logjob-stop="' +
+          esc(j.kind) + '" style="margin-top:6px">Stop</button>' : '') +
+          '</div></div>';
       });
     } else {
       h += '<div class="hint" style="margin-bottom:6px">Background jobs: ' +
@@ -3768,6 +3787,14 @@ async function loadLogs() {
       '</td></tr>').join('');
     et.querySelector('tbody').innerHTML = rows ||
       '<tr><td colspan="3" class="dim">Abhi koi event nahi</td></tr>';
+  }
+
+  // Logs page job stop buttons
+  const rb = $('#logRunning');
+  if (rb) {
+    rb.querySelectorAll('[data-logjob-stop]').forEach(b => {
+      b.onclick = async () => { await stopLogJob(b.dataset.logjobStop); };
+    });
   }
 }
 
