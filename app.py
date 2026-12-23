@@ -3855,6 +3855,7 @@ def api_bulk_bags_speed():
             "config_file": bulkbags.SPEED_CONFIG_FILE,
         }})
 
+    from core import bulkbags
     err = _admin_only()
     if err:
         return err
@@ -3888,20 +3889,19 @@ def api_bulk_bags_speed():
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
         os.replace(tmp, bulkbags.SPEED_CONFIG_FILE)
-        # Reload into module
+        # Reload into module globals
         bulkbags._load_speed_config()
     except Exception as e:
         return jsonify({"ok": False,
                         "error": "Could not save config: %s" % e}), 500
-    from core import bulkbags as bb
     return jsonify({"ok": True, "saved": updates, "settings": {
-        "chunk": bb.BAG_CHUNK,
-        "parallel": bb.QUEUE_PARALLEL,
-        "max_tries": bb.MAX_TRIES,
-        "chunk_tries": bb.MAX_CHUNK_TRIES,
-        "workers": bb.DETAIL_WORKERS,
-        "detail_batch": bb.DETAIL_BATCH,
-        "detail_wave": bb.DETAIL_WAVE,
+        "chunk": bulkbags.BAG_CHUNK,
+        "parallel": bulkbags.QUEUE_PARALLEL,
+        "max_tries": bulkbags.MAX_TRIES,
+        "chunk_tries": bulkbags.MAX_CHUNK_TRIES,
+        "workers": bulkbags.DETAIL_WORKERS,
+        "detail_batch": bulkbags.DETAIL_BATCH,
+        "detail_wave": bulkbags.DETAIL_WAVE,
     }})
 
 
