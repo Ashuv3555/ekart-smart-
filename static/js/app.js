@@ -4558,9 +4558,46 @@ async function tbGenerateBridge(mob, side) {
                             limit: 300, confirm: true})
     });
     if (!r.ok) throw new Error((r.error || '') + (r.detail ? ' | ' + r.detail : '') || 'fail');
-    const made = r.made || 0;
-    toast(`${mob}: ${made} bridge banaye`, 'ok');
-    loadTeamBridges();
+    if (r.started) {
+      // Background job started - poll for result
+      const jobId = r.job_id;
+      toast(`${mob}: bridge job start hua, result wait kar raha hain…`, 'ok');
+      let made = 0;
+      for (let i = 0; i < 30; i++) {  // up to ~30 seconds
+        await new Promise(res => setTimeout(res, 1000));
+        const jr = await api('/api/jobs/' + encodeURIComponent(jobId));
+        if (jr.ok && jr.job) {
+          const job = jr.job;
+          if (job.state === 'done' || job.state === 'error' || job.state === 'cancelled') {
+            made = (job.result && job.result.made) || 0;
+            const members = job.result && job.result.members || [];
+            const memberResult = members.find(m => m.mobile === mob);
+            if (memberResult) {
+              const reason = memberResult.reason || '';
+              const assigned = memberResult.assigned || 0;
+              const need = memberResult.need_bridge || 0;
+              if (memberResult.made > 0) {
+                toast(`${mob}: ${memberResult.made} bridge banaye${memberResult.bridge ? ' - ' + memberResult.bridge : ''}`, 'ok');
+              } else if (assigned === 0) {
+                toast(`${mob}: koi order assign nahi hai (bridge ka koi order nahi)`, 'bad');
+              } else if (need === 0) {
+                toast(`${mob}: sabhi orders ke bridge aaj pehle se bane hain (day-scoped)`, 'bad');
+              } else {
+                toast(`${mob}: 0 bridge bane (reason: ${reason})`, 'bad');
+              }
+            } else {
+              toast(`${mob}: job complete, made=${made}`, made > 0 ? 'ok' : 'bad');
+            }
+            break;
+          }
+        }
+      }
+      loadTeamBridges();
+    } else {
+      const made = r.made || 0;
+      toast(`${mob}: ${made} bridge banaye`, made > 0 ? 'ok' : 'bad');
+      loadTeamBridges();
+    }
   } catch (e) {
     toast('Generate fail: ' + e.message, 'bad');
   } finally {
@@ -4583,15 +4620,40 @@ async function tbGenerateAllBridges() {
       body: JSON.stringify({role: 'both', scope: 'assigned',
                             limit: 300, confirm: true})
     });
-    if (!r.ok) throw new Error(r.error || 'fail');
-    const made = r.made || 0;
-    const membersCount = r.members || 0;
-    toast(`${membersCount} staff ke ${made} bridge banaye`, 'ok');
-    loadTeamBridges();
+    if (!r.ok) throw new Error((r.error || '') + (r.detail ? ' | ' + r.detail : '') || 'fail');
+    if (r.started) {
+      const jobId = r.job_id;
+      toast(`Sab staff ka bridge job start hua (${r.members || 0} staff), result wait kar raha hain…`, 'ok');
+      let totalMade = 0;
+      for (let i = 0; i < 60; i++) {  // up to ~60 seconds
+        await new Promise(res => setTimeout(res, 1000));
+        const jr = await api('/api/jobs/' + encodeURIComponent(jobId));
+        if (jr.ok && jr.job) {
+          const job = jr.job;
+          if (job.state === 'done' || job.state === 'error' || job.state === 'cancelled') {
+            totalMade = (job.result && job.result.made) || 0;
+            const members = job.result && job.result.members || [];
+            const totalMembers = members.length;
+            const totalNeed = members.reduce((s, m) => s + (m.need_bridge || 0), 0);
+            const totalAssigned = members.reduce((s, m) => s + (m.assigned || 0), 0);
+            let msg = `${totalMembers} staff, ${totalMade}/${totalNeed} bridge banaye`;
+            if (totalAssigned === 0) msg += ' - koi order assign nahi';
+            else if (totalNeed === 0) msg += ' - sab pehle se bridged hain (day-scoped)';
+            toast(msg, totalMade > 0 ? 'ok' : 'bad');
+            break;
+          }
+        }
+      }
+      loadTeamBridges();
+    } else {
+      const made = r.made || 0;
+      toast(`${made} bridge banaye`, made > 0 ? 'ok' : 'bad');
+      loadTeamBridges();
+    }
   } catch (e) {
     toast('Generate fail: ' + e.message, 'bad');
   } finally {
-    btn.disabled = false; btn.textContent = '🌉 Sabka bridge banao';
+    btn.disabled = false; btn.textContent = '🔑 Sabka bridge banao';
   }
 }
 

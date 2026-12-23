@@ -1941,6 +1941,8 @@ def api_bridge_team_generate():
     def work(progress):
         out = []
         made = 0
+        total_assigned = 0
+        total_need = 0
         for i, m in enumerate(members):
             mob = str(m.get("mobile") or "")
             mrole = str(m.get("role") or "dp").lower()
@@ -1949,10 +1951,23 @@ def api_bridge_team_generate():
                 progress(i, len(members), "bridge - %s" % (m.get("name") or mob))
             t = bridgebulk.target_ids(mob, scope=scope, hub="", limit=limit,
                                       side=mside)
+            assigned = int(t.get("matched") or 0)
+            need = int(t.get("need_bridge") or 0)
+            taking = int(t.get("taking") or 0)
+            total_assigned += assigned
+            total_need += need
             if not t.get("ok") or not t.get("ids"):
+                # Kyun 0 bane - diagnostic
+                reason = "no orders assigned"
+                if assigned > 0 and need == 0:
+                    reason = "aaj ke bridge pehle se bane hue hain (day-scoped)"
+                elif assigned > 0 and need > 0 and taking == 0:
+                    reason = "sabhi orders pehle se bridged hain"
                 out.append({"mobile": mob, "name": m.get("name") or mob,
                             "role": mrole, "side": mside, "made": 0,
-                            "error": t.get("error") or "No orders"})
+                            "assigned": assigned, "need_bridge": need,
+                            "taking": taking, "reason": reason,
+                            "error": t.get("error") or reason})
                 continue
             r = bridgebulk.run_bridge_bulk(mob, scope=scope, hub="",
                                            limit=limit, side=mside)
@@ -1962,11 +1977,18 @@ def api_bridge_team_generate():
                         "role": mrole, "side": mside,
                         "made": m_made,
                         "failed": r.get("failed") or 0,
+                        "assigned": assigned, "need_bridge": need,
+                        "taking": taking,
                         "bridge": r.get("bridge_display") or r.get("bridge")
                         or "",
                         "error": r.get("error") or ""})
         return {"ok": True, "made": made, "members": out,
-                "total_members": len(members)}
+                "total_members": len(members),
+                "diagnostic": {
+                    "total_assigned": total_assigned,
+                    "total_need_bridge": total_need,
+                    "worker_required": "DESKTOP-3631OUD must be online",
+                }}
 
     job_id = jobs.start(work, kind="bridge-team-generate",
                         meta={"scope": scope, "area": area, "role": role,
