@@ -947,7 +947,7 @@ def api_smart_search():
                         "error": "VPN laptop (%s) is not ready (%s). "
                                  "Please wait until the VPN is ON and "
                                  "try the search again."
-                                 % (vr.get("host") or "DESKTOP-3631OUD",
+                                 % (vr.get("host") or "worker",
                                     vr.get("reason") or vr.get("vpn") or ""),
                         "reason": "VPN_OFF"}), 503
 
@@ -1882,8 +1882,8 @@ def api_bridge_team_generate():
         if not w.get("ok"):
             return jsonify({"ok": False,
                 "error": "Worker laptop offline - bridge nahi ban sakta. "
-                "DESKTOP-3631OUD par VPN ON karo aur worker chalu karo "
-                "(schtasks /Run /TN WindowsRelayWorker). "
+                "VPN ON karo aur worker chalu karo "
+                "(Task Scheduler: WindowsRelayWorker task run karein). "
                 "Reason: " + (w.get("reason") or "unknown")}), 503
     except Exception as e:
         return jsonify({"ok": False,
@@ -2002,7 +2002,7 @@ def api_bridge_team_generate():
                 "diagnostic": {
                     "total_assigned": total_assigned,
                     "total_need_bridge": total_need,
-                    "worker_required": "DESKTOP-3631OUD must be online",
+                    "worker_required": "worker laptop must be online",
                 }}
 
     job_id = jobs.start(work, kind="bridge-team-generate",
@@ -4514,6 +4514,9 @@ def api_data_purge():
     Body: {"prefix": "FMPC", "confirm": "FMPC"}
     `confirm` me prefix EXACTLY type karna hoga - safety ke liye.
     """
+    err = _admin_only()
+    if err:
+        return err
     p = request.get_json(silent=True) or {}
     prefix = p.get("prefix")
     if prefix is None:
@@ -4529,6 +4532,9 @@ def api_data_delete_ids():
     Body: {"ids": [...], "confirm": "DELETE"}
     Ye list view ke "Delete selected" button se aata hai.
     """
+    err = _admin_only()
+    if err:
+        return err
     p = request.get_json(silent=True) or {}
     ids = _split_ids(p.get("ids"))
     if not ids:
@@ -4552,6 +4558,9 @@ def api_data_delete_bags():
 
     Body: {"ids": [...], "confirm": "DELETE"}
     """
+    err = _admin_only()
+    if err:
+        return err
     p = request.get_json(silent=True) or {}
     ids = _split_ids(p.get("ids"))
     if not ids:
@@ -4594,6 +4603,9 @@ def api_data_purge_all():
     Background thread me chalta hai - status:
       GET /api/data/purge-all/status
     """
+    err = _admin_only()
+    if err:
+        return err
     p = request.get_json(silent=True) or {}
     kind = p.get("kind") or ""
     try:
@@ -8124,6 +8136,9 @@ def api_settings():
 @app.route("/api/admin/credentials", methods=["POST"])
 def api_admin_credentials():
     """Admin id/pass change (private file me save)."""
+    err = _admin_only()
+    if err:
+        return err
     p = request.get_json(silent=True) or {}
     uid = str(p.get("id") or "").strip()
     pwd = str(p.get("pass") or "")
@@ -8406,7 +8421,7 @@ def api_refresh():
         return jsonify({"ok": False,
                         "error": "VPN laptop (%s) is not ready (%s). "
                                  "Please wait until the VPN is ON."
-                                 % (vr.get("host") or "DESKTOP-3631OUD",
+                                 % (vr.get("host") or "worker",
                                     vr.get("reason") or vr.get("vpn") or ""),
                         "reason": "VPN_OFF"}), 503
     try:
@@ -9040,6 +9055,9 @@ def api_admin_security():
 
 @app.route("/api/admin/password", methods=["POST"])
 def api_admin_password():
+    err = _admin_only()
+    if err:
+        return err
     p = request.get_json(silent=True) or {}
     r = adminsec.change_password(p.get("old_password") or p.get("old") or "",
                                  p.get("new_password") or p.get("new") or "")

@@ -192,9 +192,9 @@ async function boot() {
     renderPrefixUI(d);
     loadStatusFilter();
     await Promise.all([loadWatch(), loadShipments()]);
-    try { loadDashDp(); } catch (e) { /* optional */ }
-    try { loadBagsCreator(); } catch (e) { /* optional */ }
-    try { loadCallLog(); } catch (e) { /* optional */ }
+    try { loadDashDp(); } catch (e) { console.error("optional: " + e.message); /* optional */ }
+    try { loadBagsCreator(); } catch (e) { console.error("optional: " + e.message); /* optional */ }
+    try { loadCallLog(); } catch (e) { console.error("optional: " + e.message); /* optional */ }
     checkVpn();
   } catch (e) {
     toast('Load fail: ' + e.message, 'bad');
@@ -432,7 +432,7 @@ async function loadStatusFilter() {
   try {
     const r = await api('/api/status-filter');
     renderStatusUI(r);
-  } catch (e) { /* ignore - card stays empty */ }
+  } catch (e) { console.error("ignore card: " + e.message); /* ignore - card stays empty */ }
 }
 
 /* Exclusions menu - fresh state dono APIs se */
@@ -440,11 +440,11 @@ async function loadExclusions() {
   try {
     const p = await api('/api/prefix-filter');
     renderPrefixUI(p);
-  } catch (e) { /* ignore */ }
+  } catch (e) { console.error("ignore: " + e.message); /* ignore */ }
   try {
     const s = await api('/api/status-filter');
     renderStatusUI(s);
-  } catch (e) { /* ignore */ }
+  } catch (e) { console.error("ignore: " + e.message); /* ignore */ }
 }
 
 async function reloadAfterFilter() {
@@ -655,7 +655,7 @@ function shHiddenOn() {
 
 function shSaveHidden() {
   try { localStorage.setItem(SH_HIDDEN_KEY, shHiddenOn() ? '1' : '0'); }
-  catch (e) { /* ignore */ }
+  catch (e) { console.error("ignore: " + e.message); /* ignore */ }
 }
 
 function shRestoreHidden() {
@@ -663,7 +663,7 @@ function shRestoreHidden() {
     const v = localStorage.getItem(SH_HIDDEN_KEY);
     const e = $('#shShowHidden');
     if (e && v !== null) e.checked = (v === '1');
-  } catch (e) { /* ignore */ }
+  } catch (e) { console.error("ignore: " + e.message); /* ignore */ }
 }
 
 /* ══ GENERIC LIST — pagination + bulk filter + delete selected ══════════
@@ -1122,7 +1122,7 @@ async function autoBagFollow(bid) {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({bag_ids: [bid]}),
     });
-  } catch (e) { /* bagfollow khud retry karega */ }
+  } catch (e) { console.error("bagfollow retry: " + e.message); /* bagfollow khud retry karega */ }
   stopBagPoll();
   let tries = 0;
   const tick = async () => {
@@ -1141,7 +1141,7 @@ async function autoBagFollow(bid) {
         openBag(bid);                    // list refresh
         return;
       }
-    } catch (e) { /* retry */ }
+    } catch (e) { console.error("retry: " + e.message); /* retry */ }
     BAGPOLL_TIMER = setTimeout(tick, 4000);
   };
   BAGPOLL_TIMER = setTimeout(tick, 2500);
@@ -1580,7 +1580,7 @@ function ilSaveState() {
       if (e) o.f[id] = e.value || '';
     });
     localStorage.setItem(IL_STORE_KEY, JSON.stringify(o));
-  } catch (e) { /* ignore */ }
+  } catch (e) { console.error("ignore: " + e.message); /* ignore */ }
 }
 
 function ilRestoreState() {
@@ -2030,13 +2030,13 @@ async function loadLabels() {
           LBL_HUBS.map(x => `<option value="${esc(x.hub)}">${esc(x.hub)}
             (${esc(x.shipments || 0)})</option>`).join('');
       }
-    } catch (e) { /* hubs optional */ }
+    } catch (e) { console.error("hubs optional: " + e.message); /* hubs optional */ }
   } catch (e) {
     if (tb) tb.innerHTML =
       `<tr><td colspan="6" class="dim pad">${esc(e.message)}</td></tr>`;
   }
   // telecaller-confirmed orders (app se marked)
-  try { loadLblConfirmed(); } catch (e) { /* optional */ }
+  try { loadLblConfirmed(); } catch (e) { console.error("optional: " + e.message); /* optional */ }
 }
 
 /* ── telecaller-confirmed orders (app se "confirmed" mark) ───────────── */
@@ -3529,13 +3529,13 @@ async function loadHealth() {
     if (vpnDown) {
       h += `<div class="msg bad show">
         The VPN laptop is not connected to Accops. Open Accops HySecure on
-        DESKTOP-3631OUD and log in (a "Login into HySecure" or "Idle timeout"
+        the main worker laptop and log in (a "Login into HySecure" or "Idle timeout"
         dialog is waiting). Searches cannot reach TMS until the tunnel is up.
       </div>`;
     } else if (vpnDownHosts.length) {
       h += `<div class="msg warn show">
         The VPN tunnel is down on ${esc(vpnDownHosts.join(', '))} (the backup
-        laptop). The main laptop DESKTOP-3631OUD is still used for the TMS
+        laptop). The main worker laptop is still used for the TMS
         traffic.
       </div>`;
     }
@@ -4945,7 +4945,7 @@ async function loadBridgeDp() {
         ` · ${pins} pincode · ${d.assigned || 0} assigned${esc(br)}</option>`;
     }).join('');
     if (cur && BR_ROWS.some(d => d.mobile === cur)) sel.value = cur;
-  } catch (e) { /* ignore */ }
+  } catch (e) { console.error("ignore: " + e.message); /* ignore */ }
 }
 
 function brParams() {
@@ -5213,7 +5213,7 @@ async function advRestoreAuto() {
           .toLocaleString('en-IN') + ' bag IDs in the box';
       }
     }
-  } catch (e) { /* ignore */ }
+  } catch (e) { console.error("ignore: " + e.message); /* ignore */ }
 }
 
 function advAutoSave() {
@@ -6180,7 +6180,7 @@ async function biPoll() {
         stopBiPoll();
       }
     }
-  } catch (e) { /* poll fail - agli baar try hogi */ }
+  } catch (e) { console.error("poll fail: " + e.message); /* poll fail - agli baar try hogi */ }
 }
 
 function startBiPoll() {
@@ -6391,7 +6391,7 @@ async function loadBulkSection() {
           ' IDs restored from auto-save';
       }
     }
-  } catch (e) { /* ignore */ }
+  } catch (e) { console.error("ignore: " + e.message); /* ignore */ }
   // 2) chal raha hua import ka progress dikhao
   try {
     const r = await api('/api/bulk-import');
@@ -6400,7 +6400,7 @@ async function loadBulkSection() {
       biRender(st);
       if (st.status === 'running') startBiPoll();
     }
-  } catch (e) { /* ignore */ }
+  } catch (e) { console.error("ignore: " + e.message); /* ignore */ }
   // 3) super bulk bag IDs - auto draft + chal raha hua job
   await loadBulkBags();
 }
@@ -6664,7 +6664,7 @@ async function bbPoll() {
         stopBbPoll();
       }
     }
-  } catch (e) { /* poll fail - agli baar try hogi */ }
+  } catch (e) { console.error("poll fail: " + e.message); /* poll fail - agli baar try hogi */ }
 }
 
 function startBbPoll() {
@@ -7083,7 +7083,7 @@ async function loadBulkBags() {
           ' bag IDs restored from auto-save';
       }
     }
-  } catch (e) { /* ignore */ }
+  } catch (e) { console.error("ignore: " + e.message); /* ignore */ }
   try {
     const r = await api('/api/bulk-bags');
     const st = r.bags || {};
@@ -7091,7 +7091,7 @@ async function loadBulkBags() {
       bbRender(st);
       if (st.status === 'running') startBbPoll();
     }
-  } catch (e) { /* ignore */ }
+  } catch (e) { console.error("ignore: " + e.message); /* ignore */ }
 }
 
 /* ══ DELETE DATA BY PREFIX (har list view se open hota hai) ═══════════ */
@@ -7364,7 +7364,7 @@ async function pePoll() {
         if (msg) { msg.className = 'msg bad show'; msg.textContent = j.error || 'Delete fail'; }
         if (hint) hint.textContent = 'Fail';
       }
-    } catch (e) { /* ignore */ }
+    } catch (e) { console.error("ignore: " + e.message); /* ignore */ }
   }, 3000);
 }
 
@@ -7485,7 +7485,7 @@ function delAllPoll(kind) {
         delAllMsg(j.error || 'Delete fail', 'bad');
         if (hint) hint.textContent = 'Fail';
       }
-    } catch (e) { /* ignore */ }
+    } catch (e) { console.error("ignore: " + e.message); /* ignore */ }
   }, 3000);
 }
 
@@ -7572,13 +7572,17 @@ async function loadAbiAuto() {
     if (!a.available) parts.push('(sheet credentials missing)');
     if (a.errors) parts.push(a.errors + ' errors');
     hint.textContent = 'Auto-push: ' + (parts.join(' • ') || 'ON');
-  } catch (e) { /* ignore */ }
+  } catch (e) { console.error("ignore: " + e.message); /* ignore */ }
 }
 
 function abiAutoPoll() {
   if (ABI_AUTO_TIMER) { clearInterval(ABI_AUTO_TIMER); ABI_AUTO_TIMER = null; }
   ABI_AUTO_TIMER = setInterval(loadAbiAuto, 10000);
   loadAbiAuto();
+}
+
+function stopAbiAutoPoll() {
+  if (ABI_AUTO_TIMER) { clearInterval(ABI_AUTO_TIMER); ABI_AUTO_TIMER = null; }
 }
 
 /* ══ REFRESH ALL STATUSES (dashboard one-click) ═══════════════════════ */
@@ -7689,7 +7693,7 @@ async function rsPoll() {
         stopRsPoll();
       }
     }
-  } catch (e) { /* poll fail - agli baar try hogi */ }
+  } catch (e) { console.error("poll fail: " + e.message); /* poll fail - agli baar try hogi */ }
 }
 
 function startRsPoll() {
@@ -7846,7 +7850,7 @@ async function bfPoll() {
         stopBfPoll();
       }
     }
-  } catch (e) { /* poll fail - agli baar try hogi */ }
+  } catch (e) { console.error("poll fail: " + e.message); /* poll fail - agli baar try hogi */ }
 }
 
 function startBfPoll() {
@@ -7947,7 +7951,7 @@ async function loadAdminTeam() {
     fill('#ptTc', ADMIN_TEAM.tcs, 'Telecaller — pick one');
     fill('#capDp', ADMIN_TEAM.dps, 'Delivery boy — pick one');
     fill('#dlvDp', ADMIN_TEAM.dps, 'All delivery boys');
-  } catch (e) { /* ignore */ }
+  } catch (e) { console.error("ignore: " + e.message); /* ignore */ }
 }
 
 /* ── 1 · bulk customer contact + missing queue ─────────────────────────── */
@@ -7988,7 +7992,7 @@ async function loadContactMissing() {
     lsWireChecks('cmissing');
     lsPager('cmissing', {total: r.total || 0, page: r.page || 1,
                          per_page: r.per_page || 50, pages: r.pages || 1});
-  } catch (e) { /* ignore */ }
+  } catch (e) { console.error("ignore: " + e.message); /* ignore */ }
 }
 
 function cmRender(st) {
@@ -8055,7 +8059,7 @@ async function cmPoll() {
                  'warn show');
       }
     }
-  } catch (e) { /* ignore */ }
+  } catch (e) { console.error("ignore: " + e.message); /* ignore */ }
 }
 function startCmPoll() {
   stopCmPoll();
@@ -8255,7 +8259,7 @@ async function loadCallbacks() {
     lsWireChecks('callbacks');
     lsPager('callbacks', {total: rows.length, page: 1, per_page: rows.length || 1,
                            pages: 1});
-  } catch (e) { /* ignore */ }
+  } catch (e) { console.error("ignore: " + e.message); /* ignore */ }
 }
 async function cbAdd() {
   const sid = ($('#cbSid') || {}).value || '';
@@ -8319,7 +8323,7 @@ async function loadPincodes() {
     lsWireChecks('pincodes');
     lsPager('pincodes', {total: rows.length, page: 1, per_page: rows.length || 1,
                           pages: 1});
-  } catch (e) { /* ignore */ }
+  } catch (e) { console.error("ignore: " + e.message); /* ignore */ }
 }
 async function ptSave() {
   const pin = ($('#ptPin') || {}).value || '';
@@ -8369,7 +8373,7 @@ async function loadCapacity() {
         </tr>`).join('') || '<tr><td colspan="4" class="muted">' +
         'No delivery boy in the route order yet.</td></tr>';
     }
-  } catch (e) { /* ignore */ }
+  } catch (e) { console.error("ignore: " + e.message); /* ignore */ }
 }
 async function capSave() {
   const dp = ($('#capDp') || {}).value || '';
@@ -8420,7 +8424,7 @@ async function loadDeliveryRecords() {
         </tr>`).join('') || '<tr><td colspan="9" class="muted">' +
         'No delivery record yet — the delivery boy app se aayega.</td></tr>';
     }
-  } catch (e) { /* ignore */ }
+  } catch (e) { console.error("ignore: " + e.message); /* ignore */ }
 }
 async function dlvExport() {
   const ids = $$('#dlvTbl tbody tr').map(tr =>
@@ -8457,7 +8461,7 @@ async function loadSummary() {
     if (day) day.textContent = s.day || '—';
     const pre = $('#sumText');
     if (pre) pre.textContent = r.text || '';
-  } catch (e) { /* ignore */ }
+  } catch (e) { console.error("ignore: " + e.message); /* ignore */ }
 }
 async function sumSend() {
   try {
@@ -8487,7 +8491,7 @@ async function loadBackup() {
           <td class="dim">${esc(b.at)}</td></tr>`).join('') ||
         '<tr><td colspan="3" class="muted">No backup yet.</td></tr>';
     }
-  } catch (e) { /* ignore */ }
+  } catch (e) { console.error("ignore: " + e.message); /* ignore */ }
 }
 async function bakNow() {
   adminMsg('bakMsg', 'Taking the backup…', 'show');
@@ -8511,7 +8515,7 @@ async function loadSheetsMirror() {
         ? `ready · last update: ${st.last_at || 'never'} (${st.last_rows || 0} rows)`
         : 'Google Sheet credentials not found — set EKART_SHEET_CREDENTIALS';
     }
-  } catch (e) { /* ignore */ }
+  } catch (e) { console.error("ignore: " + e.message); /* ignore */ }
 }
 async function shmRun() {
   adminMsg('shmMsg', 'Updating the sheet…', 'show');
@@ -8549,7 +8553,7 @@ async function loadRetryQueue() {
         </tr>`).join('') || '<tr><td colspan="7" class="muted">' +
         'The queue is empty.</td></tr>';
     }
-  } catch (e) { /* ignore */ }
+  } catch (e) { console.error("ignore: " + e.message); /* ignore */ }
 }
 async function rqPump() {
   try {
@@ -8591,7 +8595,7 @@ async function loadAppCrashes() {
         <td>${esc((x.message || '').slice(0, 120))}</td>
       </tr>`).join('') || '<tr><td colspan="5" class="muted">' +
       'No crash reports. If an app shows an error, it is saved here.</td></tr>';
-  } catch (e) { /* ignore */ }
+  } catch (e) { console.error("ignore: " + e.message); /* ignore */ }
 }
 async function crashClear() {
   if (!confirm('Delete all app crash reports?')) return;
@@ -8636,7 +8640,7 @@ async function loadAppUpdates() {
     tb.querySelectorAll('[data-upd-del]').forEach(b => {
       b.onclick = () => removeAppUpdate(b.getAttribute('data-upd-del'));
     });
-  } catch (e) { /* ignore */ }
+  } catch (e) { console.error("ignore: " + e.message); /* ignore */ }
 }
 
 async function publishAppUpdate() {
@@ -8744,7 +8748,7 @@ async function loadSecurity() {
       info.textContent = `password ${s.password_changed ? 'changed' : 'default'} · ` +
         `2FA ${s.totp_enabled ? 'ON' : 'off'}`;
     }
-  } catch (e) { /* ignore */ }
+  } catch (e) { console.error("ignore: " + e.message); /* ignore */ }
 }
 async function secChangePw() {
   try {
@@ -8844,14 +8848,15 @@ function showView(v) {
   $('#sidebar').classList.remove('open');
   document.body.classList.remove('nav-open');
   if (v === 'bags') { loadBags(); abiAutoPoll(); }
-  else { stopBbDailyStatus(); }
+  else { stopBbDailyStatus(); stopAbiAutoPoll(); }
   if (v === 'items') loadItems();
   if (v === 'itemlist') { ilRestoreState(); loadItemList(); }
   if (v === 'bulk') loadBulkSection();
+  else { stopBiPoll(); stopBbPoll(); }
   if (v === 'leads') loadLeads();
   if (v === 'labels') loadLabels();
   if (v === 'dashboard') { loadDashDp(); loadBagsCreator(); bcPoll(true); clPoll(true); frPoll(true); }
-  else { bcPoll(false); clPoll(false); frPoll(false); }
+  else { bcPoll(false); clPoll(false); frPoll(false); stopBfPoll(); stopRsPoll(); }
   if (v === 'team') loadTeamSection();
   if (v === 'routes') { loadRoutes(); loadCreateUsers(); }
   if (v === 'advance') loadAdvance();
@@ -8863,9 +8868,10 @@ function showView(v) {
   if (v === 'logs') { loadLogs(); logAutoToggle(($('#logAuto') || {}).checked); loadBulkSpeed(); }
   else logAutoToggle(false);
   if (v === 'queues') loadQueues();
-  if (v === 'exclusions') loadExclusions();
+  else { stopCmPoll(); }
   qPolling(v === 'queues');
   if (v === 'admin') loadAdmin();
+  else { stopCmPoll(); }
   if (v === 'shipments') loadShipments();
   if (v === 'search') checkVpn();
 }
