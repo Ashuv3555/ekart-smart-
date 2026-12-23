@@ -1882,7 +1882,12 @@ def api_bridge_team_generate():
         if m.get("active", True) is False:
             continue
         mrole = str(m.get("role") or "dp").lower()
-        if role not in ("both",) and mrole != role:
+        # ⚠️ role="both" wala member dono table (dp + tc) mein dikhta hai.
+        # Agar frontend se side="dp" aaya to both member ko bhi include karo;
+        # agar side="tc" aaya to both member ko bhi include karo.
+        if role == "dp" and mrole not in ("dp", "both"):
+            continue
+        if role == "tc" and mrole not in ("tc", "both"):
             continue
         if role == "both" and mrole not in ("dp", "tc", "both"):
             continue
