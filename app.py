@@ -3863,8 +3863,18 @@ def api_bulk_bags_speed():
     POST -> save new settings (JSON body, e.g. {"chunk": 25, "parallel": 6})
     Settings apply immediately (no app restart needed).
     """
+    from core import bulkbags
+    import json, os
+
     if request.method == "GET":
-        from core import bulkbags
+        # Config file se direct read (disk par asli kya hai)
+        file_cfg = {}
+        try:
+            if os.path.exists(bulkbags.SPEED_CONFIG_FILE):
+                with open(bulkbags.SPEED_CONFIG_FILE, encoding="utf-8") as f:
+                    file_cfg = json.load(f) or {}
+        except Exception as e:
+            file_cfg = {"_read_error": str(e)}
         return jsonify({"ok": True, "settings": {
             "chunk": bulkbags.BAG_CHUNK,
             "parallel": bulkbags.QUEUE_PARALLEL,
@@ -3875,9 +3885,9 @@ def api_bulk_bags_speed():
             "detail_wave": bulkbags.DETAIL_WAVE,
             "sizes": list(bulkbags.BAG_SIZES),
             "config_file": bulkbags.SPEED_CONFIG_FILE,
+            "file_cfg": file_cfg,
         }})
 
-    from core import bulkbags
     err = _admin_only()
     if err:
         return err
@@ -3899,7 +3909,6 @@ def api_bulk_bags_speed():
     if not updates:
         return jsonify({"ok": False, "error": "No valid settings provided"}), 400
     # Save to config file
-    import json, os
     try:
         os.makedirs(bulkbags.PRIVATE_DIR, exist_ok=True)
         cfg = {}
@@ -3911,28 +3920,40 @@ def api_bulk_bags_speed():
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
         os.replace(tmp, bulkbags.SPEED_CONFIG_FILE)
-        # ── VERIFY: file se wapas padhkar confirm karo ki save hua ya nahi ──
+        # ── VERIFY: file se wapas padhkar confirm karo ──
         with open(bulkbags.SPEED_CONFIG_FILE, encoding="utf-8") as f:
             verify_cfg = json.load(f) or {}
+        verify_ok = True
+        verify_detail = {}
         for k, v in updates.items():
+            verify_detail[k] = {"wrote": v, "file_has": verify_cfg.get(k)}
             if verify_cfg.get(k) != v:
-                return jsonify({"ok": False,
-                                "error": "Config write verification failed for %s (wrote %s, file has %s)"
-                                % (k, v, verify_cfg.get(k))}), 500
+                verify_ok = False
+        if not verify_ok:
+            return jsonify({"ok": False,
+                            "error": "Config write verification failed",
+                            "file": bulkbags.SPEED_CONFIG_FILE,
+                            "verify": verify_detail}), 500
         # Reload into module globals so running app uses new values
         bulkbags._load_speed_config()
+        print("[SPEED-CONFIG] saved %s -> %s" % (bulkbags.SPEED_CONFIG_FILE,
+                                                  json.dumps(updates)),
+              flush=True)
     except Exception as e:
+        print("[SPEED-CONFIG] save error: %s" % e, flush=True)
         return jsonify({"ok": False,
-                        "error": "Could not save config: %s" % e}), 500
-    return jsonify({"ok": True, "saved": updates, "settings": {
-        "chunk": bulkbags.BAG_CHUNK,
-        "parallel": bulkbags.QUEUE_PARALLEL,
-        "max_tries": bulkbags.MAX_TRIES,
-        "chunk_tries": bulkbags.MAX_CHUNK_TRIES,
-        "workers": bulkbags.DETAIL_WORKERS,
-        "detail_batch": bulkbags.DETAIL_BATCH,
-        "detail_wave": bulkbags.DETAIL_WAVE,
-    }})
+                        "error": "Could not save config: %s" % e,
+                        "file": bulkbags.SPEED_CONFIG_FILE}), 500
+    return jsonify({"ok": True, "saved": updates, "verify": verify_detail,
+                    "file": bulkbags.SPEED_CONFIG_FILE, "settings": {
+                        "chunk": bulkbags.BAG_CHUNK,
+                        "parallel": bulkbags.QUEUE_PARALLEL,
+                        "max_tries": bulkbags.MAX_TRIES,
+                        "chunk_tries": bulkbags.MAX_CHUNK_TRIES,
+                        "workers": bulkbags.DETAIL_WORKERS,
+                        "detail_batch": bulkbags.DETAIL_BATCH,
+                        "detail_wave": bulkbags.DETAIL_WAVE,
+                    }})
 
 
 @app.route("/api/bulk-bags/daily", methods=["GET", "POST"])

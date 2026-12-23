@@ -3819,6 +3819,20 @@ async function loadBulkSpeed() {
     $('#bulkSpeedDetailWave').value = s.detail_wave || '';
     $('#bulkSpeedDetailWaveVal').textContent = s.detail_wave || '—';
     $('#bulkSpeedMsg').textContent = '';
+    // Disk file vs memory comparison
+    const fc = s.file_cfg || {};
+    if (fc._read_error) {
+      $('#bulkSpeedMsg').textContent = 'Config file read error: ' + fc._read_error;
+      $('#bulkSpeedMsg').className = 'msg bad show';
+    } else if (Object.keys(fc).length > 0) {
+      const keys = Object.keys(fc);
+      const mismatched = keys.filter(k => String(fc[k]) !== String(s[k]));
+      if (mismatched.length) {
+        $('#bulkSpeedMsg').textContent = '⚠ Disk↔Memory mismatch: ' +
+          mismatched.map(k => k + '=' + fc[k]).join(', ');
+        $('#bulkSpeedMsg').className = 'msg warn show';
+      }
+    }
   } catch (e) {
     $('#bulkSpeedMsg').textContent = 'Load fail: ' + e.message;
   }
@@ -3841,8 +3855,14 @@ async function saveBulkSpeed() {
     const r = await api('/api/bulk-bags/speed', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(body)});
-    if (!r.ok) throw new Error(r.error || 'fail');
-    $('#bulkSpeedMsg').textContent = 'Saved: ' + JSON.stringify(r.saved || body);
+    if (!r.ok) {
+      const verify = r.verify || {};
+      const detail = Object.entries(verify || {}).map(([k, v]) =>
+        k + ': wrote=' + v.wrote + ' file=' + v.file_has).join(', ');
+      throw new Error(r.error || 'fail' + (detail ? ' | ' + detail : ''));
+    }
+    $('#bulkSpeedMsg').textContent = 'Saved: ' + JSON.stringify(r.saved || body)
+      + ' | file: ' + (r.file || '?');
     $('#bulkSpeedMsg').className = 'msg ok show';
     await loadBulkSpeed();
   } catch (e) {
@@ -3850,7 +3870,7 @@ async function saveBulkSpeed() {
     $('#bulkSpeedMsg').className = 'msg bad show';
   } finally {
     btn.disabled = false; btn.textContent = old;
-    setTimeout(() => { $('#bulkSpeedMsg').textContent = ''; }, 5000);
+    setTimeout(() => { $('#bulkSpeedMsg').textContent = ''; }, 8000);
   }
 }
 
