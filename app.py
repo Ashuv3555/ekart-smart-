@@ -1824,6 +1824,139 @@ def api_bridge_for_member():
                     "bridges_count": len(bridges)})
 
 
+@app.route("/api/bridge/team-generate", methods=["POST", "GET"])
+def api_bridge_team_generate():
+    """TEAM BRIDGE GENERATION - single ya sab members ke liye (area-wise filter).
+
+    Query/Body:
+      mobile   - ek single member ka number (agar diya to sirf uska bridge)
+      role     - dp / tc / both (default both)
+      area     - pincode filter (sirf wo members jinke assigned pincodes mein ye hai)
+      scope    - assigned | pincodes | hub | all (default assigned)
+      limit    - per member max orders (default 300)
+      confirm  - false = sirf preview (count), true = asli bridge banao
+
+    ⚠️ (13-Dec round-28c) Single user ya puro team ke liye bridge numbers
+       ek saath. Worker offline ho to 0 call (skip). Area filter se kisi
+       specific pincode ke members ka bridge nikal sakte ho.
+    """
+    err = _admin_only()
+    if err:
+        return err
+    p = request.get_json(silent=True) or {}
+    if request.method == "GET":
+        p = request.args.to_dict()
+    single_mobile = str(p.get("mobile") or "").strip()
+    role = str(p.get("role") or "both").lower()
+    area = str(p.get("area") or "").strip()
+    scope = str(p.get("scope") or "assigned").lower()
+    try:
+        limit = int(p.get("limit") or 300)
+    except Exception:
+        limit = 300
+    limit = max(1, min(limit, 2000))
+    confirm = str(p.get("confirm") or "").lower() in ("1", "true", "yes")
+    if not tms.secret():
+        return jsonify({"ok": False,
+                        "error": "EKART_RELAY_SECRET is not configured"}), 503
+    from core import bridgebulk
+
+    # Members list banayein
+    members = []
+    for m in (leads.team() or []):
+        if m.get("active", True) is False:
+            continue
+        mrole = str(m.get("role") or "dp").lower()
+        if role not in ("both",) and mrole != role:
+            continue
+        if role == "both" and mrole not in ("dp", "tc", "both"):
+            continue
+        mob = str(m.get("mobile") or "").strip()
+        if not mob:
+            continue
+        # Single user filter
+        if single_mobile and mob != single_mobile:
+            continue
+        # Area/pincode filter - member ke assigned pincodes mein area hai?
+        if area:
+            try:
+                info = bridgebulk.dp_info(mob)
+                mpincodes = info.get("pincodes") or []
+                if area not in mpincodes:
+                    continue
+            except Exception:
+                continue
+        members.append(m)
+
+    if not members:
+        return jsonify({"ok": True, "preview": not confirm,
+                        "generated": 0, "members": 0,
+                        "results": [],
+                        "message": "Koi member nahi mila is filter se"})
+
+    # Preview mode - sirf counts dikhao
+    if not confirm:
+        rows = []
+        total_need = 0
+        for m in members:
+            mob = str(m.get("mobile") or "")
+            mrole = str(m.get("role") or "dp").lower()
+            mside = "tc" if mrole in ("tc", "both") else "dp"
+            t = bridgebulk.target_ids(mob, scope=scope, hub="", limit=limit,
+                                      side=mside)
+            need = int(t.get("need_bridge") or 0)
+            total_need += need
+            rows.append({"mobile": mob, "name": m.get("name") or mob,
+                         "role": mrole, "side": mside,
+                         "assigned": t.get("matched") or 0,
+                         "need_bridge": need,
+                         "taking": t.get("taking") or 0})
+        return jsonify({"ok": True, "preview": True,
+                        "members": len(rows),
+                        "total_need": total_need,
+                        "results": rows,
+                        "scope": scope, "area": area, "role": role})
+
+    # Confirm mode - asli bridge banao (background job)
+    def work(progress):
+        out = []
+        made = 0
+        for i, m in enumerate(members):
+            mob = str(m.get("mobile") or "")
+            mrole = str(m.get("role") or "dp").lower()
+            mside = "tc" if mrole in ("tc", "both") else "dp"
+            if progress:
+                progress(i, len(members), "bridge - %s" % (m.get("name") or mob))
+            t = bridgebulk.target_ids(mob, scope=scope, hub="", limit=limit,
+                                      side=mside)
+            if not t.get("ok") or not t.get("ids"):
+                out.append({"mobile": mob, "name": m.get("name") or mob,
+                            "role": mrole, "side": mside, "made": 0,
+                            "error": t.get("error") or "No orders"})
+                continue
+            r = bridgebulk.run_bridge_bulk(mob, scope=scope, hub="",
+                                           limit=limit, side=mside)
+            m_made = int(r.get("made") or 0)
+            made += m_made
+            out.append({"mobile": mob, "name": m.get("name") or mob,
+                        "role": mrole, "side": mside,
+                        "made": m_made,
+                        "failed": r.get("failed") or 0,
+                        "bridge": r.get("bridge_display") or r.get("bridge")
+                        or "",
+                        "error": r.get("error") or ""})
+        return {"ok": True, "made": made, "members": out,
+                "total_members": len(members)}
+
+    job_id = jobs.start(work, kind="bridge-team-generate",
+                        meta={"scope": scope, "area": area, "role": role,
+                              "single_mobile": single_mobile,
+                              "members": len(members)})
+    return jsonify({"ok": True, "started": True, "job_id": job_id,
+                    "members": len(members), "scope": scope,
+                    "area": area, "role": role})
+
+
 @app.route("/api/bridge/daily", methods=["GET", "POST"])
 def api_bridge_daily():
     """DAILY bridge numbers - roz ka auto bridge (assigned orders).
