@@ -3889,7 +3889,15 @@ def api_bulk_bags_speed():
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
         os.replace(tmp, bulkbags.SPEED_CONFIG_FILE)
-        # Reload into module globals
+        # ── VERIFY: file se wapas padhkar confirm karo ki save hua ya nahi ──
+        with open(bulkbags.SPEED_CONFIG_FILE, encoding="utf-8") as f:
+            verify_cfg = json.load(f) or {}
+        for k, v in updates.items():
+            if verify_cfg.get(k) != v:
+                return jsonify({"ok": False,
+                                "error": "Config write verification failed for %s (wrote %s, file has %s)"
+                                % (k, v, verify_cfg.get(k))}), 500
+        # Reload into module globals so running app uses new values
         bulkbags._load_speed_config()
     except Exception as e:
         return jsonify({"ok": False,
