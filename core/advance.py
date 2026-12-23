@@ -416,37 +416,65 @@ def set_bridges(side, mobile, records):
 
     `records`: {tracking_id: {bridge, pin, source}} - har shipment ke liye
     alag-alag write nahi, ek hi file write (fast + safe).
+
+    ⚠️ (13-Dec round-28) Ab SAare per-shipment bridges `bridges` dict mein
+    store hote hain (shipment_id -> {bridge, pin, source, date}), na ki
+    sirf ek. `bridge` / `pin` / `source` field pehle wale valid bridge ka
+    rakha hai (backward compat). `bridges_for(side, mobile)` se saare
+    bridge nikale ja sakte hain.
     """
     side = side if side in SIDES else "tc"
     mob = _norm_mobile(mobile)
     if not mob or not records:
         return {"ok": False, "error": "mobile number or records required"}
+    all_bridges = {}
     best = None
     best_sid = ""
     for sid, rec in records.items():
         if (rec or {}).get("bridge"):
-            best = rec
-            best_sid = (str(sid or "") or
-                        str((rec or {}).get("shipment_id") or ""))
-            break
+            _sid = str(sid or "")
+            all_bridges[_sid] = {
+                "bridge": rec.get("bridge") or "",
+                "pin": rec.get("pin") or "",
+                "source": rec.get("source") or "",
+                "shipment_id": _sid,
+                "date": _today()}
+            if best is None:
+                best = rec
+                best_sid = _sid
     if not best:
         return {"ok": False, "error": "no bridge number found"}
     with _lock:
         d = bridge_sides()
         d.setdefault(side, {})
-        d[side][mob] = {"bridge": best.get("bridge") or "",
-                        "pin": best.get("pin") or "",
-                        "source": best.get("source") or "",
-                        # ⚠️ (12-Dec round-24) side bridge kis shipment ka
-                        #    hai - track karte hain taaki wo kisi GALAT
-                        #    order par use na ho.
-                        "shipment_id": best_sid,
-                        "at": _stamp(),
-                        "date": _today()}
+        d[side][mob] = {
+            "bridge": best.get("bridge") or "",
+            "pin": best.get("pin") or "",
+            "source": best.get("source") or "",
+            # ⚠️ (12-Dec round-24) side bridge kis shipment ka hai - track
+            #    karte hain taaki wo kisi GALAT order par use na ho.
+            "shipment_id": best_sid,
+            # Naya: saare per-shipment bridges
+            "bridges": all_bridges,
+            "at": _stamp(),
+            "date": _today()}
         d["updated"] = _stamp()
         _write(BRIDGE_FILE, d)
     return {"ok": True, "side": side, "mobile": mob,
-            "bridge": best.get("bridge") or ""}
+            "bridge": d[side][mob]["bridge"],
+            "bridges_count": len(all_bridges)}
+
+
+def bridges_for(side, mobile):
+    """Ek mobile ke saare per-shipment bridges (side + mobile).
+
+    Return: {tracking_id: {bridge, pin, source, date}, ...}
+    Delivery boy / telecaller app apne har order ka alag bridge le sake is
+    liye - sirf ek side-level bridge nahi.
+    """
+    mob = _norm_mobile(mobile)
+    rec = (bridge_sides().get(side) or {}).get(mob) or {}
+    return rec.get("bridges") or {}
 
 
 def bridge_record(side, mobile):

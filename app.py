@@ -1719,14 +1719,20 @@ def api_bridge_all_dps():
         return jsonify({"ok": False,
                         "error": "EKART_RELAY_SECRET is not configured"}), 503
     dps = [m for m in (leads.team() or [])
-           if m.get("role") in ("dp", "both")
+           if m.get("role") in ("dp", "tc", "both")
            and m.get("active", True) is not False]
     rows = []
     need_total = 0
     for m in dps:
         mob = str(m.get("mobile") or "")
+        # ⚠️ (13-Dec round-28) Har member ke liye uske role ke hisaab se
+        #    side use karein - TC ke liye "tc", DP ke liye "dp", both ke
+        #    liye "dp" (default). Pehle sabke liye "dp" use hota tha jis
+        #    se TC ka bridge galat side par save hota tha.
+        role = str(m.get("role") or "dp").lower()
+        mside = "tc" if role in ("tc", "both") else "dp"
         t = bridgebulk.target_ids(mob, scope=scope, hub=hub, limit=limit,
-                                  side=side)
+                                  side=mside)
         if not t.get("ok"):
             rows.append({"mobile": mob, "name": m.get("name") or mob,
                          "ok": False, "error": t.get("error") or "",
@@ -1759,12 +1765,15 @@ def api_bridge_all_dps():
         made = 0
         for i, m in enumerate(dps):
             mob = str(m.get("mobile") or "")
+            role = str(m.get("role") or "dp").lower()
+            mside = "tc" if role in ("tc", "both") else "dp"
             if progress:
                 progress(i, len(dps), "bridge - %s" % (m.get("name") or mob))
             r = bridgebulk.run_bridge_bulk(mob, scope=scope, hub=hub,
-                                           limit=limit, side=side)
+                                           limit=limit, side=mside)
             made += int(r.get("made") or 0)
             out.append({"mobile": mob, "name": m.get("name") or mob,
+                        "role": role, "side": mside,
                         "made": r.get("made") or 0,
                         "failed": r.get("failed") or 0,
                         "bridge": r.get("bridge_display") or r.get("bridge")
@@ -1779,6 +1788,40 @@ def api_bridge_all_dps():
     return jsonify({"ok": True, "started": True, "job_id": job_id,
                     "dps": len(dps), "total": need_total, "side": side,
                     "scope": scope})
+
+
+@app.route("/api/bridge/for-member", methods=["GET", "POST"])
+def api_bridge_for_member():
+    """Ek team member ke SAare per-shipment bridge numbers (side + mobile).
+
+    Query/Body: {"side": "dp|tc", "mobile": "..."}
+
+    Return: {mobile, side, bridges: {tracking_id: {bridge, pin, source,
+    date}}, bridges_count, bridge: (side-level primary bridge)}
+
+    ⚠️ (13-Dec round-28) Telecaller / delivery boy apne har order ka alag
+    bridge number le sake is liye - sirf ek side-level bridge nahi.
+    """
+    err = _admin_only()
+    if err:
+        return err
+    p = request.get_json(silent=True) or {}
+    if request.method == "GET":
+        p = request.args.to_dict()
+    side = (p.get("side") or "dp").lower()
+    mob = str(p.get("mobile") or "").strip()
+    if not mob:
+        return jsonify({"ok": False, "error": "mobile required"}), 400
+    from core import advance
+    bridges = advance.bridges_for(side, mob)
+    rec = advance.bridge_record(side, mob)
+    return jsonify({"ok": True, "mobile": mob, "side": side,
+                    "bridge": rec.get("bridge") or "",
+                    "bridge_display": rec.get("display") or "",
+                    "expired": bool(rec.get("expired")),
+                    "date": rec.get("date") or "",
+                    "bridges": bridges,
+                    "bridges_count": len(bridges)})
 
 
 @app.route("/api/bridge/daily", methods=["GET", "POST"])
@@ -3255,6 +3298,7 @@ def api_queues_resume_by_id(kind):
 
 
 # ── QUEUE FLAGS (existing) ───────────────────────────────────────────────
+@app.route("/api/queue-flags", methods=["GET"])
 def api_queue_flags():
     """Durable admin-stop flags (alag files me) - debug / UI.
 
@@ -5407,7 +5451,7 @@ def api_reports_delcancelled():
 
     Query params:
       ?status=delivered|cancelled|called|busy|confirmed|not_delivered|rto
-      &mobile=7042515904  (telecaller / delivery boy)
+      &mobile=5000000042  (telecaller / delivery boy - test-only mobile)
       &from=2026-12-01&to=2026-12-31
       &hub=DELHI
       &q=search text
