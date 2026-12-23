@@ -62,6 +62,7 @@ SEARCH_BUDGET_SEC = int(os.environ.get("EKART_SEARCH_BUDGET_SEC", "35"))
 #   per-mobile cache, 30 सेकंड TTL। स्टेटस चेंज होने पर auto-invalidate होता है।
 _LEADS_CACHE = {}
 _LEADS_CACHE_TTL = 30
+_LEADS_CACHE_MAX_SIZE = 200  # max cached mobiles to prevent unbounded growth
 
 app = Flask(__name__, template_folder="templates", static_folder="static")
 app.config["JSON_SORT_KEYS"] = False
@@ -217,6 +218,20 @@ def _api_error(e):
         return jsonify({"ok": False,
                         "error": "%s: %s" % (type(e).__name__, e)}), 500
     raise e
+
+
+# Statuses that the mobile status endpoint accepts.  This is an explicit
+# allow-list rather than every internal ops status, so a typo cannot be
+# silently coerced to ``delivered``.
+APP_STATUS_ALLOWED = (
+    ops.STATUS_DELIVERED, ops.STATUS_NOT_DELIVERED,
+    ops.STATUS_CANCELLED, ops.STATUS_RTO, ops.STATUS_BUSY,
+    ops.STATUS_CONFIRMED, ops.STATUS_LEAD, ops.STATUS_PENDING,
+    ops.STATUS_CALLED,
+)
+
+# Backward-compatible name used by older imports/tests.
+ALL_STATUS_ALLOWED = APP_STATUS_ALLOWED
 
 
 @app.route("/login", methods=["GET", "POST"])
@@ -5793,7 +5808,7 @@ def api_reports_delcancelled():
             "item": s.get("item_names"),
             "hub": s.get("delivery_hub"),
             "pincode": s.get("delivery_pincode"),
-            "cod": s.get("total_price") if s.get("total_price") is not None else d.get("cod_amount"),
+            "cod": s.get("total_price") if s.get("total_price") is not None else s.get("cod_amount"),
             "status": stt.upper(),
             "status_group": stt.upper(),
             "source": "DELIVERY BOY" if rec.get("by") == dp_mob else ("TELECALLER" if rec.get("by") == tc_mob else "ADMIN"),
@@ -6751,7 +6766,9 @@ def api_app_logout():
         if (request.headers.get("Authorization") or "").lower().startswith("bearer ") \
         else (request.args.get("token") or "")
     ops.revoke_token(tok)
-    ops.touch(ops.current_user().get("mobile"), state="offline")
+    _u = ops.current_user()
+    if _u:
+        ops.touch(_u.get("mobile"), state="offline")
     return jsonify({"ok": True})
 
 
@@ -7218,6 +7235,10 @@ def api_app_leads():
             resp = jsonify({"ok": True, "role": "dp", "scope": scope,
                             "total": len(rows), "assigned_total": len(rows),
                             "rows": rows[:limit]})
+            # ⚠️ evict oldest entry if cache is full
+            if len(_LEADS_CACHE) >= _LEADS_CACHE_MAX_SIZE:
+                _oldest = min(_LEADS_CACHE.items(), key=lambda kv: kv[1].get("at", 0))
+                _LEADS_CACHE.pop(_oldest[0], None)
             _LEADS_CACHE[mob] = {"at": now, "data": resp.get_json()}
             return resp
         # ⚠️ (10-Dec) AREA COUNT (sirf info ke liye) - app me dikhane
@@ -7280,6 +7301,10 @@ def api_app_leads():
                         "total": total_all,
                         "fresh": len(rows), "callbacks_due": n_cb,
                         "rows": rows[:limit]})
+        # ⚠️ evict oldest entry if cache is full
+        if len(_LEADS_CACHE) >= _LEADS_CACHE_MAX_SIZE:
+            _oldest = min(_LEADS_CACHE.items(), key=lambda kv: kv[1].get("at", 0))
+            _LEADS_CACHE.pop(_oldest[0], None)
         _LEADS_CACHE[mob] = {"at": now, "data": resp.get_json()}
         return resp
 
@@ -7468,18 +7493,6 @@ def api_app_status():
                     "advance": hook})
 
 
-# Statuses that the mobile status endpoint accepts.  This is an explicit
-# allow-list rather than every internal ops status, so a typo cannot be
-# silently coerced to ``delivered``.
-APP_STATUS_ALLOWED = (
-    ops.STATUS_DELIVERED, ops.STATUS_NOT_DELIVERED,
-    ops.STATUS_CANCELLED, ops.STATUS_RTO, ops.STATUS_BUSY,
-    ops.STATUS_CONFIRMED, ops.STATUS_LEAD, ops.STATUS_PENDING,
-    ops.STATUS_CALLED,
-)
-
-# Backward-compatible name used by older imports/tests.
-ALL_STATUS_ALLOWED = APP_STATUS_ALLOWED
 
 
 @app.route("/api/app/reopen", methods=["POST"])
@@ -8078,7 +8091,7 @@ def api_sheet_sync():
     try:
         r = leads.sync_to_sheet(ids=ids,
                                 create_rows=p.get("create_rows", True),
-                                detail_lookup=store.load()["detail"])
+                                detail_lookup=(store.load() or {}).get("detail"))
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 502
     return jsonify(r)
@@ -9105,7 +9118,11 @@ def _warm_exclusion_index():
     #    call nahi hota - is liye yahan explicitly chalana zaroori hai.
     try:
         from core import sq as _sqm
-        _sqm._migrate_numeric_text(_sqm.connect(_sqm.DB_FILE))
+        _con = _sqm.connect(_sqm.DB_FILE)
+        try:
+            _sqm._migrate_numeric_text(_con)
+        finally:
+            _con.close()
     except Exception as e:
         print("[SQ] numeric text migration failed: %s: %s"
               % (type(e).__name__, e), flush=True)
@@ -9350,7 +9367,7 @@ def _start_schedulers():
         threading.Thread(target=_job_watchdog, daemon=True).start()
         print("[SCHED] job watchdog started", flush=True)
     except Exception as e:
-        print("[SCHED] job watchdog failed: %s" % (name, e), flush=True)
+        print("[SCHED] job watchdog failed: %s" % e, flush=True)
     # ⚠️ BRIDGE = DAY-SCOPED: raat 12 baje (00:00 IST) expired bridge
     #    numbers delete (next day ke liye naya banana padta hai).
     try:

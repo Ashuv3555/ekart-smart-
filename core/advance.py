@@ -1968,9 +1968,10 @@ def _pipeline(run_id, bags, cfg, progress):
                     work["failed_chunks"] = _fc
                     work["updated"] = _stamp()
                     save_work(run_id, work)
-                    update_run(run_id, step="Bulk search chunk %d/%d FAILED "
-                                             "(resume se retry)" % (i + 1,
-                                                                   len(chunks)))
+                    update_run(run_id, status="error", phase="error",
+                               step="Bulk search chunk %d/%d FAILED "
+                                    "(resume se retry)" % (i + 1,
+                                                           len(chunks)))
                     _log(run_id, "bulk search chunk %d/%d FAILED - run ruk "
                                  "gaya (IDs permanently skip nahi honge)"
                          % (i + 1, len(chunks)))

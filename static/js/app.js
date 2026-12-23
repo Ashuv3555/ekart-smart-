@@ -38,7 +38,7 @@ const $$ = s => Array.from(document.querySelectorAll(s));
 const esc = v => String(v == null ? '' : v)
   .replace(/&/g, '&amp;').replace(/</g, '&lt;')
   .replace(/>/g, '&gt;').replace(/"/g, '&quot;')
-  .replace(/'/g, '&#39');
+  .replace(/'/g, '&#39;');
 
 function toast(msg, kind) {
   const t = $('#toast');
@@ -1169,8 +1169,16 @@ async function fetchBagShipments(bid) {
     if (btn) btn.disabled = false;
     return;
   }
+  let attempts = 0;
+  const maxAttempts = 120; // ~3 minutes max
   const poll = async () => {
     let job;
+    attempts++;
+    if (attempts > maxAttempts) {
+      if (info) info.textContent = 'poll timeout - job stuck';
+      if (btn) btn.disabled = false;
+      return;
+    }
     try {
       const rr = await api('/api/jobs/' + jobId);
       job = rr.job;
@@ -1820,6 +1828,8 @@ async function runItemSingleSearch() {
   }
   const poll = async () => {
     let job;
+    let attempts = 0;
+    const maxAttempts = 120; // ~3 minutes max
     try {
       const r = await api('/api/jobs/' + jobId);
       job = r.job;
@@ -1831,7 +1841,14 @@ async function runItemSingleSearch() {
     if (info) {
       info.textContent = `${job.done}/${job.total} fetched · ${job.message || ''}`;
     }
-    if (job.state === 'running') { setTimeout(poll, 1500); return; }
+    if (job.state === 'running') {
+      attempts++;
+      if (attempts > maxAttempts) {
+        $('#mStatus').innerHTML = '<span class="chip bad">poll timeout</span>';
+        return;
+      }
+      setTimeout(poll, 1500); return;
+    }
     if (job.state === 'error') {
       $('#mStatus').innerHTML = '<span class="chip bad">failed</span>';
       $('#mBody').innerHTML = `<div class="pad"><div class="msg bad show">${esc(job.error || 'failed')}</div></div>`;
@@ -6470,6 +6487,7 @@ async function blForget() {
 let BB_TIMER = null;
 let BB_SAVE_TIMER = null;
 let BB_LAST_SAVED = '';
+let BB_DAILY_TIMER = null;
 
 function bbIdsFromText(src) {
   let raw;
@@ -6833,6 +6851,13 @@ async function bbDailyStatus() {
       hint.textContent = when;
     }
   } catch (e) { /* status fail - UI silently */ }
+}
+
+function stopBbDailyStatus() {
+  if (BB_DAILY_TIMER) {
+    clearInterval(BB_DAILY_TIMER);
+    BB_DAILY_TIMER = null;
+  }
 }
 
 async function bbDailySave() {
@@ -8819,6 +8844,7 @@ function showView(v) {
   $('#sidebar').classList.remove('open');
   document.body.classList.remove('nav-open');
   if (v === 'bags') { loadBags(); abiAutoPoll(); }
+  else { stopBbDailyStatus(); }
   if (v === 'items') loadItems();
   if (v === 'itemlist') { ilRestoreState(); loadItemList(); }
   if (v === 'bulk') loadBulkSection();
@@ -9020,7 +9046,7 @@ function init() {
   const bbDailyFile = $('#bbDailyFile');
   if (bbDailyFile) bbDailyFile.onchange = bbDailyFilePicked;
   bbDailyStatus();
-  setInterval(bbDailyStatus, 60000);
+  BB_DAILY_TIMER = setInterval(bbDailyStatus, 60000);
 
   /* ── DELETE BY PREFIX (modal) ── */
   const pgPrev = $('#pgPreview');

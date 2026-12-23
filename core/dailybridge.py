@@ -206,8 +206,10 @@ def _run_mobile(mob, sides):
             for s in sides:
                 try:
                     advance.set_bridges(s, mob, dict(acc))
-                except Exception:
-                    pass
+                except Exception as e:
+                    err = "%s: %s" % (type(e).__name__, e)
+                    print("[DAILY-BRIDGE] set_bridges failed for %s:%s: %s"
+                          % (s, mob, err), flush=True)
             side_set = True
         acc = {}
 

@@ -1169,8 +1169,15 @@ def _run_chunks(batch, source, fetch, sizes, known_missing, on_chunk=None):
                 continue
             fatal = fatal or e
             continue
-        except Exception:
-            recs = {}
+        except Exception as e:
+            # Non-TmsSearchError exception (programming error, etc.) -
+            # do NOT silently swallow; mark chunk as failed so it can be
+            # retried, and log the error for debugging.
+            print("[BULKBAGS] chunk %s unexpected error: %s" % (c.get("id"), e), flush=True)
+            c["tries"] = c.get("tries", 0) + 1
+            c["error"] = "%s: %s" % (type(e).__name__, e)
+            # Don't set recs = {} - leave chunk in pending/retry state
+            continue
         new_miss = miss_set - set(known_missing)
         # partial = jinke liye TMS ne data nahi diya (confirm bhi nahi)
         new_part = part_set - set(recs.keys()) - new_miss
