@@ -3876,8 +3876,9 @@ async function saveBulkSpeed() {
       const verify = r.verify || {};
       const detail = Object.entries(verify || {}).map(([k, v]) =>
         k + ': wrote=' + v.wrote + ' file=' + v.file_has).join(', ');
-      const tb = r.traceback ? ' | ' + r.traceback.join(' ') : '';
-      throw new Error((r.error || 'fail') + (detail ? ' | ' + detail : '') + tb);
+      const tb = r.traceback ? ' | Server traceback: ' + r.traceback.join(' | ') : '';
+      const fullErr = (r.error || 'fail') + (detail ? ' | ' + detail : '') + tb;
+      throw new Error(fullErr);
     }
     $('#bulkSpeedMsg').textContent = '✅ Saved: ' + JSON.stringify(r.saved || body)
       + ' | file: ' + (r.file || '?');
@@ -3886,13 +3887,27 @@ async function saveBulkSpeed() {
     await loadBulkSpeed();
   } catch (e) {
     console.error('[SPEED] Save error:', e);
-    $('#bulkSpeedMsg').textContent = '❌ Save fail: ' + e.message;
-    $('#bulkSpeedMsg').className = 'msg bad show';
+    const msg = $('#bulkSpeedMsg');
+    msg.textContent = '❌ Save FAILED: ' + e.message;
+    msg.className = 'msg bad show';
+    msg.style.fontSize = '16px';
+    msg.style.padding = '15px';
+    msg.style.margin = '15px 0';
+    msg.style.border = '2px solid #d00';
+    msg.style.background = '#ffe6e6';
     // Also show as toast for visibility
-    if (typeof toast === 'function') toast('Speed save failed: ' + e.message, 'bad');
+    if (typeof toast === 'function') toast('❌ Speed save FAILED: ' + e.message, 'bad');
+    // Show alert for critical errors so user can't miss it
+    if (e.message.includes('403') || e.message.includes('admin')) {
+      alert('Save failed: You are not logged in as admin. Please log in as admin first.');
+    } else if (e.message.includes('verification')) {
+      alert('Save failed: File write verification failed. Check server logs.');
+    } else {
+      alert('Save failed: ' + e.message);
+    }
   } finally {
     btn.disabled = false; btn.textContent = old;
-    setTimeout(() => { $('#bulkSpeedMsg').textContent = ''; }, 10000);
+    setTimeout(() => { $('#bulkSpeedMsg').textContent = ''; msg.style = ''; }, 15000);
   }
 }
 

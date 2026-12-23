@@ -3879,17 +3879,19 @@ def api_bulk_bags_speed():
     Settings apply immediately (no app restart needed).
     """
     from core import bulkbags
-    import json, os
+    import json, os, traceback
+
+    CFG_FILE = bulkbags.SPEED_CONFIG_FILE
 
     if request.method == "GET":
-        # Config file se direct read (disk par asli kya hai)
         file_cfg = {}
+        file_err = ""
         try:
-            if os.path.exists(bulkbags.SPEED_CONFIG_FILE):
-                with open(bulkbags.SPEED_CONFIG_FILE, encoding="utf-8") as f:
+            if os.path.exists(CFG_FILE):
+                with open(CFG_FILE, encoding="utf-8") as f:
                     file_cfg = json.load(f) or {}
         except Exception as e:
-            file_cfg = {"_read_error": str(e)}
+            file_err = str(e)
         return jsonify({"ok": True, "settings": {
             "chunk": bulkbags.BAG_CHUNK,
             "parallel": bulkbags.QUEUE_PARALLEL,
@@ -3899,12 +3901,14 @@ def api_bulk_bags_speed():
             "detail_batch": bulkbags.DETAIL_BATCH,
             "detail_wave": bulkbags.DETAIL_WAVE,
             "sizes": list(bulkbags.BAG_SIZES),
-            "config_file": bulkbags.SPEED_CONFIG_FILE,
+            "config_file": CFG_FILE,
             "file_cfg": file_cfg,
+            "file_err": file_err,
         }})
 
     err = _admin_only()
     if err:
+        print("[SPEED-CONFIG] admin check failed", flush=True)
         return err
     p = request.get_json(silent=True) or {}
     # Validate
@@ -3925,21 +3929,27 @@ def api_bulk_bags_speed():
         return jsonify({"ok": False, "error": "No valid settings provided"}), 400
     # Save to config file
     try:
-        os.makedirs(bulkbags.PRIVATE_DIR, exist_ok=True)
+        os.makedirs(os.path.dirname(CFG_FILE), exist_ok=True)
         cfg = {}
-        if os.path.exists(bulkbags.SPEED_CONFIG_FILE):
-            with open(bulkbags.SPEED_CONFIG_FILE, encoding="utf-8") as f:
-                cfg = json.load(f) or {}
+        if os.path.exists(CFG_FILE):
+            try:
+                with open(CFG_FILE, encoding="utf-8") as f:
+                    cfg = json.load(f) or {}
+            except Exception:
+                cfg = {}
         cfg.update(updates)
-        tmp = bulkbags.SPEED_CONFIG_FILE + ".tmp"
+        # Write atomically with fsync
+        tmp = CFG_FILE + ".tmp.%d" % os.getpid()
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, bulkbags.SPEED_CONFIG_FILE)
-        # ── VERIFY: file se wapas padhkar confirm karo ──
-        with open(bulkbags.SPEED_CONFIG_FILE, encoding="utf-8") as f:
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, CFG_FILE)
+        # Verify by reading back
+        with open(CFG_FILE, encoding="utf-8") as f:
             verify_cfg = json.load(f) or {}
-        verify_ok = True
         verify_detail = {}
+        verify_ok = True
         for k, v in updates.items():
             verify_detail[k] = {"wrote": v, "file_has": verify_cfg.get(k)}
             if verify_cfg.get(k) != v:
@@ -3947,20 +3957,24 @@ def api_bulk_bags_speed():
         if not verify_ok:
             return jsonify({"ok": False,
                             "error": "Config write verification failed",
-                            "file": bulkbags.SPEED_CONFIG_FILE,
-                            "verify": verify_detail}), 500
+                            "file": CFG_FILE,
+                            "verify": verify_detail,
+                            "received": updates}), 500
         # Reload into module globals so running app uses new values
         bulkbags._load_speed_config()
-        print("[SPEED-CONFIG] saved %s -> %s" % (bulkbags.SPEED_CONFIG_FILE,
+        print("[SPEED-CONFIG] SAVED %s -> %s" % (CFG_FILE,
                                                   json.dumps(updates)),
               flush=True)
     except Exception as e:
-        print("[SPEED-CONFIG] save error: %s" % e, flush=True)
+        tb = traceback.format_exc()
+        print("[SPEED-CONFIG] ERROR: %s\n%s" % (e, tb), flush=True)
         return jsonify({"ok": False,
-                        "error": "Could not save config: %s" % e,
-                        "file": bulkbags.SPEED_CONFIG_FILE}), 500
+                        "error": "Save failed: %s" % str(e),
+                        "file": CFG_FILE,
+                        "traceback": tb.splitlines()[-3:],
+                        "received": updates}), 500
     return jsonify({"ok": True, "saved": updates, "verify": verify_detail,
-                    "file": bulkbags.SPEED_CONFIG_FILE, "settings": {
+                    "file": CFG_FILE, "settings": {
                         "chunk": bulkbags.BAG_CHUNK,
                         "parallel": bulkbags.QUEUE_PARALLEL,
                         "max_tries": bulkbags.MAX_TRIES,
@@ -3968,10 +3982,7 @@ def api_bulk_bags_speed():
                         "workers": bulkbags.DETAIL_WORKERS,
                         "detail_batch": bulkbags.DETAIL_BATCH,
                         "detail_wave": bulkbags.DETAIL_WAVE,
-                    }})
-
-
-@app.route("/api/bulk-bags/daily", methods=["GET", "POST"])
+                    }})@app.route("/api/bulk-bags/daily", methods=["GET", "POST"])
 def api_bulk_bags_daily():
     """DAILY AUTO-RUN - roz 5000 bag IDs (master list se) + unki shipments.
 
