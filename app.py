@@ -7158,9 +7158,11 @@ def _tc_lead_rows(mobile, status_map=None, calls_map=None, fresh_only=False):
         _pin_seq[_m] = _seq
     rows.sort(key=lambda r: (
         0 if r.get("callback_due") else 1,
-        # A lead explicitly waiting for a retry (BUSY / not-delivered /
-        # reopened LEAD) should be visible before untouched fresh leads.
-        0 if str(r.get("lead_status") or "").lower() in (
+        # ⚠️ (24-Dec) USER RULE: pehle sab FRESH leads (calls=0, koi status nahi),
+        # phir BUSY / not-delivered / reopened LEAD leads. Busy leads ko fresh
+        # se pehle nahi dikhana - user chahta hai sab fresh calls khatam hone ke
+        # baad busy leads aayein.
+        0 if str(r.get("lead_status") or "").lower() not in (
             ops.STATUS_BUSY, ops.STATUS_NOT_DELIVERED,
             ops.STATUS_LEAD) else 1,
         r["calls"],
