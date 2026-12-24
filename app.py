@@ -7316,8 +7316,8 @@ def api_app_leads():
 
     if role in ("tc", "both"):
         # Telecaller app ko sab assigned leads chahiye - fresh_only filter
-        # mat lagao, sab dikhao
-        fresh_only = False
+        # sirf tab lagao jab ?fresh=1 ho (nayi queue), warna sab dikhao (history)
+        fresh_only = str(request.args.get("fresh") or "").lower() in ("1", "true", "yes")
         rows, total_all, n_cb = _tc_lead_rows(mob, sm, cm, fresh_only=fresh_only)
         resp = jsonify({"ok": True,
                         "role": "tc" if (role == "tc" or want_tc) else role,

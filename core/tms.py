@@ -298,7 +298,8 @@ def _priority_read():
     try:
         with open(PRIORITY_FILE, encoding="utf-8") as f:
             return json.loads(f.read() or "{}")
-    except Exception:
+    except Exception as e:
+        print(f"[TMS] priority_read error: {e}", flush=True)
         return {}
 
 
@@ -327,8 +328,8 @@ def hold_priority(owner, ttl=None):
         with open(PRIORITY_FILE, "w", encoding="utf-8") as f:
             json.dump({"owner": who, "at": time.time(),
                        "ttl": int(ttl or PRIORITY_TTL)}, f)
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[TMS] priority_write error: {e}", flush=True)
 
 
 def release_priority(owner):
@@ -336,8 +337,8 @@ def release_priority(owner):
     if priority_owner() == str(owner or "").strip():
         try:
             os.remove(PRIORITY_FILE)
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[TMS] priority_write error: {e}", flush=True)
 
 
 # Ek owner ne lane "share" kar liya hai -> is window me usse dobara
